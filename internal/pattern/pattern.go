@@ -54,8 +54,9 @@ func Compile(patterns []string) (*List, error) {
 
 // Match reports whether the list selects a file, given its path from the
 // repository root as git stores it. The last pattern that matches decides, and
-// a path that no pattern matches is not selected. Match knows nothing of
-// Options, so use Select to decide which files a check depends on.
+// a path that no pattern matches is not selected. Match applies neither Options
+// nor the errors of Select, so use Select to decide which files a check depends
+// on.
 func (l *List) Match(path string) bool {
 	segments := strings.Split(path, "/")
 
@@ -76,25 +77,15 @@ type Options struct {
 	OnlyByName string
 }
 
-// Selection is what a list selects from a set of paths. A caller that needs the
-// list to depend on something must refuse the selection both when Paths is
-// empty and when Unmatched is not: neither one implies the other.
-type Selection struct {
-	// Paths holds the selected paths in the order they were given.
-	Paths []string
-	// Unmatched holds the index in the list of every including pattern that
-	// matches none of the paths. A pattern whose matches are all excluded by
-	// later patterns is not in it.
-	Unmatched []int
-}
-
-// Select applies the list to the paths of all files in a repository, written as
-// git stores them.
-func (l *List) Select(paths []string, options Options) Selection {
-	var (
-		selection Selection
-		segments  []string
-	)
+// Select returns the files that the list selects, in the order they were given.
+// The paths are those of all files in a repository, written as git stores them.
+//
+// If an including pattern matches no file, or the list as a whole selects none,
+// it returns no paths and a *SelectError, because a pass must never rest on a
+// misspelt pattern or on no files. An empty list selects nothing, so a caller
+// for which it means something else must not call Select with one.
+func (l *List) Select(paths []string, options Options) ([]string, error) {
+	var selected, segments []string
 
 	hidden := options.OnlyByName
 	if l.names(hidden) {
@@ -114,17 +105,23 @@ func (l *List) Select(paths []string, options Options) Selection {
 		}
 
 		if l.decide(segments, matched) {
-			selection.Paths = append(selection.Paths, path)
+			selected = append(selected, path)
 		}
 	}
+
+	var unmatched []Problem
 
 	for i := range l.patterns {
 		if !l.patterns[i].exclude && !matched[i] {
-			selection.Unmatched = append(selection.Unmatched, i)
+			unmatched = append(unmatched, Problem{Index: i, Pattern: l.patterns[i].text, Message: faultUnmatched})
 		}
 	}
 
-	return selection
+	if len(unmatched) > 0 || len(selected) == 0 {
+		return nil, &SelectError{Unmatched: unmatched, Nothing: len(selected) == 0}
+	}
+
+	return selected, nil
 }
 
 // decide reports whether the path is selected, and marks in matched every

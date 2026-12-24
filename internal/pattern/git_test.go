@@ -37,10 +37,11 @@ func gitIgnored(tb testing.TB, ignoreFiles, paths []string) []map[string]bool {
 		}
 	}
 
-	runGit(tb, root, nil, "init", "--quiet")
+	// An empty template keeps out an info/exclude file installed with git.
+	runGit(tb, root, nil, "init", "--quiet", "--template=")
 
 	// git init turns ignorecase on where the file system ignores case.
-	output := runGit(tb, root, &input, "-c", "core.ignorecase=false", "check-ignore", "--no-index", "--stdin", "-z")
+	output := runGit(tb, root, &input, "-c", "core.ignorecase=false", "-c", "core.excludesFile="+os.DevNull, "check-ignore", "--no-index", "--stdin", "-z")
 
 	ignored := make([]map[string]bool, len(ignoreFiles))
 	for i := range ignored {
@@ -65,6 +66,8 @@ func gitIgnored(tb testing.TB, ignoreFiles, paths []string) []map[string]bool {
 	return ignored
 }
 
+// runGit keeps out every setting of the developer and the system, a global
+// ignore file above all, so that the answers depend on the test alone.
 func runGit(tb testing.TB, folder string, input *bytes.Buffer, args ...string) string {
 	tb.Helper()
 
@@ -77,7 +80,14 @@ func runGit(tb testing.TB, folder string, input *bytes.Buffer, args ...string) s
 		}
 	}
 
-	command.Env = append(command.Env, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
+	home := tb.TempDir()
+	command.Env = append(command.Env,
+		"HOME="+home,
+		"XDG_CONFIG_HOME="+home,
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_SYSTEM="+os.DevNull,
+		"GIT_CONFIG_GLOBAL="+os.DevNull,
+	)
 
 	if input != nil {
 		command.Stdin = input
@@ -99,6 +109,59 @@ func runGit(tb testing.TB, folder string, input *bytes.Buffer, args ...string) s
 	}
 
 	return string(output)
+}
+
+func TestGitIgnoresTheDevelopersSettings(t *testing.T) {
+	const ignoreAll = "*\n"
+
+	tests := []struct {
+		name string
+		// file is where the ignore file goes, below the folder that the
+		// variables point into.
+		file      string
+		variables func(folder string) map[string]string
+	}{
+		{"XDG_CONFIG_HOME", "git/ignore", func(folder string) map[string]string {
+			return map[string]string{"XDG_CONFIG_HOME": folder}
+		}},
+		{"HOME", ".config/git/ignore", func(folder string) map[string]string {
+			return map[string]string{"HOME": folder, "XDG_CONFIG_HOME": ""}
+		}},
+		{"settings in variables", "ignore", func(folder string) map[string]string {
+			return map[string]string{
+				"GIT_CONFIG_COUNT":   "1",
+				"GIT_CONFIG_KEY_0":   "core.excludesFile",
+				"GIT_CONFIG_VALUE_0": filepath.Join(folder, "ignore"),
+			}
+		}},
+		{"template", "info/exclude", func(folder string) map[string]string {
+			return map[string]string{"GIT_TEMPLATE_DIR": folder}
+		}},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			folder := t.TempDir()
+			file := filepath.Join(folder, filepath.FromSlash(test.file))
+
+			if err := os.MkdirAll(filepath.Dir(file), 0o750); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := os.WriteFile(file, []byte(ignoreAll), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			for name, value := range test.variables(folder) {
+				t.Setenv(name, value)
+			}
+
+			ignored := gitIgnored(t, []string{"/a\n"}, []string{"a", "b"})[0]
+			if !ignored["a"] || ignored["b"] {
+				t.Errorf("git ignored %v, want only a", ignored)
+			}
+		})
+	}
 }
 
 // gitPaths are ASCII only, because git's "?" and "[...]" match a byte where

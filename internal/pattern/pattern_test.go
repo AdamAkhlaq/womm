@@ -57,6 +57,7 @@ func TestMatchOnePattern(t *testing.T) {
 		{`[\!a]`, []string{"!", "a"}, []string{"b"}},
 		{"a[+-9]b", []string{"a.b", "a5b"}, []string{"a/b"}},
 		{"[а-я]", []string{"ж"}, []string{"a", "\xd0"}},
+		{"*[!é]", []string{"éa", "a"}, []string{"é", "aé"}},
 		{`\!a`, []string{"!a"}, []string{"a", `\!a`}},
 		{`\*\?\[a]`, []string{"*?[a]"}, []string{"xya", `\*\?\[a]`}},
 		{`*\*`, []string{"*", "a*"}, []string{"a"}},
@@ -129,8 +130,8 @@ func TestCompileRefusesMalformedPatterns(t *testing.T) {
 		{"a**", faultDoubleStar},
 		{"***", faultDoubleStar},
 		{"a/**.go", faultDoubleStar},
-		{"**/", faultFoldersOnly},
-		{"a/**/", faultFoldersOnly},
+		{"**/", `"**/" at the end leaves out the files directly in the folder. Write "**" to match every file, or "**/*/" to match only files in folders below`},
+		{"!a/**/", `"**/" at the end leaves out the files directly in the folder. Write "!a/**" to match every file, or "!a/**/*/" to match only files in folders below`},
 		{`a\`, faultEndEscape},
 		{`a\\\`, faultEndEscape},
 		{`a\/b`, faultSlashEscape},
@@ -173,13 +174,14 @@ func TestCompileRefusesMalformedPatterns(t *testing.T) {
 func TestCompileReportsEveryProblem(t *testing.T) {
 	t.Parallel()
 
-	_, err := Compile([]string{"/a", "src/**", "b//c"})
+	_, err := Compile([]string{"/a", "src/**", `b\/c`, "d\x1b\n"})
 	if err == nil {
 		t.Fatal("Compile succeeded, want an error")
 	}
 
 	want := `pattern 1, "/a": patterns always start at the repository root. Remove the "/" at the start
-pattern 3, "b//c": there is nothing between two slashes. Write a single "/"`
+pattern 3, "b\/c": a "\" cannot come before a "/". Remove the "\", or write "\\" for a backslash in a name
+pattern 4, "d\x1b\n": this ends in white space. Remove it, or put a "\" before the last character if the name really ends that way`
 	if err.Error() != want {
 		t.Errorf("got:\n%s\nwant:\n%s", err, want)
 	}
@@ -197,39 +199,95 @@ func TestSelect(t *testing.T) {
 		paths     []string
 		want      []string
 		unmatched []int
+		nothing   bool
 	}{
-		{"keeps the given order", []string{"b", "a"}, Options{}, []string{"a", "c", "b"}, []string{"a", "b"}, nil},
-		{"last match wins", []string{"src", "!src/gen", "src/gen/keep"}, Options{}, []string{"src/a", "src/gen/b", "src/gen/keep"}, []string{"src/a", "src/gen/keep"}, nil},
-		{"order matters", []string{"!src/gen", "src"}, Options{}, []string{"src/gen/b"}, []string{"src/gen/b"}, nil},
-		{"overlapping patterns all count as matched", []string{"src/a", "src/**", "**/a"}, Options{}, []string{"src/a"}, []string{"src/a"}, nil},
-		{"typo", []string{"scr/**", "a", "!nothing", "b"}, Options{}, []string{"a", "src/b"}, []string{"a"}, []int{0, 3}},
-		{"everything excluded again", []string{"a", "!a"}, Options{}, []string{"a", "b"}, nil, nil},
-		{"one pattern excluded again", []string{"a", "!a", "b"}, Options{}, []string{"a", "b"}, []string{"b"}, nil},
-		{"only exclusions", []string{"!a"}, Options{}, []string{"a", "b"}, nil, nil},
-		{"empty list", nil, Options{}, []string{"a"}, nil, nil},
-		{"no paths", []string{"**"}, Options{}, nil, nil, []int{0}},
-		{"config file without the option", []string{"**"}, Options{}, []string{"a", "womm.yml"}, []string{"a", "womm.yml"}, nil},
-		{"config file left out", []string{"**"}, byName, []string{"a", "womm.yml", "b/womm.yml"}, []string{"a", "b/womm.yml"}, nil},
-		{"config file by name", []string{"a", "womm.yml"}, byName, []string{"a", "womm.yml"}, []string{"a", "womm.yml"}, nil},
-		{"config file by name, then excluded", []string{"**", "womm.yml", "!*.yml"}, byName, []string{"a", "womm.yml"}, []string{"a"}, nil},
-		{"config file by name only in an exclusion", []string{"!womm.yml", "**"}, byName, []string{"a", "womm.yml"}, []string{"a"}, nil},
-		{"config file by wildcard only", []string{"a", "*.yml"}, byName, []string{"a", "womm.yml"}, []string{"a"}, []int{1}},
-		{"config file by an escaped name", []string{`womm\.yml`}, byName, []string{"womm.yml"}, nil, []int{0}},
-		{"config file by name but missing", []string{"womm.yml"}, byName, []string{"a"}, nil, []int{0}},
+		{"keeps the given order", []string{"b", "a"}, Options{}, []string{"a", "c", "b"}, []string{"a", "b"}, nil, false},
+		{"last match wins", []string{"src", "!src/gen", "src/gen/keep"}, Options{}, []string{"src/a", "src/gen/b", "src/gen/keep"}, []string{"src/a", "src/gen/keep"}, nil, false},
+		{"order matters", []string{"!src/gen", "src"}, Options{}, []string{"src/gen/b"}, []string{"src/gen/b"}, nil, false},
+		{"overlapping patterns all count as matched", []string{"src/a", "src/**", "**/a"}, Options{}, []string{"src/a"}, []string{"src/a"}, nil, false},
+		{"typo", []string{"scr/**", "a", "!nothing", "b"}, Options{}, []string{"a", "src/b"}, nil, []int{0, 3}, false},
+		{"everything excluded again", []string{"a", "!a"}, Options{}, []string{"a", "b"}, nil, nil, true},
+		{"one pattern excluded again", []string{"a", "!a", "b"}, Options{}, []string{"a", "b"}, []string{"b"}, nil, false},
+		{"only exclusions", []string{"!a"}, Options{}, []string{"a", "b"}, nil, nil, true},
+		{"everything excluded again by a wildcard", []string{"**", "!**"}, Options{}, []string{"a", "b"}, nil, nil, true},
+		{"config file excluded again", []string{"womm.yml", "!womm.yml"}, byName, []string{"a", "womm.yml"}, nil, nil, true},
+		{"typo, and the rest excluded again", []string{"a", "!a", "typo"}, Options{}, []string{"a", "b"}, nil, []int{2}, true},
+		{"excluding pattern with the text of the file left out", []string{"**", "!a"}, Options{OnlyByName: "!a"}, []string{"!a", "b"}, []string{"b"}, nil, false},
+		{"empty list", nil, Options{}, []string{"a"}, nil, nil, true},
+		{"no paths", []string{"**"}, Options{}, nil, nil, []int{0}, true},
+		{"config file without the option", []string{"**"}, Options{}, []string{"a", "womm.yml"}, []string{"a", "womm.yml"}, nil, false},
+		{"config file left out", []string{"**"}, byName, []string{"a", "womm.yml", "b/womm.yml"}, []string{"a", "b/womm.yml"}, nil, false},
+		{"config file by name", []string{"a", "womm.yml"}, byName, []string{"a", "womm.yml"}, []string{"a", "womm.yml"}, nil, false},
+		{"config file by name, then excluded", []string{"**", "womm.yml", "!*.yml"}, byName, []string{"a", "womm.yml"}, []string{"a"}, nil, false},
+		{"config file by name only in an exclusion", []string{"!womm.yml", "**"}, byName, []string{"a", "womm.yml"}, []string{"a"}, nil, false},
+		{"config file by wildcard only", []string{"a", "*.yml"}, byName, []string{"a", "womm.yml"}, nil, []int{1}, false},
+		{"config file by an escaped name", []string{`womm\.yml`}, byName, []string{"womm.yml"}, nil, []int{0}, true},
+		{"config file by name but missing", []string{"womm.yml"}, byName, []string{"a"}, nil, []int{0}, true},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 
-			got := compile(t, test.patterns...).Select(test.paths, test.options)
-
-			if !slices.Equal(got.Paths, test.want) {
-				t.Errorf("Paths = %q, want %q", got.Paths, test.want)
+			got, err := compile(t, test.patterns...).Select(test.paths, test.options)
+			if !slices.Equal(got, test.want) {
+				t.Errorf("Select returned %q, want %q", got, test.want)
 			}
 
-			if !slices.Equal(got.Unmatched, test.unmatched) {
-				t.Errorf("Unmatched = %v, want %v", got.Unmatched, test.unmatched)
+			if test.unmatched == nil && !test.nothing {
+				if err != nil {
+					t.Errorf("Select returned the error %q, want none", err)
+				}
+
+				return
+			}
+
+			selectError, ok := errors.AsType[*SelectError](err)
+			if !ok {
+				t.Fatalf("Select returned the error %v, want a *SelectError", err)
+			}
+
+			var unmatched []Problem
+			for _, index := range test.unmatched {
+				unmatched = append(unmatched, Problem{Index: index, Pattern: test.patterns[index], Message: faultUnmatched})
+			}
+
+			if !slices.Equal(selectError.Unmatched, unmatched) || selectError.Nothing != test.nothing {
+				t.Errorf("got %+v, want unmatched %v and nothing %t", *selectError, unmatched, test.nothing)
+			}
+		})
+	}
+}
+
+func TestSelectErrorText(t *testing.T) {
+	t.Parallel()
+
+	const (
+		typo    = `pattern 2, "scr/**": this matches no file, so it may be misspelt. Correct it, or remove it`
+		nothing = `the patterns select no file. Start the list with "**" to select every file, or remove the "!" patterns that exclude too much`
+	)
+
+	tests := []struct {
+		name     string
+		patterns []string
+		want     string
+	}{
+		{"unmatched", []string{"a", "scr/**"}, typo},
+		{"nothing", []string{"!docs/**"}, nothing},
+		{"both", []string{"!docs/**", "scr/**"}, typo + "\n" + nothing},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := compile(t, test.patterns...).Select([]string{"a", "docs/b"}, Options{})
+			if err == nil {
+				t.Fatal("Select succeeded, want an error")
+			}
+
+			if err.Error() != test.want {
+				t.Errorf("got:\n%s\nwant:\n%s", err, test.want)
 			}
 		})
 	}
@@ -270,6 +328,8 @@ func BenchmarkSelect(b *testing.B) {
 	list := compile(b, patterns...)
 
 	for b.Loop() {
-		list.Select(paths, Options{OnlyByName: "womm.yml"})
+		if _, err := list.Select(paths, Options{OnlyByName: "womm.yml"}); err == nil {
+			b.Fatal("Select succeeded, want an error for the patterns that match nothing")
+		}
 	}
 }

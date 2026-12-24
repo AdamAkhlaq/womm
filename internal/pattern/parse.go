@@ -1,6 +1,9 @@
 package pattern
 
-import "strings"
+import (
+	"fmt"
+	"strings"
+)
 
 const (
 	faultEmpty        = `this pattern is empty. Remove it, or write "**" for every file`
@@ -13,7 +16,6 @@ const (
 	faultDot          = `"." is not supported. Write the path from the repository root, as in "src/**", or "**" for every file`
 	faultDotDot       = `".." is not supported. Write the path from the repository root`
 	faultDoubleStar   = `"**" must stand alone between slashes, as in "src/**/*.go". Write a single "*" to match within a name`
-	faultFoldersOnly  = `"**/" at the end leaves out the files directly in the folder. Remove the last "/" to match every file, or write "**/*/" to match only files in folders below`
 	faultEndEscape    = `there is nothing after the "\" at the end. Remove it, or write "\\" for a backslash in a name`
 	faultSlashEscape  = `a "\" cannot come before a "/". Remove the "\", or write "\\" for a backslash in a name`
 	faultUnclosed     = `this "[" has no closing "]". Add it, or write "\[" for a bracket in a name`
@@ -57,11 +59,7 @@ func parse(text string) (compiled pattern, fault string) {
 			return compiled, fault
 		}
 
-		repeated := next.anyDepth && len(compiled.segments) > 0 &&
-			compiled.segments[len(compiled.segments)-1].anyDepth
-		if !repeated {
-			compiled.segments = append(compiled.segments, next)
-		}
+		compiled.segments = append(compiled.segments, next)
 
 		if !p.done() {
 			p.at++
@@ -71,7 +69,7 @@ func parse(text string) (compiled pattern, fault string) {
 
 	if last := len(compiled.segments) - 1; compiled.segments[last].anyDepth {
 		if compiled.beneath {
-			return compiled, faultFoldersOnly
+			return compiled, foldersOnly(text)
 		}
 
 		compiled.segments = compiled.segments[:last]
@@ -79,6 +77,11 @@ func parse(text string) (compiled pattern, fault string) {
 	}
 
 	return compiled, ""
+}
+
+func foldersOnly(text string) string {
+	return fmt.Sprintf(`"**/" at the end leaves out the files directly in the folder. Write %s to match every file, or %s to match only files in folders below`,
+		quote(strings.TrimSuffix(text, "/")), quote(text+"*/"))
 }
 
 func endsInSpace(body string) bool {

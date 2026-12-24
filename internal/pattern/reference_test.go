@@ -1,6 +1,7 @@
 package pattern
 
 import (
+	"errors"
 	"regexp"
 	"slices"
 	"strings"
@@ -150,6 +151,7 @@ func FuzzMatchAgreesWithReference(f *testing.F) {
 	f.Add("*a*a*b", "aaaaaab/c")
 	f.Add("caf\xe9/", "caf\xe9/x")
 	f.Add("[a", "a")
+	f.Add("*[!é]", "é")
 
 	f.Fuzz(func(t *testing.T, text, path string) {
 		list, err := Compile([]string{text})
@@ -180,6 +182,20 @@ func FuzzMatchAgreesWithReference(f *testing.F) {
 			t.Errorf("%q against %q = %t, the reference says %t", body, path, selected, want)
 		}
 	})
+}
+
+// faults takes apart the error that Select returns.
+func faults(err error) (unmatched []int, nothing bool) {
+	selectError, ok := errors.AsType[*SelectError](err)
+	if !ok {
+		return nil, false
+	}
+
+	for _, problem := range selectError.Unmatched {
+		unmatched = append(unmatched, problem.Index)
+	}
+
+	return unmatched, selectError.Nothing
 }
 
 func FuzzSelectAgreesWithMatch(f *testing.F) {
@@ -221,9 +237,19 @@ func FuzzSelectAgreesWithMatch(f *testing.F) {
 			}
 		}
 
-		got := list.Select(strings.Split(pathLines, "\n"), options)
-		if !slices.Equal(got.Paths, wantPaths) || !slices.Equal(got.Unmatched, wantUnmatched) {
-			t.Errorf("got %q and %v, want %q and %v", got.Paths, got.Unmatched, wantPaths, wantUnmatched)
+		wantNothing := wantPaths == nil
+		if wantUnmatched != nil {
+			wantPaths = nil
+		}
+
+		got, err := list.Select(strings.Split(pathLines, "\n"), options)
+		if !slices.Equal(got, wantPaths) {
+			t.Errorf("got %q, want %q", got, wantPaths)
+		}
+
+		unmatched, nothing := faults(err)
+		if !slices.Equal(unmatched, wantUnmatched) || nothing != wantNothing {
+			t.Errorf("got unmatched %v and nothing %t, want %v and %t", unmatched, nothing, wantUnmatched, wantNothing)
 		}
 	})
 }
