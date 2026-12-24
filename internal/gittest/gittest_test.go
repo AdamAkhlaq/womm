@@ -1,0 +1,94 @@
+package gittest
+
+import (
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+)
+
+func TestCommitHashesAreReproducible(t *testing.T) {
+	t.Parallel()
+
+	repo := New(t)
+	repo.Write("a.txt", "one\n")
+
+	const want = "dc407ec3b7f14887e41a270fd1e51ecc0da08bb2"
+	if got := repo.Commit("first"); got != want {
+		t.Errorf("commit = %s, want %s. Something from this machine changed it", got, want)
+	}
+}
+
+func TestNewRepositoryHasNoHooks(t *testing.T) {
+	t.Parallel()
+
+	repo := New(t)
+	if _, err := os.Stat(filepath.Join(repo.Dir, ".git", "hooks")); !os.IsNotExist(err) {
+		t.Errorf("the new repository has a hooks folder (stat gave %v)", err)
+	}
+}
+
+func TestChangesShowsWhatDiffers(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		name   string
+		action func(t *testing.T, repo *Repo)
+		want   []string
+	}{
+		{"nothing", func(*testing.T, *Repo) {}, []string{}},
+		{"content", func(_ *testing.T, repo *Repo) { repo.Write("a.txt", "two\n") }, []string{"a.txt"}},
+		{"new file", func(_ *testing.T, repo *Repo) { repo.Write("dir/new", "") }, []string{"dir", "dir/new"}},
+		{"mode", func(t *testing.T, repo *Repo) {
+			t.Helper()
+
+			if err := os.Chmod(filepath.Join(repo.Dir, "a.txt"), 0o400); err != nil {
+				t.Fatal(err)
+			}
+		}, []string{"a.txt"}},
+		{"link target", func(t *testing.T, repo *Repo) {
+			t.Helper()
+
+			link := filepath.Join(repo.Dir, "link")
+			if err := os.Remove(link); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := os.Symlink("elsewhere", link); err != nil {
+				t.Fatal(err)
+			}
+		}, []string{".", "link"}},
+		{"a file that came and went", func(t *testing.T, repo *Repo) {
+			t.Helper()
+			repo.Write("dir/passing", "")
+
+			if err := os.Remove(filepath.Join(repo.Dir, "dir", "passing")); err != nil {
+				t.Fatal(err)
+			}
+		}, []string{"dir"}},
+		{"the index, refreshed by an ordinary command", func(_ *testing.T, repo *Repo) { repo.Git("status") }, []string{".git", ".git/index"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			repo := New(t)
+			repo.Write("a.txt", "one\n")
+			repo.Write("dir/b.txt", "one\n")
+
+			if err := os.Symlink("a.txt", filepath.Join(repo.Dir, "link")); err != nil {
+				t.Fatal(err)
+			}
+
+			repo.Commit("first")
+			repo.MakeIndexStale("a.txt")
+
+			before := Fingerprint(t, repo.Dir)
+
+			test.action(t, repo)
+
+			if got := Changes(before, Fingerprint(t, repo.Dir)); !slices.Equal(got, test.want) {
+				t.Errorf("changes = %q, want %q", got, test.want)
+			}
+		})
+	}
+}
