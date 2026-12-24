@@ -3,6 +3,7 @@ package config
 import (
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"go.yaml.in/yaml/v4"
@@ -46,9 +47,11 @@ func (p *parser) checks(label string, node *yaml.Node) []Check {
 		p.report(node, `every check is advisory, so nothing could stop a tick. Remove "advisory: true" from at least one check`)
 	}
 
-	graph := needGraph{parser: p, entries: entries, byName: p.checksByName(entries), states: make([]visitState, len(entries))}
+	graph := needGraph{parser: p, entries: entries, byName: p.checksByName(entries), nodes: make([]graphNode, len(entries))}
+	graph.anyUnnamed = slices.ContainsFunc(checks, func(check Check) bool { return check.Name == "" })
+
 	for i := range entries {
-		graph.judgeNeeds(&entries[i])
+		graph.judgeNeeds(i)
 	}
 
 	for i := range entries {
@@ -68,7 +71,7 @@ func (p *parser) check(_ string, node *yaml.Node) checkEntry {
 		{"needs", noting(&entry.needsNode, store(&entry.Needs, listOf(p, p.text)))},
 		{"timeout", store(&entry.Timeout, p.timeout)},
 		{"advisory", store(&entry.Advisory, p.boolean)},
-		{"dir", store(&entry.Dir, p.path)},
+		{"dir", store(&entry.Dir, p.folder)},
 		{"max_age", storeRef(&entry.MaxAge, p.maxAge)},
 		{"uses_git", store(&entry.UsesGit, p.boolean)},
 	}, "name", "run")
@@ -135,88 +138,136 @@ type needGraph struct {
 
 	entries []checkEntry
 	byName  map[string]int
-	states  []visitState
+	// anyUnnamed is true when the name of some check could not be read. A name
+	// in needs that matches no check may then be that one.
+	anyUnnamed bool
+	nodes      []graphNode
+	unknown    int
 	// path holds the checks being visited, each needed by the one before it.
 	path []int
 }
 
-func (g *needGraph) judgeNeeds(entry *checkEntry) {
+type graphNode struct {
+	needs []need
+	state visitState
+	// depth is the check's place in the path while it is being visited.
+	depth int
+}
+
+// need is an entry in needs that names another check, without repeats.
+type need struct {
+	check int
+	node  *yaml.Node
+}
+
+func (g *needGraph) judgeNeeds(i int) {
+	entry := &g.entries[i]
 	seen := map[string]int{}
 
-	for i, name := range entry.Needs {
-		node := entry.needsNode.Content[i]
+	for j, name := range entry.Needs {
+		node := entry.needsNode.Content[j]
 		if name == "" || !g.isNew(seen, node) {
 			continue
 		}
 
-		needed, found := g.byName[name]
-
-		switch {
-		case name == entry.Name:
+		if name == entry.Name {
 			g.report(node, "a check cannot need itself. Remove %s from this list", quote(name))
-		case !found:
-			g.report(node, "there is no check named %s. %s", quote(name), g.suggestNeed(name, entry.Name))
-		case g.entries[needed].Advisory && !entry.Advisory:
+
+			continue
+		}
+
+		needed, found := g.byName[name]
+		if !found {
+			g.reportUnknown(node, entry)
+
+			continue
+		}
+
+		g.nodes[i].needs = append(g.nodes[i].needs, need{needed, node})
+
+		if g.entries[needed].Advisory && !entry.Advisory {
 			g.report(node, "%s is advisory and this check is not, so this check cannot need it. Remove it from this list, or give both checks the same \"advisory\" setting", quote(name))
 		}
 	}
 }
 
-func (g *needGraph) suggestNeed(name, own string) string {
-	names := make([]string, 0, len(g.entries))
+func (g *needGraph) reportUnknown(node *yaml.Node, entry *checkEntry) {
+	if g.anyUnnamed {
+		return
+	}
 
-	for i := range g.entries {
-		if other := g.entries[i].Name; other != "" && other != own {
-			names = append(names, other)
+	g.unknown++
+
+	advice := "Add that check, or remove the name from this list"
+
+	// The search is slow in a large file. These problems are found in file
+	// order, so any after the first maxProblems are never shown.
+	if g.unknown <= maxProblems {
+		if near := closest(node.Value, g.namesFor(entry)); near != "" {
+			advice = "Did you mean " + strconv.Quote(near) + "?"
 		}
 	}
 
-	if near := closest(name, names); near != "" {
-		return "Did you mean " + quote(near) + "?"
+	g.report(node, "there is no check named %s. %s", quote(node.Value), advice)
+}
+
+// namesFor returns the names of the checks that the given one may need.
+func (g *needGraph) namesFor(entry *checkEntry) []string {
+	names := make([]string, 0, len(g.entries))
+
+	for i := range g.entries {
+		other := &g.entries[i]
+		if other.Name != entry.Name && isCheckName(other.Name) && (entry.Advisory || !other.Advisory) {
+			names = append(names, other.Name)
+		}
 	}
 
-	return "Add that check, or remove the name from this list"
+	return names
 }
 
 // findCycles reports each entry in needs that leads back to a check on the way
 // to it.
 func (g *needGraph) findCycles(i int) {
-	if g.states[i] != notVisited {
+	current := &g.nodes[i]
+	if current.state != notVisited {
 		return
 	}
 
-	entry := &g.entries[i]
-	g.states[i] = visiting
+	current.state, current.depth = visiting, len(g.path)
 	g.path = append(g.path, i)
 
-	for j, name := range entry.Needs {
-		needed, found := g.byName[name]
-		if !found || name == entry.Name {
-			continue
+	for _, need := range current.needs {
+		if g.nodes[need.check].state == visiting {
+			g.report(need.node, "these checks wait for each other, so none could start: %s. Remove one of these needs", g.describeCycle(need.check))
 		}
 
-		if g.states[needed] == visiting {
-			g.report(entry.needsNode.Content[j], "these checks wait for each other, so none could start: %s. Remove one of these needs", g.describeCycle(needed))
-		}
-
-		g.findCycles(needed)
+		g.findCycles(need.check)
 	}
 
 	g.path = g.path[:len(g.path)-1]
-	g.states[i] = visited
+	current.state = visited
 }
 
+// describeCycle names the checks from start to the end of the path, and start
+// again. It shortens a long cycle first, because a large file can hold many.
 func (g *needGraph) describeCycle(start int) string {
-	cycle := append(slices.Clone(g.path[slices.Index(g.path, start):]), start)
+	cycle := g.path[g.nodes[start].depth:]
+	names := make([]string, 0, longestCycle+1)
 
-	names := make([]string, len(cycle))
-	for i, check := range cycle {
-		names[i] = quote(g.entries[check].Name)
+	if half := longestCycle / 2; len(cycle) >= longestCycle {
+		names = append(g.appendNames(names, cycle[:half]), "...")
+		cycle = cycle[len(cycle)-half+1:]
 	}
 
-	if half := longestCycle / 2; len(names) > longestCycle {
-		names = slices.Concat(names[:half], []string{"..."}, names[len(names)-half:])
-	}
+	names = append(g.appendNames(names, cycle), quote(g.entries[start].Name))
 
 	return strings.Join(names, " needs ")
+}
+
+func (g *needGraph) appendNames(names []string, checks []int) []string {
+	for _, check := range checks {
+		names = append(names, quote(g.entries[check].Name))
+	}
+
+	return names
 }

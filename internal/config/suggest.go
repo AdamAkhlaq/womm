@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -55,7 +56,7 @@ func respell(name string, separator rune) string {
 
 func suggestValid(candidate string, isValid func(string) bool) string {
 	if isValid(candidate) {
-		return "Did you mean " + quote(candidate) + "?"
+		return "Did you mean " + strconv.Quote(candidate) + "?"
 	}
 
 	return "Choose another name"

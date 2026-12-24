@@ -231,20 +231,19 @@ func TestParseErrors(t *testing.T) {
 		inside    = "checks:\n  - name: a\n    run: x\n    "
 	)
 
-	tests := []struct {
+	type test struct {
 		name  string
 		input string
 		// Each entry is the start of one line of the error, after "womm.yml:".
 		want []string
-	}{
-		{"empty file", "", []string{"1:1: the file has no settings. Add at least"}},
-		{"only comments", "# nothing\n", []string{"1:1: the file has no settings"}},
-		{"only a document marker", "---\n", []string{"2:1: the file has no settings"}},
+	}
+
+	// These are parts of a file. The errors that say the version or the checks
+	// are missing are not compared.
+	fragments := []test{
 		{"second document", "version: 1\n---\nversion: 1\n", []string{"2:1: a second YAML document starts here"}},
 		{"empty second document", "version: 1\n---\n", []string{"2:1: a second YAML document starts here"}},
 		{"broken second document", "version: 1\n---\na: [b\n", []string{`4:1: expected a comma or the end of the "["`}},
-		{"text instead of settings", "hello\n", []string{`1:1: womm.yml must be a group of settings, each written as "name: value", not the text "hello"`}},
-		{"list instead of settings", "- a\n", []string{"1:1: womm.yml must be a group of settings"}},
 
 		{"misspelt check setting", inside + "need: [b]\n", []string{`4:5: unknown setting "need" in a check. Did you mean "needs"?`}},
 		{"misspelt top-level setting", "check: []\n", []string{`1:1: unknown setting "check" in womm.yml. Did you mean "checks"?`}},
@@ -260,25 +259,18 @@ func TestParseErrors(t *testing.T) {
 		{"duplicate written with quotes", "base: a\n\"base\": b\n", []string{`2:1: "base" is already set on line 1`}},
 
 		{"unquoted exclusion", inside + "files:\n      - src/**\n      - !src/generated/**\n", []string{"6:9: " + tag}},
-		{"unquoted exclusion with braces", inside + "files: [!src/{a,b}/**]\n", []string{"4:13: " + tag}},
-		{"unquoted exclusion with two marks", inside + "files: [!a!b]\n", []string{"4:13: " + tag}},
 		{"lone exclamation mark", "base: ! main\n", []string{"1:7: " + tag}},
 		{"lone exclamation mark before quotes", "base: ! \"main\"\n", []string{"1:7: " + tag}},
 		{"lone exclamation mark on a list", "copy: ! []\n", []string{"1:7: " + tag}},
 		{"standard tag", "version: !!int 1\n", []string{"1:10: " + tag}},
 		{"standard tag on text", "repo: !!str 1\n", []string{"1:7: " + tag}},
 		{"standard tag on a list", "copy: !!seq []\n", []string{"1:7: " + tag}},
-		{"standard tag on the file", "!!map\nversion: 1\n", []string{"1:1: " + tag}},
-		{"standard tag on an empty file", "!!null\n", []string{"1:1: " + tag}},
 		{"tag on a setting name", "!!str base: main\n", []string{"1:1: " + tag}},
 		{"tag on a zero duration", "max_age: !!int 0\n", []string{"1:10: " + tag}},
-		{"unquoted wildcard", inside + "files: [**/*.go]\n", []string{"4:13: " + alias}},
-		{"unquoted wildcard and a space", "before:\n  - * x\n", []string{"2:5: " + alias}},
 		{"anchor and alias", "copy: &a [x]\nversions: *a\n", []string{"1:7: " + anchor, "2:11: " + alias}},
 		{"alias to a zero duration", "parallel: &0 0\nmax_age: *0\n", []string{"1:11: " + anchor, "2:10: " + alias}},
 		{"anchor on nothing", "base: &a\n", []string{"1:7: " + anchor}},
 		{"anchor on a setting name", "&a base: main\n", []string{"1:1: " + anchor}},
-		{"malformed anchor", "base: & a\n", []string{"1:7: " + anchor}},
 		{"merge key", "env: {set: {<<: {A: x}}}\n", []string{`1:13: womm does not accept the YAML merge key "<<"`}},
 
 		{"number for text", "base: 1.0\n", []string{`1:7: "base" must be text, and YAML does not read 1.0 as text. Put it in quotes`}},
@@ -329,9 +321,47 @@ func TestParseErrors(t *testing.T) {
 		{"list item on two lines", "copy: [a, b\n  c]\n", []string{"1:11: " + joined}},
 		{"setting name on two lines", "{ba\n se: a}\n", []string{"1:2: " + joined}},
 
+		{"indented settings and a broken second document", "  base: a\n---\n]\n", []string{"3:1: this is not valid YAML"}},
+		{"indented settings and text after the document end", "  base: a\n...\n]\n", []string{"3:1: this is not valid YAML"}},
+		{"long number is shortened", "base: " + strings.Repeat("1", 41) + "\n", []string{`1:7: "base" must be text, and YAML does not read ` + strings.Repeat("1", 40) + "... as text"}},
+		{"long duration is shortened", "max_age: " + strings.Repeat("1", 41) + "\n", []string{`1:10: "max_age" must be a whole number and one unit (s, m or h), such as 90s, 20m or 24h, not ` + strings.Repeat("1", 40) + "..."}},
+		{"long unknown name is shortened", strings.Repeat("a", 41) + ": b\n", []string{`1:1: unknown setting "` + strings.Repeat("a", 40) + `..." in womm.yml`}},
+
+		{"columns count characters", "copy: [é, !b]\n", []string{"1:11: " + tag}},
+	}
+	// No error is passed over in these.
+	complete := []test{
+		{"only comments", "# nothing\n", []string{"1:1: the file has no settings"}},
+		{"text instead of settings", "hello\n", []string{`1:1: womm.yml must be a group of settings, each written as "name: value", not the text "hello"`}},
+		{"unquoted wildcard and a space", "before:\n  - * x\n", []string{"2:5: " + alias}},
+		{"next line character", "base: a\n# note\u0085repo: b\n", []string{"2:7: the character U+0085 is not allowed"}},
+		{"newer version directive", "%YAML 1.2\n---\nbase: a\n", []string{"1:1: " + directive}},
+		{"unclosed list at the end of the file", " [a", []string{`1:4: expected a comma or the end of the "[" opened on line 1, column 2`}},
+		{"list opened at the end of the file", " [", []string{"1:3: this is not valid YAML"}},
+		{"UTF-16", "\xff\xfeb\x00", []string{"1:1: the file is not valid UTF-8 text here"}},
+		{
+			"several problems in one run",
+			"version: one\nchecks:\n  - name: a\n    need: [b]\n    timeout: 20\n    files: [!src/**]\nbase:\n",
+			[]string{
+				`1:10: "version" must be a whole number`,
+				`3:5: a check must have a "run" setting`,
+				`4:5: unknown setting "need"`,
+				`5:14: "timeout" has no unit`,
+				"6:13: " + tag,
+				`7:6: "base" has no value`,
+			},
+		},
+		{"empty file", "", []string{"1:1: the file has no settings. Add at least"}},
+		{"only a document marker", "---\n", []string{"2:1: the file has no settings"}},
+		{"list instead of settings", "- a\n", []string{"1:1: womm.yml must be a group of settings"}},
+		{"unquoted exclusion with braces", inside + "files: [!src/{a,b}/**]\n", []string{"4:13: " + tag}},
+		{"unquoted exclusion with two marks", inside + "files: [!a!b]\n", []string{"4:13: " + tag}},
+		{"standard tag on the file", "!!map\nversion: 1\n", []string{"1:1: " + tag}},
+		{"standard tag on an empty file", "!!null\n", []string{"1:1: " + tag}},
+		{"unquoted wildcard", inside + "files: [**/*.go]\n", []string{"4:13: " + alias}},
+		{"malformed anchor", "base: & a\n", []string{"1:7: " + anchor}},
 		{"two byte order marks", "\ufeff\ufeffbase: a\n", []string{"1:1: there is a byte order mark (U+FEFF) here"}},
 		{"byte order mark inside the file", "base: a\n# é\ufeff\n", []string{"2:4: there is a byte order mark (U+FEFF) here"}},
-		{"next line character", "base: a\n# note\u0085repo: b\n", []string{"2:7: the character U+0085 is not allowed"}},
 		{"line separator", inside + "# note\u2028    advisory: true\n", []string{"4:11: the character U+2028 is not allowed"}},
 		{"paragraph separator", "# é\u2029base: a\n", []string{"1:4: the character U+2029 is not allowed"}},
 		{"lone carriage return", "base: a\r\n# note\rrepo: b\n", []string{"2:7: there is a carriage return here with no line feed after it"}},
@@ -340,22 +370,16 @@ func TestParseErrors(t *testing.T) {
 		{"last noncharacter", "base: \uffff\n", []string{"1:7: the character U+FFFF is not allowed"}},
 		{"position after a byte order mark", "\ufeffrequires: >=1.0.0\n", []string{`1:11: this starts with ">"`}},
 		{"unreadable character after a byte order mark", "\ufeffa\x00\n", []string{"1:2: the character U+0000"}},
-
 		{"version directive", "%YAML 1.1\n---\nbase: a\n", []string{"1:1: " + directive}},
-		{"newer version directive", "%YAML 1.2\n---\nbase: a\n", []string{"1:1: " + directive}},
 		{"tag directive", "# note\n%TAG ! x\n---\nbase: a\n", []string{"2:1: " + directive}},
 		{"other directive after a byte order mark", "\ufeff%FOO\n", []string{"1:1: " + directive}},
-
 		{"file too large", strings.Repeat("#", 256<<10+1), []string{"1:1: the file is larger than 256 KiB"}},
 		{"largest file", strings.Repeat("#", 256<<10), []string{"1:1: the file has no settings"}},
-
 		{"tab after a value", "setup:\n  run: x\n\n\n\n\ttimeout: 5m\n", []string{"6:1: there is a tab here"}},
 		{"tab after a list item", "checks:\n  - name: a\n\trun: x\n", []string{"3:1: there is a tab here"}},
 		{"tab after a block of text", "setup:\n  run: |\n    x\n\ttimeout: 5m\n", []string{"4:1: there is a tab here"}},
 		{"tab after a special character", "base: &\ta\n", []string{"1:7: " + anchor}},
-
 		{"less indentation than the first setting", "  base: a\nrepo: b\n", []string{"2:1: this line is indented less than line 1, where the settings begin"}},
-		{"indented settings and a broken second document", "  base: a\n---\n]\n", []string{"3:1: this is not valid YAML"}},
 		{"text after closing quotes", "base: \"pnpm\" test\n", []string{`1:14: there is more text after the closing "`}},
 		{"operator after closing quotes", "base: 'a' && b\n", []string{"1:11: there is more text after the closing '"}},
 		{"text after a closing bracket", "base: [ -f x ] && y\n", []string{"1:16: there is more text after the closing ]"}},
@@ -371,42 +395,29 @@ func TestParseErrors(t *testing.T) {
 		{"comment touching closing quotes", "base: \"a\"# c\n", []string{`1:10: a comment needs a space before the "#"`}},
 		{"comment touching a closing bracket", "copy: [a]# c\n", []string{`1:10: a comment needs a space before the "#"`}},
 		{"comment above indented settings", "# c\n  base: a\nrepo: b\n", []string{"3:1: this line is indented less than line 2"}},
-		{"indented settings and text after the document end", "  base: a\n...\n]\n", []string{"3:1: this is not valid YAML"}},
 		{"address before an unexpected colon", "http://x\nrepo: b\n", []string{"2:5: this colon is not expected here"}},
 		{"empty document before another", "---\n---\nbase: a\n", []string{"2:1: a second YAML document starts here"}},
-		{"long number is shortened", "base: " + strings.Repeat("1", 41) + "\n", []string{`1:7: "base" must be text, and YAML does not read ` + strings.Repeat("1", 40) + "... as text"}},
-		{"long duration is shortened", "max_age: " + strings.Repeat("1", 41) + "\n", []string{`1:10: "max_age" must be a whole number and one unit (s, m or h), such as 90s, 20m or 24h, not ` + strings.Repeat("1", 40) + "..."}},
-		{"long unknown name is shortened", strings.Repeat("a", 41) + ": b\n", []string{`1:1: unknown setting "` + strings.Repeat("a", 40) + `..." in womm.yml`}},
-
 		{"tab indentation", "env:\n\tset: {}\n", []string{"2:1: there is a tab here"}},
 		{"unquoted requires", "requires: >=0.1.0\n", []string{`1:11: this starts with ">"`}},
 		{"unquoted backtick", "before:\n  - `x`\n", []string{"2:5: a value cannot start with \"`\""}},
 		{"colon in a command", "before:\n  - echo a: b: c\n", []string{"2:14: this colon is not expected here"}},
 		{"unclosed list", "copy: [a, b\nbase: main\n", []string{`2:5: expected a comma or the end of the "[" opened on line 1, column 7`}},
-		{"unclosed list at the end of the file", " [a", []string{`1:4: expected a comma or the end of the "[" opened on line 1, column 2`}},
-		{"list opened at the end of the file", " [", []string{"1:3: this is not valid YAML"}},
 		{"unclosed quotes", "base: \"main\n", []string{"1:7: this quoted text cannot be read"}},
 		{"bad indentation", "checks:\n  - name: a\n   run: x\n", []string{"3:4: this is not valid YAML"}},
 		{"endless nesting", strings.Repeat("[", 100_000), []string{"1:"}},
 		{"not UTF-8", "base: a\nrepo: é\xff\n", []string{"2:8: the file is not valid UTF-8 text here"}},
-		{"UTF-16", "\xff\xfeb\x00", []string{"1:1: the file is not valid UTF-8 text here"}},
 		{"control character", "base: a\x00\n", []string{"1:8: the character U+0000 is not allowed"}},
-		{"columns count characters", "copy: [é, !b]\n", []string{"1:11: " + tag}},
-
-		{
-			"several problems in one run",
-			"version: one\nchecks:\n  - name: a\n    need: [b]\n    timeout: 20\n    files: [!src/**]\nbase:\n",
-			[]string{
-				`1:10: "version" must be a whole number`,
-				`3:5: a check must have a "run" setting`,
-				`4:5: unknown setting "need"`,
-				`5:14: "timeout" has no unit`,
-				"6:13: " + tag,
-				`7:6: "base" has no value`,
-			},
-		},
 	}
-	for _, tt := range tests {
+
+	for _, tt := range fragments {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			assertProblemsWith(t, runningVersion, tt.input, tt.want, "womm.yml must have a ")
+		})
+	}
+
+	for _, tt := range complete {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
@@ -415,15 +426,13 @@ func TestParseErrors(t *testing.T) {
 	}
 }
 
-// assertProblems takes a fragment of a file. It passes over the errors that say
-// the version or the checks are missing, which TestValidateFile covers.
 func assertProblems(t *testing.T, input string, want []string) {
 	t.Helper()
 
-	assertAllProblems(t, input, runningVersion, want, "womm.yml must have a ")
+	assertProblemsWith(t, runningVersion, input, want)
 }
 
-func assertAllProblems(t *testing.T, input, running string, want []string, ignored ...string) {
+func assertProblemsWith(t *testing.T, running, input string, want []string, ignored ...string) {
 	t.Helper()
 
 	config, err := Parse([]byte(input), running)
@@ -515,7 +524,7 @@ func TestParseDurations(t *testing.T) {
 		t.Run("rejects "+input, func(t *testing.T) {
 			t.Parallel()
 
-			assertProblems(t, "max_age: "+input, []string{want})
+			assertProblems(t, "max_age: "+input+restOfFile, []string{want})
 		})
 	}
 }
@@ -526,17 +535,17 @@ func TestParseJoinedLinesAdvice(t *testing.T) {
 	const want = "this unquoted text continues on the next line, and YAML would join the lines with spaces. Put it all on one line"
 
 	for input, position := range map[string]string{
-		"version: 1\n  2\n":                "1:10",
-		"max_age: 1h\n  30m\n":             "1:10",
-		"comment: {enabled: true\n  x}\n":  "1:20",
-		"comment: {excerpts: auto\n  x}\n": "1:21",
-		"copy: a\n  b\n":                   "1:7",
+		"version: 1\n  2\nchecks: [{name: a, run: x}]\n": "1:10",
+		"max_age: 1h\n  30m\n" + restOfFile:              "1:10",
+		"comment: {enabled: true\n  x}\n" + restOfFile:   "1:20",
+		"comment: {excerpts: auto\n  x}\n" + restOfFile:  "1:21",
+		"copy: a\n  b\n" + restOfFile:                    "1:7",
 	} {
 		t.Run(input, func(t *testing.T) {
 			t.Parallel()
 
 			_, err := Parse([]byte(input), runningVersion)
-			if want := "womm.yml:" + position + ": " + want; err == nil || !slices.Contains(strings.Split(err.Error(), "\n"), want) {
+			if want := "womm.yml:" + position + ": " + want; err == nil || err.Error() != want {
 				t.Errorf("got  %v\nwant %s", err, want)
 			}
 		})
@@ -550,7 +559,7 @@ func TestParseTimeoutCannotBeZero(t *testing.T) {
 		t.Run(input, func(t *testing.T) {
 			t.Parallel()
 
-			assertProblems(t, "setup: {run: x, timeout: "+input+"}", []string{
+			assertProblems(t, "setup: {run: x, timeout: "+input+"}"+restOfFile, []string{
 				`1:26: "timeout" cannot be ` + input + ". Write a time longer than zero",
 			})
 		})

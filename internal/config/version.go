@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"go.yaml.in/yaml/v4"
@@ -91,9 +92,12 @@ func (p *parser) requires(label string, node *yaml.Node) string {
 		return ""
 	}
 
-	if current, isRelease := parseRelease(p.running); isRelease && current.isOlderThan(oldest) {
+	current, isRelease := parseRelease(p.running)
+	p.requiresUnchecked = !isRelease
+
+	if isRelease && current.isOlderThan(oldest) {
 		p.unsupported = append(p.unsupported, problemAt(node,
-			"this file needs womm %s or newer, and this is womm %s. Update womm and try again", shorten(oldest.String()), current))
+			"this file needs womm %s or newer, and this is womm %s. Update womm and try again", oldest, current))
 	}
 
 	return text
@@ -109,5 +113,5 @@ func suggestRequires(text string) string {
 		near[i] = cmp.Or(near[i], "0")
 	}
 
-	return fmt.Sprintf(" Did you mean %s?", quote(">="+near.String()))
+	return fmt.Sprintf(" Did you mean %s?", strconv.Quote(">="+near.String()))
 }

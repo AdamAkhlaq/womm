@@ -4,15 +4,20 @@ import (
 	"path"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"go.yaml.in/yaml/v4"
 )
 
+// noBase is the value of base for a project with no base branch.
+const noBase = "none"
+
 var (
 	portPattern     = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
 	variablePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-	repoPattern     = regexp.MustCompile(`^[A-Za-z0-9_-]+/[A-Za-z0-9._-]+$`)
+	repoPattern     = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_-]*/[A-Za-z0-9._][A-Za-z0-9._-]*$`)
 	repoAddress     = regexp.MustCompile(`^(?:(?:https?://|ssh://git@)?github\.com/|git@github\.com:)?(.+?)(?:\.git)?/?$`)
 
 	// minimalVariables are the ones every command receives, with LC_*.
@@ -34,15 +39,18 @@ func (p *parser) base(label string, node *yaml.Node) string {
 
 	switch {
 	case name == "":
+	case name != noBase && strings.EqualFold(name, noBase):
+		p.report(node, "%s must be a branch name, or none in lowercase, not %s. Did you mean %q?", label, quote(name), noBase)
 	case !isBranchName(name):
 		p.report(node, "%s must be a branch name or none, and git does not accept %s as a branch name. Write the name of the branch this project merges into, such as main", label, quote(name))
 	case strings.HasPrefix(name, "refs/"):
-		branch := strings.TrimPrefix(name, "refs/heads/")
-		if branch == name {
-			branch = "main"
+		advice := "Write only the name, such as main"
+		if branch, found := strings.CutPrefix(name, "refs/heads/"); found && isBranchName(branch) &&
+			!strings.HasPrefix(branch, "refs/") && !strings.EqualFold(branch, noBase) {
+			advice = "Did you mean " + strconv.Quote(branch) + "?"
 		}
 
-		p.report(node, `%s must be only the name of a branch, without "refs/". Write it as in %s`, label, quote(branch))
+		p.report(node, `%s must be only the name of a branch, without "refs/". %s`, label, advice)
 	}
 
 	return name
@@ -74,7 +82,7 @@ func (p *parser) repo(label string, node *yaml.Node) string {
 
 	advice := ""
 	if near := repoAddress.ReplaceAllString(repo, "$1"); isRepo(near) {
-		advice = " Did you mean " + quote(near) + "?"
+		advice = " Did you mean " + strconv.Quote(near) + "?"
 	}
 
 	p.report(node, `%s must be the owner and name of a GitHub repository, such as "octo/app", not %s.%s`, label, quote(repo), advice)
@@ -121,39 +129,82 @@ func (p *parser) isNew(seen map[string]int, item *yaml.Node) bool {
 	return true
 }
 
-// path reads a path or pattern that must stay inside the repository. womm
-// compares paths as text, so each has only one accepted spelling.
+// path reads a path that must stay inside the repository.
 func (p *parser) path(label string, node *yaml.Node) string {
 	text := p.text(label, node)
-	if text == "" {
+	if text == "" || !p.isInside(label, node, text, "") {
 		return ""
 	}
 
-	parts := strings.Split(text, "/")
-	clean := path.Clean(text)
+	return text
+}
 
-	switch {
-	case parts[0] == "":
-		p.report(node, `%s is an absolute path. Write it relative to the repository root, without a "/" at the start`, label)
-	case parts[0] == "~":
-		p.report(node, `%s starts with "~", which womm does not expand. Write a path relative to the repository root`, label)
-	case slices.Contains(parts, ".."):
-		p.report(node, `%s contains "..", which could lead outside the repository. Write the path from the repository root, without ".."`, label)
-	case clean == ".":
-		p.report(node, "%s is the repository root itself. Name something inside it, or remove it", label)
-	case clean != strings.TrimSuffix(text, "/"):
-		p.report(node, `%s has a "." or an extra "/" that is not needed. Write it as %s`, label, quote(clean))
-	default:
-		return text
+// pathPattern is like path, but takes a "!" at the start as an exclusion.
+func (p *parser) pathPattern(label string, node *yaml.Node) string {
+	text := p.text(label, node)
+	target, excludes := strings.CutPrefix(text, "!")
+
+	mark := ""
+	if excludes {
+		mark = "!"
 	}
 
-	return ""
+	if text == "" || !p.isInside(label, node, target, mark) {
+		return ""
+	}
+
+	return text
+}
+
+// isInside reports a path that could lead outside the repository or into its
+// .git folder, or that has a needlessly long spelling. The mark is what stands
+// before the path in the file.
+func (p *parser) isInside(label string, node *yaml.Node, text, mark string) bool {
+	clean := path.Clean(text)
+	first, _, _ := strings.Cut(clean, "/")
+
+	switch {
+	case strings.ContainsFunc(text, unicode.IsControl):
+		p.report(node, "%s contains a line break or another control character. Remove it", label)
+	case strings.HasPrefix(text, "/"):
+		p.report(node, `%s is an absolute path. Write it relative to the repository root, without a "/" at the start`, label)
+	case slices.Contains(strings.Split(text, "/"), ".."):
+		p.report(node, `%s contains "..", which could lead outside the repository. Write the path from the repository root, without ".."`, label)
+	case first == "~":
+		p.report(node, `%s starts with "~", which womm does not expand. Write a path relative to the repository root`, label)
+	// macOS does not tell .git from .GIT.
+	case strings.EqualFold(first, ".git"):
+		p.report(node, "%s is inside the .git folder, which womm manages itself in the clean copy. Remove it", label)
+	case clean == ".":
+		p.report(node, "%s is the repository root itself. Name something inside it, or remove it", label)
+	case clean != strings.TrimSuffix(text, "/") && strings.HasPrefix(clean, "!"):
+		p.report(node, `%s has a "." or an extra "/" that is not needed. Remove it`, label)
+	case clean != strings.TrimSuffix(text, "/"):
+		p.reportSpelling(label, node, mark+clean)
+	default:
+		return true
+	}
+
+	return false
+}
+
+func (p *parser) reportSpelling(label string, node *yaml.Node, want string) {
+	p.report(node, `%s has a "." or an extra "/" that is not needed. Write it as %s`, label, strconv.Quote(want))
 }
 
 func (p *parser) file(label string, node *yaml.Node) string {
 	text := p.path(label, node)
 	if strings.HasSuffix(text, "/") {
 		p.report(node, `%s must be a file, and a "/" at the end means a folder. Name each file in the folder that is needed`, label)
+	}
+
+	return text
+}
+
+func (p *parser) folder(label string, node *yaml.Node) string {
+	text := p.path(label, node)
+	if short, found := strings.CutSuffix(text, "/"); found {
+		p.reportSpelling(label, node, short)
 	}
 
 	return text
@@ -244,16 +295,26 @@ func (p *parser) isVariable(node *yaml.Node) bool {
 	case !variablePattern.MatchString(name):
 		near, _, _ := strings.Cut(strings.TrimPrefix(name, "$"), "=")
 		p.report(node, "%s is not a valid variable name. Use only letters, digits and underscores, and do not start with a digit. %s",
-			quote(name), suggestValid(strings.ReplaceAll(near, "-", "_"), variablePattern.MatchString))
+			quote(name), suggestValid(strings.ReplaceAll(near, "-", "_"), isFreeVariable))
+	case isFreeVariable(name):
+		return true
 	case slices.Contains(tokenVariables, name):
 		p.report(node, "%s may not be named here, because womm never passes a GitHub token to commands. Remove it", quote(name))
-	case name == "WOMM" || strings.HasPrefix(name, "WOMM_"):
+	case isOwnVariable(name):
 		p.report(node, `%s may not be named here, because womm keeps WOMM and names that start with "WOMM_" for itself. Remove it, or use another name`, quote(name))
-	case slices.Contains(minimalVariables, name) || strings.HasPrefix(name, "LC_"):
-		p.report(node, "%s may not be named here, because womm always passes it from your shell. Remove it. To change it for one command, set it in that command", quote(name))
 	default:
-		return true
+		p.report(node, "%s may not be named here, because womm always passes it from your shell. Remove it. To change it for one command, set it in that command", quote(name))
 	}
 
 	return false
+}
+
+func isOwnVariable(name string) bool {
+	return name == "WOMM" || strings.HasPrefix(name, "WOMM_")
+}
+
+// isFreeVariable reports whether a project may name the variable in env.
+func isFreeVariable(name string) bool {
+	return variablePattern.MatchString(name) && !isOwnVariable(name) && !strings.HasPrefix(name, "LC_") &&
+		!slices.Contains(tokenVariables, name) && !slices.Contains(minimalVariables, name)
 }

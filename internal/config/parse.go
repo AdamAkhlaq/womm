@@ -36,7 +36,8 @@ var (
 // from the file alone. Every error it returns is a *ParseError.
 //
 // The running version is that of womm itself. Any form but vX.Y.Z or X.Y.Z is a
-// development build, which satisfies any requires: see Config.RequiresUnchecked.
+// development build, which satisfies any requires: see
+// RequiresUnchecked in Config and in ParseError.
 func Parse(data []byte, running string) (*Config, error) {
 	root, src, problems := readDocument(data)
 	if root == nil {
@@ -47,12 +48,17 @@ func Parse(data []byte, running string) (*Config, error) {
 
 	config := p.config(root)
 	if len(p.unsupported) > 0 {
-		return nil, newParseError(p.unsupported)
+		p.problems = p.unsupported
 	}
 
 	if len(p.problems) > 0 {
-		return nil, newParseError(p.problems)
+		err := newParseError(p.problems)
+		err.RequiresUnchecked = p.requiresUnchecked
+
+		return nil, err
 	}
+
+	config.RequiresUnchecked = p.requiresUnchecked
 
 	return config, nil
 }
@@ -67,6 +73,8 @@ type parser struct {
 	// unsupported holds the problems that only a newer womm solves. Parse
 	// returns them alone, since such a womm may accept the rest of the file.
 	unsupported []Problem
+
+	requiresUnchecked bool
 }
 
 type setting struct {
@@ -112,27 +120,26 @@ func (p *parser) config(root *yaml.Node) *Config {
 		p.report(root, `womm.yml must have a "version" setting. Add "version: %d"`, knownVersion)
 	}
 
-	_, isRelease := parseRelease(p.running)
-	config.RequiresUnchecked = config.Requires != "" && !isRelease
-
 	return config
 }
 
 func (p *parser) setup(label string, node *yaml.Node) Setup {
 	setup := Setup{Timeout: defaultTimeout}
-	paths := listOf(p, p.path)
+	patterns := listOf(p, p.pathPattern)
 
 	var files, cache *yaml.Node
 
 	p.group(label, node, []setting{
 		{"run", store(&setup.Run, p.command)},
-		{"files", noting(&files, store(&setup.Files, paths))},
-		{"cache", noting(&cache, store(&setup.Cache, paths))},
+		{"files", noting(&files, store(&setup.Files, patterns))},
+		{"cache", noting(&cache, store(&setup.Cache, patterns))},
 		{"timeout", store(&setup.Timeout, p.timeout)},
 	}, "run")
 
 	switch {
 	case len(setup.Cache) == 0:
+	case !includesAny(setup.Cache):
+		p.report(cache, `"cache" only excludes files, so womm would save an empty cache and later skip the install. List the folders that the install creates, such as node_modules`)
 	case files == nil:
 		p.report(cache, `"cache" is set and "files" is not, so womm could not tell when the cache is out of date. Add "files" to %s, listing everything the install reads, such as the lockfile`, label)
 	case setup.Files != nil && !includesAny(setup.Files):

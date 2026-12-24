@@ -1,7 +1,9 @@
 package config
 
 import (
+	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -30,7 +32,7 @@ func TestValidateFile(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			assertAllProblems(t, tt.input, runningVersion, tt.want)
+			assertProblems(t, tt.input, tt.want)
 		})
 	}
 }
@@ -65,7 +67,7 @@ func TestValidateRunningVersion(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			assertAllProblems(t, fmt.Sprintf(newer, tt.version, tt.requires), tt.running, tt.want)
+			assertProblemsWith(t, tt.running, fmt.Sprintf(newer, tt.version, tt.requires), tt.want)
 		})
 	}
 }
@@ -113,6 +115,111 @@ func TestRequiresSatisfied(t *testing.T) {
 	}
 }
 
+func TestRequiresUncheckedWithOtherErrors(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name    string
+		input   string
+		running string
+		want    bool
+	}{
+		{"development build", "requires: '>=0.6.0'\ncolour: red", "", true},
+		{"development build and an unknown version", "requires: '>=0.6.0'\nversion: 2", "", true},
+		{"release", "requires: '>=0.1.0'\ncolour: red", runningVersion, false},
+		{"release that is too old", "requires: '>=0.6.0'\ncolour: red", runningVersion, false},
+		{"no requires", "colour: red", "", false},
+		{"malformed requires", "requires: 'x'", "", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := Parse([]byte(tt.input), tt.running)
+
+			parseError, ok := errors.AsType[*ParseError](err)
+			if !ok {
+				t.Fatalf("got error %v, want a *ParseError", err)
+			}
+
+			if parseError.RequiresUnchecked != tt.want {
+				t.Errorf("got %t, want %t", parseError.RequiresUnchecked, tt.want)
+			}
+		})
+	}
+}
+
+func TestProblemsAreCapped(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct{ count, shown, omitted int }{{50, 50, 0}, {51, 50, 1}, {3000, 50, 2950}} {
+		t.Run(strconv.Itoa(tt.count), func(t *testing.T) {
+			t.Parallel()
+
+			_, err := Parse([]byte("copy: ["+strings.Repeat("/a, ", tt.count)+"]"+restOfFile), runningVersion)
+
+			parseError, ok := errors.AsType[*ParseError](err)
+			if !ok {
+				t.Fatalf("got error %v, want a *ParseError", err)
+			}
+
+			if len(parseError.Problems) != tt.shown || parseError.Omitted != tt.omitted {
+				t.Errorf("got %d problems and %d omitted, want %d and %d", len(parseError.Problems), parseError.Omitted, tt.shown, tt.omitted)
+			}
+
+			const last = "womm.yml: more problems were found and are not shown: "
+			if got := strings.Contains(err.Error(), "\n"+last+strconv.Itoa(tt.omitted)+". Correct the ones above and try again"); got != (tt.omitted > 0) {
+				t.Errorf("the line about omitted problems is there: %t, with %d omitted", got, tt.omitted)
+			}
+		})
+	}
+}
+
+// Only the problems that can be shown get a suggestion, because finding one
+// means comparing the name with that of every check.
+func TestSuggestionsAreCapped(t *testing.T) {
+	t.Parallel()
+
+	var needs strings.Builder
+	for i := range 200 {
+		fmt.Fprintf(&needs, "build%d, ", i)
+	}
+
+	root, src, _ := readDocument([]byte("version: 1\nchecks: [{name: build, run: x}, {name: a, run: x, needs: [" + needs.String() + "]}]"))
+	p := parser{source: src}
+	p.config(root)
+
+	suggested := 0
+
+	for _, problem := range p.problems {
+		if strings.Contains(problem.Message, "Did you mean") {
+			suggested++
+		}
+	}
+
+	if len(p.problems) != 200 || suggested != maxProblems {
+		t.Errorf("got %d problems and %d suggestions, want 200 and %d", len(p.problems), suggested, maxProblems)
+	}
+}
+
+// A large file can hold many long cycles, so describing one must not take work
+// for each check in it.
+//
+//nolint:paralleltest // testing.AllocsPerRun cannot be used in a parallel test.
+func TestDescribingLongCycleIsBounded(t *testing.T) {
+	const length = 5000
+
+	graph := needGraph{entries: make([]checkEntry, length), nodes: make([]graphNode, length), path: make([]int, length)}
+	for i := range length {
+		graph.entries[i].Name = strconv.Itoa(i)
+		graph.nodes[i].depth = i
+		graph.path[i] = i
+	}
+
+	if allocations := testing.AllocsPerRun(10, func() { graph.describeCycle(0) }); allocations > 100 {
+		t.Errorf("got %v allocations for a cycle of %d checks, want no more than 100", allocations, length)
+	}
+}
+
 func TestValidateRequiresForm(t *testing.T) {
 	t.Parallel()
 
@@ -135,7 +242,7 @@ func TestValidateRequiresForm(t *testing.T) {
 
 			// A development build must refuse a malformed value too.
 			for _, running := range []string{runningVersion, ""} {
-				assertAllProblems(t, fmt.Sprintf("requires: %q", input)+restOfFile, running, []string{
+				assertProblemsWith(t, running, fmt.Sprintf("requires: %q", input)+restOfFile, []string{
 					fmt.Sprintf(`1:11: "requires" must be ">=" and a full version, such as ">=0.1.0", not %q. %s`, input, advice),
 				})
 			}
@@ -212,6 +319,28 @@ func TestValidateChecks(t *testing.T) {
 			[]string{"9:31: " + cycle + `"a" needs "b" needs "c" needs "d" needs ... needs "f" needs "g" needs "h" needs "a". Remove`},
 		},
 
+		{
+			"longest cycle shown in full",
+			check("a", ", needs: [b]") + check("b", ", needs: [c]") + check("c", ", needs: [d]") + check("d", ", needs: [e]") +
+				check("e", ", needs: [f]") + check("f", ", needs: [g]") + check("g", ", needs: [a]"),
+			[]string{"8:31: " + cycle + `"a" needs "b" needs "c" needs "d" needs "e" needs "f" needs "g" needs "a". Remove`},
+		},
+		{
+			"repeated need in a cycle", check("a", ", needs: [b]") + check("b", ", needs: [a, a]"),
+			[]string{"3:31: " + cycle + `"a" needs "b" needs "a"`, `3:34: "a" is already in this list`},
+		},
+
+		{"checks with no name", "  - {run: x}\n  - {run: x}\n", []string{`2:5: a check must have a "name" setting`, `3:5: a check must have a "name" setting`}},
+		{"need of a check whose name cannot be read", "  - {name: 1, run: x}\n" + check("b", ", needs: ['1']"), []string{`2:12: "name" must be text`}},
+		{"no suggestion of a name that is too long", check(strings.Repeat("A", 65), ""), []string{`2:12: ` + badName + `"` + strings.Repeat("A", 40) + `...". Choose another name`}},
+		{"long name in a suggestion", check(strings.Repeat("A", 64), ""), []string{`2:12: ` + badName + `"` + strings.Repeat("A", 40) + `...". Did you mean "` + strings.Repeat("a", 64) + `"?`}},
+		{"long need in a suggestion", check(strings.Repeat("a", 60), "") + check("b", ", needs: ["+strings.Repeat("a", 59)+"]"), []string{`3:31: there is no check named "` + strings.Repeat("a", 40) + `...". Did you mean "` + strings.Repeat("a", 60) + `"?`}},
+		{"no suggestion of an invalid need", check("Lint", "") + check("b", ", needs: [lint]"), []string{`2:12: ` + badName, `3:31: there is no check named "lint". Add that check`}},
+		{"no suggestion of an advisory need", check("lint", ", advisory: true") + check("b", ", needs: [lnt]"), []string{`3:31: there is no check named "lnt". Add that check`}},
+
+		{"files of the wrong type", check("a", ", files: b"), []string{`2:30: "files" must be a list`}},
+		{"dir in the git folder", check("a", ", dir: .git/hooks"), []string{`2:28: "dir" is inside the .git folder`}},
+		{"dir with a slash at the end", check("a", ", dir: packages/api/"), []string{`2:28: "dir" has a "." or an extra "/" that is not needed. Write it as "packages/api"`}},
 		{"empty files", check("a", ", files: []"), []string{`2:30: "files" is empty, so this check's pass would fit every commit. List the files the check depends on, or remove "files" to depend on every file`}},
 		{"files that only exclude", check("a", ", files: ['!docs/**', '!*.md']"), []string{`2:30: "files" only excludes files, so this check's pass would fit every commit. To depend on every other file, put "**" first in the list`}},
 		{"absolute dir", check("a", ", dir: /srv"), []string{`2:28: "dir" is an absolute path`}},
@@ -222,7 +351,7 @@ func TestValidateChecks(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			assertProblems(t, "checks:\n"+tt.input, tt.want)
+			assertProblems(t, "checks:\n"+tt.input+"version: 1\n", tt.want)
 		})
 	}
 }
@@ -240,6 +369,7 @@ func TestValidateSettings(t *testing.T) {
 		token    = "may not be named here, because womm never passes a GitHub token to commands. Remove it"
 		own      = `may not be named here, because womm keeps WOMM and names that start with "WOMM_" for itself`
 		badPort  = `an item in "ports" must start with a lowercase letter and use only lowercase letters, digits and underscores, because it becomes part of a variable name such as WOMM_PORT_APP. `
+		git      = "is inside the .git folder, which womm manages itself in the clean copy. Remove it"
 		stale    = "so womm could not tell when the cache is out of date"
 	)
 
@@ -276,11 +406,27 @@ func TestValidateSettings(t *testing.T) {
 			`1:8: an item in "copy" has a "." or an extra "/" that is not needed. Write it as "a"`, `1:13: an item in "copy" has a "." or an extra "/" that is not needed. Write it as "b/c"`,
 			`1:19: an item in "copy" has a "." or an extra "/" that is not needed. Write it as "d/e"`,
 		}},
+		{"exclusions outside the repository", "setup: {run: x, files: ['!../x', a], cache: ['!/x', '!~/x', a]}\n", []string{
+			`1:25: an item in "files" ` + outside, `1:46: an item in "cache" ` + absolute, `1:53: an item in "cache" starts with "~"`,
+		}},
+		{"other spelling of an exclusion", "setup: {run: x, files: [a], cache: ['build/**', '!./build/gen']}\n", []string{`1:49: an item in "cache" has a "." or an extra "/" that is not needed. Write it as "!build/gen"`}},
+		{"exclusion of nothing", "setup: {run: x, files: [a, '!']}\n", []string{`1:28: an item in "files" ` + root}},
+		{"path that would become an exclusion", "setup: {run: x, files: [./!a]}\n", []string{`1:25: an item in "files" has a "." or an extra "/" that is not needed. Remove it`}},
+		{"git folder", "copy: [.git/config, ./.git]\nsetup: {run: x, files: [.git/HEAD, '!.git'], cache: [.GIT, .git/]}\n", []string{
+			`1:8: an item in "copy" ` + git, `1:21: an item in "copy" ` + git, `2:25: an item in "files" ` + git, `2:36: an item in "files" ` + git,
+			`2:54: an item in "cache" ` + git, `2:60: an item in "cache" ` + git,
+		}},
+		{"control character in a path", "copy: [\"a\\nb\"]\nsetup: {run: x, files: [\"!\\ta\"]}\n", []string{`1:8: an item in "copy" contains a line break or another control character. Remove it`, `2:25: an item in "files" contains a line break`}},
+		{"long path in a suggestion", "copy: [./" + strings.Repeat("a", 60) + "]\n", []string{`1:8: an item in "copy" has a "." or an extra "/" that is not needed. Write it as "` + strings.Repeat("a", 60) + `"`}},
 		{"copy of a folder", "copy: [certs/]\n", []string{`1:8: an item in "copy" must be a file, and a "/" at the end means a folder. Name each file in the folder that is needed`}},
 
 		{"cache without files", "setup:\n  run: x\n  cache: [a]\n", []string{`3:10: "cache" is set and "files" is not, ` + stale + `. Add "files" to "setup", listing everything the install reads, such as the lockfile`}},
 		{"cache with empty files", "setup: {run: x, files: [], cache: [a]}\n", []string{`1:24: "files" includes no files, ` + stale + `. List everything the install reads`}},
 		{"cache with files that only exclude", "setup: {run: x, cache: [a], files: ['!b']}\n", []string{`1:36: "files" includes no files, ` + stale}},
+		{"cache that only excludes", "setup: {run: x, files: [a], cache: ['!x']}\n", []string{`1:36: "cache" only excludes files, so womm would save an empty cache and later skip the install. List the folders that the install creates`}},
+		{"no suggestion of a refused variable", "env: {inherit: [$PATH, WOMM-X, $LC_ALL]}\n", []string{
+			`1:17: "$PATH" ` + badName + "Choose another name", `1:24: "WOMM-X" ` + badName + "Choose another name", `1:32: "$LC_ALL" ` + badName + "Choose another name",
+		}},
 		{"cache with unreadable files", "setup: {run: x, cache: [a], files: b}\n", []string{`1:36: "files" must be a list`}},
 
 		{"parallel zero", "parallel: 0\n", []string{`1:11: "parallel" must be at least 1. Write how many checks may run at once, or remove it to use half the machine's cores`}},
@@ -295,7 +441,7 @@ func TestValidateSettings(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			assertProblems(t, tt.input, tt.want)
+			assertProblems(t, tt.input+restOfFile, tt.want)
 		})
 	}
 }
@@ -314,6 +460,9 @@ func TestValidateRepo(t *testing.T) {
 		"octo/":                            ".",
 		"/app":                             ".",
 		"octo/..":                          ".",
+		"octo/.":                           ".",
+		"-octo/app":                        ".",
+		"octo/-app":                        ".",
 		"octo/a b":                         ".",
 		"octo/app?x":                       ".",
 		"https://example.com/octo/app":     ".",
@@ -327,7 +476,7 @@ func TestValidateRepo(t *testing.T) {
 		t.Run(input, func(t *testing.T) {
 			t.Parallel()
 
-			assertProblems(t, fmt.Sprintf("repo: %q\n", input), []string{problem + fmt.Sprintf("%q", input) + advice})
+			assertProblems(t, fmt.Sprintf("repo: %q", input)+restOfFile, []string{problem + fmt.Sprintf("%q", input) + advice})
 		})
 	}
 }
@@ -342,17 +491,32 @@ func TestValidateBase(t *testing.T) {
 		t.Run("rejects "+input, func(t *testing.T) {
 			t.Parallel()
 
-			assertProblems(t, fmt.Sprintf("base: %q\n", input), []string{
+			assertProblems(t, fmt.Sprintf("base: %q", input)+restOfFile, []string{
 				fmt.Sprintf(`1:7: "base" must be a branch name or none, and git does not accept %q as a branch name`, input),
 			})
 		})
 	}
 
-	for input, branch := range map[string]string{"refs/heads/release/1": "release/1", "refs/remotes/origin/main": "main"} {
+	for input, advice := range map[string]string{
+		"refs/heads/release/1":     `Did you mean "release/1"?`,
+		"refs/remotes/origin/main": "Write only the name, such as main",
+		"refs/heads/HEAD":          "Write only the name, such as main",
+		"refs/heads/-x":            "Write only the name, such as main",
+		"refs/heads/refs/heads/a":  "Write only the name, such as main",
+		"refs/heads/none":          "Write only the name, such as main",
+	} {
 		t.Run("rejects "+input, func(t *testing.T) {
 			t.Parallel()
 
-			assertProblems(t, "base: "+input+"\n", []string{`1:7: "base" must be only the name of a branch, without "refs/". Write it as in "` + branch + `"`})
+			assertProblems(t, "base: "+input+restOfFile, []string{`1:7: "base" must be only the name of a branch, without "refs/". ` + advice})
+		})
+	}
+
+	for _, input := range []string{"None", "NONE"} {
+		t.Run("rejects "+input, func(t *testing.T) {
+			t.Parallel()
+
+			assertProblems(t, "base: "+input+restOfFile, []string{`1:7: "base" must be a branch name, or none in lowercase, not "` + input + `". Did you mean "none"?`})
 		})
 	}
 
@@ -382,11 +546,10 @@ func TestValidateAccepts(t *testing.T) {
 		"needs a later check":        "version: 1\nchecks: [{name: a, run: x, needs: [b]}, {name: b, run: x}]",
 		"needs in a diamond":         "version: 1\nchecks: [{name: a, run: x, needs: [b, c]}, {name: b, run: x, needs: [d]}, {name: c, run: x, needs: [d]}, {name: d, run: x}]",
 		"exclusion after a pattern":  "version: 1\nchecks: [{name: a, run: x, files: ['**', '!docs/**']}]",
-		"dir with a slash at end":    "version: 1\nchecks: [{name: a, run: x, dir: packages/api/}]",
 		"port names":                 "ports: [db2, test_db, a_]" + restOfFile,
 		"variables like minimal":     "env: {set: {Path: x, LANGUAGE: x, LC: x, _A1: x}, inherit: [WOMMAT, a]}" + restOfFile,
-		"dots in names":              "copy: [a..b, .env, ...c, a~]" + restOfFile,
-		"patterns in cache":          "setup: {run: x, files: [a], cache: ['**/node_modules', dist/]}" + restOfFile,
+		"dots in names":              "copy: [a..b, .env, ...c, a~, .gitignore, a/.git, '!a']" + restOfFile,
+		"patterns in cache":          "setup: {run: x, files: [a], cache: ['**/node_modules', dist/, '!dist/x', '!!a']}" + restOfFile,
 		"empty cache":                "setup: {run: x, cache: []}" + restOfFile,
 		"empty files with no cache":  "setup: {run: x, files: []}" + restOfFile,
 		"repository with dots":       "repo: octo-org/app.github.io" + restOfFile,
