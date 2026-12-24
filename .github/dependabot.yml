@@ -1,0 +1,28 @@
+version: 2
+
+# Updates are not grouped: when a group holds one update, Dependabot adds the
+# group's name to a title that already names both versions. Depending on the
+# dependency's name, that can take it past the 72 characters the title check
+# allows.
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 2
+    commit-message:
+      prefix: build
+      include: scope
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 2
+    commit-message:
+      prefix: ci
+      include: scope

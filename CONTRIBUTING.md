@@ -39,6 +39,8 @@ go mod tidy -diff                # check that go.mod and go.sum are tidy
 
 CI runs the same checks on every pull request, with the tests on both macOS and Linux.
 
+A separate workflow scans for known vulnerabilities with [govulncheck](https://go.dev/doc/security/vuln/) on every pull request and once a day. It is not required, so a failure there does not block a merge. If your change brought the finding in, fix it in the same pull request. If not, the maintainer deals with it separately.
+
 ## Tests
 
 - Every change in behaviour comes with a test in the same pull request.
@@ -50,6 +52,7 @@ CI runs the same checks on every pull request, with the tests on both macOS and 
 
 - All code lives under `cmd/womm` and `internal/`. There is no public Go API.
 - Dependencies are kept few. A pull request that adds one says why it is needed.
+- Dependabot proposes updates to Go modules and GitHub Actions, so there is no need to open a pull request only to raise a version.
 - A change a user can see updates the README or the documentation in the same pull request.
 - A choice that changes or adds to the build plan is recorded as a short dated note under `docs/decisions/`.
 - Examples must stay generic. Nothing from a private project belongs in this repository.
