@@ -25,6 +25,20 @@ A required check validates the title. Commits inside a pull request are not chec
 
 The description says what changed, why, and how it was tested. The pull request template asks for those three things.
 
+## Building and testing
+
+You need the Go version named in `go.mod` (a recent Go downloads it for you) and [golangci-lint](https://golangci-lint.run/docs/welcome/install/) v2.16.0. The linter version is pinned in `.golangci-lint-version`, which CI reads.
+
+```sh
+go build ./cmd/womm              # build the womm binary
+go test -race -shuffle=on ./...  # run the tests
+golangci-lint run                # check formatting and lint
+golangci-lint fmt                # fix formatting
+go mod tidy -diff                # check that go.mod and go.sum are tidy
+```
+
+CI runs the same checks on every pull request, with the tests on both macOS and Linux.
+
 ## Tests
 
 - Every change in behaviour comes with a test in the same pull request.
