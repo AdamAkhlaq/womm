@@ -1,6 +1,7 @@
 package main
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -27,8 +28,8 @@ func TestCheckTitleAccepts(t *testing.T) {
 		t.Run(title, func(t *testing.T) {
 			t.Parallel()
 
-			if err := checkTitle(title); err != nil {
-				t.Errorf("rejected: %v", err)
+			if problems := checkTitle(title); len(problems) > 0 {
+				t.Errorf("rejected: %q", problems)
 			}
 		})
 	}
@@ -37,43 +38,57 @@ func TestCheckTitleAccepts(t *testing.T) {
 func TestCheckTitleRejects(t *testing.T) {
 	t.Parallel()
 
-	const badShape = "must look like"
+	const (
+		badShape  = "must look like"
+		badType   = "not a known type"
+		badScope  = "the scope must"
+		noSummary = "summary is missing"
+		spacing   = "exactly one space"
+		lowercase = "start with a lowercase letter"
+		endSpace  = "end with a space"
+		fullStop  = "full stop"
+	)
 
 	tests := []struct {
-		name   string
-		title  string
-		reason string
+		name  string
+		title string
+		want  []string
 	}{
-		{"empty", "", "empty"},
-		{"no type", "add the thing", badShape},
-		{"unknown type", "feature: add the thing", "not a known type"},
-		{"capitalised type", "Feat: add the thing", "not a known type"},
-		{"empty scope", "feat(): add the thing", badShape},
-		{"capitalised scope", "feat(CLI): add the thing", badShape},
-		{"unclosed scope", "feat(cli: add the thing", badShape},
-		{"breaking mark before the scope", "feat!(cli): add the thing", badShape},
-		{"no space after the colon", "feat:add the thing", badShape},
-		{"no summary", "feat: ", badShape},
-		{"leading space", " feat: add the thing", badShape},
-		{"second line", "feat: add the thing\nfix: another", badShape},
-		{"two spaces after the colon", "feat:  add the thing", "lowercase"},
-		{"capitalised summary", "feat: Add the thing", "lowercase"},
-		{"summary starts with a digit", "feat: 3 new things", "lowercase"},
-		{"trailing space", "feat: add the thing ", "end with a space"},
-		{"trailing full stop", "feat: add the thing.", "full stop"},
-		{"summary too long", "feat: " + strings.Repeat("a", 73), "73 characters"},
+		{"empty", "", []string{"it is empty"}},
+		{"no type", "add the thing", []string{badShape}},
+		{"nothing before the colon", ": add the thing", []string{badShape}},
+		{"unclosed scope", "feat(cli: add the thing", []string{badShape}},
+		{"breaking mark before the scope", "feat!(cli): add the thing", []string{badShape}},
+		{"second line", "feat: add the thing\nfix: another", []string{badShape}},
+		{"unknown type", "feature: add the thing", []string{badType}},
+		{"capitalised type", "Feat: add the thing", []string{badType}},
+		{"leading space", " feat: add the thing", []string{badType}},
+		{"empty scope", "feat(): add the thing", []string{badScope}},
+		{"capitalised scope", "feat(CLI): add the thing", []string{badScope}},
+		{"nothing after the colon", "feat:", []string{noSummary}},
+		{"only a space after the colon", "feat: ", []string{noSummary}},
+		{"no space after the colon", "feat:add the thing", []string{spacing}},
+		{"two spaces after the colon", "feat:  add the thing", []string{spacing}},
+		{"capitalised summary", "feat: Add the thing", []string{lowercase}},
+		{"summary starts with a digit", "feat: 3 new things", []string{lowercase}},
+		{"trailing space", "feat: add the thing ", []string{endSpace}},
+		{"trailing full stop", "feat: add the thing.", []string{fullStop}},
+		{"summary too long", "feat: " + strings.Repeat("a", 73), []string{"73 characters"}},
+		{"three faults", "feature: Add the thing.", []string{badType, lowercase, fullStop}},
+		{"bad type and no summary", "feature:", []string{badType, noSummary}},
+		{
+			"every fault at once",
+			"Feature(CLI):A" + strings.Repeat("a", 72) + ". ",
+			[]string{badType, badScope, spacing, endSpace, lowercase, fullStop, "74 characters"},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			err := checkTitle(tt.title)
-			if err == nil {
-				t.Fatalf("accepted %q", tt.title)
-			}
-
-			if !strings.Contains(err.Error(), tt.reason) {
-				t.Errorf("reason %q does not contain %q", err, tt.reason)
+			got := checkTitle(tt.title)
+			if !slices.EqualFunc(got, tt.want, strings.Contains) {
+				t.Errorf("problems %q, want one containing each of %q, in order", got, tt.want)
 			}
 		})
 	}

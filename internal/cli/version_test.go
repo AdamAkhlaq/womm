@@ -21,7 +21,8 @@ func TestResolveVersion(t *testing.T) {
 		{"release build", "v1.2.3", module("(devel)"), "v1.2.3"},
 		{"release build wins over the module version", "v1.2.3", module("v0.0.1"), "v1.2.3"},
 		{"go install", "", module("v0.4.0"), "v0.4.0"},
-		{"local build", "", module("(devel)"), "(development build)"},
+		{"build from a checkout", "", module("v0.0.0-20261224095404-e6f3fd1e267b"), "v0.0.0-20261224095404-e6f3fd1e267b"},
+		{"build without version control information", "", module("(devel)"), "(development build)"},
 		{"no module version", "", module(""), "(development build)"},
 		{"no build information", "", nil, "(development build)"},
 	}

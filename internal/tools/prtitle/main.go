@@ -3,7 +3,6 @@
 package main
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"regexp"
@@ -16,48 +15,82 @@ import (
 const maxSummaryLength = 72
 
 var (
-	titlePattern = regexp.MustCompile(`^([^():! ]+)(\([a-z0-9][a-z0-9._/-]*\))?!?: (.+)$`)
+	titlePattern = regexp.MustCompile(`^([^():!]+)(\([^()]*\))?!?:(.*)$`)
+	scopePattern = regexp.MustCompile(`^\([a-z0-9][a-z0-9._/-]*\)$`)
 	types        = []string{"feat", "fix", "docs", "test", "refactor", "perf", "build", "ci", "chore"}
 )
 
 func main() {
 	title := os.Getenv("PR_TITLE")
-	if err := checkTitle(title); err != nil {
-		fmt.Fprintf(os.Stderr, "The pull request title %q is not valid: %v.\nEdit the title and this check runs again. CONTRIBUTING.md describes the rules.\n", title, err)
-		os.Exit(1)
+
+	problems := checkTitle(title)
+	if len(problems) == 0 {
+		return
 	}
+
+	fmt.Fprintf(os.Stderr, "The pull request title %q is not valid:\n", title)
+
+	for _, problem := range problems {
+		fmt.Fprintf(os.Stderr, "- %s\n", problem)
+	}
+
+	fmt.Fprintln(os.Stderr, "Edit the title and this check runs again. CONTRIBUTING.md describes the rules.")
+	os.Exit(1)
 }
 
-func checkTitle(title string) error {
+func checkTitle(title string) []string {
 	if title == "" {
-		return errors.New("it is empty, or PR_TITLE is not set")
+		return []string{"it is empty, or PR_TITLE is not set"}
 	}
 
 	parts := titlePattern.FindStringSubmatch(title)
 	if parts == nil {
-		return errors.New("it must look like `type: summary` or `type(scope): summary`, with a lowercase scope and one space after the colon")
+		return []string{"it must look like `type: summary` or `type(scope): summary`"}
 	}
 
-	kind, summary := parts[1], parts[3]
+	kind, scope, rest := parts[1], parts[2], parts[3]
+
+	var problems []string
+
 	if !slices.Contains(types, kind) {
-		return fmt.Errorf("%q is not a known type, use one of: %s", kind, strings.Join(types, ", "))
+		problems = append(problems, fmt.Sprintf("%q is not a known type, use one of: %s", kind, strings.Join(types, ", ")))
+	}
+
+	if scope != "" && !scopePattern.MatchString(scope) {
+		problems = append(problems, "the scope must start with a lowercase letter or a digit and use only those and . _ / -")
+	}
+
+	return append(problems, checkSummary(rest)...)
+}
+
+// checkSummary takes everything after the colon, including the space.
+func checkSummary(rest string) []string {
+	summary := strings.TrimSpace(rest)
+	if summary == "" {
+		return []string{"the summary is missing"}
+	}
+
+	var problems []string
+
+	if !strings.HasPrefix(rest, " "+summary) {
+		problems = append(problems, "there must be exactly one space after the colon")
+	}
+
+	if !strings.HasSuffix(rest, summary) {
+		problems = append(problems, "the summary must not end with a space")
 	}
 
 	if first, _ := utf8.DecodeRuneInString(summary); !unicode.IsLower(first) {
-		return errors.New("the summary must start with a lowercase letter")
-	}
-
-	if strings.TrimSpace(summary) != summary {
-		return errors.New("the summary must not end with a space")
+		problems = append(problems, "the summary must start with a lowercase letter")
 	}
 
 	if strings.HasSuffix(summary, ".") {
-		return errors.New("the summary must not end with a full stop")
+		problems = append(problems, "the summary must not end with a full stop")
 	}
 
 	if length := utf8.RuneCountInString(summary); length > maxSummaryLength {
-		return fmt.Errorf("the summary is %d characters long and the limit is %d", length, maxSummaryLength)
+		problems = append(problems, fmt.Sprintf("the summary is %d characters long and the limit is %d", length, maxSummaryLength))
 	}
 
-	return nil
+	return problems
 }
