@@ -12,3 +12,4 @@ These choices add to the [build plan](../plan.md). None of them changes a decisi
 - **Command line:** it uses the standard library `flag` package rather than a framework, which keeps dependencies few.
 - **End-to-end tests:** they will build and run the real `womm` binary from a package under `internal/`. Their CI job is added with the first of them.
 - **Version pins:** the Go version is pinned in `go.mod` and the linter version in `.golangci-lint-version`. CI reads both files.
+- **Runner images:** CI names explicit image versions, such as `ubuntu-26.04` and `macos-15`, never the `-latest` labels. They are raised by hand in their own pull request, so a new image cannot break unrelated pull requests. This is the same reason the plan gives for pinning Go and the linter.
