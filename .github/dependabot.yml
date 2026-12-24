@@ -1,8 +1,9 @@
 version: 2
 
 # Updates are not grouped: when a group holds one update, Dependabot adds the
-# group's name to a title that already names both versions, which takes it past
-# the 72 characters the title check allows.
+# group's name to a title that already names both versions. Depending on the
+# dependency's name, that can take it past the 72 characters the title check
+# allows.
 updates:
   - package-ecosystem: gomod
     directory: /
