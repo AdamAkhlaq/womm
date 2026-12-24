@@ -26,15 +26,24 @@ const (
 	fixedDate     = "2026-01-02T03:04:05Z"
 )
 
-// Repo is a working tree in a temporary folder.
+// Repo is a repository in a temporary folder. New, NewIn, Open, Clone and
+// AddWorktree make one.
 type Repo struct {
-	tb testing.TB
+	tb      testing.TB
+	dir     string
+	environ []string
+}
 
-	// Dir is the top of the working tree, with symbolic links resolved.
-	Dir string
-	// Environ is what Environ returned for this repository. Give it to every
-	// program a test runs in the repository, womm included.
-	Environ []string
+// Dir returns the repository's folder, with symbolic links resolved. That is the
+// top of the working tree, unless the repository is bare.
+func (r *Repo) Dir() string {
+	return r.dir
+}
+
+// Environ returns the environment that this package runs git with. Give it to
+// every program a test runs in the repository, womm included.
+func (r *Repo) Environ() []string {
+	return r.environ
 }
 
 // Environ returns the environment of the test without anything that could change
@@ -45,6 +54,12 @@ func Environ(tb testing.TB) []string {
 	tb.Helper()
 
 	home := tb.TempDir()
+	config := filepath.Join(home, ".gitconfig")
+
+	// Lets Clone take --filter. A server reads this from its own configuration.
+	if err := os.WriteFile(config, []byte("[uploadpack]\n\tallowFilter = true\n"), 0o600); err != nil {
+		tb.Fatal(err)
+	}
 
 	environ := slices.DeleteFunc(os.Environ(), func(variable string) bool {
 		return strings.HasPrefix(variable, "GIT_") || strings.HasPrefix(variable, "SSH_ASKPASS") ||
@@ -55,7 +70,7 @@ func Environ(tb testing.TB) []string {
 		"HOME="+home,
 		"LC_ALL=C",
 		"TZ=UTC",
-		"GIT_CONFIG_GLOBAL="+os.DevNull,
+		"GIT_CONFIG_GLOBAL="+config,
 		"GIT_CONFIG_SYSTEM="+os.DevNull,
 		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_ATTR_NOSYSTEM=1",
@@ -89,10 +104,17 @@ func NewIn(tb testing.TB, dir string, initArgs ...string) *Repo {
 		tb.Fatal(err)
 	}
 
-	repo := &Repo{tb: tb, Dir: dir, Environ: Environ(tb)}
+	repo := Open(tb, dir)
 	repo.Git(append([]string{"init", "--quiet", "--initial-branch=" + Branch}, initArgs...)...)
 
 	return repo
+}
+
+// Open returns the repository in a folder that already exists.
+func Open(tb testing.TB, dir string) *Repo {
+	tb.Helper()
+
+	return &Repo{tb: tb, dir: resolve(tb, dir), environ: Environ(tb)}
 }
 
 // TempDir returns a temporary folder with symbolic links resolved, as git
@@ -100,15 +122,21 @@ func NewIn(tb testing.TB, dir string, initArgs ...string) *Repo {
 func TempDir(tb testing.TB) string {
 	tb.Helper()
 
-	dir, err := filepath.EvalSymlinks(tb.TempDir())
+	return resolve(tb, tb.TempDir())
+}
+
+func resolve(tb testing.TB, dir string) string {
+	tb.Helper()
+
+	resolved, err := filepath.EvalSymlinks(dir)
 	if err != nil {
 		tb.Fatal(err)
 	}
 
-	return dir
+	return resolved
 }
 
-// Git runs git in the working tree and returns its output without the last line
+// Git runs git in the repository and returns its output without the last line
 // break. The test fails at once if git does.
 func (r *Repo) Git(args ...string) string {
 	r.tb.Helper()
@@ -123,8 +151,8 @@ func (r *Repo) GitInput(input []byte, args ...string) string {
 	var stdout, stderr bytes.Buffer
 
 	cmd := exec.CommandContext(r.tb.Context(), "git", args...) //nolint:gosec // Tests choose the arguments, and no shell reads them.
-	cmd.Dir = r.Dir
-	cmd.Env = r.Environ
+	cmd.Dir = r.dir
+	cmd.Env = r.environ
 	cmd.Stdin = bytes.NewReader(input)
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -140,7 +168,7 @@ func (r *Repo) GitInput(input []byte, args ...string) string {
 func (r *Repo) Write(path, content string) {
 	r.tb.Helper()
 
-	full := filepath.Join(r.Dir, path)
+	full := filepath.Join(r.dir, path)
 	if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
 		r.tb.Fatal(err)
 	}
@@ -175,7 +203,20 @@ func (r *Repo) AddWorktree(newBranch string) *Repo {
 	dir := filepath.Join(TempDir(r.tb), "worktree")
 	r.Git("worktree", "add", "--quiet", "-b", newBranch, dir)
 
-	return &Repo{tb: r.tb, Dir: dir, Environ: r.Environ}
+	return &Repo{tb: r.tb, dir: dir, environ: r.environ}
+}
+
+// Clone clones the repository as from a server and not by copying its
+// files, so that arguments such as --depth=1 and --filter=blob:none work. The clone's
+// origin is this repository.
+func (r *Repo) Clone(cloneArgs ...string) *Repo {
+	r.tb.Helper()
+
+	dir := filepath.Join(TempDir(r.tb), "clone")
+	args := append([]string{"clone", "--quiet"}, cloneArgs...)
+	r.Git(append(args, "file://"+r.dir, dir)...)
+
+	return &Repo{tb: r.tb, dir: dir, environ: r.environ}
 }
 
 // MakeIndexStale changes the timestamp of a tracked file and not its content.
@@ -184,7 +225,7 @@ func (r *Repo) MakeIndexStale(path string) {
 	r.tb.Helper()
 
 	old := time.Date(2020, time.January, 1, 0, 0, 0, 0, time.UTC)
-	if err := os.Chtimes(filepath.Join(r.Dir, path), old, old); err != nil {
+	if err := os.Chtimes(filepath.Join(r.dir, path), old, old); err != nil {
 		r.tb.Fatal(err)
 	}
 }

@@ -23,7 +23,7 @@ func find(t *testing.T, environ []string) *Git {
 func discover(t *testing.T, repo *gittest.Repo) *Repository {
 	t.Helper()
 
-	repository, err := find(t, repo.Environ).Discover(t.Context(), repo.Dir)
+	repository, err := find(t, repo.Environ()).Discover(t.Context(), repo.Dir())
 	if err != nil {
 		t.Fatal(err)
 	}

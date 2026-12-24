@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"path"
 	"regexp"
 	"strings"
 )
@@ -41,23 +42,28 @@ func (r *Repository) Tree(ctx context.Context, commit string) ([]TreeEntry, erro
 }
 
 // ReadFile returns the bytes git stores for one file of a commit, before any
-// checkout filter. The path is relative to the top of the repository. It returns
-// ErrFileNotInCommit when the commit has nothing there, and ErrNotRegularFile
-// when what is there is a folder, a symbolic link or a submodule.
-func (r *Repository) ReadFile(ctx context.Context, commit, path string) ([]byte, error) {
-	entries, err := r.listTree(ctx, commit, path)
+// checkout filter. The name is the file's path from the top of the repository. It returns
+// ErrFileNotInCommit when the commit has nothing there, ErrNotRegularFile when
+// what is there is a folder, a symbolic link or a submodule, and ErrUncleanPath
+// for a path that git could not have stored, such as "./a" or "a//b".
+func (r *Repository) ReadFile(ctx context.Context, commit, name string) ([]byte, error) {
+	if !isClean(name) {
+		return nil, fmt.Errorf("%q: %w", name, ErrUncleanPath)
+	}
+
+	entries, err := r.listTree(ctx, commit, name)
 	if err != nil {
 		return nil, err
 	}
 
 	if len(entries) == 0 {
-		return nil, fmt.Errorf("%q in commit %s: %w", path, commit, ErrFileNotInCommit)
+		return nil, fmt.Errorf("%q in commit %s: %w", name, commit, ErrFileNotInCommit)
 	}
 
-	// Entries with a longer path are what a folder of this name holds.
+	// Entries with a longer name are what a folder of this name holds.
 	entry := entries[0]
-	if entry.Path != path || (entry.Mode != modeRegular && entry.Mode != modeExecutable) {
-		return nil, fmt.Errorf("%q in commit %s: %w", path, commit, ErrNotRegularFile)
+	if entry.Path != name || (entry.Mode != modeRegular && entry.Mode != modeExecutable) {
+		return nil, fmt.Errorf("%q in commit %s: %w", name, commit, ErrNotRegularFile)
 	}
 
 	return r.run(ctx, "cat-file", "blob", entry.Hash)
@@ -69,7 +75,11 @@ func (r *Repository) listTree(ctx context.Context, commit string, paths ...strin
 		return nil, fmt.Errorf("%q is not a full commit hash. Resolve it to one first", commit)
 	}
 
-	args := append([]string{"--literal-pathspecs", "ls-tree", "-r", "-z", "--full-tree", commit, "--"}, paths...)
+	// On macOS git changes accented letters in its arguments to their composed
+	// form unless told not to, and then misses a path stored in the other form.
+	args := append([]string{
+		"-c", "core.precomposeunicode=false", "--literal-pathspecs", "ls-tree", "-r", "-z", commit, "--",
+	}, paths...)
 
 	output, err := r.run(ctx, args...)
 	if err != nil {
@@ -84,18 +94,22 @@ func parseTree(output []byte) ([]TreeEntry, error) {
 
 	for rest := string(output); rest != ""; {
 		record, after, ended := strings.Cut(rest, "\x00")
-		facts, path, hasPath := strings.Cut(record, "\t")
+		facts, name, hasName := strings.Cut(record, "\t")
 		fields := strings.Split(facts, " ")
 
-		if !ended || !hasPath || path == "" || len(fields) != 3 || !isFullHash(fields[2]) {
+		if !ended || !hasName || name == "" || len(fields) != 3 || !isFullHash(fields[2]) {
 			return nil, unexpectedOutput("ls-tree", []byte(record))
 		}
 
-		entries = append(entries, TreeEntry{Mode: fields[0], Type: fields[1], Hash: fields[2], Path: path})
+		entries = append(entries, TreeEntry{Mode: fields[0], Type: fields[1], Hash: fields[2], Path: name})
 		rest = after
 	}
 
 	return entries, nil
+}
+
+func isClean(name string) bool {
+	return name == path.Clean(name) && !path.IsAbs(name) && name != "." && name != ".." && !strings.HasPrefix(name, "../")
 }
 
 func isFullHash(text string) bool {

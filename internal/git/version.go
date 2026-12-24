@@ -21,7 +21,7 @@ var versionPattern = regexp.MustCompile(`^git version ((\d+)\.(\d+)\b.*)$`)
 
 // readVersion returns the version as git prints it, or a TooOldError.
 func (g *Git) readVersion(ctx context.Context) (string, error) {
-	output, err := g.Run(ctx, Command{Args: []string{"version"}})
+	output, err := g.Run(ctx, &Command{Args: []string{"version"}})
 	if err != nil {
 		return "", err
 	}

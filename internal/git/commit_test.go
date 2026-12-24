@@ -115,8 +115,13 @@ func TestReadFile(t *testing.T) {
 	repo.Write("dir/raw", content)
 	repo.Write("a*", "star")
 	repo.Write("ab", "not star")
+	repo.Write("tool", "run me")
 
-	if err := os.Symlink("ab", filepath.Join(repo.Dir, "link")); err != nil {
+	if err := os.Chmod(filepath.Join(repo.Dir(), "tool"), 0o700); err != nil { //nolint:gosec // It has to be executable.
+		t.Fatal(err)
+	}
+
+	if err := os.Symlink("ab", filepath.Join(repo.Dir(), "link")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -133,12 +138,21 @@ func TestReadFile(t *testing.T) {
 		{path: "dir/raw", content: content},
 		{path: "filtered.txt", content: "line\n"},
 		{path: "a*", content: "star"},
+		{path: "tool", content: "run me"},
 		{path: "new", err: ErrFileNotInCommit},
 		{path: "b*", err: ErrFileNotInCommit},
 		{path: ":(top)ab", err: ErrFileNotInCommit},
 		{path: "raw", err: ErrFileNotInCommit},
 		{path: "dir", err: ErrNotRegularFile},
 		{path: "link", err: ErrNotRegularFile},
+		{path: "", err: ErrUncleanPath},
+		{path: ".", err: ErrUncleanPath},
+		{path: "..", err: ErrUncleanPath},
+		{path: "../ab", err: ErrUncleanPath},
+		{path: "./dir/raw", err: ErrUncleanPath},
+		{path: "dir//raw", err: ErrUncleanPath},
+		{path: "dir/", err: ErrUncleanPath},
+		{path: "/dir/raw", err: ErrUncleanPath},
 	} {
 		got, err := repository.ReadFile(t.Context(), commit, test.path)
 		if string(got) != test.content || !errors.Is(err, test.err) {
@@ -191,15 +205,10 @@ func TestPartialCloneFetchesNothing(t *testing.T) {
 	t.Parallel()
 
 	origin, commit := committed(t)
-	origin.Git("config", "uploadpack.allowFilter", "true")
-
-	dir := filepath.Join(gittest.TempDir(t), "clone")
-	origin.Git("clone", "--quiet", "--no-checkout", "--filter=blob:none", "file://"+origin.Dir, dir)
-
-	clone := &gittest.Repo{Dir: dir, Environ: origin.Environ}
+	clone := origin.Clone("--no-checkout", "--filter=blob:none")
 	repository := discover(t, clone)
 
-	gittest.AssertUnchanged(t, dir, func() {
+	gittest.AssertUnchanged(t, clone.Dir(), func() {
 		if _, err := repository.Tree(t.Context(), commit); err != nil {
 			t.Error(err)
 		}
@@ -208,4 +217,45 @@ func TestPartialCloneFetchesNothing(t *testing.T) {
 			t.Errorf("error = %v, want git's own for a missing object", err)
 		}
 	})
+}
+
+func TestPartialCloneFetchesNothingWithNetwork(t *testing.T) {
+	t.Parallel()
+
+	origin, commit := committed(t)
+	clone := origin.Clone("--no-checkout", "--filter=blob:none")
+	repository := discover(t, clone)
+
+	// An older git has no way to turn this off for a command that may contact a
+	// remote.
+	if _, err := repository.Run(t.Context(), &Command{Args: []string{"--no-lazy-fetch", "version"}}); exitedWith(err, 129) {
+		t.Skip("this git always fetches missing objects")
+	}
+
+	gittest.AssertUnchanged(t, clone.Dir(), func() {
+		_, err := repository.Run(t.Context(), &Command{Args: []string{"cat-file", "blob", commit + ":a.txt"}, Network: true})
+		if !exitedWith(err, 128) {
+			t.Errorf("with Network: error = %v, want git's own for a missing object", err)
+		}
+	})
+}
+
+func TestReadFileWithBothFormsOfAnAccent(t *testing.T) {
+	t.Parallel()
+
+	repo := gittest.New(t)
+	repo.Git("config", "core.precomposeUnicode", "true")
+
+	entries := []TreeEntry{
+		{Mode: modeRegular, Hash: repo.GitInput([]byte("decomposed"), "hash-object", "-w", "--stdin"), Path: "e\u0301.txt"},
+		{Mode: modeRegular, Hash: repo.GitInput([]byte("composed"), "hash-object", "-w", "--stdin"), Path: "\u00e9.txt"},
+	}
+	commit := commitEntries(repo, entries)
+	repository := discover(t, repo)
+
+	for path, want := range map[string]string{"e\u0301.txt": "decomposed", "\u00e9.txt": "composed"} {
+		if got, err := repository.ReadFile(t.Context(), commit, path); err != nil || string(got) != want {
+			t.Errorf("ReadFile(%+q) = %q, %v, want %q", path, got, err, want)
+		}
+	}
 }

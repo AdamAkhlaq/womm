@@ -17,10 +17,15 @@ var (
 	// ErrInsideGitDir means that the folder is in a repository's git directory
 	// and not in its working tree.
 	ErrInsideGitDir = errors.New("this folder is inside a repository's git directory. Run womm from the project's own files")
+	// ErrOutsideWorkTree means that the repository's core.worktree setting puts
+	// its working files in a folder that does not hold this one.
+	ErrOutsideWorkTree = errors.New("the repository here keeps its files in another folder, which its core.worktree setting names. Run womm from that repository's files, or correct the setting")
 	// ErrNoCommits means that the current branch has no commit yet.
 	ErrNoCommits = errors.New("the current branch has no commits yet. Commit your work and try again")
 	// ErrFileNotInCommit means that a commit holds nothing at the path.
 	ErrFileNotInCommit = errors.New("the file is not in the commit. Add it, commit it and try again")
+	// ErrUncleanPath means that a path is not written the way git stores paths.
+	ErrUncleanPath = errors.New("the path must be relative to the top of the repository, with no needless `.`, `..` or `/`. Correct it and try again")
 	// ErrNotRegularFile means that a commit holds something other than a regular
 	// file at the path: a folder, a symbolic link or a submodule.
 	ErrNotRegularFile = errors.New("the path is not a regular file in the commit. Replace it with a regular file, commit it and try again")
@@ -38,11 +43,12 @@ func (e *TooOldError) Error() string {
 
 // CommandError means that git ran and did not succeed.
 type CommandError struct {
-	// Args are the arguments the caller gave, without the program name.
+	// Args are the arguments the caller gave, without the program name and with
+	// the user name and password removed from any address.
 	Args []string
 	// ExitCode is -1 when a signal ended git.
 	ExitCode int
-	// Stderr is the end of what git printed. It is for people to read: the
+	// Stderr is the end of what git printed, cleaned like Args. It is for people to read: the
 	// wording changes between versions of git, so no code may depend on it.
 	Stderr string
 }

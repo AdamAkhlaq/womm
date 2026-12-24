@@ -23,8 +23,48 @@ func TestNewRepositoryHasNoHooks(t *testing.T) {
 	t.Parallel()
 
 	repo := New(t)
-	if _, err := os.Stat(filepath.Join(repo.Dir, ".git", "hooks")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(repo.Dir(), ".git", "hooks")); !os.IsNotExist(err) {
 		t.Errorf("the new repository has a hooks folder (stat gave %v)", err)
+	}
+}
+
+func TestFoldersHaveLinksResolved(t *testing.T) {
+	t.Parallel()
+
+	target := TempDir(t)
+
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := NewIn(t, link).Dir(); got != target {
+		t.Errorf("NewIn: folder = %s, want %s", got, target)
+	}
+
+	if got := Open(t, link).Dir(); got != target {
+		t.Errorf("Open: folder = %s, want %s", got, target)
+	}
+}
+
+func TestClone(t *testing.T) {
+	t.Parallel()
+
+	repo := New(t)
+	repo.Commit("first")
+	commit := repo.Commit("second")
+
+	clone := repo.Clone("--depth=1")
+	if got := clone.Git("rev-list", "HEAD"); got != commit {
+		t.Errorf("history = %q, want only %s", got, commit)
+	}
+
+	if got := clone.Git("remote", "get-url", "origin"); got != "file://"+repo.Dir() {
+		t.Errorf("origin = %q, want %s", got, repo.Dir())
+	}
+
+	if got := repo.Clone("--bare").Git("rev-parse", "--is-bare-repository"); got != "true" {
+		t.Errorf("bare = %s", got)
 	}
 }
 
@@ -42,14 +82,14 @@ func TestChangesShowsWhatDiffers(t *testing.T) {
 		{"mode", func(t *testing.T, repo *Repo) {
 			t.Helper()
 
-			if err := os.Chmod(filepath.Join(repo.Dir, "a.txt"), 0o400); err != nil {
+			if err := os.Chmod(filepath.Join(repo.Dir(), "a.txt"), 0o400); err != nil {
 				t.Fatal(err)
 			}
 		}, []string{"a.txt"}},
 		{"link target", func(t *testing.T, repo *Repo) {
 			t.Helper()
 
-			link := filepath.Join(repo.Dir, "link")
+			link := filepath.Join(repo.Dir(), "link")
 			if err := os.Remove(link); err != nil {
 				t.Fatal(err)
 			}
@@ -62,7 +102,7 @@ func TestChangesShowsWhatDiffers(t *testing.T) {
 			t.Helper()
 			repo.Write("dir/passing", "")
 
-			if err := os.Remove(filepath.Join(repo.Dir, "dir", "passing")); err != nil {
+			if err := os.Remove(filepath.Join(repo.Dir(), "dir", "passing")); err != nil {
 				t.Fatal(err)
 			}
 		}, []string{"dir"}},
@@ -75,18 +115,18 @@ func TestChangesShowsWhatDiffers(t *testing.T) {
 			repo.Write("a.txt", "one\n")
 			repo.Write("dir/b.txt", "one\n")
 
-			if err := os.Symlink("a.txt", filepath.Join(repo.Dir, "link")); err != nil {
+			if err := os.Symlink("a.txt", filepath.Join(repo.Dir(), "link")); err != nil {
 				t.Fatal(err)
 			}
 
 			repo.Commit("first")
 			repo.MakeIndexStale("a.txt")
 
-			before := Fingerprint(t, repo.Dir)
+			before := Fingerprint(t, repo.Dir())
 
 			test.action(t, repo)
 
-			if got := Changes(before, Fingerprint(t, repo.Dir)); !slices.Equal(got, test.want) {
+			if got := Changes(before, Fingerprint(t, repo.Dir())); !slices.Equal(got, test.want) {
 				t.Errorf("changes = %q, want %q", got, test.want)
 			}
 		})
