@@ -32,22 +32,33 @@ var (
 	durationUnits       = map[string]time.Duration{"s": time.Second, "m": time.Minute, "h": time.Hour}
 )
 
-// Parse reads the content of womm.yml. It is strict about the file's form: any
-// unknown or duplicate setting, wrong type, or YAML tag, anchor or alias is an
-// error. It does not check what the values mean, such as whether a check named
-// in needs exists. Every error it returns is a *ParseError.
-func Parse(data []byte) (*Config, error) {
+// Parse reads the content of womm.yml and checks every rule that can be judged
+// from the file alone. Every error it returns is a *ParseError.
+//
+// The running version is that of womm itself. Any form but vX.Y.Z or X.Y.Z is a
+// development build, which satisfies any requires: see
+// RequiresUnchecked in Config and in ParseError.
+func Parse(data []byte, running string) (*Config, error) {
 	root, src, problems := readDocument(data)
 	if root == nil {
 		return nil, newParseError(problems)
 	}
 
-	p := parser{source: src, problems: problems}
+	p := parser{source: src, running: running, problems: problems}
 
 	config := p.config(root)
-	if len(p.problems) > 0 {
-		return nil, newParseError(p.problems)
+	if len(p.unsupported) > 0 {
+		p.problems = p.unsupported
 	}
+
+	if len(p.problems) > 0 {
+		err := newParseError(p.problems)
+		err.RequiresUnchecked = p.requiresUnchecked
+
+		return nil, err
+	}
+
+	config.RequiresUnchecked = p.requiresUnchecked
 
 	return config, nil
 }
@@ -57,7 +68,13 @@ func Parse(data []byte) (*Config, error) {
 // problem.
 type parser struct {
 	source   source
+	running  string
 	problems []Problem
+	// unsupported holds the problems that only a newer womm solves. Parse
+	// returns them alone, since such a womm may accept the rest of the file.
+	unsupported []Problem
+
+	requiresUnchecked bool
 }
 
 type setting struct {
@@ -79,53 +96,55 @@ func (p *parser) config(root *yaml.Node) *Config {
 		return config
 	}
 
-	texts, commands := listOf(p, p.text), listOf(p, p.command)
+	commands := listOf(p, p.command)
 
-	p.group("womm.yml", root, []setting{
-		{"version", storeRef(&config.Version, p.wholeNumber)},
-		{"requires", store(&config.Requires, p.text)},
-		{"base", store(&config.Base, p.text)},
-		{"parallel", storeRef(&config.Parallel, p.wholeNumber)},
+	seen := p.group("womm.yml", root, []setting{
+		{"version", store(&config.Version, p.version)},
+		{"requires", store(&config.Requires, p.requires)},
+		{"base", store(&config.Base, p.base)},
+		{"parallel", storeRef(&config.Parallel, p.parallel)},
 		{"max_age", store(&config.MaxAge, p.maxAge)},
-		{"repo", store(&config.Repo, p.text)},
-		{"copy", store(&config.Copy, texts)},
+		{"repo", store(&config.Repo, p.repo)},
+		{"copy", store(&config.Copy, listOf(p, p.file))},
 		{"env", store(&config.Env, p.env)},
 		{"versions", store(&config.Versions, commands)},
-		{"ports", store(&config.Ports, texts)},
+		{"ports", store(&config.Ports, p.ports)},
 		{"setup", storeRef(&config.Setup, p.setup)},
 		{"before", store(&config.Before, commands)},
 		{"after", store(&config.After, commands)},
 		{"comment", store(&config.Comment, p.comment)},
-		{"checks", store(&config.Checks, listOf(p, p.check))},
-	})
+		{"checks", store(&config.Checks, p.checks)},
+	}, "checks")
+
+	if _, found := seen["version"]; seen != nil && !found {
+		p.report(root, `womm.yml must have a "version" setting. Add "version: %d"`, knownVersion)
+	}
 
 	return config
 }
 
-func (p *parser) env(label string, node *yaml.Node) Env {
-	var env Env
-
-	texts := listOf(p, p.text)
-
-	p.group(label, node, []setting{
-		{"set", store(&env.Set, p.variables)},
-		{"inherit", store(&env.Inherit, texts)},
-		{"inherit_untracked", store(&env.InheritUntracked, texts)},
-	})
-
-	return env
-}
-
 func (p *parser) setup(label string, node *yaml.Node) Setup {
 	setup := Setup{Timeout: defaultTimeout}
-	texts := listOf(p, p.text)
+	patterns := listOf(p, p.pathPattern)
+
+	var files, cache *yaml.Node
 
 	p.group(label, node, []setting{
 		{"run", store(&setup.Run, p.command)},
-		{"files", store(&setup.Files, texts)},
-		{"cache", store(&setup.Cache, texts)},
+		{"files", noting(&files, store(&setup.Files, patterns))},
+		{"cache", noting(&cache, store(&setup.Cache, patterns))},
 		{"timeout", store(&setup.Timeout, p.timeout)},
 	}, "run")
+
+	switch {
+	case len(setup.Cache) == 0:
+	case !includesAny(setup.Cache):
+		p.report(cache, `"cache" only excludes files, so womm would save an empty cache and later skip the install. List the folders that the install creates, such as node_modules`)
+	case files == nil:
+		p.report(cache, `"cache" is set and "files" is not, so womm could not tell when the cache is out of date. Add "files" to %s, listing everything the install reads, such as the lockfile`, label)
+	case setup.Files != nil && !includesAny(setup.Files):
+		p.report(files, `"files" includes no files, so womm could not tell when the cache is out of date. List everything the install reads, such as the lockfile`)
+	}
 
 	return setup
 }
@@ -141,25 +160,6 @@ func (p *parser) comment(label string, node *yaml.Node) Comment {
 	return comment
 }
 
-func (p *parser) check(_ string, node *yaml.Node) Check {
-	check := Check{Timeout: defaultTimeout}
-	texts := listOf(p, p.text)
-
-	p.group("a check", node, []setting{
-		{"name", store(&check.Name, p.text)},
-		{"run", store(&check.Run, p.command)},
-		{"files", store(&check.Files, texts)},
-		{"needs", store(&check.Needs, texts)},
-		{"timeout", store(&check.Timeout, p.timeout)},
-		{"advisory", store(&check.Advisory, p.boolean)},
-		{"dir", store(&check.Dir, p.text)},
-		{"max_age", storeRef(&check.MaxAge, p.maxAge)},
-		{"uses_git", store(&check.UsesGit, p.boolean)},
-	}, "name", "run")
-
-	return check
-}
-
 func store[T any](target *T, read func(string, *yaml.Node) T) func(string, *yaml.Node) {
 	return func(label string, node *yaml.Node) {
 		*target = read(label, node)
@@ -170,6 +170,14 @@ func storeRef[T any](target **T, read func(string, *yaml.Node) T) func(string, *
 	return func(label string, node *yaml.Node) {
 		value := read(label, node)
 		*target = &value
+	}
+}
+
+// noting also keeps the node, for a problem that is found later.
+func noting(target **yaml.Node, read func(string, *yaml.Node)) func(string, *yaml.Node) {
+	return func(label string, node *yaml.Node) {
+		*target = node
+		read(label, node)
 	}
 }
 
@@ -192,8 +200,9 @@ func (p *parser) report(node *yaml.Node, format string, args ...any) {
 	p.problems = append(p.problems, problemAt(node, format, args...))
 }
 
-// group reads a mapping whose keys must all be among settings.
-func (p *parser) group(label string, node *yaml.Node, settings []setting, required ...string) {
+// group reads a mapping whose keys must all be among settings. It returns the
+// same as entries.
+func (p *parser) group(label string, node *yaml.Node, settings []setting, required ...string) map[string]int {
 	seen := p.entries(label, node, func(key, value *yaml.Node) {
 		i := slices.IndexFunc(settings, func(s setting) bool { return s.name == key.Value })
 		if i < 0 {
@@ -205,7 +214,7 @@ func (p *parser) group(label string, node *yaml.Node, settings []setting, requir
 		settings[i].read(quote(key.Value), value)
 	})
 	if seen == nil {
-		return
+		return nil
 	}
 
 	for _, name := range required {
@@ -213,16 +222,8 @@ func (p *parser) group(label string, node *yaml.Node, settings []setting, requir
 			p.report(node, "%s must have a %q setting. Add it", label, name)
 		}
 	}
-}
 
-func (p *parser) variables(label string, node *yaml.Node) map[string]string {
-	variables := map[string]string{}
-
-	p.entries(label, node, func(key, value *yaml.Node) {
-		variables[key.Value] = p.textOrEmpty(quote(key.Value), value)
-	})
-
-	return variables
+	return seen
 }
 
 // entries calls visit for each well-formed, first use of a key and returns the
@@ -326,6 +327,8 @@ func (p *parser) text(label string, node *yaml.Node) string {
 
 	if strings.TrimSpace(node.Value) == "" {
 		p.report(node, "%s is blank. Give it a value, or remove it", label)
+
+		return ""
 	}
 
 	return node.Value
@@ -334,8 +337,8 @@ func (p *parser) text(label string, node *yaml.Node) string {
 // command refuses text that the shell would skip, since doing nothing succeeds.
 func (p *parser) command(label string, node *yaml.Node) string {
 	command := p.text(label, node)
-	if strings.TrimSpace(command) == "" {
-		return command
+	if command == "" {
+		return ""
 	}
 
 	for line := range strings.SplitSeq(command, "\n") {
@@ -369,6 +372,10 @@ func (p *parser) isText(label string, node *yaml.Node) bool {
 		p.report(node, "%s must be text, and YAML does not read %s as text. Put it in quotes", label, describe(node))
 
 		return false
+	case strings.ContainsRune(node.Value, 0):
+		p.report(node, `%s contains the character U+0000, which cannot be passed to a command. Remove the "\0" or other escape that stands for it`, label)
+
+		return false
 	default:
 		return p.accept(label, node, "text", typeText)
 	}
@@ -388,25 +395,27 @@ func (p *parser) boolean(label string, node *yaml.Node) bool {
 	return node.Value == "true"
 }
 
-func (p *parser) wholeNumber(label string, node *yaml.Node) int {
+func (p *parser) wholeNumber(label string, node *yaml.Node) (int, bool) {
 	const want = "a whole number such as 1, in plain digits and without quotes"
 
 	if !p.accept(label, node, want, typeInteger) {
-		return 0
+		return 0, false
 	}
 
 	if !wholeNumberPattern.MatchString(node.Value) {
 		p.report(node, "%s must be %s, not %s", label, want, describe(node))
 
-		return 0
+		return 0, false
 	}
 
 	number, err := strconv.Atoi(node.Value)
 	if err != nil {
 		p.report(node, "%s is too large. Use a smaller number", label)
+
+		return 0, false
 	}
 
-	return number
+	return number, true
 }
 
 func (p *parser) excerpts(label string, node *yaml.Node) Excerpts {
