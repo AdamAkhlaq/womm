@@ -1,0 +1,47 @@
+name: Bug report
+description: Something womm did that it should not have, or did not do that it should have
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before posting, remove any secrets from the config and output you paste. For a security problem, use the private report form instead of this one.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you ran and what womm did.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: The smallest repository layout, `womm.yml` and commands that show the problem.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: womm version
+      description: The output of `womm --version`.
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Operating system and git version
+      placeholder: macOS 15.2 on Apple silicon, git 2.47.1
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of womm doctor
+      render: shell

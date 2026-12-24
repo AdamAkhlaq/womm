@@ -1,0 +1,25 @@
+name: Feature request
+description: Something womm does not do yet
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        The [build plan](https://github.com/AdamAkhlaq/womm/blob/main/docs/plan.md) lists what the first version covers, what comes after it, and what is not planned. Please check it first.
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What you are trying to do and what gets in the way today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you would like womm to do
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you have considered
