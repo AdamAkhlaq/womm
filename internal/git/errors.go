@@ -1,0 +1,74 @@
+package git
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+)
+
+var (
+	// ErrNotInstalled means that there is no git on PATH.
+	ErrNotInstalled = errors.New("git was not found on PATH. Install git " + oldestSupported + " or newer and try again")
+	// ErrNotRepository means that neither the folder nor any folder above it is
+	// a repository.
+	ErrNotRepository = errors.New("this folder is not in a git repository. Run womm from inside a repository")
+	// ErrBareRepository means that the repository has no working tree.
+	ErrBareRepository = errors.New("this is a bare repository, which has no working files. Run womm from a clone or a worktree of it")
+	// ErrInsideGitDir means that the folder is in a repository's git directory
+	// and not in its working tree.
+	ErrInsideGitDir = errors.New("this folder is inside a repository's git directory. Run womm from the project's own files")
+	// ErrOutsideWorkTree means that the repository's core.worktree setting puts
+	// its working files in a folder that does not hold this one.
+	ErrOutsideWorkTree = errors.New("the repository here keeps its files in another folder, which its core.worktree setting names. Run womm from that repository's files, or correct the setting")
+	// ErrNoCommits means that the current branch has no commit yet.
+	ErrNoCommits = errors.New("the current branch has no commits yet. Commit your work and try again")
+	// ErrFileNotInCommit means that a commit holds nothing at the path.
+	ErrFileNotInCommit = errors.New("the file is not in the commit. Add it, commit it and try again")
+	// ErrUncleanPath means that a path is not written the way git stores paths.
+	ErrUncleanPath = errors.New("the path must be relative to the top of the repository, with no needless `.`, `..` or `/`. Correct it and try again")
+	// ErrNotRegularFile means that a commit holds something other than a regular
+	// file at the path: a folder, a symbolic link or a submodule.
+	ErrNotRegularFile = errors.New("the path is not a regular file in the commit. Replace it with a regular file, commit it and try again")
+)
+
+// TooOldError means that the installed git is older than womm supports.
+type TooOldError struct {
+	// Found is the installed version, as git prints it.
+	Found string
+}
+
+func (e *TooOldError) Error() string {
+	return fmt.Sprintf("git %s is too old, and womm needs git %s or newer. Update git and try again", e.Found, oldestSupported)
+}
+
+// CommandError means that git ran and did not succeed.
+type CommandError struct {
+	// Args are the arguments the caller gave, without the program name and with
+	// the user name and password removed from any address.
+	Args []string
+	// ExitCode is -1 when a signal ended git.
+	ExitCode int
+	// Stderr is the end of what git printed, cleaned like Args. It is for people to read: the
+	// wording changes between versions of git, so no code may depend on it.
+	Stderr string
+}
+
+func (e *CommandError) Error() string {
+	outcome := fmt.Sprintf("failed with exit code %d", e.ExitCode)
+	if e.ExitCode < 0 {
+		outcome = "was ended by a signal"
+	}
+
+	detail := "It printed no reason"
+	if e.Stderr != "" {
+		detail = "It printed:\n" + e.Stderr
+	}
+
+	return fmt.Sprintf("git %s %s. %s\nCorrect the problem and try again", strings.Join(e.Args, " "), outcome, detail)
+}
+
+func exitedWith(err error, code int) bool {
+	failure, ok := errors.AsType[*CommandError](err)
+
+	return ok && failure.ExitCode == code
+}
