@@ -17,7 +17,7 @@ const noBase = "none"
 var (
 	portPattern     = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
 	variablePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-	repoPattern     = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_-]*/[A-Za-z0-9._][A-Za-z0-9._-]*$`)
+	repoPattern     = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_-]*/[A-Za-z0-9._-]+$`)
 	repoAddress     = regexp.MustCompile(`^(?:(?:https?://|ssh://git@)?github\.com/|git@github\.com:)?(.+?)(?:\.git)?/?$`)
 
 	// minimalVariables are the ones every command receives, with LC_*.
@@ -143,6 +143,12 @@ func (p *parser) path(label string, node *yaml.Node) string {
 func (p *parser) pathPattern(label string, node *yaml.Node) string {
 	text := p.text(label, node)
 	target, excludes := strings.CutPrefix(text, "!")
+
+	if text == "!" {
+		p.report(node, `%s is only a "!", which excludes nothing. Write the pattern to exclude after it, or remove it`, label)
+
+		return ""
+	}
 
 	mark := ""
 	if excludes {

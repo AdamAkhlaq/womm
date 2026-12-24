@@ -16,15 +16,15 @@ These choices add to section 6 of the [build plan](../plan.md) and follow the no
 - **`.git`:** a path in `copy`, `dir`, `setup.files` or `setup.cache` may not be `.git` at the repository root or anything inside it, in any mix of capitals, because macOS does not tell them apart. A `.git` that was copied in or restored could hold an old HEAD, and a `uses_git` check would then pass for the wrong commit.
 - **A slash at the end of a path** means a folder. It is an error in `copy`, which takes files. It is also an error in `dir`, which is always a folder, so that a folder has one spelling and a change of spelling cannot look like a change of check. It is accepted in `setup.files` and `setup.cache`, where it is part of the pattern.
 - **`parallel`** has no upper limit.
-- **`repo`** uses only the characters GitHub allows, and neither part may start with a dash. A full address or a name ending in `.git` is refused with the short form as a suggestion.
+- **`repo`** uses only the characters GitHub allows, and the owner may not start with a dash. A full address or a name ending in `.git` is refused with the short form as a suggestion.
 - **`base`** follows git's own rules for a branch name. `@` is refused because git reads it as HEAD, and a name that starts with `refs/` because it is almost always a full reference written by mistake. `None`, `NONE` and other capitals are refused with a question whether `none` was meant.
 - **`ports` names** start with a lowercase letter and use lowercase letters, digits and underscores. A dash cannot be part of a variable name, and refusing capitals means that two ports can never share a variable.
 - **The character U+0000** is refused in any text. Quoted YAML can produce it with `\0`, and no command, path or variable can hold it.
-- **Number of problems:** at most 50 are reported in one run, the first in file order, followed by a line that says how many more there are.
-- **Names that cannot be read:** when the name of any check cannot be read, an unknown name in `needs` is not reported, because it may be that check.
+- **Number of problems:** at most 50 are reported in one run, the first in file order, followed by a line that says how many more there are. This amends the parsing note, which says that every problem is reported in one run.
+- **Names that cannot be read:** when the name of any check cannot be read, an unknown name in `needs` is not reported, because it may be that check. Nor is one that matches the name suggested for a misnamed check, such as `lint` when a check is named `Lint`: correcting that check solves both.
 
 ## For the pull requests that follow
 
 - **Pattern matching still owes** an error for a `files` list whose exclusions cancel everything it includes, such as `["a", "!a"]`. Validation cannot see that without matching patterns.
-- **`.git` is never touched** by saving or restoring a cache, or by copying files in. Patterns such as `**` and `**/.git` can match it, and the file alone cannot show that, so the code that does the work must leave it out.
+- **The `.git` at the repository root is never touched** by saving or restoring a cache, or by copying files in. Patterns such as `**` and `**/.git` can match it, and the file alone cannot show that, so the code that does the work must leave it out. A `.git` in a folder below the root is ordinary content, because some tools keep git checkouts inside their build folders.
 - **`parallel` may be any number,** so nothing may be sized by it without a bound of its own.

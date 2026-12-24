@@ -48,6 +48,7 @@ func (p *parser) checks(label string, node *yaml.Node) []Check {
 	}
 
 	graph := needGraph{parser: p, entries: entries, byName: p.checksByName(entries), nodes: make([]graphNode, len(entries))}
+	graph.misnamed = misnamedChecks(checks)
 	graph.anyUnnamed = slices.ContainsFunc(checks, func(check Check) bool { return check.Name == "" })
 
 	for i := range entries {
@@ -102,6 +103,18 @@ func isCheckName(name string) bool {
 	return checkNamePattern.MatchString(name) && len(name) <= longestCheckName && !slices.Contains(reservedNames, name)
 }
 
+func misnamedChecks(checks []Check) map[string]bool {
+	suggested := map[string]bool{}
+
+	for i := range checks {
+		if name := checks[i].Name; !isCheckName(name) {
+			suggested[respell(name, '-')] = true
+		}
+	}
+
+	return suggested
+}
+
 // checksByName returns the index of each named check and reports repeated
 // names.
 func (p *parser) checksByName(entries []checkEntry) map[string]int {
@@ -141,8 +154,10 @@ type needGraph struct {
 	// anyUnnamed is true when the name of some check could not be read. A name
 	// in needs that matches no check may then be that one.
 	anyUnnamed bool
-	nodes      []graphNode
-	unknown    int
+	// misnamed holds the names suggested for checks whose own name is invalid.
+	misnamed map[string]bool
+	nodes    []graphNode
+	unknown  int
 	// path holds the checks being visited, each needed by the one before it.
 	path []int
 }
@@ -192,7 +207,8 @@ func (g *needGraph) judgeNeeds(i int) {
 }
 
 func (g *needGraph) reportUnknown(node *yaml.Node, entry *checkEntry) {
-	if g.anyUnnamed {
+	// Correcting the name of the misnamed check solves this too.
+	if g.anyUnnamed || g.misnamed[node.Value] {
 		return
 	}
 

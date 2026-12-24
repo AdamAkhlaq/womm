@@ -309,6 +309,10 @@ func TestValidateChecks(t *testing.T) {
 			[]string{"5:31: " + cycle + `"b" needs "c" needs "d" needs "b". Remove`},
 		},
 		{
+			"cycle after a need outside it", check("a", ", needs: [b, c]") + check("b", "") + check("c", ", needs: [a]"),
+			[]string{"4:31: " + cycle + `"a" needs "c" needs "a". Remove`},
+		},
+		{
 			"two cycles", check("a", ", needs: [b]") + check("b", ", needs: [a]") + check("c", ", needs: [d]") + check("d", ", needs: [c]"),
 			[]string{"3:31: " + cycle + `"a" needs "b" needs "a"`, "5:31: " + cycle + `"c" needs "d" needs "c"`},
 		},
@@ -335,7 +339,10 @@ func TestValidateChecks(t *testing.T) {
 		{"no suggestion of a name that is too long", check(strings.Repeat("A", 65), ""), []string{`2:12: ` + badName + `"` + strings.Repeat("A", 40) + `...". Choose another name`}},
 		{"long name in a suggestion", check(strings.Repeat("A", 64), ""), []string{`2:12: ` + badName + `"` + strings.Repeat("A", 40) + `...". Did you mean "` + strings.Repeat("a", 64) + `"?`}},
 		{"long need in a suggestion", check(strings.Repeat("a", 60), "") + check("b", ", needs: ["+strings.Repeat("a", 59)+"]"), []string{`3:31: there is no check named "` + strings.Repeat("a", 40) + `...". Did you mean "` + strings.Repeat("a", 60) + `"?`}},
-		{"no suggestion of an invalid need", check("Lint", "") + check("b", ", needs: [lint]"), []string{`2:12: ` + badName, `3:31: there is no check named "lint". Add that check`}},
+		{"no suggestion of an invalid need", check("Builder", "") + check("b", ", needs: [Buildr]"), []string{`2:12: ` + badName, `3:31: there is no check named "Buildr". Add that check`}},
+		{"need of the suggested name of a misnamed check", check("Lint", "") + check("b", ", needs: [lint]"), []string{`2:12: ` + badName + `"Lint". Did you mean "lint"?`}},
+		{"no suggestion of the check itself", check("lint", ", needs: [lin]"), []string{`2:34: there is no check named "lin". Add that check`}},
+		{"suggestion of an advisory need to an advisory check", check("a", "") + check("lint", ", advisory: true") + check("b", ", advisory: true, needs: [lin]"), []string{`4:47: there is no check named "lin". Did you mean "lint"?`}},
 		{"no suggestion of an advisory need", check("lint", ", advisory: true") + check("b", ", needs: [lnt]"), []string{`3:31: there is no check named "lnt". Add that check`}},
 
 		{"files of the wrong type", check("a", ", files: b"), []string{`2:30: "files" must be a list`}},
@@ -410,7 +417,8 @@ func TestValidateSettings(t *testing.T) {
 			`1:25: an item in "files" ` + outside, `1:46: an item in "cache" ` + absolute, `1:53: an item in "cache" starts with "~"`,
 		}},
 		{"other spelling of an exclusion", "setup: {run: x, files: [a], cache: ['build/**', '!./build/gen']}\n", []string{`1:49: an item in "cache" has a "." or an extra "/" that is not needed. Write it as "!build/gen"`}},
-		{"exclusion of nothing", "setup: {run: x, files: [a, '!']}\n", []string{`1:28: an item in "files" ` + root}},
+		{"exclusion of nothing", "setup: {run: x, files: [a, '!']}\n", []string{`1:28: an item in "files" is only a "!", which excludes nothing. Write the pattern to exclude after it, or remove it`}},
+		{"exclusion of the root", "setup: {run: x, files: [a, '!.']}\n", []string{`1:28: an item in "files" ` + root}},
 		{"path that would become an exclusion", "setup: {run: x, files: [./!a]}\n", []string{`1:25: an item in "files" has a "." or an extra "/" that is not needed. Remove it`}},
 		{"git folder", "copy: [.git/config, ./.git]\nsetup: {run: x, files: [.git/HEAD, '!.git'], cache: [.GIT, .git/]}\n", []string{
 			`1:8: an item in "copy" ` + git, `1:21: an item in "copy" ` + git, `2:25: an item in "files" ` + git, `2:36: an item in "files" ` + git,
@@ -462,7 +470,6 @@ func TestValidateRepo(t *testing.T) {
 		"octo/..":                          ".",
 		"octo/.":                           ".",
 		"-octo/app":                        ".",
-		"octo/-app":                        ".",
 		"octo/a b":                         ".",
 		"octo/app?x":                       ".",
 		"https://example.com/octo/app":     ".",
@@ -552,6 +559,7 @@ func TestValidateAccepts(t *testing.T) {
 		"patterns in cache":          "setup: {run: x, files: [a], cache: ['**/node_modules', dist/, '!dist/x', '!!a']}" + restOfFile,
 		"empty cache":                "setup: {run: x, cache: []}" + restOfFile,
 		"empty files with no cache":  "setup: {run: x, files: []}" + restOfFile,
+		"repository after a dash":    "repo: octo/-app" + restOfFile,
 		"repository with dots":       "repo: octo-org/app.github.io" + restOfFile,
 		"repository that ends in it": "repo: octo/digit" + restOfFile,
 	} {
