@@ -2,6 +2,7 @@ package main
 
 import (
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -91,6 +92,37 @@ func TestCheckTitleRejects(t *testing.T) {
 			got := checkTitle(tt.title)
 			if !slices.EqualFunc(got, tt.want, strings.Contains) {
 				t.Errorf("problems %q, want one containing each of %q, in order", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestQuoteHidesWorkflowCommands(t *testing.T) {
+	t.Parallel()
+
+	for _, title := range []string{
+		"feat: x ##[add-mask]the",
+		"feat: x ####[add-mask]the",
+		"##[add-mask]the: x",
+		"::add-mask::the",
+		"feat: x\n::add-mask::the",
+	} {
+		t.Run(title, func(t *testing.T) {
+			t.Parallel()
+
+			got := quote(title)
+			if strings.Contains(got, "##[") || strings.Contains(got, "\n") || strings.HasPrefix(got, "::") {
+				t.Errorf("quote(%q) is %s, which holds a workflow command", title, got)
+			}
+
+			if back, err := strconv.Unquote(got); err != nil || back != title {
+				t.Errorf("quote(%q) reads back as %q, error %v", title, back, err)
+			}
+
+			for _, problem := range checkTitle(title) {
+				if strings.Contains(problem, "##[") {
+					t.Errorf("problem %q holds a workflow command", problem)
+				}
 			}
 		})
 	}

@@ -23,6 +23,9 @@ jobs:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-26.04
     timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -30,10 +33,21 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          # The jobs share one cache key, and this one would save an almost empty cache first.
+          cache: false
+      # The event holds the title as it was when the run was first started, so a
+      # re-run would check an old title. The API gives the title as it is now.
+      # prtitle prints it, because the runner would obey a command in a raw title.
       - name: Check the title
         env:
-          PR_TITLE: ${{ github.event.pull_request.title }}
-        run: go run ./internal/tools/prtitle
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          if ! title=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .title); then
+            echo "::error::The title of pull request $PR_NUMBER could not be read from the GitHub API, so it was not checked. The reason is in the log above. Re-run this job, and check githubstatus.com if it fails again."
+            exit 1
+          fi
+          PR_TITLE=$title go run ./internal/tools/prtitle
 
   lint:
     name: format and lint
@@ -74,7 +88,8 @@ jobs:
         run: go test -race -shuffle=on ./...
 
   # The ruleset on main requires this job by name. Every other job must be in
-  # its needs list, or that job's failure would not block a merge.
+  # its needs list, or that job's failure would not block a merge. The tests in
+  # internal/tools/cigate check this and run the script below.
   required:
     name: required
     if: always()
