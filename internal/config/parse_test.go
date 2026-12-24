@@ -4,10 +4,17 @@ import (
 	"errors"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 )
+
+// runningVersion is the womm that reads the file in tests that do not vary it.
+const runningVersion = "v0.5.0"
+
+// restOfFile completes a file that has neither a version nor any checks.
+const restOfFile = "\nversion: 1\nchecks: [{name: a, run: x}]\n"
 
 // planExample returns the example in section 6 of the plan, with the extra
 // checks that the plan shows on their own added to the end of its list.
@@ -49,13 +56,13 @@ func planExample(tb testing.TB) string {
 func TestParsePlanExample(t *testing.T) {
 	t.Parallel()
 
-	got, err := Parse([]byte(planExample(t)))
+	got, err := Parse([]byte(planExample(t)), runningVersion)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	want := &Config{
-		Version:  new(1),
+		Version:  1,
 		Requires: ">=0.1.0",
 		Base:     "main",
 		Parallel: new(4),
@@ -96,15 +103,13 @@ func TestParsePlanExample(t *testing.T) {
 func TestParseSettings(t *testing.T) {
 	t.Parallel()
 
-	// Each case starts from what an otherwise empty file gives.
+	// Each case is completed by restOfFile and starts from what that gives.
 	tests := []struct {
 		name  string
 		input string
 		want  func(c *Config)
 	}{
-		{"version", "version: 2", func(c *Config) { c.Version = new(2) }},
-		{"version zero is set", "version: 0", func(c *Config) { c.Version = new(0) }},
-		{"requires", `requires: ">=1.2.3"`, func(c *Config) { c.Requires = ">=1.2.3" }},
+		{"requires", `requires: ">=0.1.0"`, func(c *Config) { c.Requires = ">=0.1.0" }},
 		{"comment above a command", "before:\n  - |\n    # why\n\n    x\n", func(c *Config) { c.Before = []string{"# why\n\nx\n"} }},
 		{"comment after a command", "before: ['x # why']", func(c *Config) { c.Before = []string{"x # why"} }},
 		{"folded block of text", "before:\n  - >\n    one\n    two\n", func(c *Config) { c.Before = []string{"one two\n"} }},
@@ -115,7 +120,6 @@ func TestParseSettings(t *testing.T) {
 		{"escaped line separator", `base: "a\u2028b"`, func(c *Config) { c.Base = "a\u2028b" }},
 		{"base", "base: none", func(c *Config) { c.Base = "none" }},
 		{"parallel", "parallel: 12", func(c *Config) { c.Parallel = new(12) }},
-		{"parallel zero is set", "parallel: 0", func(c *Config) { c.Parallel = new(0) }},
 		{"max_age", "max_age: 90s", func(c *Config) { c.MaxAge = 90 * time.Second }},
 		{"max_age never", "max_age: 0", func(c *Config) { c.MaxAge = 0 }},
 		{"repo", "repo: octo/app", func(c *Config) { c.Repo = "octo/app" }},
@@ -128,7 +132,9 @@ func TestParseSettings(t *testing.T) {
 		{"ports", "ports: [app]", func(c *Config) { c.Ports = []string{"app"} }},
 		{"setup with defaults", "setup: {run: x}", func(c *Config) { c.Setup = &Setup{Run: "x", Timeout: 30 * time.Minute} }},
 		{"setup.files", "setup: {run: x, files: [a]}", func(c *Config) { c.Setup = &Setup{Run: "x", Files: []string{"a"}, Timeout: 30 * time.Minute} }},
-		{"setup.cache", "setup: {run: x, cache: [a]}", func(c *Config) { c.Setup = &Setup{Run: "x", Cache: []string{"a"}, Timeout: 30 * time.Minute} }},
+		{"setup.cache", "setup: {run: x, files: [b], cache: [a]}", func(c *Config) {
+			c.Setup = &Setup{Run: "x", Files: []string{"b"}, Cache: []string{"a"}, Timeout: 30 * time.Minute}
+		}},
 		{"setup.timeout", "setup: {run: x, timeout: 1h}", func(c *Config) { c.Setup = &Setup{Run: "x", Timeout: time.Hour} }},
 		{"before", "before: [x]", func(c *Config) { c.Before = []string{"x"} }},
 		{"after", "after: [x]", func(c *Config) { c.After = []string{"x"} }},
@@ -138,7 +144,7 @@ func TestParseSettings(t *testing.T) {
 		{"comment.excerpts never", "comment: {excerpts: never}", func(c *Config) { c.Comment.Excerpts = ExcerptsNever }},
 		{"byte order mark", "\ufeffbase: main", func(c *Config) { c.Base = "main" }},
 		{"windows line endings", "base: main\r\nrepo: octo/app\r\n", func(c *Config) { c.Base, c.Repo = "main", "octo/app" }},
-		{"document markers around one document", "---\nbase: main\n...\n", func(c *Config) { c.Base = "main" }},
+		{"document markers around one document", "---\nbase: main" + restOfFile + "...\n", func(c *Config) { c.Base = "main" }},
 		{"quoted special characters", `copy: ["!a", '*b', "&c"]`, func(c *Config) { c.Copy = []string{"!a", "*b", "&c"} }},
 		{"special characters inside text", "copy: [a!b, src/**, a&b]", func(c *Config) { c.Copy = []string{"a!b", "src/**", "a&b"} }},
 		{"block of text", "before:\n  - |\n    one\n    !two\n", func(c *Config) { c.Before = []string{"one\n!two\n"} }},
@@ -147,10 +153,20 @@ func TestParseSettings(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			want := &Config{MaxAge: 24 * time.Hour, Comment: Comment{Enabled: true, Excerpts: ExcerptsAuto}}
+			want := &Config{
+				Version: 1,
+				MaxAge:  24 * time.Hour,
+				Comment: Comment{Enabled: true, Excerpts: ExcerptsAuto},
+				Checks:  []Check{{Name: "a", Run: "x", Timeout: 30 * time.Minute}},
+			}
 			tt.want(want)
 
-			got, err := Parse([]byte(tt.input))
+			input := tt.input
+			if !strings.Contains(input, restOfFile) {
+				input += restOfFile
+			}
+
+			got, err := Parse([]byte(input), runningVersion)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -172,8 +188,7 @@ func TestParseCheckSettings(t *testing.T) {
 	}{
 		{"defaults", "", func(*Check) {}},
 		{"files", "files: [a, '!b']", func(c *Check) { c.Files = []string{"a", "!b"} }},
-		{"files empty is not the same as not set", "files: []", func(c *Check) { c.Files = []string{} }},
-		{"needs", "needs: [a, b]", func(c *Check) { c.Needs = []string{"a", "b"} }},
+		{"needs", "needs: [b, c]", func(c *Check) { c.Needs = []string{"b", "c"} }},
 		{"timeout", "timeout: 45s", func(c *Check) { c.Timeout = 45 * time.Second }},
 		{"advisory", "advisory: true", func(c *Check) { c.Advisory = true }},
 		{"advisory false", "advisory: false", func(*Check) {}},
@@ -189,12 +204,14 @@ func TestParseCheckSettings(t *testing.T) {
 			want := Check{Name: "a", Run: "x", Timeout: 30 * time.Minute}
 			tt.want(&want)
 
-			config, err := Parse([]byte("checks:\n  - name: a\n    run: x\n    " + tt.input + "\n"))
+			input := "version: 1\nchecks:\n  - {name: b, run: y}\n  - {name: c, run: z}\n  - name: a\n    run: x\n    " + tt.input + "\n"
+
+			config, err := Parse([]byte(input), runningVersion)
 			if err != nil {
 				t.Fatal(err)
 			}
 
-			if len(config.Checks) != 1 || !reflect.DeepEqual(config.Checks[0], want) {
+			if len(config.Checks) != 3 || !reflect.DeepEqual(config.Checks[2], want) {
 				t.Errorf("got  %+v\nwant %+v", config.Checks, want)
 			}
 		})
@@ -237,7 +254,7 @@ func TestParseErrors(t *testing.T) {
 		{"unknown setup setting", "setup: {run: x, needs: []}\n", []string{`1:17: unknown setting "needs" in "setup"`}},
 		{"setting names are case-sensitive", "Base: main\n", []string{`1:1: unknown setting "Base" in womm.yml. Did you mean "base"?`}},
 
-		{"duplicate setting", "base: a\nrepo: b\nbase: c\n", []string{`3:1: "base" is already set on line 1. Keep only one of them`}},
+		{"duplicate setting", "base: a\nrepo: octo/b\nbase: c\n", []string{`3:1: "base" is already set on line 1. Keep only one of them`}},
 		{"duplicate check setting", inside + "run: y\n", []string{`4:5: "run" is already set on line 3`}},
 		{"duplicate variable", "env: {set: {A: x, A: y}}\n", []string{`1:19: "A" is already set on line 1`}},
 		{"duplicate written with quotes", "base: a\n\"base\": b\n", []string{`2:1: "base" is already set on line 1`}},
@@ -398,10 +415,18 @@ func TestParseErrors(t *testing.T) {
 	}
 }
 
+// assertProblems takes a fragment of a file. It passes over the errors that say
+// the version or the checks are missing, which TestValidateFile covers.
 func assertProblems(t *testing.T, input string, want []string) {
 	t.Helper()
 
-	config, err := Parse([]byte(input))
+	assertAllProblems(t, input, runningVersion, want, "womm.yml must have a ")
+}
+
+func assertAllProblems(t *testing.T, input, running string, want []string, ignored ...string) {
+	t.Helper()
+
+	config, err := Parse([]byte(input), running)
 	if config != nil {
 		t.Errorf("got a config as well as the error: %+v", config)
 	}
@@ -410,7 +435,9 @@ func assertProblems(t *testing.T, input string, want []string) {
 		t.Fatalf("got error %v, want a *ParseError", err)
 	}
 
-	got := strings.Split(err.Error(), "\n")
+	got := slices.DeleteFunc(strings.Split(err.Error(), "\n"), func(line string) bool {
+		return slices.ContainsFunc(ignored, func(text string) bool { return strings.Contains(line, text) })
+	})
 	if len(got) != len(want) {
 		t.Fatalf("got %d problems, want %d:\n%v", len(got), len(want), err)
 	}
@@ -446,7 +473,7 @@ func TestParseDurations(t *testing.T) {
 		t.Run("accepts "+input, func(t *testing.T) {
 			t.Parallel()
 
-			config, err := Parse([]byte("max_age: " + input))
+			config, err := Parse([]byte("max_age: "+input+restOfFile), runningVersion)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -508,8 +535,8 @@ func TestParseJoinedLinesAdvice(t *testing.T) {
 		t.Run(input, func(t *testing.T) {
 			t.Parallel()
 
-			_, err := Parse([]byte(input))
-			if want := "womm.yml:" + position + ": " + want; err == nil || err.Error() != want {
+			_, err := Parse([]byte(input), runningVersion)
+			if want := "womm.yml:" + position + ": " + want; err == nil || !slices.Contains(strings.Split(err.Error(), "\n"), want) {
 				t.Errorf("got  %v\nwant %s", err, want)
 			}
 		})
@@ -538,17 +565,24 @@ func FuzzParse(f *testing.F) {
 		"env: {set: {<<: {A: x}}}\n", "? [a]\n: b\n", "requires: >=1\n", "max_age: 0\n", "base: \"\\q\"\n",
 		" [", "  base: a\nrepo: b\n", "before:\n  - a\n    b\n", "base:a\nrepo: b\n", "before: ['# x']\n", "base: [a] b\n", "%YAML 1.2\n",
 		"base: \xff\n", "\ufeffbase: a\r\n", "checks:\n  - name: a\n   run: b\n", "before:\n  - |\n    a\n",
+		"version: 2\nrequires: '>=9.0.0'\n", "ports: [a, a]\n", "env: {set: {A: x}, inherit: [A, PATH]}\n", "copy: [../a, ./b, c/]\n",
+		"checks: [{name: a, needs: [b, b, c]}, {name: b, needs: [a], advisory: true}, {name: a, needs: [a]}]\n",
+		"checks: [{name: a, !!str needs: [b, c], needs: [b]}]\n", "setup: {run: x, cache: [a], files: ['!b']}\n",
 	} {
 		f.Add([]byte(seed))
 	}
 
 	f.Fuzz(func(t *testing.T, data []byte) {
-		config, err := Parse(data)
+		config, err := Parse(data, runningVersion)
 		if (config == nil) == (err == nil) {
 			t.Fatalf("got config %v and error %v, want exactly one of them", config, err)
 		}
 
 		if err == nil {
+			if !slices.ContainsFunc(config.Checks, func(check Check) bool { return !check.Advisory }) {
+				t.Errorf("accepted a config with no blocking check: %+v", config)
+			}
+
 			return
 		}
 

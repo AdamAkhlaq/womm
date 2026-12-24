@@ -9,15 +9,20 @@ const (
 	defaultTimeout = 30 * time.Minute
 )
 
-// Config is the content of a womm.yml file.
+// Config is the content of a womm.yml file that follows every rule that can be
+// judged from the file alone.
 //
 // A setting whose default is a constant holds that default when the file leaves
 // it out. Any other setting that was left out is nil, or empty for a string.
 // Parse refuses blank text, so an empty string always means "not set". An empty
 // list in the file is kept as an empty list that is not nil.
 type Config struct {
-	Version  *int
+	Version  int
 	Requires string
+	// RequiresUnchecked is true when the file sets requires and the running
+	// womm is a development build, which has no version to compare.
+	RequiresUnchecked bool
+	// Base is a branch name, "none", or empty when not set.
 	Base     string
 	Parallel *int
 	// MaxAge is zero when passes are never reused.
@@ -65,11 +70,12 @@ const (
 	ExcerptsNever  Excerpts = "never"
 )
 
-// Check is one entry in the checks list. Name and Run are never blank.
+// Check is one entry in the checks list. Name and Run are never blank, each name
+// is used once, and Needs holds only names of other checks, with no cycles.
 type Check struct {
 	Name string
 	Run  string
-	// Files is nil when the check depends on every file.
+	// Files is nil when the check depends on every file, and never empty.
 	Files    []string
 	Needs    []string
 	Timeout  time.Duration

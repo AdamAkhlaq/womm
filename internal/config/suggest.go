@@ -9,21 +9,56 @@ import (
 // one if the name looks like a misspelling, otherwise all of them.
 func suggest(name string, settings []setting) string {
 	names := make([]string, len(settings))
-	closest, shortest := "", max(1, len(name)/3)+1
-
 	for i, s := range settings {
 		names[i] = s.name
-
-		if distance := editDistance(name, s.name); distance < shortest {
-			closest, shortest = s.name, distance
-		}
 	}
 
-	if closest != "" {
-		return fmt.Sprintf("Did you mean %q?", closest)
+	if near := closest(name, names); near != "" {
+		return fmt.Sprintf("Did you mean %q?", near)
 	}
 
 	return "Remove it, or use one of: " + strings.Join(names, ", ")
+}
+
+// closest returns the known name that the given one looks like a misspelling
+// of, or an empty string.
+func closest(name string, known []string) string {
+	// Comparing very long names would be slow, and none is valid.
+	if len(name) > longestCheckName {
+		return ""
+	}
+
+	found, shortest := "", max(1, len(name)/3)+1
+
+	for _, candidate := range known {
+		// The distance is never less than the difference in length.
+		if len(candidate)-len(name) >= shortest {
+			continue
+		}
+
+		if distance := editDistance(name, candidate); distance < shortest {
+			found, shortest = candidate, distance
+		}
+	}
+
+	return found
+}
+
+// respell turns a name into lowercase words with the separator between them.
+func respell(name string, separator rune) string {
+	words := strings.FieldsFunc(strings.ToLower(name), func(char rune) bool {
+		return (char < 'a' || char > 'z') && (char < '0' || char > '9')
+	})
+
+	return strings.Join(words, string(separator))
+}
+
+func suggestValid(candidate string, isValid func(string) bool) string {
+	if isValid(candidate) {
+		return "Did you mean " + quote(candidate) + "?"
+	}
+
+	return "Choose another name"
 }
 
 // editDistance counts the single-character insertions, deletions and
