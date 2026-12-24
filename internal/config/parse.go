@@ -7,7 +7,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"go.yaml.in/yaml/v4"
 )
@@ -38,12 +37,12 @@ var (
 // error. It does not check what the values mean, such as whether a check named
 // in needs exists. Every error it returns is a *ParseError.
 func Parse(data []byte) (*Config, error) {
-	root, problems := readDocument(data)
+	root, src, problems := readDocument(data)
 	if root == nil {
 		return nil, newParseError(problems)
 	}
 
-	p := parser{problems: problems}
+	p := parser{source: src, problems: problems}
 
 	config := p.config(root)
 	if len(p.problems) > 0 {
@@ -57,6 +56,7 @@ func Parse(data []byte) (*Config, error) {
 // cannot read, which is safe because Parse returns no config once there is a
 // problem.
 type parser struct {
+	source   source
 	problems []Problem
 }
 
@@ -79,7 +79,7 @@ func (p *parser) config(root *yaml.Node) *Config {
 		return config
 	}
 
-	texts := listOf(p, p.text)
+	texts, commands := listOf(p, p.text), listOf(p, p.command)
 
 	p.group("womm.yml", root, []setting{
 		{"version", storeRef(&config.Version, p.wholeNumber)},
@@ -90,11 +90,11 @@ func (p *parser) config(root *yaml.Node) *Config {
 		{"repo", store(&config.Repo, p.text)},
 		{"copy", store(&config.Copy, texts)},
 		{"env", store(&config.Env, p.env)},
-		{"versions", store(&config.Versions, texts)},
+		{"versions", store(&config.Versions, commands)},
 		{"ports", store(&config.Ports, texts)},
 		{"setup", storeRef(&config.Setup, p.setup)},
-		{"before", store(&config.Before, texts)},
-		{"after", store(&config.After, texts)},
+		{"before", store(&config.Before, commands)},
+		{"after", store(&config.After, commands)},
 		{"comment", store(&config.Comment, p.comment)},
 		{"checks", store(&config.Checks, listOf(p, p.check))},
 	})
@@ -121,7 +121,7 @@ func (p *parser) setup(label string, node *yaml.Node) Setup {
 	texts := listOf(p, p.text)
 
 	p.group(label, node, []setting{
-		{"run", store(&setup.Run, p.text)},
+		{"run", store(&setup.Run, p.command)},
 		{"files", store(&setup.Files, texts)},
 		{"cache", store(&setup.Cache, texts)},
 		{"timeout", store(&setup.Timeout, p.timeout)},
@@ -147,7 +147,7 @@ func (p *parser) check(_ string, node *yaml.Node) Check {
 
 	p.group("a check", node, []setting{
 		{"name", store(&check.Name, p.text)},
-		{"run", store(&check.Run, p.text)},
+		{"run", store(&check.Run, p.command)},
 		{"files", store(&check.Files, texts)},
 		{"needs", store(&check.Needs, texts)},
 		{"timeout", store(&check.Timeout, p.timeout)},
@@ -197,12 +197,12 @@ func (p *parser) group(label string, node *yaml.Node, settings []setting, requir
 	seen := p.entries(label, node, func(key, value *yaml.Node) {
 		i := slices.IndexFunc(settings, func(s setting) bool { return s.name == key.Value })
 		if i < 0 {
-			p.report(key, "unknown setting %q in %s. %s", key.Value, label, suggest(key.Value, settings))
+			p.report(key, "unknown setting %s in %s. %s", quote(key.Value), label, suggest(key.Value, settings))
 
 			return
 		}
 
-		settings[i].read(strconv.Quote(key.Value), value)
+		settings[i].read(quote(key.Value), value)
 	})
 	if seen == nil {
 		return
@@ -219,7 +219,7 @@ func (p *parser) variables(label string, node *yaml.Node) map[string]string {
 	variables := map[string]string{}
 
 	p.entries(label, node, func(key, value *yaml.Node) {
-		variables[key.Value] = p.textOrEmpty(strconv.Quote(key.Value), value)
+		variables[key.Value] = p.textOrEmpty(quote(key.Value), value)
 	})
 
 	return variables
@@ -241,7 +241,7 @@ func (p *parser) entries(label string, node *yaml.Node, visit func(key, value *y
 		}
 
 		if line, found := seen[key.Value]; found {
-			p.report(key, "%q is already set on line %d. Keep only one of them", key.Value, line)
+			p.report(key, "%s is already set on line %d. Keep only one of them", quote(key.Value), line)
 
 			continue
 		}
@@ -270,9 +270,10 @@ func (p *parser) isKey(key *yaml.Node) bool {
 	}
 }
 
-// isPlainYAML reports a tag, anchor or alias. Every node that is read passes
-// through here, and a node that is not read already has a problem reported on
-// it or on a node that contains it.
+// isPlainYAML reports a tag, anchor or alias, or unquoted text that YAML would
+// join from several lines. Every node that is read passes through here, and a
+// node that is not read already has a problem reported on it or on a node that
+// contains it.
 func (p *parser) isPlainYAML(node *yaml.Node) bool {
 	switch {
 	case node.Kind == yaml.AliasNode:
@@ -282,6 +283,9 @@ func (p *parser) isPlainYAML(node *yaml.Node) bool {
 	// A lone "!" is the one tag the library does not mark with TaggedStyle.
 	case node.Style&yaml.TaggedStyle != 0 || node.Tag == "!":
 		p.report(node, tagMessage)
+	// Unquoted text on one line is always exactly what the file holds there.
+	case node.Kind == yaml.ScalarNode && node.Style == 0 && !p.source.holds(node.Line, node.Column, node.Value):
+		p.report(node, `this unquoted text continues on the next line, and YAML would join the lines with spaces. Put it all on one line. To keep the line breaks, write "|" here and the text on the lines below`)
 	default:
 		return true
 	}
@@ -318,6 +322,24 @@ func (p *parser) text(label string, node *yaml.Node) string {
 	return node.Value
 }
 
+// command refuses text that the shell would skip, since doing nothing succeeds.
+func (p *parser) command(label string, node *yaml.Node) string {
+	command := p.text(label, node)
+	if strings.TrimSpace(command) == "" {
+		return command
+	}
+
+	for line := range strings.SplitSeq(command, "\n") {
+		if line = strings.TrimSpace(line); line != "" && !strings.HasPrefix(line, "#") {
+			return command
+		}
+	}
+
+	p.report(node, `%s holds only comments, so it would succeed without running anything. Write a command that does not start with "#"`, label)
+
+	return command
+}
+
 func (p *parser) textOrEmpty(label string, node *yaml.Node) string {
 	if !p.isText(label, node) {
 		return ""
@@ -335,7 +357,7 @@ func (p *parser) isText(label string, node *yaml.Node) bool {
 
 		return false
 	case node.Kind == yaml.ScalarNode && node.ShortTag() != typeText && node.ShortTag() != typeNull:
-		p.report(node, "%s must be text, and YAML does not read %s as text. Put it in quotes: %q", label, node.Value, node.Value)
+		p.report(node, "%s must be text, and YAML does not read %s as text. Put it in quotes", label, describe(node))
 
 		return false
 	default:
@@ -365,7 +387,7 @@ func (p *parser) wholeNumber(label string, node *yaml.Node) int {
 	}
 
 	if !wholeNumberPattern.MatchString(node.Value) {
-		p.report(node, "%s must be %s, not %s", label, want, node.Value)
+		p.report(node, "%s must be %s, not %s", label, want, describe(node))
 
 		return 0
 	}
@@ -414,14 +436,14 @@ func (p *parser) duration(label string, node *yaml.Node, zeroAllowed bool) time.
 	case zeroAllowed && node.Value == "0":
 		return 0
 	case zeroAllowed && zeroDurationPattern.MatchString(node.Value):
-		p.report(node, "%s cannot be %s. To never reuse a pass, write 0 on its own", label, node.Value)
+		p.report(node, "%s cannot be %s. To never reuse a pass, write 0 on its own", label, shorten(node.Value))
 
 		return 0
 	case zeroDurationPattern.MatchString(node.Value):
-		p.report(node, "%s cannot be %s. Write a time longer than zero, such as 90s, 20m or 24h", label, node.Value)
+		p.report(node, "%s cannot be %s. Write a time longer than zero, such as 90s, 20m or 24h", label, shorten(node.Value))
 
 		return 0
-	case digitsPattern.MatchString(node.Value):
+	case len(node.Value) <= longestQuoted && digitsPattern.MatchString(node.Value):
 		p.report(node, "%s has no unit. Write %[2]ss for seconds, %[2]sm for minutes or %[2]sh for hours", label, node.Value)
 
 		return 0
@@ -453,12 +475,21 @@ func describe(node *yaml.Node) string {
 	case typeGroup:
 		return "a group of settings"
 	case typeText:
-		if utf8.RuneCountInString(node.Value) > longestQuoted {
-			return "a longer text"
-		}
-
-		return "the text " + strconv.Quote(node.Value)
+		return "the text " + quote(node.Value)
 	default:
-		return node.Value
+		return shorten(node.Value)
 	}
+}
+
+func quote(text string) string {
+	return strconv.Quote(shorten(text))
+}
+
+func shorten(text string) string {
+	chars := []rune(text)
+	if len(chars) <= longestQuoted {
+		return text
+	}
+
+	return string(chars[:longestQuoted]) + "..."
 }

@@ -105,6 +105,14 @@ func TestParseSettings(t *testing.T) {
 		{"version", "version: 2", func(c *Config) { c.Version = new(2) }},
 		{"version zero is set", "version: 0", func(c *Config) { c.Version = new(0) }},
 		{"requires", `requires: ">=1.2.3"`, func(c *Config) { c.Requires = ">=1.2.3" }},
+		{"comment above a command", "before:\n  - |\n    # why\n\n    x\n", func(c *Config) { c.Before = []string{"# why\n\nx\n"} }},
+		{"comment after a command", "before: ['x # why']", func(c *Config) { c.Before = []string{"x # why"} }},
+		{"folded block of text", "before:\n  - >\n    one\n    two\n", func(c *Config) { c.Before = []string{"one two\n"} }},
+		{"quoted text on several lines", "before:\n  - \"one\n    two\"\n", func(c *Config) { c.Before = []string{"one two"} }},
+		{"unquoted text with a comment after it", "before:\n  - é one   # why\n    # more\n", func(c *Config) { c.Before = []string{"é one"} }},
+		{"unquoted text after a byte order mark", "\ufeffbefore: [one two]", func(c *Config) { c.Before = []string{"one two"} }},
+		{"percent sign inside text", "before:\n  - date +%s\n  - |\n    %x\n", func(c *Config) { c.Before = []string{"date +%s", "%x\n"} }},
+		{"escaped line separator", `base: "a\u2028b"`, func(c *Config) { c.Base = "a\u2028b" }},
 		{"base", "base: none", func(c *Config) { c.Base = "none" }},
 		{"parallel", "parallel: 12", func(c *Config) { c.Parallel = new(12) }},
 		{"parallel zero is set", "parallel: 0", func(c *Config) { c.Parallel = new(0) }},
@@ -197,10 +205,13 @@ func TestParseErrors(t *testing.T) {
 	t.Parallel()
 
 	const (
-		tag    = `this starts with "!", which YAML reads as a tag`
-		anchor = `this starts with "&", which YAML reads as an anchor`
-		alias  = `this starts with "*", which YAML reads as an alias`
-		inside = "checks:\n  - name: a\n    run: x\n    "
+		tag       = `this starts with "!", which YAML reads as a tag`
+		anchor    = `this starts with "&", which YAML reads as an anchor`
+		alias     = `this starts with "*", which YAML reads as an alias`
+		comments  = "holds only comments, so it would succeed without running anything"
+		joined    = "this unquoted text continues on the next line, and YAML would join the lines with spaces"
+		directive = `this line starts with "%", which YAML reads as a directive`
+		inside    = "checks:\n  - name: a\n    run: x\n    "
 	)
 
 	tests := []struct {
@@ -253,8 +264,8 @@ func TestParseErrors(t *testing.T) {
 		{"malformed anchor", "base: & a\n", []string{"1:7: " + anchor}},
 		{"merge key", "env: {set: {<<: {A: x}}}\n", []string{`1:13: womm does not accept the YAML merge key "<<"`}},
 
-		{"number for text", "base: 1.0\n", []string{`1:7: "base" must be text, and YAML does not read 1.0 as text. Put it in quotes: "1.0"`}},
-		{"boolean for text", "env: {set: {CI: true}}\n", []string{`1:17: "CI" must be text, and YAML does not read true as text. Put it in quotes: "true"`}},
+		{"number for text", "base: 1.0\n", []string{`1:7: "base" must be text, and YAML does not read 1.0 as text. Put it in quotes`}},
+		{"boolean for text", "env: {set: {CI: true}}\n", []string{`1:17: "CI" must be text, and YAML does not read true as text. Put it in quotes`}},
 		{"date for text", "base: 2026-01-01\n", []string{`1:7: "base" must be text, and YAML does not read 2026-01-01 as text`}},
 		{"list for text", "base: [a]\n", []string{`1:7: "base" must be text, not a list`}},
 		{"group for text", "base: {a: b}\n", []string{`1:7: "base" must be text, not a group of settings. If it is text with a colon in it, put all of it in quotes`}},
@@ -269,7 +280,7 @@ func TestParseErrors(t *testing.T) {
 		{"list for variables", "env: {set: [A]}\n", []string{`1:12: "set" must be a group of settings`}},
 		{"variable with no value", "env: {set: {A}}\n", []string{`1:14: "A" has no value`}},
 		{"text for a check", "checks: [lint]\n", []string{`1:10: a check must be a group of settings`}},
-		{"long text is not repeated", "comment: " + strings.Repeat("a", 41) + "\n", []string{`1:10: "comment" must be a group of settings, each written as "name: value", not a longer text`}},
+		{"long text is shortened", "comment: " + strings.Repeat("a", 41) + "\n", []string{`1:10: "comment" must be a group of settings, each written as "name: value", not the text "` + strings.Repeat("a", 40) + `..."`}},
 		{"text for a number", "parallel: four\n", []string{`1:11: "parallel" must be a whole number such as 1, in plain digits and without quotes, not the text "four"`}},
 		{"quoted number", "version: \"1\"\n", []string{`1:10: "version" must be a whole number`}},
 		{"fraction", "parallel: 1.5\n", []string{`1:11: "parallel" must be a whole number`}},
@@ -289,11 +300,61 @@ func TestParseErrors(t *testing.T) {
 		{"check with nothing to run", "checks:\n  - name: a\n", []string{`2:5: a check must have a "run" setting`}},
 		{"setup with nothing to run", "setup: {timeout: 1m}\n", []string{`1:8: "setup" must have a "run" setting`}},
 
+		{"commented-out command", "checks:\n  - name: a\n    run: |\n      # pnpm test\n\n        # more\n", []string{`3:10: "run" ` + comments}},
+		{"commented-out command in quotes", "checks:\n  - name: a\n    run: \"# pnpm test\"\n", []string{`3:10: "run" ` + comments}},
+		{"commented-out setup", "setup: {run: ' # x'}\n", []string{`1:14: "run" ` + comments}},
+		{"commented-out list entries", "before: ['# x']\nafter: ['# x']\nversions: ['# x']\n", []string{`1:10: an item in "before" ` + comments, `2:9: an item in "after" ` + comments, `3:12: an item in "versions" ` + comments}},
+
+		{"command on two lines", "checks:\n  - name: a\n    run: echo done\n      pnpm test\n", []string{"3:10: " + joined}},
+		{"text on two lines", "base: a\n  b\n", []string{"1:7: " + joined}},
+		{"text on two lines with a gap", "base: a\n\n  b\n", []string{"1:7: " + joined}},
+		{"list item on two lines", "copy: [a, b\n  c]\n", []string{"1:11: " + joined}},
+		{"setting name on two lines", "{ba\n se: a}\n", []string{"1:2: " + joined}},
+
+		{"next line character", "base: a\n# note\u0085repo: b\n", []string{"2:7: the character U+0085 is not allowed"}},
+		{"line separator", inside + "# note\u2028    advisory: true\n", []string{"4:11: the character U+2028 is not allowed"}},
+		{"paragraph separator", "# é\u2029base: a\n", []string{"1:4: the character U+2029 is not allowed"}},
+		{"lone carriage return", "base: a\r\n# note\rrepo: b\n", []string{"2:7: there is a carriage return here with no line feed after it"}},
+		{"carriage return at the end", "base: a\r", []string{"1:8: there is a carriage return here"}},
+		{"noncharacters", "base: \ufffe\n", []string{"1:7: the character U+FFFE is not allowed"}},
+		{"last noncharacter", "base: \uffff\n", []string{"1:7: the character U+FFFF is not allowed"}},
+		{"position after a byte order mark", "\ufeffrequires: >=1.0.0\n", []string{`1:11: this starts with ">"`}},
+		{"unreadable character after a byte order mark", "\ufeffa\x00\n", []string{"1:2: the character U+0000"}},
+
+		{"version directive", "%YAML 1.1\n---\nbase: a\n", []string{"1:1: " + directive}},
+		{"newer version directive", "%YAML 1.2\n---\nbase: a\n", []string{"1:1: " + directive}},
+		{"tag directive", "# note\n%TAG ! x\n---\nbase: a\n", []string{"2:1: " + directive}},
+		{"other directive after a byte order mark", "\ufeff%FOO\n", []string{"1:1: " + directive}},
+
+		{"file too large", strings.Repeat("#", 256<<10+1), []string{"1:1: the file is larger than 256 KiB"}},
+		{"largest file", strings.Repeat("#", 256<<10), []string{"1:1: the file has no settings"}},
+
+		{"tab after a value", "setup:\n  run: x\n\n\n\n\ttimeout: 5m\n", []string{"6:1: there is a tab here"}},
+		{"tab after a list item", "checks:\n  - name: a\n\trun: x\n", []string{"3:1: there is a tab here"}},
+		{"tab after a block of text", "setup:\n  run: |\n    x\n\ttimeout: 5m\n", []string{"4:1: there is a tab here"}},
+		{"tab after a special character", "base: &\ta\n", []string{"1:7: " + anchor}},
+
+		{"less indentation than the first setting", "  base: a\nrepo: b\n", []string{"2:1: this line is indented less than line 1, where the settings begin"}},
+		{"indented settings and a broken second document", "  base: a\n---\n]\n", []string{"3:1: this is not valid YAML"}},
+		{"text after closing quotes", "base: \"pnpm\" test\n", []string{`1:14: there is more text after the closing "`}},
+		{"operator after closing quotes", "base: 'a' && b\n", []string{"1:11: there is more text after the closing '"}},
+		{"text after a closing bracket", "base: [ -f x ] && y\n", []string{"1:16: there is more text after the closing ]"}},
+		{"block mark after a closing bracket", "base: [ -f x ] || y\n", []string{"1:16: there is more text after the closing ]"}},
+		{"no space after a check setting", "checks:\n  - name:a\n\n    run: x\n", []string{`2:9: there is no space after this colon, so YAML does not read "name" as a setting`}},
+		{"no space after a top-level setting", "base:a\nrepo: b\n", []string{`1:5: there is no space after this colon`}},
+		{"address before an unexpected colon", "http://x\nrepo: b\n", []string{"2:5: this colon is not expected here"}},
+		{"empty document before another", "---\n---\nbase: a\n", []string{"2:1: a second YAML document starts here"}},
+		{"long number is shortened", "base: " + strings.Repeat("1", 41) + "\n", []string{`1:7: "base" must be text, and YAML does not read ` + strings.Repeat("1", 40) + "... as text"}},
+		{"long duration is shortened", "max_age: " + strings.Repeat("1", 41) + "\n", []string{`1:10: "max_age" must be a whole number and one unit (s, m or h), such as 90s, 20m or 24h, not ` + strings.Repeat("1", 40) + "..."}},
+		{"long unknown name is shortened", strings.Repeat("a", 41) + ": b\n", []string{`1:1: unknown setting "` + strings.Repeat("a", 40) + `..." in womm.yml`}},
+
 		{"tab indentation", "env:\n\tset: {}\n", []string{"2:1: there is a tab here"}},
 		{"unquoted requires", "requires: >=0.1.0\n", []string{`1:11: this starts with ">"`}},
 		{"unquoted backtick", "before:\n  - `x`\n", []string{"2:5: a value cannot start with \"`\""}},
 		{"colon in a command", "before:\n  - echo a: b: c\n", []string{"2:14: this colon is not expected here"}},
 		{"unclosed list", "copy: [a, b\nbase: main\n", []string{`2:5: expected a comma or the end of the "[" opened on line 1, column 7`}},
+		{"unclosed list at the end of the file", " [a", []string{`1:4: expected a comma or the end of the "[" opened on line 1, column 2`}},
+		{"list opened at the end of the file", " [", []string{"1:3: this is not valid YAML"}},
 		{"unclosed quotes", "base: \"main\n", []string{"1:7: this quoted text cannot be read"}},
 		{"bad indentation", "checks:\n  - name: a\n   run: x\n", []string{"3:4: this is not valid YAML"}},
 		{"endless nesting", strings.Repeat("[", 100_000), []string{"1:"}},
@@ -439,6 +500,7 @@ func FuzzParse(f *testing.F) {
 	for _, seed := range []string{
 		"", "---\n", "a: 1\n---\nb: 2\n", "copy: &a [x]\nversions: *a\n", "copy: [!a, ! b, !!str c]\n",
 		"env: {set: {<<: {A: x}}}\n", "? [a]\n: b\n", "requires: >=1\n", "max_age: 0\n", "base: \"\\q\"\n",
+		" [", "  base: a\nrepo: b\n", "before:\n  - a\n    b\n", "base:a\nrepo: b\n", "before: ['# x']\n", "base: [a] b\n", "%YAML 1.2\n",
 		"base: \xff\n", "\ufeffbase: a\r\n", "checks:\n  - name: a\n   run: b\n", "before:\n  - |\n    a\n",
 	} {
 		f.Add([]byte(seed))
