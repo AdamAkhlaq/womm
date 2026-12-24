@@ -10,7 +10,9 @@ import (
 
 const (
 	faultUnmatched = `this matches no file, so it may be misspelt. Correct it, or remove it`
-	faultNothing   = `the patterns select no file. Start the list with "**" to select every file, or remove the "!" patterns that exclude too much`
+	faultNoPattern = `there is no pattern, so no file is selected. Add "**" to select every file`
+	faultOnlyNots  = `every pattern starts with "!", so no file is selected. Start the list with "**" to select every file that they do not exclude`
+	faultCancelled = `the "!" patterns exclude every file that the others match, so no file is selected. Remove or narrow the ones that exclude too much`
 )
 
 // Problem is one pattern that is malformed or matches no file.
@@ -39,7 +41,7 @@ func (e *CompileError) Error() string {
 }
 
 // SelectError says why a selection cannot be relied on. At least one of its
-// fields is set, and both are when both faults are present.
+// exported fields is set, and both are when both faults are present.
 type SelectError struct {
 	// Unmatched holds every including pattern that matches no file, in list
 	// order. A pattern whose matches are all excluded by later patterns is not
@@ -47,14 +49,17 @@ type SelectError struct {
 	Unmatched []Problem
 	// Nothing is set when the whole list selects no file.
 	Nothing bool
+	// nothing explains Nothing. It is empty when no including pattern matches a
+	// file, because correcting those patterns is then the only advice that helps.
+	nothing string
 }
 
 // Error returns one line for each unmatched pattern, and one if the list
-// selects no file.
+// selects no file for a reason that those lines do not cover.
 func (e *SelectError) Error() string {
 	lines := describe(e.Unmatched)
-	if e.Nothing {
-		lines = append(lines, faultNothing)
+	if e.nothing != "" {
+		lines = append(lines, e.nothing)
 	}
 
 	return strings.Join(lines, "\n")
@@ -67,6 +72,11 @@ func describe(problems []Problem) []string {
 	}
 
 	return lines
+}
+
+func matchesOnly(name string) string {
+	return fmt.Sprintf(`this matches only the file %[1]s, which is left out unless a pattern is exactly its name. Write %[1]s instead to select that file, or remove this pattern`,
+		quote(name))
 }
 
 // quote shows a pattern as it was written, because an escaped backslash would

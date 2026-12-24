@@ -109,19 +109,65 @@ func (l *List) Select(paths []string, options Options) ([]string, error) {
 		}
 	}
 
-	var unmatched []Problem
-
-	for i := range l.patterns {
-		if !l.patterns[i].exclude && !matched[i] {
-			unmatched = append(unmatched, Problem{Index: i, Pattern: l.patterns[i].text, Message: faultUnmatched})
-		}
+	if hidden != "" && !slices.Contains(paths, hidden) {
+		hidden = ""
 	}
 
-	if len(unmatched) > 0 || len(selected) == 0 {
-		return nil, &SelectError{Unmatched: unmatched, Nothing: len(selected) == 0}
+	unmatched := l.unmatched(matched, hidden)
+	if len(selected) == 0 {
+		return nil, &SelectError{Unmatched: unmatched, Nothing: true, nothing: l.whyNothing(len(unmatched))}
+	}
+
+	if len(unmatched) > 0 {
+		return nil, &SelectError{Unmatched: unmatched}
 	}
 
 	return selected, nil
+}
+
+// unmatched describes every including pattern that is not marked in matched.
+// hidden is the file that was left out, or empty.
+func (l *List) unmatched(matched []bool, hidden string) []Problem {
+	var problems []Problem
+
+	for i := range l.patterns {
+		p := &l.patterns[i]
+		if p.exclude || matched[i] {
+			continue
+		}
+
+		message := faultUnmatched
+		if hidden != "" && p.match(strings.Split(hidden, "/")) {
+			message = matchesOnly(hidden)
+		}
+
+		problems = append(problems, Problem{Index: i, Pattern: p.text, Message: message})
+	}
+
+	return problems
+}
+
+// whyNothing explains why a list selects no file, given how many including
+// patterns are unmatched. It returns "" when all of them are.
+func (l *List) whyNothing(unmatched int) string {
+	including := 0
+
+	for i := range l.patterns {
+		if !l.patterns[i].exclude {
+			including++
+		}
+	}
+
+	switch {
+	case len(l.patterns) == 0:
+		return faultNoPattern
+	case including == 0:
+		return faultOnlyNots
+	case unmatched < including:
+		return faultCancelled
+	default:
+		return ""
+	}
 }
 
 // decide reports whether the path is selected, and marks in matched every

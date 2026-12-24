@@ -174,14 +174,15 @@ func TestCompileRefusesMalformedPatterns(t *testing.T) {
 func TestCompileReportsEveryProblem(t *testing.T) {
 	t.Parallel()
 
-	_, err := Compile([]string{"/a", "src/**", `b\/c`, "d\x1b\n"})
+	_, err := Compile([]string{"/a", "src/**", `b\/c`, "d\x1b\n", "caf\xe9//"})
 	if err == nil {
 		t.Fatal("Compile succeeded, want an error")
 	}
 
 	want := `pattern 1, "/a": patterns always start at the repository root. Remove the "/" at the start
 pattern 3, "b\/c": a "\" cannot come before a "/". Remove the "\", or write "\\" for a backslash in a name
-pattern 4, "d\x1b\n": this ends in white space. Remove it, or put a "\" before the last character if the name really ends that way`
+pattern 4, "d\x1b\n": this ends in white space. Remove it, or put a "\" before the last character if the name really ends that way
+pattern 5, "caf\xe9//": there is nothing between two slashes. Write a single "/"`
 	if err.Error() != want {
 		t.Errorf("got:\n%s\nwant:\n%s", err, want)
 	}
@@ -247,13 +248,17 @@ func TestSelect(t *testing.T) {
 				t.Fatalf("Select returned the error %v, want a *SelectError", err)
 			}
 
-			var unmatched []Problem
-			for _, index := range test.unmatched {
-				unmatched = append(unmatched, Problem{Index: index, Pattern: test.patterns[index], Message: faultUnmatched})
+			var unmatched []int
+			for _, problem := range selectError.Unmatched {
+				unmatched = append(unmatched, problem.Index)
+
+				if problem.Pattern != test.patterns[problem.Index] {
+					t.Errorf("pattern %d is reported as %q, want %q", problem.Index, problem.Pattern, test.patterns[problem.Index])
+				}
 			}
 
-			if !slices.Equal(selectError.Unmatched, unmatched) || selectError.Nothing != test.nothing {
-				t.Errorf("got %+v, want unmatched %v and nothing %t", *selectError, unmatched, test.nothing)
+			if !slices.Equal(unmatched, test.unmatched) || selectError.Nothing != test.nothing {
+				t.Errorf("got unmatched %v and nothing %t, want %v and %t", unmatched, selectError.Nothing, test.unmatched, test.nothing)
 			}
 		})
 	}
@@ -263,25 +268,41 @@ func TestSelectErrorText(t *testing.T) {
 	t.Parallel()
 
 	const (
-		typo    = `pattern 2, "scr/**": this matches no file, so it may be misspelt. Correct it, or remove it`
-		nothing = `the patterns select no file. Start the list with "**" to select every file, or remove the "!" patterns that exclude too much`
+		typo      = `pattern 1, "scr/**": this matches no file, so it may be misspelt. Correct it, or remove it`
+		noPattern = `there is no pattern, so no file is selected. Add "**" to select every file`
+		onlyNots  = `every pattern starts with "!", so no file is selected. Start the list with "**" to select every file that they do not exclude`
+		cancelled = `the "!" patterns exclude every file that the others match, so no file is selected. Remove or narrow the ones that exclude too much`
+		byName    = `this matches only the file "womm.yml", which is left out unless a pattern is exactly its name. Write "womm.yml" instead to select that file, or remove this pattern`
 	)
+
+	files := []string{"a", "docs/b"}
+	withConfig := []string{"a", "docs/b", "womm.yml"}
 
 	tests := []struct {
 		name     string
 		patterns []string
+		paths    []string
 		want     string
 	}{
-		{"unmatched", []string{"a", "scr/**"}, typo},
-		{"nothing", []string{"!docs/**"}, nothing},
-		{"both", []string{"!docs/**", "scr/**"}, typo + "\n" + nothing},
+		{"one typo among others", []string{"scr/**", "a"}, files, typo},
+		{"only a typo", []string{"scr/**"}, files, typo},
+		{"a typo and an exclusion", []string{"scr/**", "!docs/**"}, files, typo},
+		{"a typo, and the rest excluded again", []string{"scr/**", "a", "!a"}, files, typo + "\n" + cancelled},
+		{"everything excluded again", []string{"**", "!**"}, files, cancelled},
+		{"only exclusions", []string{"!docs/**"}, files, onlyNots},
+		{"empty list", nil, files, noPattern},
+		{"only the file left out, by a wildcard", []string{"*.yml", "a"}, withConfig, `pattern 1, "*.yml": ` + byName},
+		{"only the file left out, at any depth", []string{"**/womm.yml"}, withConfig, `pattern 1, "**/womm.yml": ` + byName},
+		{"only the file left out, by an escaped name", []string{`womm\.yml`}, withConfig, `pattern 1, "womm\.yml": ` + byName},
+		{"the file left out is missing", []string{"*.yml"}, files, `pattern 1, "*.yml": this matches no file, so it may be misspelt. Correct it, or remove it`},
+		{"a typo beside the file left out", []string{"scr/**"}, withConfig, typo},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 
-			_, err := compile(t, test.patterns...).Select([]string{"a", "docs/b"}, Options{})
+			_, err := compile(t, test.patterns...).Select(test.paths, Options{OnlyByName: "womm.yml"})
 			if err == nil {
 				t.Fatal("Select succeeded, want an error")
 			}
@@ -290,6 +311,20 @@ func TestSelectErrorText(t *testing.T) {
 				t.Errorf("got:\n%s\nwant:\n%s", err, test.want)
 			}
 		})
+	}
+}
+
+func TestSelectErrorNamesTheFileLeftOut(t *testing.T) {
+	t.Parallel()
+
+	_, err := compile(t, "conf/*").Select([]string{"conf/other.yml"}, Options{OnlyByName: "conf/other.yml"})
+	if err == nil {
+		t.Fatal("Select succeeded, want an error")
+	}
+
+	want := `pattern 1, "conf/*": this matches only the file "conf/other.yml", which is left out unless a pattern is exactly its name. Write "conf/other.yml" instead to select that file, or remove this pattern`
+	if err.Error() != want {
+		t.Errorf("got:\n%s\nwant:\n%s", err, want)
 	}
 }
 

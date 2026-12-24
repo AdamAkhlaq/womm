@@ -38,9 +38,9 @@ A pattern that womm accepts matches what git would match for the same pattern wr
 
 - **Two faults, one error:** selecting files fails when an including pattern matches no file, and when the list as a whole selects none. Either way no files are returned, so a check cannot come to depend on nothing unless the caller ignores an error. This settles what the note on [config validation](2026-12-24-config-validation.md) says pattern matching still owes: a list whose exclusions cancel everything it includes, such as `["a", "!a"]`, is an error.
 - **An including pattern is unmatched when it matches no file at all.** One whose matches are all excluded by later patterns is not unmatched, because it is not a typo.
-- **When both faults are present, both are reported.** They can have separate causes, as in `["a", "!a", "typo"]`, and the caller can still choose to show only one.
+- **When both faults are present, both are reported.** They can have separate causes, as in `["a", "!a", "typo"]`, and the caller can still choose to show only one. The error's own text leaves out the second when no including pattern matches a file, because correcting those patterns is then what helps.
 - **An empty list selects nothing, so it is an error too.** Where validation gives an empty or absent list another meaning, such as every file for a check with no `files`, the caller acts on that meaning and does not match patterns at all.
-- **`womm.yml`** is treated as if it were not in the repository unless an including pattern is exactly `womm.yml`. So `*.yml` in a repository whose only such file is `womm.yml` is an error, not a dependency that is silently dropped. Once listed by name, the usual order applies, so a later pattern can still exclude it. The caller chooses whether this rule applies.
+- **`womm.yml`** is treated as if it were not in the repository unless an including pattern is exactly `womm.yml`. So `*.yml` in a repository whose only such file is `womm.yml` is an error, not a dependency that is silently dropped. That error has its own message, which says that the pattern matches only `womm.yml` and to write that name instead. Once listed by name, the usual order applies, so a later pattern can still exclude it. The caller chooses whether this rule applies.
 
 ## For the pull requests that follow
 
