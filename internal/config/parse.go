@@ -1,0 +1,464 @@
+package config
+
+import (
+	"math"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"go.yaml.in/yaml/v4"
+)
+
+// The YAML types that womm.yml uses.
+const (
+	typeNull    = "!!null"
+	typeText    = "!!str"
+	typeBoolean = "!!bool"
+	typeInteger = "!!int"
+	typeList    = "!!seq"
+	typeGroup   = "!!map"
+	typeMerge   = "!!merge"
+)
+
+const longestQuoted = 40
+
+var (
+	wholeNumberPattern  = regexp.MustCompile(`^(0|[1-9]\d*)$`)
+	durationPattern     = regexp.MustCompile(`^([1-9]\d*)([smh])$`)
+	zeroDurationPattern = regexp.MustCompile(`^0+[smh]?$`)
+	digitsPattern       = regexp.MustCompile(`^[1-9]\d*$`)
+	durationUnits       = map[string]time.Duration{"s": time.Second, "m": time.Minute, "h": time.Hour}
+)
+
+// Parse reads the content of womm.yml. It is strict about the file's form: any
+// unknown or duplicate setting, wrong type, or YAML tag, anchor or alias is an
+// error. It does not check what the values mean, such as whether a check named
+// in needs exists. Every error it returns is a *ParseError.
+func Parse(data []byte) (*Config, error) {
+	root, problems := readDocument(data)
+	if root == nil {
+		return nil, newParseError(problems)
+	}
+
+	p := parser{problems: problems}
+
+	config := p.config(root)
+	if len(p.problems) > 0 {
+		return nil, newParseError(p.problems)
+	}
+
+	return config, nil
+}
+
+// parser collects problems. Its methods return a zero value for anything they
+// cannot read, which is safe because Parse returns no config once there is a
+// problem.
+type parser struct {
+	problems []Problem
+}
+
+type setting struct {
+	name string
+	read func(label string, node *yaml.Node)
+}
+
+func (p *parser) config(root *yaml.Node) *Config {
+	config := &Config{
+		MaxAge:  defaultMaxAge,
+		Comment: Comment{Enabled: true, Excerpts: ExcerptsAuto},
+	}
+
+	if root.ShortTag() == typeNull {
+		if p.isPlainYAML(root) {
+			p.report(root, emptyMessage)
+		}
+
+		return config
+	}
+
+	texts := listOf(p, p.text)
+
+	p.group("womm.yml", root, []setting{
+		{"version", storeRef(&config.Version, p.wholeNumber)},
+		{"requires", store(&config.Requires, p.text)},
+		{"base", store(&config.Base, p.text)},
+		{"parallel", storeRef(&config.Parallel, p.wholeNumber)},
+		{"max_age", store(&config.MaxAge, p.maxAge)},
+		{"repo", store(&config.Repo, p.text)},
+		{"copy", store(&config.Copy, texts)},
+		{"env", store(&config.Env, p.env)},
+		{"versions", store(&config.Versions, texts)},
+		{"ports", store(&config.Ports, texts)},
+		{"setup", storeRef(&config.Setup, p.setup)},
+		{"before", store(&config.Before, texts)},
+		{"after", store(&config.After, texts)},
+		{"comment", store(&config.Comment, p.comment)},
+		{"checks", store(&config.Checks, listOf(p, p.check))},
+	})
+
+	return config
+}
+
+func (p *parser) env(label string, node *yaml.Node) Env {
+	var env Env
+
+	texts := listOf(p, p.text)
+
+	p.group(label, node, []setting{
+		{"set", store(&env.Set, p.variables)},
+		{"inherit", store(&env.Inherit, texts)},
+		{"inherit_untracked", store(&env.InheritUntracked, texts)},
+	})
+
+	return env
+}
+
+func (p *parser) setup(label string, node *yaml.Node) Setup {
+	setup := Setup{Timeout: defaultTimeout}
+	texts := listOf(p, p.text)
+
+	p.group(label, node, []setting{
+		{"run", store(&setup.Run, p.text)},
+		{"files", store(&setup.Files, texts)},
+		{"cache", store(&setup.Cache, texts)},
+		{"timeout", store(&setup.Timeout, p.timeout)},
+	}, "run")
+
+	return setup
+}
+
+func (p *parser) comment(label string, node *yaml.Node) Comment {
+	comment := Comment{Enabled: true, Excerpts: ExcerptsAuto}
+
+	p.group(label, node, []setting{
+		{"enabled", store(&comment.Enabled, p.boolean)},
+		{"excerpts", store(&comment.Excerpts, p.excerpts)},
+	})
+
+	return comment
+}
+
+func (p *parser) check(_ string, node *yaml.Node) Check {
+	check := Check{Timeout: defaultTimeout}
+	texts := listOf(p, p.text)
+
+	p.group("a check", node, []setting{
+		{"name", store(&check.Name, p.text)},
+		{"run", store(&check.Run, p.text)},
+		{"files", store(&check.Files, texts)},
+		{"needs", store(&check.Needs, texts)},
+		{"timeout", store(&check.Timeout, p.timeout)},
+		{"advisory", store(&check.Advisory, p.boolean)},
+		{"dir", store(&check.Dir, p.text)},
+		{"max_age", storeRef(&check.MaxAge, p.maxAge)},
+		{"uses_git", store(&check.UsesGit, p.boolean)},
+	}, "name", "run")
+
+	return check
+}
+
+func store[T any](target *T, read func(string, *yaml.Node) T) func(string, *yaml.Node) {
+	return func(label string, node *yaml.Node) {
+		*target = read(label, node)
+	}
+}
+
+func storeRef[T any](target **T, read func(string, *yaml.Node) T) func(string, *yaml.Node) {
+	return func(label string, node *yaml.Node) {
+		value := read(label, node)
+		*target = &value
+	}
+}
+
+func listOf[T any](p *parser, read func(string, *yaml.Node) T) func(string, *yaml.Node) []T {
+	return func(label string, node *yaml.Node) []T {
+		if !p.accept(label, node, `a list, in square brackets or with each item on its own line after "- "`, typeList) {
+			return nil
+		}
+
+		items := make([]T, len(node.Content))
+		for i, item := range node.Content {
+			items[i] = read("an item in "+label, item)
+		}
+
+		return items
+	}
+}
+
+func (p *parser) report(node *yaml.Node, format string, args ...any) {
+	p.problems = append(p.problems, problemAt(node, format, args...))
+}
+
+// group reads a mapping whose keys must all be among settings.
+func (p *parser) group(label string, node *yaml.Node, settings []setting, required ...string) {
+	seen := p.entries(label, node, func(key, value *yaml.Node) {
+		i := slices.IndexFunc(settings, func(s setting) bool { return s.name == key.Value })
+		if i < 0 {
+			p.report(key, "unknown setting %q in %s. %s", key.Value, label, suggest(key.Value, settings))
+
+			return
+		}
+
+		settings[i].read(strconv.Quote(key.Value), value)
+	})
+	if seen == nil {
+		return
+	}
+
+	for _, name := range required {
+		if _, found := seen[name]; !found {
+			p.report(node, "%s must have a %q setting. Add it", label, name)
+		}
+	}
+}
+
+func (p *parser) variables(label string, node *yaml.Node) map[string]string {
+	variables := map[string]string{}
+
+	p.entries(label, node, func(key, value *yaml.Node) {
+		variables[key.Value] = p.textOrEmpty(strconv.Quote(key.Value), value)
+	})
+
+	return variables
+}
+
+// entries calls visit for each well-formed, first use of a key and returns the
+// line each key was first seen on, or nil if the node is not a mapping.
+func (p *parser) entries(label string, node *yaml.Node, visit func(key, value *yaml.Node)) map[string]int {
+	if !p.accept(label, node, `a group of settings, each written as "name: value"`, typeGroup) {
+		return nil
+	}
+
+	seen := map[string]int{}
+
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		key, value := node.Content[i], node.Content[i+1]
+		if !p.isKey(key) {
+			continue
+		}
+
+		if line, found := seen[key.Value]; found {
+			p.report(key, "%q is already set on line %d. Keep only one of them", key.Value, line)
+
+			continue
+		}
+
+		seen[key.Value] = key.Line
+		visit(key, value)
+	}
+
+	return seen
+}
+
+func (p *parser) isKey(key *yaml.Node) bool {
+	switch {
+	case !p.isPlainYAML(key):
+		return false
+	case key.Kind != yaml.ScalarNode || strings.TrimSpace(key.Value) == "":
+		p.report(key, `expected the name of a setting here. Write it as "name: value"`)
+
+		return false
+	case key.ShortTag() == typeMerge:
+		p.report(key, `womm does not accept the YAML merge key "<<". Write the settings out in full`)
+
+		return false
+	default:
+		return true
+	}
+}
+
+// isPlainYAML reports a tag, anchor or alias. Every node that is read passes
+// through here, and a node that is not read already has a problem reported on
+// it or on a node that contains it.
+func (p *parser) isPlainYAML(node *yaml.Node) bool {
+	switch {
+	case node.Kind == yaml.AliasNode:
+		p.report(node, aliasMessage)
+	case node.Anchor != "":
+		p.report(node, anchorMessage)
+	// A lone "!" is the one tag the library does not mark with TaggedStyle.
+	case node.Style&yaml.TaggedStyle != 0 || node.Tag == "!":
+		p.report(node, tagMessage)
+	default:
+		return true
+	}
+
+	return false
+}
+
+// accept reports whether the node has one of the given YAML types. If not, it
+// adds a problem saying what was wanted.
+func (p *parser) accept(label string, node *yaml.Node, want string, types ...string) bool {
+	switch {
+	case !p.isPlainYAML(node):
+		return false
+	case slices.Contains(types, node.ShortTag()):
+		return true
+	case node.ShortTag() == typeNull:
+		p.report(node, "%s has no value. Give it a value, or remove it", label)
+	default:
+		p.report(node, "%s must be %s, not %s", label, want, describe(node))
+	}
+
+	return false
+}
+
+func (p *parser) text(label string, node *yaml.Node) string {
+	if !p.isText(label, node) {
+		return ""
+	}
+
+	if strings.TrimSpace(node.Value) == "" {
+		p.report(node, "%s is blank. Give it a value, or remove it", label)
+	}
+
+	return node.Value
+}
+
+func (p *parser) textOrEmpty(label string, node *yaml.Node) string {
+	if !p.isText(label, node) {
+		return ""
+	}
+
+	return node.Value
+}
+
+func (p *parser) isText(label string, node *yaml.Node) bool {
+	switch {
+	case !p.isPlainYAML(node):
+		return false
+	case node.ShortTag() == typeGroup:
+		p.report(node, "%s must be text, not a group of settings. If it is text with a colon in it, put all of it in quotes", label)
+
+		return false
+	case node.Kind == yaml.ScalarNode && node.ShortTag() != typeText && node.ShortTag() != typeNull:
+		p.report(node, "%s must be text, and YAML does not read %s as text. Put it in quotes: %q", label, node.Value, node.Value)
+
+		return false
+	default:
+		return p.accept(label, node, "text", typeText)
+	}
+}
+
+func (p *parser) boolean(label string, node *yaml.Node) bool {
+	const want = "true or false, in lowercase and without quotes"
+
+	if !p.accept(label, node, want, typeBoolean) {
+		return false
+	}
+
+	if node.Value != "true" && node.Value != "false" {
+		p.report(node, "%s must be %s, not %s", label, want, node.Value)
+	}
+
+	return node.Value == "true"
+}
+
+func (p *parser) wholeNumber(label string, node *yaml.Node) int {
+	const want = "a whole number such as 1, in plain digits and without quotes"
+
+	if !p.accept(label, node, want, typeInteger) {
+		return 0
+	}
+
+	if !wholeNumberPattern.MatchString(node.Value) {
+		p.report(node, "%s must be %s, not %s", label, want, node.Value)
+
+		return 0
+	}
+
+	number, err := strconv.Atoi(node.Value)
+	if err != nil {
+		p.report(node, "%s is too large. Use a smaller number", label)
+	}
+
+	return number
+}
+
+func (p *parser) excerpts(label string, node *yaml.Node) Excerpts {
+	const want = "auto, always or never"
+
+	if !p.accept(label, node, want, typeText) {
+		return ""
+	}
+
+	switch value := Excerpts(node.Value); value {
+	case ExcerptsAuto, ExcerptsAlways, ExcerptsNever:
+		return value
+	default:
+		p.report(node, "%s must be %s, not %s", label, want, describe(node))
+
+		return ""
+	}
+}
+
+func (p *parser) maxAge(label string, node *yaml.Node) time.Duration {
+	return p.duration(label, node, true)
+}
+
+func (p *parser) timeout(label string, node *yaml.Node) time.Duration {
+	return p.duration(label, node, false)
+}
+
+func (p *parser) duration(label string, node *yaml.Node, zeroAllowed bool) time.Duration {
+	const want = "a whole number and one unit (s, m or h), such as 90s, 20m or 24h"
+
+	if !p.accept(label, node, want, typeText, typeInteger) {
+		return 0
+	}
+
+	switch {
+	case zeroAllowed && node.Value == "0":
+		return 0
+	case zeroAllowed && zeroDurationPattern.MatchString(node.Value):
+		p.report(node, "%s cannot be %s. To never reuse a pass, write 0 on its own", label, node.Value)
+
+		return 0
+	case zeroDurationPattern.MatchString(node.Value):
+		p.report(node, "%s cannot be %s. Write a time longer than zero, such as 90s, 20m or 24h", label, node.Value)
+
+		return 0
+	case digitsPattern.MatchString(node.Value):
+		p.report(node, "%s has no unit. Write %[2]ss for seconds, %[2]sm for minutes or %[2]sh for hours", label, node.Value)
+
+		return 0
+	}
+
+	parts := durationPattern.FindStringSubmatch(node.Value)
+	if parts == nil {
+		p.report(node, "%s must be %s, not %s", label, want, describe(node))
+
+		return 0
+	}
+
+	unit := durationUnits[parts[2]]
+
+	count, err := strconv.ParseInt(parts[1], 10, 64)
+	if err != nil || count > math.MaxInt64/int64(unit) {
+		p.report(node, "%s is too long. Write a shorter time", label)
+
+		return 0
+	}
+
+	return time.Duration(count) * unit
+}
+
+func describe(node *yaml.Node) string {
+	switch node.ShortTag() {
+	case typeList:
+		return "a list"
+	case typeGroup:
+		return "a group of settings"
+	case typeText:
+		if utf8.RuneCountInString(node.Value) > longestQuoted {
+			return "a longer text"
+		}
+
+		return "the text " + strconv.Quote(node.Value)
+	default:
+		return node.Value
+	}
+}
