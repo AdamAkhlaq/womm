@@ -6,12 +6,14 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -25,11 +27,17 @@ const (
 	titleJob = "title"
 )
 
+var (
+	expression = regexp.MustCompile(`(?s)\$\{\{.*\}\}`)
+	eventTitle = regexp.MustCompile(`(?i)pull_request\s*(\.\s*title|\[\s*['"]title)|github_event_path|github\s*\.\s*event_path`)
+)
+
 type workflow struct {
-	On          any            `yaml:"on"`
-	Concurrency concurrency    `yaml:"concurrency"`
-	Defaults    defaults       `yaml:"defaults"`
-	Jobs        map[string]job `yaml:"jobs"`
+	On          any               `yaml:"on"`
+	Concurrency concurrency       `yaml:"concurrency"`
+	Env         map[string]string `yaml:"env"`
+	Defaults    defaults          `yaml:"defaults"`
+	Jobs        map[string]job    `yaml:"jobs"`
 }
 
 type concurrency struct {
@@ -44,18 +52,24 @@ type defaults struct {
 }
 
 type job struct {
-	Name            string   `yaml:"name"`
-	If              string   `yaml:"if"`
-	Needs           names    `yaml:"needs"`
-	ContinueOnError any      `yaml:"continue-on-error"`
-	Defaults        defaults `yaml:"defaults"`
-	Steps           []step   `yaml:"steps"`
+	Name            string            `yaml:"name"`
+	If              string            `yaml:"if"`
+	Needs           names             `yaml:"needs"`
+	ContinueOnError yaml.Node         `yaml:"continue-on-error"`
+	Strategy        strategy          `yaml:"strategy"`
+	Env             map[string]string `yaml:"env"`
+	Defaults        defaults          `yaml:"defaults"`
+	Steps           []step            `yaml:"steps"`
+}
+
+type strategy struct {
+	ContinueOnError yaml.Node `yaml:"continue-on-error"`
 }
 
 type step struct {
 	Name            string            `yaml:"name"`
 	If              string            `yaml:"if"`
-	ContinueOnError any               `yaml:"continue-on-error"`
+	ContinueOnError yaml.Node         `yaml:"continue-on-error"`
 	Shell           string            `yaml:"shell"`
 	Env             map[string]string `yaml:"env"`
 	Run             string            `yaml:"run"`
@@ -106,7 +120,7 @@ func TestRequiredScript(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			if got := runScript(t, script, event, needs); got != want {
+			if got, _ := runScript(t, script, "EVENT="+event, "NEEDS="+needs); got != want {
 				t.Errorf("the script of the %s job passed: %t, want %t, for a %s event with needs %s", gateJob, got, want, event, needs)
 			}
 		})
@@ -124,6 +138,55 @@ func TestRequiredScript(t *testing.T) {
 				expect(name+" "+result+" on "+event, event, needsJSON(gate.Needs, name, result), allowed)
 			}
 		}
+	}
+}
+
+// TestTitleScript runs the script of the title job with stand-ins for gh and
+// go, so it needs neither the network nor a token.
+func TestTitleScript(t *testing.T) {
+	t.Parallel()
+
+	var scripts []string
+
+	for _, current := range parse(t, readWorkflows(t)[gateFile]).Jobs[titleJob].Steps {
+		if current.Run != "" {
+			scripts = append(scripts, current.Run)
+		}
+	}
+
+	if len(scripts) != 1 {
+		t.Fatalf("the %s job has %d steps with a script, want 1", titleJob, len(scripts))
+	}
+
+	const (
+		title   = "feat: x ##[add-mask]the"
+		readsIt = `gh() { [ "$*" = "api repos/o/r/pulls/7 --jq .title" ] && printf '%s\n' "$TITLE"; }` + "\n"
+		fails   = "gh() { echo '{}'; return 1; }\n"
+		accepts = `go() { [ "$*" = "run ./internal/tools/prtitle" ] && [ "$PR_TITLE" = "$TITLE" ]; }` + "\n"
+		rejects = "go() { return 1; }\n"
+	)
+
+	tests := []struct {
+		name, gh, prtitle string
+		want              bool
+	}{
+		{"valid title", readsIt, accepts, true},
+		{"invalid title", readsIt, rejects, false},
+		{"title not read", fails, "go() { :; }\n", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			passed, output := runScript(t, tt.gh+tt.prtitle+scripts[0], "GITHUB_REPOSITORY=o/r", "PR_NUMBER=7", "TITLE="+title)
+			if passed != tt.want {
+				t.Errorf("the script of the %s job passed: %t, want %t", titleJob, passed, tt.want)
+			}
+
+			if strings.Contains(output, "##[") {
+				t.Errorf("the script of the %s job prints the raw title, and the runner would obey a command in it: leave printing to prtitle", titleJob)
+			}
+		})
 	}
 }
 
@@ -147,6 +210,7 @@ jobs:
     steps:
       - run: check-title
   test:
+    name: test (${{ matrix.os }})
     steps:
       - name: Test
         run: run-tests
@@ -178,7 +242,21 @@ jobs:
 		{"gate step with if", "        run: check-needs\n", "        run: check-needs\n        if: github.actor != 'someone'\n", "must not have an if"},
 		{"gate reads other needs", "toJSON(needs)", "toJSON(needs.test)", "env"},
 		{"gate reads another event", "EVENT: ${{ github.event_name }}", "EVENT: push", "env"},
-		{"second job shown as required", "  test:\n", "  test:\n    name: required\n", "give it another name"},
+		{"second job shown as required", "    name: test (${{ matrix.os }})\n", "    name: required\n", "give it another name"},
+		{"job shown as required by an expression", "    name: test (${{ matrix.os }})\n", "    name: ${{ 'required' }}\n", "give it another name"},
+		{"job shown as required by a matrix", "    name: test (${{ matrix.os }})\n", "    name: ${{ matrix.n }}\n    strategy:\n      matrix:\n        n: [required]\n", "give it another name"},
+		{"job shown as required in part by an expression", "    name: test (${{ matrix.os }})\n", "    name: re${{ matrix.n }}red\n", "give it another name"},
+		{"job shown as required and a space", "    name: test (${{ matrix.os }})\n", "    name: 'required '\n", "give it another name"},
+		{"empty continue-on-error on a job", "  test:\n", "  test:\n    continue-on-error:\n", "the test job sets continue-on-error"},
+		{"null continue-on-error on a step", "        run: run-tests\n", "        run: run-tests\n        continue-on-error: ~\n", "of the test job sets continue-on-error"},
+		{"continue-on-error in strategy", "  test:\n", "  test:\n    strategy:\n      continue-on-error: true\n", "the strategy of the test job sets continue-on-error"},
+		{"start-up file for every job", "defaults:\n", "env:\n  BASH_ENV: other.sh\ndefaults:\n", "the workflow sets BASH_ENV"},
+		{"start-up file for a job", "  test:\n", "  test:\n    env:\n      BASH_ENV: other.sh\n", "the test job sets BASH_ENV"},
+		{"shell options for a step", "        run: run-tests\n", "        run: run-tests\n        env:\n          SHELLOPTS: noexec\n", "of the test job sets SHELLOPTS"},
+		{"second document", "        run: check-needs\n", "        run: check-needs\n---\njobs: {}\n", "more than one YAML document"},
+		{"title from the event by index", "check-title", "PR_TITLE=\"${{ github.event.pull_request['title'] }}\" check-title", "read the title from the GitHub API"},
+		{"title from the event file", "check-title", "PR_TITLE=$(jq -r .pull_request.title $GITHUB_EVENT_PATH) check-title", "read the title from the GitHub API"},
+		{"title from the event file by context", "check-title", "check-title ${{ github.event_path }}", "read the title from the GitHub API"},
 		{"job allowed to fail", "  test:\n", "  test:\n    continue-on-error: true\n", "the test job sets continue-on-error"},
 		{"job allowed to fail by expression", "  test:\n", "  test:\n    continue-on-error: ${{ matrix.new }}\n", "the test job sets continue-on-error"},
 		{"gate allowed to fail", "    if: always()\n", "    if: always()\n    continue-on-error: true\n", "the required job sets continue-on-error"},
@@ -193,7 +271,7 @@ jobs:
 		{"run on every push", "    branches: [main]\n", "", "on is"},
 		{"another event", "  push:\n", "  workflow_dispatch:\n  push:\n", "on is"},
 		{"no concurrency", "cancel-in-progress: ${{ github.event_name == 'pull_request' }}", "cancel-in-progress: false", "concurrency"},
-		{"title from the event", "check-title", "PR_TITLE='${{ github.event.pull_request.title }}' check-title", "github.event.pull_request.title"},
+		{"title from the event", "check-title", "PR_TITLE='${{ github.event.pull_request.title }}' check-title", "read the title from the GitHub API"},
 		{"not a workflow", "jobs:\n", "jobs: none\nother:\n", "cannot be read"},
 	}
 	for _, tt := range tests {
@@ -213,17 +291,19 @@ jobs:
 		})
 	}
 
-	t.Run("required job in another workflow", func(t *testing.T) {
-		t.Parallel()
+	for _, other := range []string{"required: {}", "other: {name: \"${{ 'required' }}\"}", "other: {name: 'required '}"} {
+		t.Run("another workflow with "+other, func(t *testing.T) {
+			t.Parallel()
 
-		problems := checkWorkflows(map[string][]byte{
-			gateFile:    []byte(sound),
-			"other.yml": []byte("on: [push]\njobs:\n  required:\n    steps:\n      - run: other\n"),
+			problems := checkWorkflows(map[string][]byte{
+				gateFile:    []byte(sound),
+				"other.yml": []byte("on: [push]\njobs:\n  " + other + "\n"),
+			})
+			if len(problems) != 1 || !strings.Contains(problems[0], "other.yml") {
+				t.Errorf("problems %q, want one about other.yml", problems)
+			}
 		})
-		if len(problems) != 1 || !strings.Contains(problems[0], "other.yml") {
-			t.Errorf("problems %q, want one about other.yml", problems)
-		}
-	})
+	}
 }
 
 // checkWorkflows takes the content of each workflow by file name.
@@ -231,26 +311,26 @@ func checkWorkflows(files map[string][]byte) []string {
 	var problems []string
 
 	for _, file := range slices.Sorted(maps.Keys(files)) {
-		var flow workflow
-		if err := yaml.Unmarshal(files[file], &flow); err != nil {
+		flow, err := readWorkflow(files[file])
+		if err != nil {
 			problems = append(problems, fmt.Sprintf("%s cannot be read as a workflow, correct it: %v", file, err))
 
 			continue
 		}
 
 		for _, name := range slices.Sorted(maps.Keys(flow.Jobs)) {
-			if shownName(name, flow.Jobs[name].Name) == gateJob && (file != gateFile || name != gateJob) {
+			if (file != gateFile || name != gateJob) && mayShowAsGate(name, flow.Jobs[name].Name) {
 				problems = append(problems, fmt.Sprintf(
-					"%s: the %s job is shown as %q, which is the check the ruleset on main requires, so it could stand in for the real one: give it another name",
+					"%s: the %s job is or could be shown as %q, which is the check the ruleset on main requires, so it could stand in for the real one: give it another name",
 					file, name, gateJob))
 			}
 		}
 
 		if file == gateFile {
-			problems = append(problems, checkGate(&flow)...)
+			problems = append(problems, checkGate(flow)...)
 
-			if bytes.Contains(files[file], []byte("github.event.pull_request.title")) {
-				problems = append(problems, gateFile+" uses github.event.pull_request.title, which is out of date when an old run is re-run: read the title from the GitHub API")
+			if eventTitle.Match(files[file]) {
+				problems = append(problems, gateFile+" reads the pull request title from the event, which is out of date when an old run is re-run: read the title from the GitHub API")
 			}
 		}
 	}
@@ -271,6 +351,7 @@ func checkGate(flow *workflow) []string {
 	}
 
 	problems = append(problems, checkGateJob(&gate)...)
+	problems = append(problems, checkSettings("the workflow", nil, "", flow.Env)...)
 
 	for _, name := range slices.Sorted(maps.Keys(flow.Jobs)) {
 		if name != gateJob && !slices.Contains(gate.Needs, name) {
@@ -350,20 +431,22 @@ func checkGateJob(gate *job) []string {
 
 // checkFailuresCount checks that a failed command in a job fails the job.
 func checkFailuresCount(name string, current *job) []string {
-	problems := checkSettings(fmt.Sprintf("the %s job", name), current.ContinueOnError, current.Defaults.Run.Shell)
+	problems := checkSettings(fmt.Sprintf("the %s job", name), &current.ContinueOnError, current.Defaults.Run.Shell, current.Env)
+	problems = append(problems, checkSettings(fmt.Sprintf("the strategy of the %s job", name), &current.Strategy.ContinueOnError, "", nil)...)
 
 	for i := range current.Steps {
 		where := fmt.Sprintf("step %d (%q) of the %s job", i+1, current.Steps[i].Name, name)
-		problems = append(problems, checkSettings(where, current.Steps[i].ContinueOnError, current.Steps[i].Shell)...)
+		problems = append(problems, checkSettings(where, &current.Steps[i].ContinueOnError, current.Steps[i].Shell, current.Steps[i].Env)...)
 	}
 
 	return problems
 }
 
-func checkSettings(where string, continueOnError any, shell string) []string {
+func checkSettings(where string, continueOnError *yaml.Node, shell string, env map[string]string) []string {
 	var problems []string
 
-	if continueOnError != nil {
+	// A node tells an empty value, which is refused, from a missing one.
+	if continueOnError != nil && !continueOnError.IsZero() {
 		problems = append(problems, fmt.Sprintf("%s: %s sets continue-on-error, so its failure would count as a success: remove it", gateFile, where))
 	}
 
@@ -371,7 +454,27 @@ func checkSettings(where string, continueOnError any, shell string) []string {
 		problems = append(problems, fmt.Sprintf("%s: %s sets shell %q, which may not stop at a failed command: remove it, so that the default bash is used", gateFile, where, shell))
 	}
 
+	for _, variable := range []string{"BASH_ENV", "SHELLOPTS"} {
+		if _, set := env[variable]; set {
+			problems = append(problems, fmt.Sprintf("%s: %s sets %s, which changes how bash runs every script and can hide a failure: remove it", gateFile, where, variable))
+		}
+	}
+
 	return problems
+}
+
+// mayShowAsGate treats an expression in a job's name as any text at all.
+func mayShowAsGate(key, name string) bool {
+	shown := strings.TrimSpace(shownName(key, name))
+
+	span := expression.FindStringIndex(shown)
+	if span == nil {
+		return shown == gateJob
+	}
+
+	before, after := strings.TrimSpace(shown[:span[0]]), strings.TrimSpace(shown[span[1]:])
+
+	return len(before)+len(after) <= len(gateJob) && strings.HasPrefix(gateJob, before) && strings.HasSuffix(gateJob, after)
 }
 
 // shownName is the name of the check that GitHub reports for a job.
@@ -398,28 +501,48 @@ func needsJSON(jobs []string, changed, result string) string {
 	return "{" + strings.Join(entries, ", ") + "}"
 }
 
-func runScript(t *testing.T, script, event, needs string) bool {
+func runScript(t *testing.T, script string, env ...string) (passed bool, output string) {
 	t.Helper()
 
 	// These are the options GitHub gives bash when a workflow names it as the shell.
 	cmd := exec.CommandContext(t.Context(), "bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script) //nolint:gosec // the script comes from this repository's own workflow
-	cmd.Env = append(os.Environ(), "EVENT="+event, "NEEDS="+needs)
+	cmd.Env = append(os.Environ(), env...)
 
-	output, err := cmd.CombinedOutput()
-	t.Logf("output: %s", output)
+	combined, err := cmd.CombinedOutput()
+	t.Logf("output: %s", combined)
 
 	if _, failed := errors.AsType[*exec.ExitError](err); err != nil && !failed {
 		t.Fatalf("run the script: %v", err)
 	}
 
-	return err == nil
+	return err == nil, string(combined)
 }
 
-func parse(t *testing.T, content []byte) workflow {
-	t.Helper()
+// readWorkflow refuses a second document, which nothing here would check.
+func readWorkflow(content []byte) (*workflow, error) {
+	loader, err := yaml.NewLoader(bytes.NewReader(content))
+	if err != nil {
+		return nil, err
+	}
 
 	var flow workflow
-	if err := yaml.Unmarshal(content, &flow); err != nil {
+	if err := loader.Load(&flow); err != nil {
+		return nil, err
+	}
+
+	var second yaml.Node
+	if err := loader.Load(&second); !errors.Is(err, io.EOF) {
+		return nil, errors.New("it holds more than one YAML document")
+	}
+
+	return &flow, nil
+}
+
+func parse(t *testing.T, content []byte) *workflow {
+	t.Helper()
+
+	flow, err := readWorkflow(content)
+	if err != nil {
 		t.Fatalf("read %s: %v", gateFile, err)
 	}
 

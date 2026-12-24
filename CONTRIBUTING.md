@@ -39,7 +39,7 @@ go mod tidy -diff                # check that go.mod and go.sum are tidy
 
 CI runs the same checks on every pull request, with the tests on both macOS and Linux. One test needs `jq` and is skipped locally without it.
 
-A new job in `.github/workflows/ci.yml` must also be added to the `needs` list of the `required` job. A test fails if it is not.
+A new job in `.github/workflows/ci.yml` must also be added to the `needs` list of the `required` job. A test fails if it is not. That test runs in the `test` job, and an edit that weakens `required` can leave `required` green while `test` is red, so a pull request with a red `test` is never merged, whatever `required` says.
 
 A separate workflow scans for known vulnerabilities with [govulncheck](https://go.dev/doc/security/vuln/) on every pull request and once a day. It is not required, so a failure there does not block a merge. If your change brought the finding in, fix it in the same pull request. If not, the maintainer deals with it separately.
 

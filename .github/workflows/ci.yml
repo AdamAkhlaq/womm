@@ -33,8 +33,11 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          # The jobs share one cache key, and this one would save an almost empty cache first.
+          cache: false
       # The event holds the title as it was when the run was first started, so a
       # re-run would check an old title. The API gives the title as it is now.
+      # prtitle prints it, because the runner would obey a command in a raw title.
       - name: Check the title
         env:
           GH_TOKEN: ${{ github.token }}
@@ -44,7 +47,6 @@ jobs:
             echo "::error::The title of pull request $PR_NUMBER could not be read from the GitHub API, so it was not checked. The reason is in the log above. Re-run this job, and check githubstatus.com if it fails again."
             exit 1
           fi
-          printf 'Checking the title: %s\n' "$title"
           PR_TITLE=$title go run ./internal/tools/prtitle
 
   lint:
