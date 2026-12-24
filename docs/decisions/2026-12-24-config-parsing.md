@@ -14,7 +14,7 @@ These choices add to section 6 of the [build plan](../plan.md). None of them cha
 - **Unquoted text on several lines:** refused for every setting. YAML joins the lines with spaces, so `run: echo done` with `pnpm test` indented below it would only print `done pnpm test`. Quoted text and blocks that start with `|` or `>` are accepted, because they say how their lines are joined.
 - **Merge keys:** `<<` is refused, like the aliases it exists to use.
 - **Directives:** any line that starts with `%` is refused, which covers `%YAML` and `%TAG`.
-- **Encoding:** the file must be UTF-8. A byte order mark at the start is ignored.
+- **Encoding:** the file must be UTF-8. One byte order mark at the start is ignored, and one anywhere else is refused.
 - **Line breaks:** only a line feed, or a carriage return and a line feed, may end a line. A lone carriage return, U+0085, U+2028 and U+2029 are refused anywhere in the file. The YAML library treats them as line breaks and most editors do not, so a live setting could look like part of a comment.
 - **Size:** a file larger than 256 KiB is refused before it is read as YAML.
 - **Reporting:** every problem in the file's settings is reported in one run, each as `womm.yml:line:column: message`. A YAML syntax error, or an alias with no anchor such as an unquoted `**/*.go`, stops the reading, so it hides any problem that is not a syntax error until it is fixed.

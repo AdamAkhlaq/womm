@@ -308,9 +308,12 @@ func TestParseErrors(t *testing.T) {
 		{"command on two lines", "checks:\n  - name: a\n    run: echo done\n      pnpm test\n", []string{"3:10: " + joined}},
 		{"text on two lines", "base: a\n  b\n", []string{"1:7: " + joined}},
 		{"text on two lines with a gap", "base: a\n\n  b\n", []string{"1:7: " + joined}},
+		{"advice for text on two lines", "base: a\n  b\n", []string{"1:7: " + joined + `. Put it all on one line. To keep the line breaks, write "|" here`}},
 		{"list item on two lines", "copy: [a, b\n  c]\n", []string{"1:11: " + joined}},
 		{"setting name on two lines", "{ba\n se: a}\n", []string{"1:2: " + joined}},
 
+		{"two byte order marks", "\ufeff\ufeffbase: a\n", []string{"1:1: there is a byte order mark (U+FEFF) here"}},
+		{"byte order mark inside the file", "base: a\n# é\ufeff\n", []string{"2:4: there is a byte order mark (U+FEFF) here"}},
 		{"next line character", "base: a\n# note\u0085repo: b\n", []string{"2:7: the character U+0085 is not allowed"}},
 		{"line separator", inside + "# note\u2028    advisory: true\n", []string{"4:11: the character U+2028 is not allowed"}},
 		{"paragraph separator", "# é\u2029base: a\n", []string{"1:4: the character U+2029 is not allowed"}},
@@ -342,6 +345,16 @@ func TestParseErrors(t *testing.T) {
 		{"block mark after a closing bracket", "base: [ -f x ] || y\n", []string{"1:16: there is more text after the closing ]"}},
 		{"no space after a check setting", "checks:\n  - name:a\n\n    run: x\n", []string{`2:9: there is no space after this colon, so YAML does not read "name" as a setting`}},
 		{"no space after a top-level setting", "base:a\nrepo: b\n", []string{`1:5: there is no space after this colon`}},
+		{"no space above a setting that follows at once", "checks:\n  - name:a\n    run: x\n", []string{`2:9: there is no space after this colon, so YAML does not read "name" as a setting`}},
+		{"block of text above an unexpected colon", "before:\n  - |\n    foo:bar\n  - echo a: b: c\n", []string{"4:14: this colon is not expected here"}},
+		{"list item above an unexpected colon", "before:\n  - foo:bar\n  - echo a: b: c\n", []string{"3:14: this colon is not expected here"}},
+		{"command above an unexpected colon", "checks:\n  - name: a\n    run: |\n      make:all\n  - name: b: c\n", []string{"5:12: this colon is not expected here"}},
+		{"variable above an unexpected colon", "env:\n  set:\n    A: |\n      x:y\nbase: a: b\n", []string{"5:8: this colon is not expected here"}},
+		{"colon after quotes inside text", "base: echo \"a\": b\n", []string{"1:15: this colon is not expected here"}},
+		{"comment touching closing quotes", "base: \"a\"# c\n", []string{`1:10: a comment needs a space before the "#"`}},
+		{"comment touching a closing bracket", "copy: [a]# c\n", []string{`1:10: a comment needs a space before the "#"`}},
+		{"comment above indented settings", "# c\n  base: a\nrepo: b\n", []string{"3:1: this line is indented less than line 2"}},
+		{"indented settings and text after the document end", "  base: a\n...\n]\n", []string{"3:1: this is not valid YAML"}},
 		{"address before an unexpected colon", "http://x\nrepo: b\n", []string{"2:5: this colon is not expected here"}},
 		{"empty document before another", "---\n---\nbase: a\n", []string{"2:1: a second YAML document starts here"}},
 		{"long number is shortened", "base: " + strings.Repeat("1", 41) + "\n", []string{`1:7: "base" must be text, and YAML does not read ` + strings.Repeat("1", 40) + "... as text"}},
@@ -476,6 +489,29 @@ func TestParseDurations(t *testing.T) {
 			t.Parallel()
 
 			assertProblems(t, "max_age: "+input, []string{want})
+		})
+	}
+}
+
+func TestParseJoinedLinesAdvice(t *testing.T) {
+	t.Parallel()
+
+	const want = "this unquoted text continues on the next line, and YAML would join the lines with spaces. Put it all on one line"
+
+	for input, position := range map[string]string{
+		"version: 1\n  2\n":                "1:10",
+		"max_age: 1h\n  30m\n":             "1:10",
+		"comment: {enabled: true\n  x}\n":  "1:20",
+		"comment: {excerpts: auto\n  x}\n": "1:21",
+		"copy: a\n  b\n":                   "1:7",
+	} {
+		t.Run(input, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := Parse([]byte(input))
+			if want := "womm.yml:" + position + ": " + want; err == nil || err.Error() != want {
+				t.Errorf("got  %v\nwant %s", err, want)
+			}
 		})
 	}
 }

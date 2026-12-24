@@ -255,7 +255,7 @@ func (p *parser) entries(label string, node *yaml.Node, visit func(key, value *y
 
 func (p *parser) isKey(key *yaml.Node) bool {
 	switch {
-	case !p.isPlainYAML(key):
+	case !p.isPlainYAML(key) || !p.isOneLine(key, ""):
 		return false
 	case key.Kind != yaml.ScalarNode || strings.TrimSpace(key.Value) == "":
 		p.report(key, `expected the name of a setting here. Write it as "name: value"`)
@@ -270,10 +270,9 @@ func (p *parser) isKey(key *yaml.Node) bool {
 	}
 }
 
-// isPlainYAML reports a tag, anchor or alias, or unquoted text that YAML would
-// join from several lines. Every node that is read passes through here, and a
-// node that is not read already has a problem reported on it or on a node that
-// contains it.
+// isPlainYAML reports a tag, anchor or alias. Every node that is read passes
+// through here and then isOneLine. A node that is not read already has a
+// problem reported on it or on a node that contains it.
 func (p *parser) isPlainYAML(node *yaml.Node) bool {
 	switch {
 	case node.Kind == yaml.AliasNode:
@@ -283,12 +282,22 @@ func (p *parser) isPlainYAML(node *yaml.Node) bool {
 	// A lone "!" is the one tag the library does not mark with TaggedStyle.
 	case node.Style&yaml.TaggedStyle != 0 || node.Tag == "!":
 		p.report(node, tagMessage)
-	// Unquoted text on one line is always exactly what the file holds there.
-	case node.Kind == yaml.ScalarNode && node.Style == 0 && !p.source.holds(node.Line, node.Column, node.Value):
-		p.report(node, `this unquoted text continues on the next line, and YAML would join the lines with spaces. Put it all on one line. To keep the line breaks, write "|" here and the text on the lines below`)
 	default:
 		return true
 	}
+
+	return false
+}
+
+// isOneLine reports unquoted text that YAML would join from several lines. The
+// advice is added to the message.
+func (p *parser) isOneLine(node *yaml.Node, advice string) bool {
+	// Unquoted text on one line is always exactly what the file holds there.
+	if node.Kind != yaml.ScalarNode || node.Style != 0 || p.source.holds(node.Line, node.Column, node.Value) {
+		return true
+	}
+
+	p.report(node, "this unquoted text continues on the next line, and YAML would join the lines with spaces. Put it all on one line%s", advice)
 
 	return false
 }
@@ -297,7 +306,7 @@ func (p *parser) isPlainYAML(node *yaml.Node) bool {
 // adds a problem saying what was wanted.
 func (p *parser) accept(label string, node *yaml.Node, want string, types ...string) bool {
 	switch {
-	case !p.isPlainYAML(node):
+	case !p.isPlainYAML(node) || !p.isOneLine(node, ""):
 		return false
 	case slices.Contains(types, node.ShortTag()):
 		return true
@@ -350,7 +359,7 @@ func (p *parser) textOrEmpty(label string, node *yaml.Node) string {
 
 func (p *parser) isText(label string, node *yaml.Node) bool {
 	switch {
-	case !p.isPlainYAML(node):
+	case !p.isPlainYAML(node) || !p.isOneLine(node, `. To keep the line breaks, write "|" here and the text on the lines below`):
 		return false
 	case node.ShortTag() == typeGroup:
 		p.report(node, "%s must be text, not a group of settings. If it is text with a colon in it, put all of it in quotes", label)

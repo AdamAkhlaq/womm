@@ -107,6 +107,8 @@ func findUnreadable(data []byte) (Problem, bool) {
 			return Problem{line, column, "there is a carriage return here with no line feed after it. Save the file with ordinary line endings"}, true
 		case char == '\u0085', char == '\u2028', char == '\u2029':
 			return Problem{line, column, fmt.Sprintf("the character %U is not allowed, because it breaks a line without showing it. Remove it", char)}, true
+		case char == '\ufeff':
+			return Problem{line, column, "there is a byte order mark (U+FEFF) here, which is accepted only once, at the very start of the file. Remove it"}, true
 		case char < ' ' && char != '\t' && char != '\n' && char != '\r', char == '\ufffe', char == '\uffff':
 			return Problem{line, column, fmt.Sprintf("the character %U is not allowed in YAML. Remove it", char)}, true
 		case char == '%' && column == 1:
