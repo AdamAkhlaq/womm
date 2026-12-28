@@ -33,6 +33,12 @@ type Command struct {
 	// Grace is how long the process group has between being asked to end and
 	// being killed. Zero means DefaultGrace.
 	Grace time.Duration
+	// StopNow, once closed, stops the command without any grace period: one that
+	// runs is killed, one that is already being stopped is not waited for any
+	// longer, and one that has not started never does. Many commands can share it.
+	// It must be closed and never sent on, because a value reaches only one of
+	// them. The Done channel of a context is a good one. Nil means never.
+	StopNow <-chan struct{}
 }
 
 // Outcome is the way a command ended.
@@ -50,8 +56,9 @@ const (
 	Signalled Outcome = "signalled"
 	// TimedOut means that the command reached its timeout, however it then ended.
 	TimedOut Outcome = "timed out"
-	// Cancelled means that the caller's context ended before the command was seen
-	// to end, however it then ended, or before it started.
+	// Cancelled means that the caller's context ended, or StopNow was closed,
+	// before the command was seen to end, however it then ended, or before it
+	// started.
 	Cancelled Outcome = "cancelled"
 )
 

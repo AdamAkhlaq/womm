@@ -22,8 +22,10 @@ type runner struct {
 
 // Run runs a command and returns once it has ended and whatever it left in its
 // process group has gone. When ctx ends or the timeout passes, the group is asked
-// to end, and killed if it has not ended after the grace period. Run gives up on a
-// group that is still not empty a few seconds later, and the result has an error.
+// to end, and killed if it has not ended after the grace period. Closing c.StopNow
+// stops the command too, and leaves out the grace period or what remains of it. Run
+// gives up on a group that is still not empty a few seconds after it was first
+// killed, and the result has an error.
 //
 // Run may be called from many goroutines at once.
 func Run(ctx context.Context, c Command) Result { //nolint:gocritic // a copy cannot change while the command runs
@@ -51,7 +53,7 @@ func (r runner) run(ctx context.Context, c *Command) Result {
 	if err := c.check(); err != nil {
 		return failed(NotStarted, err)
 	}
-	if ctx.Err() != nil {
+	if interruption(ctx, c, 0) == Cancelled {
 		return failed(Cancelled, nil)
 	}
 
@@ -75,20 +77,21 @@ func (r runner) run(ctx context.Context, c *Command) Result {
 		case e := <-ended:
 			end = &e
 		case <-ctx.Done():
+		case <-c.StopNow:
 		case <-r.nextCheck(c.Timeout, ran):
 		}
 
 		// Asked even when the command has ended, so that an exit code of 0 never
 		// hides a cancellation or a timeout that came first.
 		ran = elapsed()
-		interrupted = interruption(ctx, c.Timeout, ran)
+		interrupted = interruption(ctx, c, ran)
 	}
 
 	grace := c.Grace
 	if grace == 0 {
 		grace = DefaultGrace
 	}
-	err = r.group.stop(process.Pid, grace)
+	err = r.group.stop(process.Pid, grace, c.StopNow)
 
 	if end == nil {
 		select {
@@ -164,14 +167,23 @@ func (r runner) nextCheck(timeout, ran time.Duration) <-chan time.Time {
 	return time.After(min(timeout-ran, r.clockCheck))
 }
 
-func interruption(ctx context.Context, timeout, ran time.Duration) Outcome {
+func interruption(ctx context.Context, c *Command, ran time.Duration) Outcome {
 	switch {
-	case ctx.Err() != nil:
+	case ctx.Err() != nil, isClosed(c.StopNow):
 		return Cancelled
-	case timeout != 0 && ran >= timeout:
+	case c.Timeout != 0 && ran >= c.Timeout:
 		return TimedOut
 	default:
 		return Unknown
+	}
+}
+
+func isClosed(channel <-chan struct{}) bool {
+	select {
+	case <-channel:
+		return true
+	default:
+		return false
 	}
 }
 

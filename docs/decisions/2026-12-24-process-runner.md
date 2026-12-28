@@ -33,8 +33,21 @@ Each command gets its own session, which is also a new process group. With only 
 - **A group that is not seen empty is an error,** whatever the reason. If the 5 seconds of SIGKILL pass and the group still has a member, the command does not pass, even when every signal was accepted.
 - **Process numbers:** a group's number cannot be used again while the group has a member. A signal could reach a stranger only if the group emptied and the system handed the same number to a new group between two looks. womm looks every 5 milliseconds, but a busy or sleeping machine can stretch that without a limit. This is accepted.
 - **Processes that ended but were never cleared away** still count as members of their group. For a group with no other member, `kill` to the group returns success on Linux and `EPERM` on macOS, for signal 0, SIGTERM and SIGKILL alike. Once the parent has waited for the process, both return `ESRCH`. This was observed in CI on 28 December 2026, in the jobs `test (ubuntu-26.04)` and `test (macos-26-intel)`. These are also the answers for a process that is running and for one of another user, so womm cannot tell them apart and does not guess: the command does not pass.
-- **Containers whose first process does not clear away orphans** are where this matters. There, a command that leaves a process behind takes up to 10 seconds longer and then fails, although nothing is running any more. This false failure is accepted, because the opposite mistake would be a false pass. The error says what to do: start the container with a first process that does this, such as with Docker's `--init`, or leave no process behind. womm could later read the state of each member from the system and pass over those that have ended.
+- **Containers whose first process does not clear away orphans** are where this matters. There, a command that starts a background process and does not wait for it takes up to 10 seconds longer and then fails, although nothing is running any more. This false failure is accepted, because the opposite mistake would be a false pass. The error says what to do: start the container with a first process that does this, such as with Docker's `--init`, or leave no process behind. womm could later read the state of each member from the system and pass over those that have ended.
+- **Stopping at once** cuts the wait for the group short. It has [a section of its own](#stopping-at-once).
 - **`timeout` leaves the group.** GNU `timeout` is an ordinary command that makes a process group of its own. With `run: timeout 10m npm test`, womm's signal to the command's group reaches neither `timeout` nor what it started, and after womm's own timeout, or a cancellation, those processes keep running in the same session. This was seen with dash. A shell that replaces itself with the last command of a script, as bash can, keeps such a `timeout` in the group. Use womm's `timeout` setting instead, or `timeout --foreground`, which stays in the group.
+
+## Stopping at once
+
+Added on 28 December 2026. The plan says that a second signal stops at once. `Command.StopNow` is a channel that the caller closes to say so.
+
+- **It cuts only the grace period.** The group still gets SIGTERM, and SIGKILL follows straight away or, when the group had been asked to end before, as soon as the channel is closed. womm still repeats SIGKILL until the group is empty or 5 seconds have passed, and still returns an error if it never is.
+- **While the command runs,** it stops the command, and the result is cancelled. A caller that says "at once" means "stop", and ignoring the channel until the context has ended too would make a forgotten cancellation look like a hang.
+- **Before the command starts,** it is cancelled and never starts, as with a context that has ended.
+- **After a timeout or a cancellation,** the result stays what it was. A timeout that is being dealt with was a timeout, whatever made womm hurry.
+- **When the command is seen to end,** the channel is asked about together with the context, and a closed one means cancelled, whatever the exit code and even if the timeout had passed too. Once womm has seen the end, and only leftovers are being stopped, closing it does not change the result, which can still be a pass. This is the same order as for a context.
+- **A channel in the command, and not a second context.** Two contexts next to each other as arguments could be swapped without anything noticing, a nil context panics, and Go advises against keeping one in a struct. A nil channel is never ready, so a `Command` that does not set the field behaves as if it did not exist. Many commands can share one channel, and one that starts after it was closed sees it too.
+- **It must be closed, never sent on.** A value would reach only one of the commands, which would ignore it or stop waiting while the others carry on. The type lets this package only receive, but cannot keep the owner of the channel from sending. The `Done` channel of a context cannot be sent on, and cancelling twice is harmless where closing a channel twice panics. It is therefore the best one to pass.
 
 ## Timeouts and sleep
 
@@ -47,9 +60,9 @@ A wall clock that is set forward can cause a timeout, which is a failure and nev
 - **Ask `Passed`,** and never compare the exit code alone. It is -1 whenever the command did not end by itself.
 - **An error beside any result** says that something may still be running, and must be shown.
 - **Cancelled posts nothing.** It means the run was interrupted, not that the check failed.
+- **A second signal** closes the channel that every command of the run was given as `StopNow`, those of `after` included. A command of `after` that has not started by then does not run.
 - **`after` needs a context of its own,** because a cancelled context stops a command before it starts. A deadline on a context counts as a cancellation, so a timeout goes in `Timeout`.
-- **Look at the context again** after `Run` returns, before recording or posting anything. A cancellation that arrives while leftovers are being stopped, which can take about 10 seconds, still returns a pass.
-- **A second signal** needs a way to cut the grace period short, and this package has none. It should cut only the grace period, and still kill the group and wait for it to go. The signal handling owes that.
+- **Look at the context and the `StopNow` channel again** after `Run` returns, before recording or posting anything. A cancellation that arrives while leftovers are being stopped, which can take about 10 seconds, still returns a pass.
 - **An orphan of a run that was killed outright** may still be running, and writing in the clean copy, when a later run starts there.
 - **A check may leave the group,** with `setsid`, `timeout` or a daemon. womm does not look for it, as the plan says.
 
