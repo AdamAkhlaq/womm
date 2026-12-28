@@ -556,7 +556,7 @@ func TestValidateAccepts(t *testing.T) {
 		"port names":                 "ports: [db2, test_db, a_]" + restOfFile,
 		"variables like minimal":     "env: {set: {Path: x, LANGUAGE: x, LC: x, _A1: x}, inherit: [WOMMAT, a]}" + restOfFile,
 		"dots in names":              "copy: [a..b, .env, ...c, a~, .gitignore, a/.git, '!a']" + restOfFile,
-		"patterns in cache":          "setup: {run: x, files: [a], cache: ['**/node_modules', dist/, '!dist/x', '!!a']}" + restOfFile,
+		"patterns in cache":          "setup: {run: x, files: [a], cache: ['**/node_modules', dist/, '!dist/x', '\\!a']}" + restOfFile,
 		"empty cache":                "setup: {run: x, cache: []}" + restOfFile,
 		"empty files with no cache":  "setup: {run: x, files: []}" + restOfFile,
 		"repository after a dash":    "repo: octo/-app" + restOfFile,
