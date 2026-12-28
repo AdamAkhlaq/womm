@@ -2,9 +2,12 @@ package copyfiles
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -176,6 +179,17 @@ func TestTrackedLinkIsNotFollowedOut(t *testing.T) {
 
 			return filepath.Join(outside, "alias", "examples", "id_rsa")
 		},
+		"relative, out and back": func(t *testing.T, repo *gittest.Repo, outside string) string {
+			t.Helper()
+			link(t, repo.Dir(), filepath.Join(outside, "alias"))
+
+			target, err := filepath.Rel(repo.Dir(), filepath.Join(outside, "alias", "examples", "id_rsa"))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			return target
+		},
 		"through a link outside that leads back": func(t *testing.T, repo *gittest.Repo, outside string) string {
 			t.Helper()
 			link(t, filepath.Join(repo.Dir(), "dev.example"), filepath.Join(outside, "back"))
@@ -243,24 +257,193 @@ func TestProjectChangesAfterTheQuestions(t *testing.T) {
 	}
 }
 
-// Git has written a branch's link and not yet the index that tracks it.
+// Git has written a branch's link and not yet the index that tracks it. In a
+// linked worktree both the index and its lock are in that worktree's folder.
 func TestLinkDuringGitSwitch(t *testing.T) {
 	t.Parallel()
 
 	repo, cleanCopy := project(t)
 	_, file := outsideFile(t)
-	link(t, file, filepath.Join(repo.Dir(), ".env.local"))
+
+	for _, repo := range []*gittest.Repo{repo, repo.AddWorktree("other")} {
+		link(t, file, filepath.Join(repo.Dir(), ".env.local"))
+		assertCopied(t, repo, ".env.local", secret)
+
+		lock := filepath.Join(discover(t, repo).GitDir, "index.lock")
+		write(t, lock, "")
+
+		_, err := Copy(t.Context(), discover(t, repo), []string{".env.local"}, cleanCopy)
+		if !errors.Is(err, ErrIndexLocked) || !strings.Contains(err.Error(), lock) {
+			t.Errorf("error = %v, want %v with the path %q", err, ErrIndexLocked, lock)
+		}
+
+		// The lock says nothing about a file that is not a link.
+		repo.Write(".env.a", "a")
+		assertCopied(t, repo, ".env.a", "a")
+
+		if err := os.Remove(lock); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Another worktree's lock says nothing about this one.
 	repo.Write(".git/index.lock", "")
-
-	assertRefused(t, repo, cleanCopy, ErrChanged, ".env.local")
-
-	// The lock says nothing about a file that is not a link.
-	repo.Write(".env.a", "a")
-	assertCopied(t, repo, ".env.a", "a")
+	other := repo.AddWorktree("third")
+	link(t, file, filepath.Join(other.Dir(), ".env.local"))
+	assertCopied(t, other, ".env.local", secret)
 }
 
-// index puts a link in the index under a name that need not be the one on disk.
-func index(t *testing.T, repo *gittest.Repo, name, target string) {
+// The branch's link is there both times womm looks, but git answers while another
+// branch is checked out.
+func TestLinkDuringTwoGitSwitches(t *testing.T) {
+	t.Parallel()
+
+	main, _ := project(t)
+	_, file := outsideFile(t)
+
+	for _, repo := range []*gittest.Repo{main, main.AddWorktree("other")} {
+		branch := repo.Git("symbolic-ref", "--short", "HEAD")
+		repo.Checkout("trap-" + branch)
+		link(t, file, filepath.Join(repo.Dir(), ".env.local"))
+		repo.Git("add", "--force", ".env.local")
+		repo.Commit("trap")
+
+		cleanCopy := gittest.TempDir(t)
+		switching := gitWith(t, `case " $* " in
+*' ls-files '*) "$git" checkout --quiet '`+branch+`' || exit 99 ;;
+*' check-ignore '*)
+	"$git" "$@"
+	code=$?
+	"$git" checkout --quiet 'trap-`+branch+`' || exit 99
+	exit $code
+	;;
+esac
+exec "$git" "$@"
+`)
+
+		files, err := Copy(t.Context(), discover(t, repo, switching), []string{".env.local"}, cleanCopy)
+		if !errors.Is(err, ErrChanged) || files != nil {
+			t.Errorf("Copy = %d files and error %v, want %v", len(files), err, ErrChanged)
+		}
+
+		assertHolds(t, cleanCopy, nil)
+	}
+}
+
+// One switch ends between the first look at the branch's link and the questions.
+// Another has brought the link back by the second look, but not yet its index. Only
+// the index from before the first look shows it.
+func TestLinkBetweenGitSwitches(t *testing.T) {
+	t.Parallel()
+
+	repo, cleanCopy := project(t)
+	_, file := outsideFile(t)
+	path := filepath.Join(repo.Dir(), ".env.local")
+
+	repo.Checkout("trap")
+	link(t, file, path)
+	repo.Git("add", "--force", ".env.local")
+	repo.Commit("trap")
+
+	looks := 0
+	c := newCopier(discover(t, repo))
+	c.readlink = func(root *os.Root, name string) (string, error) {
+		looks++
+		if looks == 2 {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+
+			link(t, file, path)
+		}
+
+		target, err := root.Readlink(name)
+
+		if looks == 1 {
+			repo.Git("checkout", "--quiet", gittest.Branch)
+			// Something of the developer's own is there meanwhile.
+			link(t, "mine", path)
+		}
+
+		return target, err
+	}
+
+	files, err := c.copy(t.Context(), []string{".env.local"}, cleanCopy)
+	if !errors.Is(err, ErrChanged) || files != nil || looks != 2 {
+		t.Errorf("Copy = %d files and error %v after %d looks, want %v after 2", len(files), err, looks, ErrChanged)
+	}
+
+	assertHolds(t, cleanCopy, nil)
+}
+
+// Whatever the link says after the second look is not followed.
+func TestLinkIsReadTwice(t *testing.T) {
+	t.Parallel()
+
+	repo, cleanCopy := project(t)
+	repo.Write("mine", "inside")
+	link(t, "mine", filepath.Join(repo.Dir(), ".env.local"))
+
+	looks := 0
+	c := newCopier(discover(t, repo))
+	c.readlink = func(root *os.Root, name string) (string, error) {
+		looks++
+
+		return root.Readlink(name)
+	}
+
+	if _, err := c.copy(t.Context(), []string{".env.local"}, cleanCopy); err != nil || looks != 2 {
+		t.Errorf("error = %v after %d looks, want none after 2", err, looks)
+	}
+}
+
+func TestIndexIsCurrent(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		name    string
+		missing bool
+		command string
+		want    bool
+	}{
+		{"same", false, "true", true},
+		{"replaced by an equal one", false, "cp -p index new && mv new index", false},
+		{"longer, with the same time", false, "cp -p index old && echo >>index && touch -r old index", false},
+		{"touched", false, "touch -t 202001010000 index", false},
+		{"removed", false, "rm index", false},
+		{"never there", true, "true", true},
+		{"made", true, "touch index", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			folder := gittest.TempDir(t)
+			if !test.missing {
+				write(t, filepath.Join(folder, "index"), "index")
+			}
+
+			index, err := openIndex(folder)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer index.close()
+
+			command := exec.CommandContext(t.Context(), "sh", "-c", test.command) //nolint:gosec // The commands are the ones above.
+			command.Dir = folder
+
+			if output, err := command.CombinedOutput(); err != nil {
+				t.Fatalf("%v: %s", err, output)
+			}
+
+			if got := index.isCurrent(); got != test.want {
+				t.Errorf("current = %t, want %t", got, test.want)
+			}
+		})
+	}
+}
+
+// addLink puts a link in the index under a name that need not be the one on disk.
+func addLink(t *testing.T, repo *gittest.Repo, name, target string) {
 	t.Helper()
 
 	hash := repo.GitInput([]byte(target), "hash-object", "-w", "--stdin")
@@ -296,7 +479,7 @@ exec "$git" "$@"
 			_, file := outsideFile(t)
 			repo.Write("conf/keep", "")
 			link(t, file, filepath.Join(repo.Dir(), test.entry))
-			index(t, repo, test.tracked, file)
+			addLink(t, repo, test.tracked, file)
 
 			for _, ignoreCase := range []string{"false", "true"} {
 				repo.Git("config", "core.ignorecase", ignoreCase)
@@ -320,6 +503,7 @@ func TestTrackedLinkInOtherCapitals(t *testing.T) {
 		{".env.a", ".ENV.a"},
 		{"conf/key", "Conf/key"},
 		{"conf/a/key", "conf/A/key"},
+		{"conf/\u00c9/key", "conf/\u00e9/key"},
 	} {
 		repo, cleanCopy := project(t)
 		_, file := outsideFile(t)
@@ -330,12 +514,78 @@ func TestTrackedLinkInOtherCapitals(t *testing.T) {
 
 		want := ErrMissing
 		if ignoresCase(t) {
-			want = ErrOtherName
+			want = ErrTracked
 		}
 
 		assertRefused(t, repo, cleanCopy, want, test.entry)
 		assertHolds(t, cleanCopy, nil)
 	}
+}
+
+// Git tracks the link in a folder whose name it does not take for the entry's, but
+// the file system does. A commit with `\u00c9/a` and `\u00e9/key` leaves this
+// behind: the folder has the name that git wrote first.
+func TestTrackedLinkUnderNameOnlyTheDiskKnows(t *testing.T) {
+	t.Parallel()
+
+	for name, test := range map[string]struct{ entry, tracked string }{
+		"capitals beyond ASCII": {"\u00c9", "\u00e9"},
+		"sign for the same":     {"k", "\u212a"},
+		"composed on the disk":  {"\u00e9", "e\u0301"},
+		"sign and decomposed":   {"A\u030a", "\u212b"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			repo, cleanCopy := project(t)
+			_, file := outsideFile(t)
+			entry, tracked := "conf/"+test.entry+"/key", "conf/"+test.tracked+"/key"
+
+			repo.Write(filepath.Dir(entry)+"/a", "")
+			link(t, file, filepath.Join(repo.Dir(), entry))
+			addLink(t, repo, tracked, file)
+
+			// Where these are two names, a hard link makes them one file.
+			if _, err := os.Lstat(filepath.Join(repo.Dir(), tracked)); err != nil {
+				if runtime.GOOS == "darwin" {
+					t.Fatalf("this test proves nothing on macOS when the temporary folder keeps %q and %q apart. Set TMPDIR to a folder that does not", entry, tracked)
+				}
+
+				repo.Write(filepath.Dir(tracked)+"/a", "")
+
+				if err := os.Link(filepath.Join(repo.Dir(), entry), filepath.Join(repo.Dir(), tracked)); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			_, err := Copy(t.Context(), discover(t, repo), []string{entry}, cleanCopy)
+			if !errors.Is(err, ErrTracked) || !strings.Contains(err.Error(), strconv.Quote(tracked)) {
+				t.Errorf("error = %v, want %v with git's name %q", err, ErrTracked, tracked)
+			}
+
+			assertHolds(t, cleanCopy, nil)
+		})
+	}
+}
+
+// The limit is written out here, so that a change of it is noticed.
+func TestChainOfLinks(t *testing.T) {
+	t.Parallel()
+
+	repo, cleanCopy := project(t)
+	outside, last := outsideFile(t)
+
+	for i := range 41 {
+		next := filepath.Join(outside, fmt.Sprint(i))
+		link(t, last, next)
+		last = next
+	}
+
+	link(t, filepath.Join(outside, "39"), filepath.Join(repo.Dir(), ".env.a"))
+	link(t, filepath.Join(outside, "40"), filepath.Join(repo.Dir(), ".env.b"))
+
+	assertCopied(t, repo, ".env.a", secret)
+	assertRefused(t, repo, cleanCopy, ErrLinkLoop, ".env.b")
 }
 
 func TestOtherRepositories(t *testing.T) {
@@ -378,7 +628,7 @@ func TestFolderInPlaceOfTrackedFile(t *testing.T) {
 	t.Parallel()
 
 	repo, _ := project(t)
-	index(t, repo, "new", "content")
+	addLink(t, repo, "new", "content")
 	repo.Write("new/.env", secret)
 	assertCopied(t, repo, "new/.env", secret)
 }
@@ -390,14 +640,18 @@ func TestGitFails(t *testing.T) {
 
 	repo, cleanCopy := project(t)
 	repo.Write("conf/.env", secret)
+	link(t, filepath.Join(repo.Dir(), "conf", ".env"), filepath.Join(repo.Dir(), ".env.link"))
 
 	for _, words := range []string{"ls-files --stage", "precomposeunicode=false ls-files", "precomposeunicode=true ls-files", "check-ignore"} {
 		failing := gitWith(t, "case \" $* \" in *'"+words+" '*) exit 128 ;; esac\nexec \"$git\" \"$@\"\n")
-		files, err := Copy(t.Context(), discover(t, repo, failing), []string{"conf/.env"}, cleanCopy)
 
-		failure, ok := errors.AsType[*git.CommandError](err)
-		if !ok || failure.ExitCode != 128 || files != nil {
-			t.Errorf("with a failing git %s, Copy = %d files and error %v", words, len(files), err)
+		for _, entry := range []string{"conf/.env", ".env.link"} {
+			files, err := Copy(t.Context(), discover(t, repo, failing), []string{entry}, cleanCopy)
+
+			failure, ok := errors.AsType[*git.CommandError](err)
+			if !ok || failure.ExitCode != 128 || files != nil {
+				t.Errorf("with a failing git %s, Copy(%q) = %d files and error %v", words, entry, len(files), err)
+			}
 		}
 
 		assertHolds(t, cleanCopy, nil)

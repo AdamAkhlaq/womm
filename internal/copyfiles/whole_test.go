@@ -15,36 +15,25 @@ import (
 	"github.com/AdamAkhlaq/womm/internal/gittest"
 )
 
-// copierFor returns what Copy uses, for a test to replace a part of.
-func copierFor(t *testing.T, repo *gittest.Repo) *copier {
-	t.Helper()
-
-	return &copier{
-		repository: discover(t, repo),
-		reader:     func(source *os.File) io.Reader { return source },
-		write:      (*os.File).Write,
-	}
-}
-
+// The limits are written out here, because the decision note names them.
 func TestSizeLimits(t *testing.T) {
 	t.Parallel()
 
+	const largest = 10 << 20
+
 	repo, cleanCopy := project(t)
+	entries := []string{".env.1", ".env.2", ".env.3", ".env.4", ".env.5"}
 
-	var entries []string
-
-	for name := 'a'; len(entries) < maxTotal/maxSize; name++ {
-		entry := ".env." + string(name)
-		repo.Write(entry, strings.Repeat("a", maxSize))
-		entries = append(entries, entry)
+	for _, entry := range entries {
+		repo.Write(entry, strings.Repeat("a", largest))
 	}
 
 	files, err := Copy(t.Context(), discover(t, repo), entries, cleanCopy)
-	if err != nil || len(files) != len(entries) || len(files[0].Content) != maxSize {
-		t.Fatalf("%d files of %d bytes gave %d files and error %v", len(entries), maxSize, len(files), err)
+	if err != nil || len(files) != len(entries) || len(files[0].Content) != largest {
+		t.Fatalf("%d files of %d bytes gave %d files and error %v", len(entries), largest, len(files), err)
 	}
 
-	repo.Write(".env.larger", strings.Repeat("a", maxSize+1))
+	repo.Write(".env.larger", strings.Repeat("a", largest+1))
 	assertRefused(t, repo, gittest.TempDir(t), ErrTooLarge, ".env.larger")
 
 	repo.Write(".env.one", "1")
@@ -58,7 +47,7 @@ func TestReadingIsBounded(t *testing.T) {
 	repo, cleanCopy := project(t)
 	repo.Write(".env.local", "")
 
-	c := copierFor(t, repo)
+	c := newCopier(discover(t, repo))
 	c.reader = func(*os.File) io.Reader {
 		return io.MultiReader(strings.NewReader(strings.Repeat("a", 2*maxSize)), iotest.ErrReader(errors.New("read too far")))
 	}
@@ -74,7 +63,7 @@ func TestFileGrowsWhileItIsRead(t *testing.T) {
 	repo, cleanCopy := project(t)
 	repo.Write(".env.local", "old")
 
-	c := copierFor(t, repo)
+	c := newCopier(discover(t, repo))
 	c.reader = func(source *os.File) io.Reader {
 		repo.Write(".env.local", "longer than before")
 
@@ -93,7 +82,7 @@ func TestFailedReadLeavesNoFile(t *testing.T) {
 	repo, cleanCopy := project(t)
 	repo.Write(".env.local", secret)
 
-	c := copierFor(t, repo)
+	c := newCopier(discover(t, repo))
 	c.reader = func(source *os.File) io.Reader {
 		return io.MultiReader(io.LimitReader(source, 3), iotest.ErrReader(syscall.EIO))
 	}
@@ -132,7 +121,7 @@ func TestFailedWriteLeavesNoFile(t *testing.T) {
 			repo, cleanCopy := project(t)
 			repo.Write("new/.env", secret)
 
-			c := copierFor(t, repo)
+			c := newCopier(discover(t, repo))
 			c.write = test.write
 
 			files, err := c.copy(t.Context(), []string{"new/.env"}, cleanCopy)
@@ -155,7 +144,7 @@ func TestSourceChangesDuringCopy(t *testing.T) {
 
 	var opened []*os.File
 
-	c := copierFor(t, repo)
+	c := newCopier(discover(t, repo))
 	c.reader = func(source *os.File) io.Reader {
 		opened = append(opened, source)
 
@@ -200,7 +189,7 @@ func TestCleanCopyIsReplaced(t *testing.T) {
 		write(t, filepath.Join(cleanCopy, "a"), "a")
 		write(t, filepath.Join(outside, "new", ".env"), "untouched")
 
-		c := copierFor(t, repo)
+		c := newCopier(discover(t, repo))
 		c.repository = discover(t, repo, gitThen(t, "check-ignore", "mv '"+cleanCopy+"' '"+cleanCopy+".moved' && ln -s '"+outside+"' '"+cleanCopy+"'"))
 		c.write = func(file *os.File, content []byte) (int, error) {
 			written, err := file.Write(content)
@@ -231,7 +220,7 @@ func TestInterrupted(t *testing.T) {
 	cause := errors.New("interrupted")
 	ctx, cancel := context.WithCancelCause(t.Context())
 
-	c := copierFor(t, repo)
+	c := newCopier(discover(t, repo))
 	c.write = func(file *os.File, content []byte) (int, error) {
 		cancel(cause)
 

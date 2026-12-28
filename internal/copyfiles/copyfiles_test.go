@@ -338,16 +338,21 @@ func TestRefusedSources(t *testing.T) {
 			link(t, ".env.b", filepath.Join(repo.Dir(), ".env.a"))
 			link(t, ".env.a", filepath.Join(repo.Dir(), ".env.b"))
 		}},
-		{"links in a circle outside", ".env.a", ErrLinkLoop, func(t *testing.T, repo *gittest.Repo, outside string) {
-			t.Helper()
-			link(t, "circle", filepath.Join(outside, "circle"))
-			link(t, filepath.Join(outside, "circle"), filepath.Join(repo.Dir(), ".env.a"))
-		}},
 		{"dangling link to the outside", ".env.a", ErrDanglingLink, func(t *testing.T, repo *gittest.Repo, outside string) {
 			t.Helper()
 			link(t, filepath.Join(outside, "nothing"), filepath.Join(repo.Dir(), ".env.a"))
 		}},
+		{"link through a file outside", ".env.a", syscall.ENOTDIR, func(t *testing.T, repo *gittest.Repo, outside string) {
+			t.Helper()
+			link(t, filepath.Join(outside, "id_rsa", "a"), filepath.Join(repo.Dir(), ".env.a"))
+		}},
 		{"name that is too long", ".env" + strings.Repeat("a", 300), ErrNameTooLong, nil},
+		{"folder name that is too long", strings.Repeat("a", 300) + "/.env", ErrNameTooLong, nil},
+		{"link in the middle", "conf/a/b/.env", ErrBehindLink, func(t *testing.T, repo *gittest.Repo, _ string) {
+			t.Helper()
+			repo.Write("conf/other/b/.env", secret)
+			link(t, "other", filepath.Join(repo.Dir(), "conf", "a"))
+		}},
 		{"file as parent", ".env.local/a", ErrNotFolder, func(_ *testing.T, repo *gittest.Repo, _ string) {
 			repo.Write(".env.local", secret)
 		}},
@@ -369,9 +374,9 @@ func TestRefusedSources(t *testing.T) {
 	}
 }
 
-// pipe makes a named pipe with no writer. Opening it for reading must not wait.
-// If something does wait, opening it for writing succeeds, which fails the test
-// and lets the reader go on. So the time between two looks decides nothing.
+// pipe makes a named pipe with no writer. Opening it for reading must not wait,
+// which TestOpeningDoesNotWait checks. If something does wait, this lets it go on,
+// so that the tests end. It decides nothing itself.
 func pipe(t *testing.T, path string) {
 	t.Helper()
 
@@ -402,11 +407,25 @@ func pipe(t *testing.T, path string) {
 
 			if writer, err := os.OpenFile(path, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil { //nolint:gosec // The test made the pipe.
 				_ = writer.Close()
-
-				t.Error("opening the named pipe waited for a writer")
 			}
 		}
 	}()
+}
+
+func TestOpeningDoesNotWait(t *testing.T) {
+	t.Parallel()
+
+	var flags int
+
+	_, _ = openSource(func(_ string, flag int, _ fs.FileMode) (*os.File, error) {
+		flags = flag
+
+		return nil, fs.ErrNotExist
+	}, "")
+
+	if flags != os.O_RDONLY|syscall.O_NONBLOCK {
+		t.Errorf("flags = %#x, want reading only, without waiting", flags)
+	}
 }
 
 func TestRefusedPaths(t *testing.T) {
@@ -457,6 +476,11 @@ func TestRefusedDestinations(t *testing.T) {
 		}, func(string) map[string]string {
 			return map[string]string{"conf/a/b": "-> other", "conf/a/other/a": "a"}
 		}},
+		{"deep link in the middle", ErrBehindCommittedLink, func(t *testing.T, cleanCopy, _ string) {
+			t.Helper()
+			write(t, filepath.Join(cleanCopy, "conf", "other", "b", "a"), "a")
+			link(t, "other", filepath.Join(cleanCopy, "conf", "a"))
+		}, func(string) map[string]string { return map[string]string{"conf/a": "-> other", "conf/other/b/a": "a"} }},
 		{"file as parent", ErrNotFolder, func(t *testing.T, cleanCopy, _ string) {
 			t.Helper()
 			write(t, filepath.Join(cleanCopy, "conf"), "a")
@@ -493,6 +517,22 @@ func TestRefusedDestinations(t *testing.T) {
 			})
 			assertHolds(t, cleanCopy, test.holds(outside))
 		})
+	}
+}
+
+// The message says which folder in the path is wrong.
+func TestErrorNamesFolder(t *testing.T) {
+	t.Parallel()
+
+	repo, cleanCopy := project(t)
+	repo.Write("conf/a/file", "")
+	link(t, "a", filepath.Join(repo.Dir(), "conf", "link"))
+
+	for _, folder := range []string{"conf/a/file", "conf/link"} {
+		_, err := Copy(t.Context(), discover(t, repo), []string{folder + "/b/.env"}, cleanCopy)
+		if err == nil || !strings.Contains(err.Error(), `"`+folder+`"`) {
+			t.Errorf("error = %v, want one that names %q", err, folder)
+		}
 	}
 }
 

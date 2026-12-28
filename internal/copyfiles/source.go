@@ -3,6 +3,7 @@ package copyfiles
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -15,12 +16,13 @@ import (
 	"github.com/AdamAkhlaq/womm/internal/git"
 )
 
-const (
-	maxLinks = 40
+const maxLinks = 40
 
+// openSource opens a file to read it, with os.OpenFile or the same of a root.
+func openSource(open func(name string, flag int, mode fs.FileMode) (*os.File, error), name string) (*os.File, error) {
 	// Without O_NONBLOCK, opening a named pipe would wait for a writer.
-	readOnly = os.O_RDONLY | syscall.O_NONBLOCK
-)
+	return open(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+}
 
 // read reads the file of one entry. Everything inside the working folder is
 // reached through c.project, which no link can leave. The only link that is
@@ -53,37 +55,93 @@ func (c *copier) read(ctx context.Context, entry string) (*File, error) {
 		return nil, err
 	}
 
-	return c.readFile(entry, func() (*os.File, error) { return c.project.OpenFile(entry, readOnly, 0) })
+	return c.readFile(entry, func() (*os.File, error) { return openSource(c.project.OpenFile, entry) })
 }
 
 // readLink reads the file that an entry links to. It asks git about the link
 // between two looks at it, and follows only the target it saw both times.
+//
+// Git may change the working folder meanwhile, and writes the files before the
+// index. So a link that it has just brought still counts as untracked, but git
+// holds index.lock until both agree. No lock after reading the link, and the same
+// index before and after everything else, mean that the answers are about the
+// link that was read. The order of these steps matters.
 func (c *copier) readLink(ctx context.Context, entry string) (*File, error) {
-	if err := requireExactNames(c.project, entry); err != nil {
+	index, err := openIndex(c.repository.GitDir)
+	if err != nil {
 		return nil, err
 	}
+	defer index.close()
 
-	target, err := c.project.Readlink(entry)
+	target, err := c.readlink(c.project, entry)
 	if err != nil {
 		return nil, ErrChanged
 	}
 
-	// Git writes the working files before the index. While it does, a link that it
-	// has just brought still counts as untracked. It holds this file until both
-	// agree.
-	if _, err := os.Lstat(filepath.Join(c.repository.GitDir, "index.lock")); !errors.Is(err, fs.ErrNotExist) {
-		return nil, ErrChanged
+	lock := filepath.Join(c.repository.GitDir, "index.lock")
+	if _, err := os.Lstat(lock); !errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("%q: %w", lock, ErrIndexLocked)
+	}
+
+	if err := c.requireOwnLink(ctx, entry); err != nil {
+		return nil, err
 	}
 
 	if err := c.requireIgnored(ctx, entry); err != nil {
 		return nil, err
 	}
 
-	if again, err := c.project.Readlink(entry); err != nil || again != target {
+	if again, err := c.readlink(c.project, entry); err != nil || again != target || !index.isCurrent() {
 		return nil, ErrChanged
 	}
 
 	return c.readFile(entry, func() (*os.File, error) { return c.openTarget(entry, target) })
+}
+
+// index is git's index as it was at one moment.
+type index struct {
+	path string
+	// file is nil when there was no index. It stays open, because a file number
+	// can be used again once nothing refers to the file.
+	file *os.File
+	info fs.FileInfo
+}
+
+func openIndex(gitDir string) (*index, error) {
+	name := filepath.Join(gitDir, "index")
+
+	file, err := openSource(os.OpenFile, name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return &index{path: name}, nil
+	}
+
+	if err != nil {
+		return nil, cannotReadIndex(err)
+	}
+
+	info, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+
+		return nil, cannotReadIndex(err)
+	}
+
+	return &index{path: name, file: file, info: info}, nil
+}
+
+func (i *index) isCurrent() bool {
+	now, err := os.Stat(i.path)
+	if err != nil || i.file == nil {
+		return i.file == nil && errors.Is(err, fs.ErrNotExist)
+	}
+
+	return os.SameFile(now, i.info) && now.ModTime().Equal(i.info.ModTime()) && now.Size() == i.info.Size()
+}
+
+func (i *index) close() {
+	if i.file != nil {
+		_ = i.file.Close()
+	}
 }
 
 func (c *copier) readFile(entry string, open func() (*os.File, error)) (*File, error) {
@@ -152,7 +210,7 @@ func (c *copier) openTarget(entry, target string) (*os.File, error) {
 	}
 
 	// Not cleaned, because `a/..` need not lead back when `a` is a link.
-	return c.project.OpenFile(path.Dir(entry)+"/"+target, readOnly, 0)
+	return openSource(c.project.OpenFile, path.Dir(entry)+"/"+target)
 }
 
 // openOutside opens an absolute path. It follows the links on the way one by one,
@@ -194,11 +252,12 @@ func (c *copier) openOutside(target string) (*os.File, error) {
 		}
 
 		if os.SameFile(info, project) {
-			return c.project.OpenFile("./"+strings.Join(rest, "/"), readOnly, 0)
+			return openSource(c.project.OpenFile, "./"+strings.Join(rest, "/"))
 		}
 
 		if len(rest) == 0 {
-			return os.OpenFile(at, readOnly, 0) //nolint:gosec // The developer's own link leads here, and not through the working folder.
+			// The developer's own link leads here, and not through the working folder.
+			return openSource(os.OpenFile, at)
 		}
 
 		// Nothing in `at` is a link, so `..` is the folder above.
@@ -206,25 +265,33 @@ func (c *copier) openOutside(target string) (*os.File, error) {
 	}
 }
 
-// requireExactNames refuses a link when the file system found any part of its
-// path under another spelling. Git may then not recognise it as the tracked link
-// that it is.
-func requireExactNames(root *os.Root, entry string) error {
-	for _, name := range append(folders(entry), entry) {
-		folder, err := root.Open(path.Dir(name))
-		if err != nil {
-			return cannotRead(err)
+// requireOwnLink refuses a link that is one of the links git tracks, whatever name
+// git has for it. The file system decides which names are the same: macOS ignores
+// capitals and Unicode forms in most scripts, and git only some of them.
+func (c *copier) requireOwnLink(ctx context.Context, entry string) error {
+	link, err := c.project.Lstat(entry)
+	if err != nil {
+		return ErrChanged
+	}
+
+	records, err := c.git(ctx, "ls-files", "--stage", "-z")
+	if err != nil {
+		return err
+	}
+
+	for record := range strings.SplitSeq(string(records), "\x00") {
+		_, name, _ := strings.Cut(record, "\t")
+		if !strings.HasPrefix(record, "120000 ") {
+			continue
 		}
 
-		names, err := folder.Readdirnames(-1)
-		_ = folder.Close()
-
-		if err != nil {
-			return cannotRead(err)
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
 		}
 
-		if !slices.Contains(names, path.Base(name)) {
-			return ErrOtherName
+		// A tracked link that is not there is not this one.
+		if tracked, err := c.project.Lstat(name); err == nil && os.SameFile(tracked, link) {
+			return fmt.Errorf("%q: %w", name, ErrTracked)
 		}
 	}
 

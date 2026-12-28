@@ -47,13 +47,7 @@ type File struct {
 // It stops at the first problem. The files before that one stay in the clean
 // copy, so the caller must remove the clean copy as a whole.
 func Copy(ctx context.Context, repository *git.Repository, entries []string, cleanCopy string) ([]File, error) {
-	c := copier{
-		repository: repository,
-		reader:     func(source *os.File) io.Reader { return source },
-		write:      (*os.File).Write,
-	}
-
-	return c.copy(ctx, entries, cleanCopy)
+	return newCopier(repository).copy(ctx, entries, cleanCopy)
 }
 
 type copier struct {
@@ -63,9 +57,19 @@ type copier struct {
 	// total is the size of the files read so far.
 	total int
 
-	// Tests replace these two.
-	reader func(source *os.File) io.Reader
-	write  func(target *os.File, content []byte) (int, error)
+	// Tests replace these three.
+	readlink func(root *os.Root, name string) (string, error)
+	reader   func(source *os.File) io.Reader
+	write    func(target *os.File, content []byte) (int, error)
+}
+
+func newCopier(repository *git.Repository) *copier {
+	return &copier{
+		repository: repository,
+		readlink:   (*os.Root).Readlink,
+		reader:     func(source *os.File) io.Reader { return source },
+		write:      (*os.File).Write,
+	}
 }
 
 func (c *copier) copy(ctx context.Context, entries []string, cleanCopy string) ([]File, error) {

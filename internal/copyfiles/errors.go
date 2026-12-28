@@ -36,18 +36,18 @@ var (
 	ErrNotFolder = errors.New("part of the path of this `copy` file is not a folder. Correct the path in womm.yml, or replace what is there with a folder, and try again")
 	// ErrNameTooLong means that the file system does not take names this long.
 	ErrNameTooLong = errors.New("the path of this `copy` file, or of what it links to, is longer than the file system allows. Use a shorter one and try again")
-	// ErrOtherName means that the file system took something with another spelling
-	// for a part of the entry.
-	ErrOtherName = errors.New("this `copy` file is a symbolic link, and its path is spelled differently in the working folder, for example in capitals. Write it in womm.yml exactly as it is there, and try again")
 	// ErrOtherRepository means that the file belongs to a submodule or to another
 	// repository inside the working folder.
 	ErrOtherRepository = errors.New("this `copy` file is inside a submodule or another git repository, which has tracked files and ignore rules of its own. Keep the file outside that folder, name it there in womm.yml, and try again")
 	// ErrTracked means that git tracks the file.
-	ErrTracked = errors.New("git tracks this `copy` file, or one whose name differs only in capitals, so the clean copy has it as it was committed. Remove it from `copy` in womm.yml. If it was committed by mistake, run `git rm --cached` on it, add it to .gitignore and commit. Then try again")
+	ErrTracked = errors.New("git tracks this `copy` file, or one whose name the file system takes for the same, so the clean copy has it as it was committed. Remove it from `copy` in womm.yml. If it was committed by mistake, run `git rm --cached` on it, add it to .gitignore and commit. Then try again")
 	// ErrNotIgnored means that git neither tracks nor ignores the file.
 	ErrNotIgnored = errors.New("git does not ignore this `copy` file. Commit it and remove it from `copy` in womm.yml, or add it to .gitignore if it must stay out of the repository, and try again")
-	// ErrChanged means that the working folder changed while a link was judged.
-	ErrChanged = errors.New("this `copy` file is a symbolic link that changed, or git was changing the working folder, while womm looked at it. Wait until nothing else works in the folder and try again. If no git command is running, a file named index.lock in the git directory was left by one that crashed: remove it")
+	// ErrChanged means that the working folder or git's index changed while a link
+	// was judged.
+	ErrChanged = errors.New("this `copy` file is a symbolic link, and it or git's index changed while womm looked at it. Wait until nothing else works in the folder and try again")
+	// ErrIndexLocked means that git has its index locked.
+	ErrIndexLocked = errors.New("this file is there while git changes the working folder, and womm cannot tell meanwhile whether a `copy` file that is a symbolic link belongs to the repository. Wait until git is done and try again. If no git command is running, one that crashed left the file: remove it")
 	// ErrTooLarge means that the file is over the limit for one file.
 	ErrTooLarge = fmt.Errorf("this `copy` file is larger than %d MiB, and womm holds these files in memory. Remove it from `copy` in womm.yml, and let `setup` or a check fetch or make it instead", maxSize>>20)
 	// ErrTotalTooLarge means that the files so far are over the limit together.
@@ -69,6 +69,10 @@ func cannotRead(err error) error {
 	default:
 		return fmt.Errorf("womm could not read this `copy` file: %w. Correct the problem and try again", err)
 	}
+}
+
+func cannotReadIndex(err error) error {
+	return fmt.Errorf("womm could not read git's index: %w. Correct the problem and try again", err)
 }
 
 func cannotWrite(err error) error {
