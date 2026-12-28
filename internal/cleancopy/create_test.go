@@ -2,13 +2,17 @@ package cleancopy
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"runtime/debug"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -45,14 +49,19 @@ func sourceIn(t *testing.T, repo *gittest.Repo, cacheDir string) *Source {
 	return &Source{Git: found, Project: project, Storage: place, Store: store}
 }
 
-func exact(commit string) snapshot.Snapshot {
-	return snapshot.Snapshot{Kind: snapshot.Exact, Commit: commit}
+func exact(t *testing.T, source *Source, commit string) snapshot.Snapshot {
+	t.Helper()
+
+	taken, err := source.Store.Exact(t.Context(), commit)
+	must(t, err)
+
+	return taken
 }
 
 func created(t *testing.T, source *Source, commit string) *Copy {
 	t.Helper()
 
-	made, err := Create(t.Context(), source, exact(commit))
+	made, err := Create(t.Context(), source, exact(t, source, commit))
 	must(t, err)
 
 	return made
@@ -77,6 +86,20 @@ func filled(t *testing.T, repo *gittest.Repo) *gittest.Repo {
 	repo.Commit("second")
 
 	return repo
+}
+
+// refused returns the error of a Create that must fail and leave nothing.
+func refused(t *testing.T, source *Source, tested snapshot.Snapshot, want error) error {
+	t.Helper()
+
+	made, err := Create(t.Context(), source, tested)
+	if made != nil || !errors.Is(err, want) {
+		t.Errorf("Create = %v, %v, want no copy and the error %v", made, err, want)
+	}
+
+	assertNothingLeft(t, source)
+
+	return err
 }
 
 // inCopy returns the copy as a check sees it: with plain git and the developer's
@@ -174,10 +197,7 @@ func TestCreateNeedsRealFolder(t *testing.T) {
 	path, err := source.Storage.CopyPath()
 	must(t, err, os.Remove(filepath.Dir(path)), os.Symlink(outside, filepath.Dir(path)))
 
-	if _, err := Create(t.Context(), source, exact(repo.Git("rev-parse", "HEAD"))); !errors.Is(err, ErrLinkedFolder) {
-		t.Errorf("error = %v, want ErrLinkedFolder", err)
-	}
-
+	_ = refused(t, source, exact(t, source, repo.Git("rev-parse", "HEAD")), ErrLinkedFolder)
 	assertHolds(t, outside)
 }
 
@@ -194,13 +214,26 @@ func TestCannotInitialise(t *testing.T) {
 	shallow := filepath.Join(source.Project.CommonDir, "shallow")
 	must(t, os.Mkdir(shallow, 0o700))
 
-	_, err = Create(t.Context(), source, exact(repo.Git("rev-parse", "HEAD")))
-	if !errors.Is(err, syscall.EISDIR) {
-		t.Errorf("error = %v, want one caused by the folder", err)
-	}
-
+	err = refused(t, source, exact(t, source, repo.Git("rev-parse", "HEAD")), syscall.EISDIR)
 	assertSays(t, err, "could not make its clean copy", path, shallow, "try again")
-	assertNothingLeft(t, source)
+}
+
+func TestCreateLeavesNothingOpen(t *testing.T) { //nolint:paralleltest // Other tests open files too.
+	// Go closes files that nothing refers to when it collects garbage.
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+
+	repo := sample(t)
+	source := sourceOf(t, repo)
+	head := repo.Git("rev-parse", "HEAD")
+
+	// Go opens files of its own the first time that it needs them.
+	_ = created(t, source, head)
+	before := openFiles(t)
+	_ = created(t, source, head)
+
+	if after := openFiles(t); after != before {
+		t.Errorf("%d files are open after a second copy, and %d were before", after, before)
+	}
 }
 
 func TestCreateReplacesLeftover(t *testing.T) {
@@ -482,9 +515,7 @@ func TestObjectLostAfterSnapshot(t *testing.T) {
 			source := sourceOf(t, repo)
 			head := repo.Git("rev-parse", "HEAD")
 
-			_, err := source.Store.Exact(t.Context(), head)
-			must(t, err)
-
+			taken := exact(t, source, head)
 			hash := repo.Git("rev-parse", test.object)
 			object := filepath.Join(repo.Dir(), ".git", "objects", hash[:2], hash[2:])
 			must(t, os.Remove(object))
@@ -493,11 +524,7 @@ func TestObjectLostAfterSnapshot(t *testing.T) {
 				write(t, object, "")
 			}
 
-			if _, err := Create(t.Context(), source, exact(head)); !errors.Is(err, test.want) {
-				t.Errorf("error = %v, want %v", err, test.want)
-			}
-
-			assertNothingLeft(t, source)
+			_ = refused(t, source, taken, test.want)
 		})
 	}
 }
@@ -514,30 +541,169 @@ func TestRequiredFilterThatFails(t *testing.T) {
 
 	source := sourceOf(t, repo)
 
-	if _, err := Create(t.Context(), source, exact(head)); !errors.Is(err, ErrCheckout) || !strings.Contains(err.Error(), "the reason") {
-		t.Errorf("error = %v, want ErrCheckout with what the filter printed", err)
-	}
+	err := refused(t, source, exact(t, source, head), ErrCheckout)
+	assertSays(t, err, "the reason")
 
-	assertNothingLeft(t, source)
+	if _, ok := errors.AsType[*git.CommandError](err); !ok {
+		t.Errorf("error = %v, want git's own error in it", err)
+	}
 }
 
-// Git reports success here, as it may in ways that womm does not know of.
-func TestCheckoutThatLeavesFileOut(t *testing.T) {
+// Git reports success for all of these. The filter belongs to the last file, so
+// the others are written by then.
+func TestCheckoutThatIsNotLikeTheCommit(t *testing.T) {
+	t.Parallel()
+
+	for name, test := range map[string]struct {
+		filter string
+		want   error
+		names  string
+	}{
+		"file gone":              {"rm a", ErrIncomplete, `"a"`},
+		"folder gone":            {"rm -r src", ErrIncomplete, `"src"`},
+		"file is a link":         {"rm run.sh; ln -s a run.sh", ErrAltered, `"run.sh"`},
+		"link is a file":         {"rm link; echo >link", ErrAltered, `"link"`},
+		"program is a file":      {"chmod a-x run.sh", ErrAltered, `"run.sh"`},
+		"file is a program":      {"chmod u+x a", ErrAltered, `"a"`},
+		"folder is a link":       {"mv src moved; ln -s moved src", ErrAltered, `"src"`},
+		"deep folder is a link":  {"mv src/deep moved; ln -s ../moved src/deep", ErrAltered, `"src/deep"`},
+		"folder leads outside":   {`rm -r src; ln -s "$OUTSIDE" src`, ErrAltered, `"src"`},
+		"git folder is a link":   {"mv .git moved; ln -s moved .git", ErrAltered, `".git"`},
+		"HEAD moved":             {"git update-ref --no-deref HEAD HEAD~1", ErrAltered, "HEAD"},
+		"HEAD is on a branch":    {"git update-ref refs/heads/new HEAD; git symbolic-ref HEAD refs/heads/new", ErrAltered, "refs/heads/new"},
+		"object lost since then": {`rm a "$OBJECT"`, snapshot.ErrIncompleteCommit, "object"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			repo := sample(t)
+			repo.Write(".gitattributes", "z filter=changing\n")
+			repo.Write("z", "last\n")
+			head := repo.Commit("filter")
+
+			outside := gittest.TempDir(t)
+			write(t, filepath.Join(outside, "deep", "b"), "two\n")
+
+			hash := repo.Git("rev-parse", "HEAD:a")
+			object := filepath.Join(repo.Dir(), ".git", "objects", hash[:2], hash[2:])
+			filter := strings.NewReplacer("$OUTSIDE", outside, "$OBJECT", object).Replace(test.filter)
+			repo.Git("config", "--global", "filter.changing.smudge", "{ "+filter+"; } >&2; cat")
+
+			source := sourceOf(t, repo)
+
+			gittest.AssertUnchanged(t, outside, func() {
+				assertSays(t, refused(t, source, exact(t, source, head), test.want), test.names)
+			})
+		})
+	}
+}
+
+// Git takes such a commit without a word, and leaves files out of its index.
+func TestCommitWithUnsortedFolder(t *testing.T) {
+	t.Parallel()
+
+	repo := gittest.New(t)
+	hash := repo.GitInput([]byte("content"), "hash-object", "-w", "--stdin")
+
+	raw, err := hex.DecodeString(hash)
+	must(t, err)
+
+	folder := repo.GitInput([]byte("100644 b\x00"+string(raw)+"100644 a\x00"+string(raw)), "hash-object", "-w", "--literally", "-t", "tree", "--stdin")
+	commit := repo.Git("commit-tree", "-m", "unsorted", folder)
+	source := sourceOf(t, repo)
+
+	assertSays(t, refused(t, source, exact(t, source, commit), ErrMalformedCommit), commit)
+}
+
+func TestSnapshotThatDisagrees(t *testing.T) {
 	t.Parallel()
 
 	repo := sample(t)
-	repo.Write(".gitattributes", "run.sh filter=removing\n")
-	head := repo.Commit("filter")
-
-	repo.Git("config", "--global", "filter.removing.smudge", "rm a; cat")
-
 	source := sourceOf(t, repo)
+	right := exact(t, source, repo.Git("rev-parse", "HEAD"))
+	made := created(t, source, right.Commit)
 
-	if _, err := Create(t.Context(), source, exact(head)); !errors.Is(err, ErrIncomplete) || !strings.Contains(err.Error(), `"a"`) {
-		t.Errorf("error = %v, want ErrIncomplete with the file", err)
+	noKind, otherTree, noTree := right, right, right
+	noKind.Kind, noTree.Tree = "", ""
+	otherTree.Tree = repo.Git("rev-parse", "HEAD~1^{tree}")
+
+	gittest.AssertUnchanged(t, made.Path(), func() {
+		for _, wrong := range []snapshot.Snapshot{noKind, otherTree, noTree} {
+			if got, err := Create(t.Context(), source, wrong); got != nil || !errors.Is(err, ErrSnapshot) {
+				t.Errorf("Create(%v) = %v, %v, want no copy and ErrSnapshot", wrong, got, err)
+			}
+		}
+	})
+}
+
+// Git then writes a file in place of each link, in the project too.
+func TestDeveloperTurnedLinksOff(t *testing.T) {
+	t.Parallel()
+
+	repo := sample(t)
+	repo.Git("config", "--global", "core.symlinks", "false")
+
+	made := created(t, sourceOf(t, repo), repo.Git("rev-parse", "HEAD"))
+
+	info, err := os.Lstat(filepath.Join(made.Path(), "link"))
+	must(t, err)
+
+	if !info.Mode().IsRegular() {
+		t.Errorf("the link is %v, so this test proves nothing", info.Mode())
+	}
+}
+
+// The system limits a whole path to 4,096 bytes on Linux and 1,024 on macOS, and
+// git goes by paths from the top of the copy.
+func TestLongPath(t *testing.T) {
+	t.Parallel()
+
+	limit := 4096
+	if runtime.GOOS == "darwin" {
+		limit = 1024
 	}
 
+	repo := gittest.New(t)
+	hash := repo.GitInput([]byte("content"), "hash-object", "-w", "--stdin")
+	name := strings.Repeat("d", 50)
+	folder := repo.GitInput([]byte("100644 blob "+hash+"\tfile\n"), "mktree")
+
+	for range (limit - 20) / (len(name) + 1) {
+		folder = repo.GitInput([]byte("040000 tree "+folder+"\t"+name+"\n"), "mktree")
+	}
+
+	source := sourceOf(t, repo)
+	made := created(t, source, repo.Git("commit-tree", "-m", "deep", folder))
+	must(t, made.Remove(t.Context()))
+}
+
+func TestCancelledBeforeCheckout(t *testing.T) {
+	t.Parallel()
+
+	repo := sample(t)
+	source := sourceOf(t, repo)
+	tested := exact(t, source, repo.Git("rev-parse", "HEAD"))
+	cause := errors.New("interrupted by the test")
+	ctx, cancel := context.WithCancelCause(t.Context())
+
+	cancel(cause)
+
+	made, err := Create(ctx, source, tested)
+	if made != nil || !errors.Is(err, cause) {
+		t.Errorf("Create = %v, %v, want no copy and the cause", made, err)
+	}
+
+	assertStopped(t, err)
 	assertNothingLeft(t, source)
+}
+
+func assertStopped(t *testing.T, err error) {
+	t.Helper()
+	assertSays(t, err, "womm was stopped", "The next run")
+
+	if strings.Contains(err.Error(), "git") || strings.Contains(err.Error(), "disk") {
+		t.Errorf("error = %v, want nothing about git or the disk", err)
+	}
 }
 
 func TestCancelledDuringCheckout(t *testing.T) {
@@ -575,10 +741,12 @@ func TestCancelledDuringCheckout(t *testing.T) {
 		cancel(cause)
 	}()
 
-	if _, err := Create(ctx, source, exact(head)); !errors.Is(err, cause) {
-		t.Errorf("error = %v, want the cause", err)
+	made, err := Create(ctx, source, exact(t, source, head))
+	if made != nil || !errors.Is(err, cause) {
+		t.Errorf("Create = %v, %v, want no copy and the cause", made, err)
 	}
 
+	assertStopped(t, err)
 	assertNothingLeft(t, source)
 }
 
@@ -597,7 +765,7 @@ func TestUnfinishedCopyThatCannotBeRemoved(t *testing.T) {
 	repo.Git("config", "--global", "filter.broken.smudge", fmt.Sprintf("mv '%s' '%[1]s.moved' && ln -s nowhere '%[1]s'; exit 1", copies))
 	repo.Git("config", "--global", "filter.broken.required", "true")
 
-	if _, err := Create(t.Context(), source, exact(head)); !errors.Is(err, ErrCheckout) || !errors.Is(err, ErrLinkedFolder) {
+	if _, err := Create(t.Context(), source, exact(t, source, head)); !errors.Is(err, ErrCheckout) || !errors.Is(err, ErrLinkedFolder) {
 		t.Errorf("error = %v, want both ErrCheckout and ErrLinkedFolder", err)
 	}
 }
@@ -633,23 +801,33 @@ func TestKilledDuringCheckout(t *testing.T) {
 	}
 }
 
-func TestConfirm(t *testing.T) {
+func TestConfirmFiles(t *testing.T) {
 	t.Parallel()
 
 	for name, test := range map[string]struct {
 		disturb func(root string) error
+		disk    abilities
 		want    error
+		names   []string
 	}{
-		"nothing":        {func(string) error { return nil }, nil},
-		"missing file":   {func(root string) error { return os.Remove(root + "/folder/b") }, ErrIncomplete},
-		"missing folder": {func(root string) error { return os.RemoveAll(root + "/folder") }, ErrIncomplete},
+		"nothing": {func(string) error { return nil }, abilities{true, true}, nil, nil},
+		"submodule is a file": {func(root string) error {
+			return errors.Join(os.Remove(root+"/module"), os.WriteFile(root+"/module", nil, 0o600))
+		}, abilities{true, true}, ErrAltered, []string{`"module"`}},
+		"submodule is gone": {func(root string) error { return os.Remove(root + "/module") }, abilities{true, true}, ErrIncomplete, []string{`"module"`}},
 		"folder in place of a file": {func(root string) error {
 			return errors.Join(os.Remove(root+"/a"), os.Mkdir(root+"/a", 0o700))
-		}, ErrIncomplete},
+		}, abilities{true, true}, ErrAltered, []string{`"a"`}},
 		// This is how two names look on a disk that takes them for one.
 		"one file for two paths": {func(root string) error {
 			return errors.Join(os.Remove(root+"/folder/b"), os.Link(root+"/a", root+"/folder/b"))
-		}, ErrClash},
+		}, abilities{true, true}, ErrClash, []string{`"a"`, `"folder/b"`}},
+		"program on a disk without modes": {func(root string) error { return chmod(root+"/a", 0o700) }, abilities{false, true}, nil, nil},
+		"file for a link on a disk without links": {func(root string) error {
+			return errors.Join(os.Remove(root+"/link"), os.WriteFile(root+"/link", nil, 0o600))
+		}, abilities{true, false}, nil, nil},
+		"link on a disk without links": {func(string) error { return nil }, abilities{true, false}, ErrAltered, []string{`"link"`}},
+		"name that is too long":        {func(string) error { return nil }, abilities{true, true}, syscall.ENAMETOOLONG, []string{"could not look at", "Try again"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -657,16 +835,45 @@ func TestConfirm(t *testing.T) {
 			root := gittest.TempDir(t)
 			write(t, filepath.Join(root, "a"), "")
 			write(t, filepath.Join(root, "folder", "b"), "")
-			must(t, os.Symlink("nowhere", filepath.Join(root, "link")), test.disturb(root))
+			must(t, os.Mkdir(root+"/.git", 0o700), os.Mkdir(root+"/module", 0o700), os.Symlink("nowhere", root+"/link"), test.disturb(root))
 
-			err := confirm(root, []git.TreeEntry{
-				{Type: git.TypeBlob, Path: "a"}, {Type: git.TypeBlob, Path: "folder/b"}, {Type: git.TypeBlob, Path: "link"},
-			})
+			top, err := os.OpenRoot(root)
+			must(t, err)
+
+			defer func() { _ = top.Close() }()
+
+			entries := []git.TreeEntry{
+				{Mode: "100644", Path: "a"},
+				{Mode: "100644", Path: "folder/b"},
+				{Mode: "120000", Path: "link"},
+				{Mode: "160000", Path: "module"},
+			}
+			if errors.Is(test.want, syscall.ENAMETOOLONG) {
+				entries[0].Path = strings.Repeat("a", 300)
+			}
+
+			err = confirmFiles(top, entries, test.disk)
 			if !errors.Is(err, test.want) {
 				t.Errorf("error = %v, want %v", err, test.want)
 			}
+
+			if test.want != nil {
+				assertSays(t, err, test.names...)
+			}
 		})
 	}
+}
+
+// takesForOne says whether the disk takes two names for one.
+func takesForOne(t *testing.T, names [2]string) bool {
+	t.Helper()
+
+	probe := gittest.TempDir(t)
+	write(t, filepath.Join(probe, names[0]), "")
+
+	_, err := os.Lstat(filepath.Join(probe, names[1]))
+
+	return err == nil
 }
 
 // What the disk does decides what is right here. On macOS it usually takes both
@@ -674,10 +881,17 @@ func TestConfirm(t *testing.T) {
 func TestNamesThatClash(t *testing.T) {
 	t.Parallel()
 
-	for name, names := range map[string][2]string{
+	pairs := map[string][2]string{
 		"capitals": {"File", "file"},
 		"accents":  {"caf\u00e9", "cafe\u0301"},
-	} {
+	}
+
+	// A disk for macOS that keeps capitals apart still takes the accents for one.
+	if runtime.GOOS == "darwin" && !takesForOne(t, pairs["capitals"]) && !takesForOne(t, pairs["accents"]) {
+		t.Error("the disk keeps all these names apart, so nothing shows here that womm notices a clash")
+	}
+
+	for name, names := range pairs {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
@@ -688,34 +902,17 @@ func TestNamesThatClash(t *testing.T) {
 				listing += "100644 blob " + repo.GitInput([]byte(file), "hash-object", "-w", "--stdin") + "\t" + file + "\n"
 			}
 
-			commit := repo.Git("commit-tree", "-m", "both", repo.GitInput([]byte(listing), "mktree"))
 			source := sourceOf(t, repo)
+			tested := exact(t, source, repo.Git("commit-tree", "-m", "both", repo.GitInput([]byte(listing), "mktree")))
 
-			probe := gittest.TempDir(t)
-			write(t, filepath.Join(probe, names[0]), "")
+			if takesForOne(t, names) {
+				err := refused(t, source, tested, ErrClash)
+				assertSays(t, err, strconv.Quote(names[0]), strconv.Quote(names[1]))
 
-			_, missing := os.Lstat(filepath.Join(probe, names[1]))
-			clash := missing == nil
-
-			t.Logf("the disk takes %q and %q for one name: %t", names[0], names[1], clash)
-
-			made, err := Create(t.Context(), source, exact(commit))
-
-			switch {
-			case clash && !errors.Is(err, ErrClash):
-				t.Errorf("error = %v, want ErrClash", err)
-			case clash:
-				assertNothingLeft(t, source)
-			case err != nil:
-				t.Error(err)
-			default:
-				entries, err := os.ReadDir(made.Path())
-				must(t, err)
-
-				if len(entries) != len(names)+1 {
-					t.Errorf("the copy holds %v, want both files and .git", entries)
-				}
+				return
 			}
+
+			assertHolds(t, created(t, source, tested.Commit).Path(), slices.Sorted(slices.Values([]string{".git", names[0], names[1]}))...)
 		})
 	}
 }

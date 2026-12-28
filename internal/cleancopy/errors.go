@@ -23,8 +23,16 @@ var (
 
 	// ErrCheckout means that git could not write the files of the snapshot.
 	ErrCheckout = errors.New("womm could not check out the files to test. Make sure that the disk is not full. If git names a filter, make sure that its program is installed, and that its command holds no path relative to the project, because the filter runs in womm's clean copy")
+	// ErrSnapshot means that the parts of a snapshot do not belong together.
+	ErrSnapshot = errors.New("this snapshot does not agree with itself, so womm does not test it. This is a mistake in womm. Please report it")
+	// ErrMalformedCommit means that git read other files from the commit than the
+	// commit lists.
+	ErrMalformedCommit = errors.New("git checked out something else than what this commit lists. Most likely one of the commit's folders holds its entries in the wrong order or one of them twice, which git itself never writes. `git fsck` in the project names the folder. Make the commit again with git and try again")
+	// ErrAltered means that something in the copy is of another kind than in the
+	// commit, or that the copy's HEAD has moved.
+	ErrAltered = errors.New("this is not as in the commit, although git reported no problem. Most likely a filter in your git configuration changed womm's clean copy while git wrote it. Correct or remove that filter and try again. If there is none, look for a path in the commit that differs from this one only in capitals or accents")
 	// ErrIncomplete means that the checkout left out a file, whatever git said.
-	ErrIncomplete = errors.New("this file of the commit is not in womm's clean copy, although git reported no problem. Try again. If it happens again, check the project with `git fsck`, and look for a path in the commit that differs from this one only in capitals or accents")
+	ErrIncomplete = errors.New("this path of the commit is not in womm's clean copy, although git reported no problem. Try again. If it happens again, check the project with `git fsck`, and look for a path in the commit that differs from this one only in capitals or accents")
 	// ErrClash means that the file system takes two paths of the snapshot for
 	// one.
 	ErrClash = errors.New("the disk that holds womm's clean copy cannot keep these two files apart, most likely because their names differ only in capitals or accents. Checks would run with one of them missing. Rename one, commit that and try again")

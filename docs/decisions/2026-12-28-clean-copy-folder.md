@@ -56,6 +56,8 @@ After a hard kill of womm its commands live on, each in its own session. One was
 
 The first is recommended. None of them reaches a process that has left its group.
 
+womm's own git commands are among the survivors, and the answer must cover them too. One that was still checking out the old copy made a later `Create` fail, as the note on [making the clean copy](2026-12-28-clean-copy.md) says.
+
 ## For the pull requests that follow
 
 - **The caller holds the working folder's lock** from before `Claim` until `Remove` has returned. Nothing here guards against two runs at once.
