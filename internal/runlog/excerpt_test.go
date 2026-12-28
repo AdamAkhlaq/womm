@@ -64,6 +64,9 @@ func TestTailCounts(t *testing.T) {
 
 	// Only a code that resets the colour follows the last line break.
 	assertTail(t, "a\nb\nc\n\x1b[0m", 2, 3, "b", "c")
+	assertTail(t, "a\nb\n\x1b", 1, 2, "b")
+	assertTail(t, "a\nb\n\x1b[31", 1, 2, "b")
+	assertTail(t, "a\nb\n\x1b]0;title", 1, 2, "b")
 	assertTail(t, "\x00\x00", 2, 0)
 
 	many := strings.Repeat("line\n", 3000)
@@ -115,7 +118,7 @@ func TestLineAsATerminalLeavesIt(t *testing.T) {
 		"device control":             {"a\x1bP1$r0m\x1b\\b", "ab"},
 		"other strings":              {"a\x1bXs\x1b\\b\x1b^p\x1b\\c\x1b_a\x1b\\d", "abcd"},
 		"single character":           {"\x1b7a\x1bMb\x1bcc\x1b=d", "abcd"},
-		"character set":              {"\x1b(Ba\x1b)0b\x1b#8c\x1b([d", "abcd"},
+		"character set":              {"\x1b(Ba\x1b)0b\x1b#8c\x1b([d\x1b$(Be", "abcde"},
 		"8-bit control":              {"a\u009b31mb\u009b0mc", "abc"},
 		"8-bit strings":              {"a\u009d0;t\u009cb\u0090q\u009cc\u0098s\x1b\\d\u009ep\u009ce\u009fa\u009cf", "abcdef"},
 		"8-bit single":               {"a\u0085\u008db", "ab"},
@@ -124,6 +127,7 @@ func TestLineAsATerminalLeavesIt(t *testing.T) {
 		"broken control before text": {"a\x1b[3é", "aé"},
 		"escape before text":         {"a\x1bé", "aé"},
 		"return ends a string":       {"a\x1b]0;t\rb", "b"},
+		"cancelled string":           {"a\x1b]0;t\x18b\x1b]0;t\x00c\x1bPq\td", "abc\td"},
 		"unended escape":             {"a\x1b", "a"},
 		"unended control":            {"a\x1b[31", "a"},
 		"unended string":             {"a\x1b]0;title", "a"},
@@ -140,6 +144,47 @@ func TestLineAsATerminalLeavesIt(t *testing.T) {
 			assertTail(t, test.log+"\nnext\n", 2, 2, test.want, "next")
 			assertTail(t, test.log, 2, 1, test.want)
 		})
+	}
+}
+
+func TestEveryEndOfASequence(t *testing.T) {
+	t.Parallel()
+
+	for char := '0'; char <= '~'; char++ {
+		if !strings.ContainsRune("[]PX^_", char) {
+			assertTail(t, "a\x1b"+string(char)+"b", 1, 1, "ab")
+			assertTail(t, "a\x1b("+string(char)+"b", 1, 1, "ab")
+		}
+
+		if char >= '@' {
+			assertTail(t, "a\x1b[3"+string(char)+"b", 1, 1, "ab")
+		}
+	}
+}
+
+// Blocks with more and with fewer line breaks than are asked for take turns.
+func TestTailAcrossUnevenBlocks(t *testing.T) {
+	t.Parallel()
+
+	var log strings.Builder
+
+	total := 0
+
+	for i := range 9 {
+		breaks := []int{blockSize - 1, 1, 0, 3}[i%4]
+		log.WriteString(strings.Repeat("\n", breaks))
+		log.WriteString(strings.Repeat("\x00", blockSize-breaks-1))
+		log.WriteString(strconv.Itoa(i))
+
+		total += breaks
+	}
+
+	for _, n := range []int{0, 1, 2, 3, 4, 5, 9} {
+		// The last line starts in the block before the last and goes on to the end.
+		want := slices.Repeat([]string{""}, 9)
+		want[8] = "8"
+
+		assertTail(t, log.String(), n, total+1, want[9-n:]...)
 	}
 }
 
@@ -181,8 +226,8 @@ func TestNoSequenceSurvives(t *testing.T) {
 	}
 }
 
-// changing gives other content each time it is read. It fails where that is
-// failing, and when there is none left.
+// changing gives other content each time it is read. From where that is failing,
+// and when there is none left, it fails every time.
 type changing []string
 
 const failing = "failing"
@@ -195,11 +240,11 @@ func (c *changing) ReadAt(block []byte, offset int64) (int, error) {
 	}
 
 	content := (*c)[0]
-	*c = (*c)[1:]
-
 	if content == failing {
 		return 0, errBroken
 	}
+
+	*c = (*c)[1:]
 
 	return strings.NewReader(content).ReadAt(block, offset)
 }

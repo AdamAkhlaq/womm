@@ -2,6 +2,7 @@ package runlog
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -65,25 +66,32 @@ func tail(log io.ReaderAt, size int64, n int) (Excerpt, error) {
 // them. What follows the last line break is not among the n, because only reading
 // it shows whether it is a line.
 func findTail(log io.Reader, n int) (before int, start int64, err error) {
-	reader := bufio.NewReaderSize(log, blockSize)
 	// The start of line i is at i modulo n+1.
 	starts := make([]int64, n+1)
 	breaks := 0
 	offset := int64(0)
+	block := make([]byte, blockSize)
 
 	for {
-		part, err := reader.ReadSlice('\n')
-		offset += int64(len(part))
+		size, err := log.Read(block)
+		found := bytes.Count(block[:size], []byte{'\n'})
 
-		switch {
-		case err == nil:
-			breaks++
-			starts[breaks%len(starts)] = offset
-		case errors.Is(err, io.EOF):
+		// Only the last breaks of a block can matter, and it may be full of them.
+		for i, end := found, size; i > max(found-n-1, 0); i-- {
+			end = bytes.LastIndexByte(block[:end], '\n')
+			starts[(breaks+i)%len(starts)] = offset + int64(end) + 1
+		}
+
+		breaks += found
+		offset += int64(size)
+
+		if errors.Is(err, io.EOF) {
 			before = max(breaks-n, 0)
 
 			return before, starts[before%len(starts)], nil
-		case !errors.Is(err, bufio.ErrBufferFull):
+		}
+
+		if err != nil {
 			return 0, 0, err
 		}
 	}

@@ -6,10 +6,12 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func writeLog(t *testing.T, run Run, command Command, content string) {
@@ -112,17 +114,161 @@ func TestOnlyLogsAreListed(t *testing.T) {
 	symlink(t, logPath(t, run, Check("unit")), logPath(t, run, Check("linked")))
 	symlink(t, "missing", logPath(t, run, Check("broken")))
 
-	if err := syscall.Mkfifo(logPath(t, run, Check("pipe")), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
 	assertCommands(t, run, Check("unit"))
 
-	for _, name := range []string{"folder", "linked", "broken", "pipe", "a_b", "", "../unit", strings.Repeat("a", 5000)} {
+	for _, name := range []string{"folder", "linked", "broken", "a_b", "", "../unit", strings.Repeat("a", 5000)} {
 		assertNoLog(t, run, Check(name), Check("unit"))
 	}
 
 	assertNoLog(t, run, Command{}, Check("unit"))
+}
+
+func TestPipeInPlaceOfALog(t *testing.T) {
+	t.Parallel()
+
+	run := start(t, t.TempDir())
+	pipe := logPath(t, run, Setup())
+
+	if err := syscall.Mkfifo(pipe, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	assertCommands(t, run)
+
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		assertNoLog(t, run, Setup())
+	}()
+
+	select {
+	case <-done:
+	// Only passes if the pipe is waited for, which would be for ever.
+	case <-time.After(30 * time.Second):
+		t.Error("the reader waits for somebody to write to the pipe")
+
+		// Opened for both, a pipe waits for nobody and lets the reader go on.
+		file, err := os.OpenFile(pipe, os.O_RDWR, 0) //nolint:gosec // In the test's own folder.
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer file.Close() //nolint:errcheck // Nothing was written.
+
+		<-done
+	}
+}
+
+func TestLogMadeDuringTheLookup(t *testing.T) {
+	t.Parallel()
+
+	run := start(t, t.TempDir())
+	writeLog(t, run, Setup(), "")
+
+	tries := 0
+	open := func(path string) (*os.File, int64, error) {
+		tries++
+		file, size, err := openRegular(path)
+
+		// Made just after the first try found nothing.
+		if tries == 1 {
+			writeLog(t, run, Check("unit"), "one\ntwo\n")
+		}
+
+		return file, size, err
+	}
+
+	got, err := run.tail(Check("unit"), 1, open)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assertExcerpt(t, got, 2, "two")
+
+	// Listed each time and never there when it is opened.
+	tries = 0
+	_, err = run.tail(Check("unit"), 1, func(string) (*os.File, int64, error) {
+		tries++
+		if tries > 10 {
+			t.Fatal("the log is tried again and again")
+		}
+
+		return nil, 0, fs.ErrNotExist
+	})
+
+	var missing *NoLogError
+	if !errors.As(err, &missing) || missing.Command != Check("unit") || !slices.Equal(missing.Found, []Command{Setup()}) {
+		t.Errorf("got %v, want no log of the check", err)
+	}
+
+	if tries != 2 {
+		t.Errorf("tried %d times, want 2", tries)
+	}
+}
+
+func TestTailReportsAFailedRead(t *testing.T) {
+	t.Parallel()
+
+	run := start(t, t.TempDir())
+	writeLog(t, run, Setup(), "content\n")
+
+	got, err := run.tail(Setup(), 1, func(path string) (*os.File, int64, error) {
+		file, size, err := openRegular(path)
+		if err != nil {
+			return nil, 0, err
+		}
+
+		// Reading a closed file fails.
+		err = file.Close()
+
+		return file, size, err
+	})
+
+	if !errors.Is(err, os.ErrClosed) || got.Lines != nil || got.Total != 0 {
+		t.Errorf("got %v, %v, want %v", got, err, os.ErrClosed)
+	}
+
+	assertAdvice(t, err, "Make sure that")
+	assertAdvice(t, err, logPath(t, run, Setup()))
+}
+
+// Files belong to the whole process, and a collected one is closed, so this runs
+// alone and without the garbage collector.
+func TestNoFileStaysOpen(t *testing.T) { //nolint:paralleltest // See above.
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+
+	run := start(t, t.TempDir())
+	writeLog(t, run, Setup(), "content\n")
+	mkdir(t, logPath(t, run, Check("folder")))
+
+	// A new file gets the lowest number that is free.
+	lowest := func() uintptr {
+		file, err := os.Open(os.DevNull)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer file.Close() //nolint:errcheck // Only opened.
+
+		return file.Fd()
+	}
+
+	// The first files that Go opens can make it open others for itself.
+	lowest()
+
+	before := lowest()
+
+	for _, command := range []Command{Setup(), Check("folder"), Check("missing")} {
+		for _, err := range readBoth(run, command) {
+			if (err == nil) != (command == Setup()) {
+				t.Errorf("%s: %v", command, err)
+			}
+		}
+
+		if after := lowest(); after != before {
+			t.Fatalf("a file is still open after reading %s: the next is %d, and was %d", command, after, before)
+		}
+	}
 }
 
 func TestOpen(t *testing.T) {

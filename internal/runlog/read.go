@@ -41,7 +41,7 @@ func (r Run) Commands() ([]Command, error) {
 // The error is a *NoLogError if the run has no such log. The caller closes the
 // log.
 func (r Run) Open(command Command) (io.ReadCloser, error) {
-	file, size, err := r.open(command)
+	file, size, err := r.open(command, openRegular)
 	if err != nil {
 		return nil, err
 	}
@@ -58,7 +58,11 @@ func (r Run) Open(command Command) (io.ReadCloser, error) {
 //
 // The lines can be printed on a terminal as they are, but may hold secrets.
 func (r Run) Tail(command Command, n int) (Excerpt, error) {
-	file, size, err := r.open(command)
+	return r.tail(command, n, openRegular)
+}
+
+func (r Run) tail(command Command, n int, open opener) (Excerpt, error) {
+	file, size, err := r.open(command, open)
 	if err != nil {
 		return Excerpt{}, err
 	}
@@ -72,27 +76,38 @@ func (r Run) Tail(command Command, n int) (Excerpt, error) {
 	return excerpt, nil
 }
 
-func (r Run) open(command Command) (*os.File, int64, error) {
-	path, err := r.LogPath(command)
-	if err == nil {
-		file, size, openErr := openRegular(path)
-		if openErr == nil {
-			return file, size, nil
+type opener func(path string) (*os.File, int64, error)
+
+func (r Run) open(command Command, open opener) (*os.File, int64, error) {
+	for retried := false; ; retried = true {
+		path, err := r.LogPath(command)
+		if err == nil {
+			file, size, openErr := open(path)
+			if openErr == nil {
+				return file, size, nil
+			}
+
+			err = cannotRead(path, openErr)
 		}
 
-		err = cannotRead(path, openErr)
-	}
+		// Looked up only now, so a log that vanishes is simply not there. One that is
+		// there after all was made in between, and is tried once more.
+		found, listErr := r.Commands()
+		if listErr != nil {
+			return nil, 0, listErr
+		}
 
-	// Looked up only now, so that no log can vanish between the two steps.
-	found, listErr := r.Commands()
+		at := slices.Index(found, command)
+		missing := errors.Is(err, fs.ErrNotExist)
 
-	switch {
-	case listErr != nil:
-		return nil, 0, listErr
-	case !slices.Contains(found, command):
-		return nil, 0, &NoLogError{Command: command, Found: found}
-	default:
-		return nil, 0, err
+		switch {
+		case at < 0:
+			return nil, 0, &NoLogError{Command: command, Found: found}
+		case missing && retried:
+			return nil, 0, &NoLogError{Command: command, Found: slices.Delete(found, at, at+1)}
+		case !missing:
+			return nil, 0, err
+		}
 	}
 }
 
