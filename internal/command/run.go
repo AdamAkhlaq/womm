@@ -53,7 +53,7 @@ func (r runner) run(ctx context.Context, c *Command) Result {
 	if err := c.check(); err != nil {
 		return failed(NotStarted, err)
 	}
-	if interruption(ctx, c, 0) == Cancelled {
+	if ctx.Err() != nil || received(c.StopNow) {
 		return failed(Cancelled, nil)
 	}
 
@@ -71,6 +71,7 @@ func (r runner) run(ctx context.Context, c *Command) Result {
 
 	var end *ending
 	var ran time.Duration
+	atOnce := false
 	interrupted := Unknown
 	for end == nil && interrupted == Unknown {
 		select {
@@ -78,18 +79,23 @@ func (r runner) run(ctx context.Context, c *Command) Result {
 			end = &e
 		case <-ctx.Done():
 		case <-c.StopNow:
+			atOnce = true
 		case <-r.nextCheck(c.Timeout, ran):
 		}
 
 		// Asked even when the command has ended, so that an exit code of 0 never
 		// hides a cancellation or a timeout that came first.
 		ran = elapsed()
-		interrupted = interruption(ctx, c, ran)
+		atOnce = atOnce || received(c.StopNow)
+		interrupted = interruption(ctx, atOnce, c.Timeout, ran)
 	}
 
 	grace := c.Grace
 	if grace == 0 {
 		grace = DefaultGrace
+	}
+	if atOnce {
+		grace = 0
 	}
 	err = r.group.stop(process.Pid, grace, c.StopNow)
 
@@ -167,18 +173,20 @@ func (r runner) nextCheck(timeout, ran time.Duration) <-chan time.Time {
 	return time.After(min(timeout-ran, r.clockCheck))
 }
 
-func interruption(ctx context.Context, c *Command, ran time.Duration) Outcome {
+func interruption(ctx context.Context, atOnce bool, timeout, ran time.Duration) Outcome {
 	switch {
-	case ctx.Err() != nil, isClosed(c.StopNow):
+	case ctx.Err() != nil, atOnce:
 		return Cancelled
-	case c.Timeout != 0 && ran >= c.Timeout:
+	case timeout != 0 && ran >= timeout:
 		return TimedOut
 	default:
 		return Unknown
 	}
 }
 
-func isClosed(channel <-chan struct{}) bool {
+// received reports whether a channel is closed or had a value waiting, which it
+// takes.
+func received(channel <-chan struct{}) bool {
 	select {
 	case <-channel:
 		return true

@@ -21,7 +21,10 @@ type watchedGroup struct {
 	// waiting is closed when the grace period is under way.
 	waiting chan struct{}
 	once    sync.Once
+	asked   atomic.Bool
 	killed  atomic.Bool
+	// unasked is set when the group was killed before it was asked to end.
+	unasked atomic.Bool
 	// giveUp turns every signal into a kill, which ends a broken test.
 	giveUp atomic.Bool
 }
@@ -38,8 +41,12 @@ func (g *watchedGroup) kill(pid int, signal syscall.Signal) error {
 	if signal == 0 {
 		g.once.Do(func() { close(g.waiting) })
 	}
+	if signal == syscall.SIGTERM {
+		g.asked.Store(true)
+	}
 	if signal == syscall.SIGKILL {
 		g.killed.Store(true)
+		g.unasked.Store(g.unasked.Load() || !g.asked.Load())
 	}
 	if g.giveUp.Load() {
 		signal = syscall.SIGKILL
@@ -75,14 +82,17 @@ func (w *watched) waitForGrace(t *testing.T) {
 	}
 }
 
-// killedResult returns the result of a command that must have been killed. The
-// limit only ends a broken test.
+// killedResult returns the result of a command that must have been asked to end
+// and then killed. The limit only ends a broken test.
 func (w *watched) killedResult(t *testing.T) Result {
 	t.Helper()
 	select {
 	case result := <-w.results:
 		if !w.group.killed.Load() {
 			t.Error("the group was not killed")
+		}
+		if w.group.unasked.Load() {
+			t.Error("the group was killed without being asked to end")
 		}
 
 		return result
@@ -151,6 +161,50 @@ func TestStopNow(t *testing.T) {
 			for _, pid := range pids {
 				expectGone(t, pid)
 			}
+		})
+	}
+}
+
+// The channel must be closed and not sent on, but a command that takes a value
+// from it stops as if it had been closed.
+func TestStopNowReceivesAValue(t *testing.T) {
+	t.Parallel()
+
+	for _, ends := range []bool{false, true} {
+		t.Run(fmt.Sprintf("command ended first: %t", ends), func(t *testing.T) {
+			t.Parallel()
+			started := newPipe(t)
+			stopNow := make(chan struct{}, 1)
+			text := "trap '' TERM; " + forever + " & echo $! 1<> " + started.path
+			if !ends {
+				text += "; wait"
+			}
+			c := newCommand(t, text)
+			c.Grace = endless
+			c.StopNow = stopNow
+
+			r, group := newWatchedRunner()
+			wall := r.wall
+			reads := 0
+			r.wall = func() int64 {
+				reads++
+				// The second look at the clock comes once the command has ended.
+				if ends && reads == 2 {
+					stopNow <- struct{}{}
+				}
+
+				return wall()
+			}
+			w := watch(t, r, group, &c)
+			pid := started.next(t)
+			if !ends {
+				stopNow <- struct{}{}
+			}
+
+			if result := w.killedResult(t); result.Outcome != Cancelled || result.Err != nil {
+				t.Errorf("result = %+v, want cancelled", result)
+			}
+			expectGone(t, pid)
 		})
 	}
 }

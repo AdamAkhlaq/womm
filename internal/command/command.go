@@ -34,10 +34,15 @@ type Command struct {
 	// being killed. Zero means DefaultGrace.
 	Grace time.Duration
 	// StopNow, once closed, stops the command without any grace period: one that
-	// runs is killed, one that is already being stopped is not waited for any
-	// longer, and one that has not started never does. Many commands can share it.
-	// It must be closed and never sent on, because a value reaches only one of
-	// them. The Done channel of a context is a good one. Nil means never.
+	// runs is killed, one that is already being stopped is killed without waiting
+	// any longer, and one that has not started never does. Run still waits for the
+	// group to go. Nil means never.
+	//
+	// Many commands can share the channel. It must be closed and never sent on,
+	// because a value reaches only one of them. The Done channel of a context is a
+	// good one, if that context is made from context.Background(). One made from
+	// the run's own context ends with it, so the first signal would already stop
+	// everything at once.
 	StopNow <-chan struct{}
 }
 
