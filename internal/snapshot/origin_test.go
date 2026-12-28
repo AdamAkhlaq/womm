@@ -1,6 +1,7 @@
 package snapshot
 
 import (
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/cgi" //nolint:gosec // Only versions of Go before 1.6.3 have the flaw.
@@ -11,7 +12,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode"
 
+	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/gittest"
 )
 
@@ -57,7 +60,7 @@ func withSilentOrigin(t *testing.T) (project *gittest.Repo, address string, conn
 	})
 
 	_, project = cloned(t)
-	project.Git("config", "--global", "http.proxy", "")
+	project.Git("config", "http.proxy", "")
 
 	return project, listener.Addr().String(), accepted
 }
@@ -65,6 +68,22 @@ func withSilentOrigin(t *testing.T) (project *gittest.Repo, address string, conn
 // serve makes a repository available over HTTP to whoever sends the wanted
 // header exactly once, and returns its address.
 func serve(t *testing.T, repo *gittest.Repo) string {
+	t.Helper()
+
+	return serveIf(t, repo, func(writer http.ResponseWriter, request *http.Request) bool {
+		allowed := slices.Equal(request.Header.Values("Authorization"), []string{wantedHeader})
+		if !allowed {
+			writer.Header().Set("WWW-Authenticate", `Basic realm="test"`)
+			writer.WriteHeader(http.StatusUnauthorized)
+		}
+
+		return allowed
+	})
+}
+
+// serveIf is serve with a check of the test's own, which answers every request
+// that it does not allow.
+func serveIf(t *testing.T, repo *gittest.Repo, allow func(http.ResponseWriter, *http.Request) bool) string {
 	t.Helper()
 
 	program, err := exec.LookPath("git")
@@ -78,18 +97,26 @@ func serve(t *testing.T, repo *gittest.Repo) string {
 	}
 
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		if !slices.Equal(request.Header.Values("Authorization"), []string{wantedHeader}) {
-			writer.Header().Set("WWW-Authenticate", `Basic realm="test"`)
-			writer.WriteHeader(http.StatusUnauthorized)
-
-			return
+		if allow(writer, request) {
+			backend.ServeHTTP(writer, request)
 		}
-
-		backend.ServeHTTP(writer, request)
 	}))
 	t.Cleanup(server.Close)
 
 	return server.URL + "/" + filepath.Base(repo.Dir())
+}
+
+// include makes the developer's configuration include a file on a condition.
+func include(project *gittest.Repo, condition, content string) {
+	name := "included-" + strings.Map(func(char rune) rune {
+		if char == '/' || char == ':' || char == '*' {
+			return '-'
+		}
+
+		return char
+	}, condition)
+	project.Write("../"+name, content)
+	project.Git("config", "--global", "--add", "includeIf."+condition+".path", filepath.Join(filepath.Dir(project.Dir()), name))
 }
 
 func TestFetchBaseReachesOriginAsProjectDoes(t *testing.T) {
@@ -113,10 +140,28 @@ func TestFetchBaseReachesOriginAsProjectDoes(t *testing.T) {
 
 			return []string{"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=http.extraHeader", "GIT_CONFIG_VALUE_0=" + header}
 		},
+		"header given to git itself": func(*gittest.Repo, string) []string {
+			return []string{"GIT_CONFIG_PARAMETERS='http.extraHeader=" + header + "'"}
+		},
 		"header in a file for some projects": func(project *gittest.Repo, _ string) []string {
-			included := filepath.Join(filepath.Dir(project.Dir()), "included")
-			project.Git("config", "--file", included, "http.extraHeader", header)
-			project.Git("config", "--global", "includeIf.gitdir:"+project.Dir()+"/.git.path", included)
+			include(project, "gitdir:"+project.Dir()+"/.git", "[http]\n\textraHeader = \""+header+"\"\n")
+
+			return nil
+		},
+		"header in a file for some addresses": func(project *gittest.Repo, _ string) []string {
+			include(project, "hasconfig:remote.*.url:http://127.0.0.1:*/**", "[http]\n\textraHeader = \""+header+"\"\n")
+
+			return nil
+		},
+		"credential helper after a file that clears it": func(project *gittest.Repo, _ string) []string {
+			include(project, "gitdir:"+project.Dir()+"/.git", "[credential]\n\thelper =\n")
+			project.Git("config", "--global", "credential.helper", "!printf 'username=me\\npassword=open\\n'; :")
+
+			return nil
+		},
+		"credential helper that reads the settings": func(project *gittest.Repo, _ string) []string {
+			project.Git("config", "--global", "credential.wommTest", "open")
+			project.Git("config", "credential.helper", `!echo username=me; echo "password=$(git config credential.wommTest)"; :`)
 
 			return nil
 		},
@@ -218,6 +263,8 @@ func TestFetchBaseCarriesOnlyWhatReachesOrigin(t *testing.T) {
 	left := map[string]string{
 		"core.worktree":                    project.Dir(),
 		"extensions.partialclone":          "origin",
+		"http.savecookies":                 "true",
+		"http.https://a.b/.savecookies":    "true",
 		"remote.origin.fetch":              "+refs/heads/*:refs/planted/*",
 		"remote.origin.partialclonefilter": "blob:none",
 		"remote.origin.promisor":           "true",
@@ -244,19 +291,14 @@ func TestFetchBaseCarriesOnlyWhatReachesOrigin(t *testing.T) {
 
 	project.Git("config", "remote.origin.vcs", "")
 
-	reaching, err := store.reachingOrigin(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	settings, err := listSettings(t.Context(), reaching)
+	settings, err := store.originSettings(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	got := map[string]string{}
-	for _, setting := range settings {
-		got[setting.Name] = setting.Value
+	for _, one := range settings {
+		got[one.name] = one.value
 	}
 
 	for name, want := range carried {
@@ -296,4 +338,184 @@ func TestFetchBaseNeverAsks(t *testing.T) {
 	assertStale(t, store, last)
 
 	assertMissing(t, marker, "git asked for a password")
+}
+
+func TestFetchBaseSendsWhatProjectSends(t *testing.T) {
+	t.Parallel()
+
+	origin, project := cloned(t)
+
+	requests := make(chan string, 64)
+	received := func() []string {
+		var all []string
+		for len(requests) > 0 {
+			all = append(all, <-requests)
+		}
+
+		return all
+	}
+
+	address := serveIf(t, origin, func(_ http.ResponseWriter, request *http.Request) bool {
+		requests <- fmt.Sprintf("%s %s %q %q", request.Method, request.URL, request.Header.Values("X-Test"), request.Header.Values("User-Agent"))
+
+		return true
+	})
+
+	header := func(value string) string {
+		return "[http]\n\textraHeader = \"X-Test: " + value + "\"\n\tuserAgent = " + value + "\n"
+	}
+
+	project.Checkout("work")
+	project.Git("config", "remote.origin.url", "test:project")
+	project.Git("config", "--global", "url."+address+".insteadOf", "test:project")
+	include(project, "gitdir:"+project.Dir()+"/.git", header("folder"))
+	include(project, "onbranch:main", header("wrong branch"))
+	include(project, "onbranch:work", header("branch"))
+	include(project, "hasconfig:remote.*.url:test:*", header("address"))
+	project.Git("config", "--global", "--add", "http.extraHeader", "X-Test: global")
+	project.Git("config", "http.extraHeader", "X-Test: project")
+
+	next := addFile(origin, "next")
+	assertFresh(t, prepared(t, project, t.TempDir(), noProxy).opened(t), "main", next)
+
+	fetched := received()
+
+	project.Git("-c", "http.proxy=", "fetch", "--quiet", "--no-tags", "origin", "main")
+
+	sent := received()
+
+	if !slices.Equal(fetched, sent) || len(sent) == 0 || !strings.Contains(sent[0], `["folder" "branch" "address" "global" "project"]`) {
+		t.Errorf("FetchBase sent\n%s\nand git fetch in the project\n%s", strings.Join(fetched, "\n"), strings.Join(sent, "\n"))
+	}
+}
+
+func TestFetchBaseKeepsNoCookies(t *testing.T) {
+	t.Parallel()
+
+	origin, project := cloned(t)
+	address := serveIf(t, origin, func(writer http.ResponseWriter, _ *http.Request) bool {
+		http.SetCookie(writer, &http.Cookie{Name: "test", Value: "planted", MaxAge: 3600}) //nolint:gosec // The test needs a cookie that is kept.
+
+		return true
+	})
+
+	project.Git("config", "remote.origin.url", address)
+	project.Git("config", "http.cookieFile", ".git/cookies")
+	project.Git("config", "--global", "http.saveCookies", "true")
+	project.Git("config", "http."+address+".saveCookies", "true")
+
+	store := prepared(t, project, t.TempDir(), noProxy).opened(t)
+	next := addFile(origin, "next")
+
+	assertOnlyObjectTimesChange(t, project.Dir(), func() { assertFresh(t, store, "main", next) })
+
+	project.Git("-c", "http.proxy=", "fetch", "--quiet", "origin")
+
+	if !exists(filepath.Join(project.Dir(), ".git", "cookies")) {
+		t.Error("git fetch in the project keeps no cookies either, so this test proves nothing")
+	}
+}
+
+func TestReasonShowsNoSecrets(t *testing.T) {
+	t.Parallel()
+
+	for name, configure := range map[string]func(project *gittest.Repo, address string){
+		"ssh command": func(project *gittest.Repo, _ string) {
+			project.Git("config", "core.sshCommand", "SSHPASS=hunter2secret no-such-program -p hunter2secret")
+			project.Git("config", "remote.origin.url", "ssh://host.invalid/project")
+		},
+		"helper that is not sound": func(project *gittest.Repo, _ string) {
+			project.Git("config", "credential.helper", "!f() { echo password=hunter2secret; (; f")
+		},
+		"long helper": func(project *gittest.Repo, _ string) {
+			project.Git("config", "credential.helper", "!f() { echo "+strings.Repeat("hunter2secret", 100)+"; (; f")
+		},
+		"address": func(project *gittest.Repo, address string) {
+			project.Git("config", "remote.origin.url", strings.Replace(address, "http://", "http://me:hunter2secret@", 1)+"?token=hunter2secret")
+		},
+		"address that another stands for": func(project *gittest.Repo, address string) {
+			project.Git("config", "url."+address+"?token=hunter2secret&project=.insteadOf", "test:")
+			project.Git("config", "remote.origin.url", "test:project")
+		},
+		"answer of the server": func(project *gittest.Repo, _ string) {
+			project.Git("config", "http.extraHeader", "X-Test: Token hunter2secret")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			origin, project := cloned(t)
+			last := origin.Git("rev-parse", "HEAD")
+			address := serveIf(t, origin, func(writer http.ResponseWriter, request *http.Request) bool {
+				writer.Header().Set("Content-Type", "text/plain")
+
+				header := request.Header.Get("X-Test")
+				if header == "" {
+					writer.Header().Set("WWW-Authenticate", `Basic realm="test"`)
+					writer.WriteHeader(http.StatusUnauthorized)
+
+					return false
+				}
+
+				writer.WriteHeader(http.StatusForbidden)
+				_, _ = fmt.Fprintf(writer, "\x1b[2Jrefused \x1b]0;title\x07%s\a\n%s\n", header, strings.TrimPrefix(header, "Token ")) //nolint:gosec // This plays a server that repeats what it is sent.
+
+				return false
+			})
+
+			project.Git("config", "remote.origin.url", address)
+			configure(project, address)
+
+			reason := assertStale(t, prepared(t, project, t.TempDir(), noProxy).opened(t), last).Stale.Error()
+			t.Log(reason)
+
+			if strings.Contains(reason, "secret") || strings.ContainsFunc(reason, func(char rune) bool { return char != '\n' && unicode.IsControl(char) }) {
+				t.Errorf("the reason is %q", reason)
+			}
+
+			if !strings.HasPrefix(reason, "git printed: ") {
+				t.Errorf("the reason %q does not come from git, so this test proves nothing", reason)
+			}
+		})
+	}
+}
+
+func TestExplain(t *testing.T) {
+	t.Parallel()
+
+	settings := []setting{
+		{name: "core.sshcommand", value: "SSHPASS=hunter2\tssh -p swordfish"},
+		{name: "credential.https://a:b@host/.helper", value: "!f() {\necho one two\n}; f"}, //nolint:gosec // Not real.
+		{name: "http.https://host/.extraheader", value: "Authorization: Basic c2VjcmV0"},
+		{name: "http.https://other/.extraheader", value: "X-Token: Key abcde"},
+		{name: "credential.helper", value: "!pw x y z"},
+		{name: "url.https://host/?key=zebra.insteadof", value: "x:"},
+		{name: "remote.origin.uploadpack", value: "KEY=one pack"},
+		{name: "remote.origin.serveroption", value: "key=two"},
+		{name: "http.proxy", value: "me:password@proxy"},
+		{name: "credential.usehttppath", value: "true"},
+		{name: "protocol.version", value: "2"},
+	}
+
+	for printed, want := range map[string]string{ //nolint:gosec // Not real.
+		"cannot run SSHPASS=hunter2\tssh -p swordfish: no": "git printed: cannot run [core.sshcommand]: no",
+		"bad port swordfish":                "git printed: bad port [core.sshcommand]",
+		"line 2: echo one two":              "git printed: line 2: [credential.helper]",
+		"got Authorization: Basic c2VjcmV0": "git printed: got [http.extraheader]",
+		"got Basic c2VjcmV0":                "git printed: got [http.extraheader]",
+		"got c2VjcmV0":                      "git printed: got [http.extraheader]",
+		"got abcde":                         "git printed: got [http.extraheader]",
+		"line 1: pw x y z":                  "git printed: line 1: [credential.helper]",
+		"proxy me:password@proxy":           "git printed: proxy [http.proxy]",
+		"...rdfish: not found":              "git printed: ...[core.sshcommand]: not found",
+		"https://host/?key=zebra/info":      "git printed: https://host/?[url.insteadof]/info",
+		"KEY=one pack: key=two":             "git printed: [remote.origin.uploadpack]: [remote.origin.serveroption]",
+		"true version 2":                    "git printed: true version 2",
+		"\x1b[31mred\x1b[0m\a\u009b":        "git printed: red",
+		"":                                  "git stopped without saying why. Run `git fetch origin` in the project to see whether it works there",
+	} {
+		if got := explain(&git.CommandError{Args: []string{"fetch"}, Stderr: printed}, settings).Error(); got != want {
+			t.Errorf("explain(%q) = %q, want %q", printed, got, want)
+		}
+	}
 }

@@ -89,6 +89,7 @@ func TestFetchBase(t *testing.T) {
 		}
 	}
 
+	origin.Git("tag", "main", "HEAD~1")
 	// A branch that goes back is still what origin has.
 	origin.Git("reset", "--quiet", "--hard", "HEAD~5")
 	assertFresh(t, run.opened(t), "main", origin.Git("rev-parse", "HEAD"))
@@ -167,8 +168,8 @@ func TestFetchBaseFallsBack(t *testing.T) {
 			test.damage(t, origin, project)
 
 			store := opened(t, project)
-			if base := assertStale(t, store, last); !strings.Contains(base.Stale.Error(), test.reason) {
-				t.Errorf("the reason is %q, want %q in it", base.Stale, test.reason)
+			if base := assertStale(t, store, last); !strings.HasPrefix(base.Stale.Error(), test.reason) || strings.Contains(base.Stale.Error(), "womm's own storage") {
+				t.Errorf("the reason is %q, want %q and nothing about womm's storage", base.Stale, test.reason)
 			}
 
 			// The project has a tag of this name, which is not what it fetched.
@@ -197,13 +198,24 @@ func TestFetchBaseThatOriginDoesNotHave(t *testing.T) {
 
 	project.Git("config", "remote.origin.url", "./link")
 
-	if base, err := store.FetchBase(t.Context(), "main"); !errors.Is(err, ErrNoSuchBranch) {
-		t.Errorf("FetchBase = %+v, %v, want ErrNoSuchBranch", base, err)
+	// Git takes each of these for the branch if there is none.
+	for _, name := range []string{"HEAD", "refs/refs/heads/main", "refs/tags/refs/heads/main", "refs/heads/refs/heads/main", "refs/remotes/refs/heads/main", "refs/remotes/refs/heads/main/HEAD"} {
+		if name != "HEAD" {
+			origin.Git("update-ref", name, "HEAD")
+		}
+
+		if base, err := store.FetchBase(t.Context(), "main"); !errors.Is(err, ErrNoSuchBranch) {
+			t.Errorf("with %s: FetchBase = %+v, %v, want ErrNoSuchBranch", name, base, err)
+		}
+
+		if name != "HEAD" {
+			origin.Git("update-ref", "-d", name)
+		}
 	}
 }
 
 // packedObjects returns how many objects the store has received. The setting in
-// receivesPacks keeps everything that is sent in packs, objects included that
+// receivesPacks is a git that keeps everything that is sent in packs, objects included that
 // the project has already.
 func packedObjects(t *testing.T, store *Store) int {
 	t.Helper()
@@ -220,8 +232,18 @@ func packedObjects(t *testing.T, store *Store) int {
 	return 0
 }
 
-func receivesPacks(project *gittest.Repo) {
-	project.Git("config", "--global", "fetch.unpackLimit", "1")
+const receivesPacks = "exec git -c fetch.unpackLimit=1 \"$@\"\n"
+
+// openedWith returns the store of a project whose git is a shell script. It can
+// call the real one by its name. The fetch does not read the developer's files,
+// so a test cannot reach it through them.
+func openedWith(t *testing.T, project *gittest.Repo, body string) *Store {
+	t.Helper()
+
+	own := "PATH=" + os.Getenv("PATH")
+	program := script(t, "git", own+"\nexport PATH\n"+body)
+
+	return prepared(t, project, t.TempDir(), "PATH="+filepath.Dir(program)).opened(t)
 }
 
 func TestFetchBaseDownloadsOnlyWhatIsNew(t *testing.T) {
@@ -243,12 +265,10 @@ func TestFetchBaseDownloadsOnlyWhatIsNew(t *testing.T) {
 			t.Parallel()
 
 			origin, project := cloned(t)
-			receivesPacks(project)
-
 			last := origin.Git("rev-parse", "HEAD")
 			change(project)
 
-			store := opened(t, project)
+			store := openedWith(t, project, receivesPacks)
 
 			assertFresh(t, store, "main", last)
 
@@ -257,7 +277,7 @@ func TestFetchBaseDownloadsOnlyWhatIsNew(t *testing.T) {
 			}
 
 			// Another store has fetched nothing yet.
-			store = opened(t, project)
+			store = openedWith(t, project, receivesPacks)
 
 			for i := range 3 {
 				before := packedObjects(t, store)
@@ -281,6 +301,13 @@ func TestFetchBaseKeepsWhatItFetched(t *testing.T) {
 
 	if got := references(t, store); strings.Count(got, "\n") != 0 || !strings.HasPrefix(got, commit+" "+baseRefs) {
 		t.Errorf("the store's references are %q, want one that keeps %s", got, commit)
+	}
+
+	commit = addFile(origin, "after next")
+	assertFresh(t, store, "main", commit)
+
+	if got := references(t, store); strings.Count(got, "\n") != 0 || !strings.HasPrefix(got, commit+" "+baseRefs) {
+		t.Errorf("after another fetch the references are %q, want one that keeps %s", got, commit)
 	}
 
 	origin.Git("branch", "other", "HEAD~1")
@@ -321,6 +348,124 @@ func TestFetchBaseAfterProjectPruned(t *testing.T) {
 
 	origin.Git("checkout", "--quiet", "main")
 	assertFresh(t, store, "main", addFile(origin, "next"))
+}
+
+func TestFetchBaseIntoEmptyProject(t *testing.T) {
+	t.Parallel()
+
+	origin, commit := committed(t)
+	project := gittest.New(t)
+	project.Git("remote", "add", "origin", origin.Dir())
+	assertFresh(t, opened(t, project), "main", commit)
+
+	if got := naming("", ""); got != "true" {
+		t.Errorf("with no commits, git is told to run %q", got)
+	}
+}
+
+func TestFetchBaseWhenFilesWerePruned(t *testing.T) {
+	t.Parallel()
+
+	origin, project := cloned(t)
+	store := opened(t, project)
+	last := project.Git("rev-parse", "HEAD")
+
+	project.Checkout("work")
+	addFile(project, "work")
+	project.Git("push", "--quiet", "origin", "work")
+	origin.Git("merge", "--quiet", "--no-ff", "--message=merge", "work")
+
+	// The store receives only the merge.
+	merged := origin.Git("rev-parse", "HEAD")
+	assertFresh(t, store, "main", merged)
+
+	project.Git("checkout", "--quiet", "main")
+	project.Git("branch", "--quiet", "-D", "work")
+	project.Git("update-ref", "-d", "refs/remotes/origin/work")
+	project.Git("reflog", "expire", "--expire=now", "--all")
+	project.Git("gc", "--quiet", "--prune=now")
+
+	if base := assertStale(t, store, last); base.Stale.Error() != errIncompleteTip.Error() {
+		t.Errorf("the reason is %q, want that files are missing", base.Stale)
+	}
+
+	if got := references(t, store); got != "" {
+		t.Errorf("the store still has %q", got)
+	}
+
+	// Without the reference, git asks for all that is missing.
+	assertFresh(t, store, "main", merged)
+}
+
+func TestFetchBaseHealsStore(t *testing.T) {
+	t.Parallel()
+
+	origin, project := cloned(t)
+	store := opened(t, project)
+	assertFresh(t, store, "main", origin.Git("rev-parse", "HEAD"))
+
+	for _, name := range []string{baseRefs + "empty", "refs/remotes/origin/feat", "refs/heads/zero"} {
+		path := filepath.Join(store.repository.GitDir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		write(t, path, map[string]string{
+			baseRefs + "empty": "", "refs/remotes/origin/feat": strings.Repeat("12", 20) + "\n", "refs/heads/zero": strings.Repeat("\x00", 41),
+		}[name])
+	}
+
+	// The developer's own reference in the same place would be written too.
+	gitOutput(t, store, &git.Command{Args: []string{"config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"}})
+
+	next := addFile(origin, "next")
+	assertFresh(t, store, "main", next)
+
+	if got := references(t, store); strings.Contains(got, "\n") || !strings.HasPrefix(got, next+" "+baseRefs) {
+		t.Errorf("the references are %q, want only the base's", got)
+	}
+}
+
+func TestForgetLeavesReferenceThatMovedOn(t *testing.T) {
+	t.Parallel()
+
+	origin, project := cloned(t)
+	store := opened(t, project)
+	assertFresh(t, store, "main", origin.Git("rev-parse", "HEAD"))
+
+	read, err := store.references(t.Context(), "refs/")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	next := addFile(origin, "next")
+	assertFresh(t, store, "main", next)
+	store.forget(t.Context(), read)
+
+	if got := references(t, store); !strings.HasPrefix(got, next+" ") {
+		t.Errorf("the references are %q, want the one that another run has moved to %s", got, next)
+	}
+}
+
+func TestFetchBaseIntoDamagedStore(t *testing.T) {
+	t.Parallel()
+
+	for name, content := range map[string]func(last string) string{
+		"packed-refs": func(string) string { return "damaged\n" },
+		// Git cannot make a reference below one that is there.
+		"refs/womm": func(last string) string { return last + "\n" },
+	} {
+		origin, project := cloned(t)
+		last := origin.Git("rev-parse", "HEAD")
+		store := opened(t, project)
+		write(t, filepath.Join(store.repository.GitDir, name), content(last))
+		addFile(origin, "next")
+
+		reason := assertStale(t, store, last).Stale.Error()
+		if !strings.Contains(reason, `"`+store.repository.GitDir+`"`) || !strings.Contains(reason, "when no womm is running, remove") {
+			t.Errorf("%s: the reason is %q, want it to say how to make the store anew", name, reason)
+		}
+	}
 }
 
 func TestFetchBaseByManyAtOnce(t *testing.T) {
@@ -410,12 +555,11 @@ func TestFetchBaseWritesNothingToProjectAndStartsNothing(t *testing.T) {
 	t.Parallel()
 
 	origin, project := cloned(t)
-	run := prepared(t, project, t.TempDir())
-	run.opened(t)
-
 	marker := filepath.Join(t.TempDir(), "marker")
 	trace := filepath.Join(t.TempDir(), "trace")
 	hook := script(t, "reference-transaction", "echo ran >'"+marker+"'\n")
+	// Git writes every program that it starts to this file.
+	store := openedWith(t, project, "GIT_TRACE2_EVENT='"+trace+"' exec git \"$@\"\n")
 
 	for _, setting := range [][2]string{
 		{"maintenance.auto", "true"},
@@ -435,8 +579,6 @@ func TestFetchBaseWritesNothingToProjectAndStartsNothing(t *testing.T) {
 
 	remove(t, marker)
 	project.MakeIndexStale("womm.yml")
-	// Git writes every program that it starts to this file.
-	project.Git("config", "--global", "trace2.eventTarget", trace)
 
 	// The origin brings back old content, which the project has already.
 	origin.Write("again.txt", "one\n")
@@ -445,14 +587,14 @@ func TestFetchBaseWritesNothingToProjectAndStartsNothing(t *testing.T) {
 	remove(t, marker)
 
 	assertOnlyObjectTimesChange(t, project.Dir(), func() {
-		assertFresh(t, run.opened(t), "main", next)
+		assertFresh(t, store, "main", next)
 	})
 
 	assertMissing(t, marker, "a program of the developer's ran")
-	assertMissing(t, filepath.Join(run.snapshots, "FETCH_HEAD"), "runs would overwrite each other's FETCH_HEAD")
+	assertMissing(t, filepath.Join(store.repository.GitDir, "FETCH_HEAD"), "runs would overwrite each other's FETCH_HEAD")
 
 	for _, name := range []string{"commit-graph", "commit-graphs"} {
-		assertMissing(t, filepath.Join(run.snapshots, "objects", "info", name), "the fetch wrote a commit graph")
+		assertMissing(t, filepath.Join(store.repository.GitDir, "objects", "info", name), "the fetch wrote a commit graph")
 	}
 
 	started, err := os.ReadFile(trace) //nolint:gosec // The test chose this path.
@@ -508,14 +650,20 @@ func TestFetchBaseInIncompleteClone(t *testing.T) {
 			})
 
 			project.Git("fetch", "--quiet", "origin")
-			assertOnlyObjectTimesChange(t, project.Dir(), func() {
-				base, err := store.FetchBase(t.Context(), "main")
-				if err != nil || base != (Base{Commit: next}) {
-					t.Errorf("after a fetch in the project: %+v, %v, want %s", base, err, next)
-				}
-			})
 
-			gitOutput(t, store, &git.Command{Args: []string{"cat-file", "-e", next + "^{tree}"}})
+			if option == "--depth=1" {
+				assertFresh(t, store, "main", next)
+
+				return
+			}
+
+			// The clone has the commit now, and still not all of its files.
+			if base := assertStale(t, store, next); !strings.Contains(base.Stale.Error(), "--refetch") {
+				t.Errorf("the reason is %q, want the advice for partial clones", base.Stale)
+			}
+
+			project.Git("fetch", "--quiet", "--refetch", "--no-filter", "origin")
+			assertFresh(t, store, "main", next)
 		})
 	}
 }
@@ -523,8 +671,15 @@ func TestFetchBaseInIncompleteClone(t *testing.T) {
 func TestFetchBaseGivesUp(t *testing.T) {
 	t.Parallel()
 
-	project, address, _ := withSilentOrigin(t)
+	project, address, connections := withSilentOrigin(t)
 	last := project.Git("rev-parse", "HEAD")
+	ctx, cancel := context.WithCancelCause(t.Context())
+
+	go func() {
+		if _, connected := <-connections; connected {
+			cancel(errors.New("git asked the server although the limit had passed"))
+		}
+	}()
 
 	for _, scheme := range []string{"http", "git"} {
 		project.Git("config", "remote.origin.url", scheme+"://"+address+"/project")
@@ -535,8 +690,10 @@ func TestFetchBaseGivesUp(t *testing.T) {
 		}
 
 		store.fetchLimit = time.Nanosecond
-		if base := assertStale(t, store, last); base.Stale.Error() != errTooSlow.Error()+" 1ns" {
-			t.Errorf("%s: the reason is %q, want only that origin was too slow", scheme, base.Stale)
+
+		base, err := store.FetchBase(ctx, "main")
+		if err != nil || base.Commit != last || base.Stale == nil || !strings.HasPrefix(base.Stale.Error(), "origin did not send everything within 1ns.") {
+			t.Errorf("%s: FetchBase = %+v, %v, want %s and only that origin was too slow", scheme, base, err, last)
 		}
 	}
 }

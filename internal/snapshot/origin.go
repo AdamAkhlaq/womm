@@ -3,6 +3,7 @@ package snapshot
 import (
 	"context"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 
@@ -27,76 +28,64 @@ var (
 	carriedSections = []string{"credential.", "http.", "protocol.", "url."}
 )
 
+type setting struct {
+	name, value string
+}
+
+// isCarried leaves out the one setting that makes git itself write a file. It
+// can be set for a single address, so passing another value would not win.
 func isCarried(name string) bool {
+	if strings.HasPrefix(name, "http.") && strings.HasSuffix(name, ".savecookies") {
+		return false
+	}
+
 	return slices.Contains(carriedSettings, name) ||
 		slices.ContainsFunc(carriedSections, func(section string) bool { return strings.HasPrefix(name, section) })
 }
 
-// reachingOrigin returns the store with the settings that git would use to reach
-// origin from the project, and does not find from the store. Those are in the
-// project's own files, and in files that the developer's configuration includes
-// only for certain projects.
-func (s *Store) reachingOrigin(ctx context.Context) (*git.Repository, error) {
-	inStore, err := listSettings(ctx, s.repository)
+// originSettings returns the settings with which git reaches origin from the
+// project, in the order git reads them there, wherever they come from. Only in
+// the project does git know which conditional includes apply.
+func (s *Store) originSettings(ctx context.Context) ([]setting, error) {
+	output, err := s.project.Run(ctx, &git.Command{Args: []string{"config", "--null", "--list"}})
 	if err != nil {
 		return nil, err
 	}
 
-	inProject, err := listSettings(ctx, s.project)
-	if err != nil {
-		return nil, err
-	}
+	var settings []setting
 
-	// A setting that the store reads too must not be there twice: a second header
-	// with the same password makes some servers refuse the request.
-	known := map[string]bool{}
-	for _, setting := range inStore {
-		known[setting.origin] = true
-	}
-
-	var carried []git.Setting
-
-	for _, setting := range inProject {
-		if !known[setting.origin] && isCarried(setting.Name) {
-			carried = append(carried, setting.Setting)
-		}
-	}
-
-	return s.repository.WithSettings(carried), nil
-}
-
-type listedSetting struct {
-	git.Setting
-
-	// origin is the file or other place that the setting comes from.
-	origin string
-}
-
-func listSettings(ctx context.Context, repository *git.Repository) ([]listedSetting, error) {
-	output, err := repository.Run(ctx, &git.Command{Args: []string{"config", "--null", "--show-origin", "--list"}})
-	if err != nil {
-		return nil, err
-	}
-
-	var settings []listedSetting
-
-	for rest := string(output); rest != ""; {
-		origin, after, hasSetting := strings.Cut(rest, "\x00")
-		setting, next, ended := strings.Cut(after, "\x00")
-
-		if !hasSetting || !ended {
-			return nil, fmt.Errorf("git config printed something womm does not understand: %.200q. Check that the git on PATH is an ordinary git, then try again", origin)
-		}
-
+	for entry := range strings.SplitSeq(strings.TrimSuffix(string(output), "\x00"), "\x00") {
 		// A name on its own, with no equals sign, means true.
-		name, value, hasValue := strings.Cut(setting, "\n")
+		name, value, hasValue := strings.Cut(entry, "\n")
 		if !hasValue {
 			value = "true"
 		}
 
-		settings = append(settings, listedSetting{Name: name, Value: value, origin: origin})
-		rest = next
+		if isCarried(name) {
+			settings = append(settings, setting{name: name, value: value})
+		}
 	}
 
 	return settings, nil
+}
+
+// atOrigin runs a git command that contacts origin, in the store but with the
+// given settings in place of the developer's. All of them are in the list, and
+// reading a file again would give some twice. Relative paths in the settings
+// start from the project.
+func (s *Store) atOrigin(ctx context.Context, settings []setting, args ...string) ([]byte, error) {
+	environment := []string{
+		"GIT_CONFIG_GLOBAL=" + os.DevNull,
+		"GIT_CONFIG_SYSTEM=" + os.DevNull,
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_PARAMETERS=",
+		fmt.Sprintf("GIT_CONFIG_COUNT=%d", len(settings)),
+	}
+
+	for i, entry := range settings {
+		environment = append(environment,
+			fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", i, entry.name), fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", i, entry.value))
+	}
+
+	return s.Run(ctx, &git.Command{Dir: s.project.Root, Env: environment, Network: true, Args: args})
 }
