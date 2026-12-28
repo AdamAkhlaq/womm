@@ -14,7 +14,7 @@ const (
 
 	// The decision note says how each piece of advice was tried.
 	adviceOnSubmodules = "To store their files in the repository itself, remove each submodule with `git rm` and commit that first. Then add the files, for example with `git subtree add --prefix=<path> <address> <branch>`"
-	adviceOnLFSFiles   = "To store the files in git itself, get their real content with `git lfs pull` and check that the files hold it. Then remove every line that sets `filter=lfs` from every .gitattributes file, and from .git/info/attributes, run `git add --renormalize .` and commit. A file that is still listed after that still holds a pointer: replace it with the real file or remove it"
+	adviceOnLFSFiles   = "To store the files in git itself, get their real content with `git lfs pull` and check that the files hold it. Then remove `filter=lfs diff=lfs merge=lfs` from every .gitattributes file, and from .git/info/attributes, but keep the rest of each line, such as `-text`, which protects line endings. Run `git add --renormalize .` and commit. A file that is still listed after that still holds a pointer: replace it with the real file or remove it"
 )
 
 // ContentError means that a commit holds something womm cannot test. At least

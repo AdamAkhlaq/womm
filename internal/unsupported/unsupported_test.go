@@ -191,6 +191,8 @@ func TestEncodedLFSFiles(t *testing.T) {
 			repo := gittest.New(t)
 			repo.Write(".gitattributes", "*.txt working-tree-encoding="+encoding+"\n")
 			repo.Write("extension.txt", "ext-0-foo sha256:"+strings.Repeat("a", 64)+"\n"+even)
+			repo.Write("line-breaks.txt", "\n\n"+even)
+			repo.Write("spaces.txt", " \t"+even)
 			repo.Write("pointer.txt", even)
 			repo.Write("real.txt", "o\x00n\x00e\x00")
 			commit := commitWith(repo)
@@ -199,7 +201,7 @@ func TestEncodedLFSFiles(t *testing.T) {
 				t.Fatalf("git stored %q, want it converted", stored)
 			}
 
-			assertFound(t, repo, commit, nil, []string{"extension.txt", "pointer.txt"})
+			assertFound(t, repo, commit, nil, []string{"extension.txt", "line-breaks.txt", "pointer.txt", "spaces.txt"})
 		})
 	}
 }
@@ -308,6 +310,10 @@ func TestMessage(t *testing.T) {
 		"\nSubmodules (12):\n  \"module-00\"\n",
 		"  \"module-09\"\n  and 2 more\nTo store their files",
 		"\nGit LFS files (12):\n  \"a\\nb\"\n  \"file-00\"\n",
+		"remove each submodule with `git rm` and commit that first",
+		"get their real content with `git lfs pull` and check that the files hold it",
+		"remove `filter=lfs diff=lfs merge=lfs` from every .gitattributes file",
+		"keep the rest of each line, such as `-text`",
 		"  \"file-08\"\n  and 2 more\nTo store the files in git itself",
 	} {
 		if !strings.Contains(message, want) {
@@ -499,6 +505,33 @@ func TestMissingObject(t *testing.T) {
 			assertOtherError(t, unsupported.Check(t.Context(), discover(t, repo), commit), adviceOnPartialClone)
 		})
 	}
+}
+
+// Only the commit itself is tested, so what its history lacks does not matter.
+func TestMissingParent(t *testing.T) {
+	t.Parallel()
+
+	repo := gittest.New(t)
+	repo.Commit("first")
+	repo.Write("a.bin", pointer)
+	commit := repo.Commit("second")
+
+	if err := os.Remove(objectPath(repo, "HEAD^")); err != nil {
+		t.Fatal(err)
+	}
+
+	assertFound(t, repo, commit, nil, []string{"a.bin"})
+}
+
+func TestFileNamedLikeTheCommit(t *testing.T) {
+	t.Parallel()
+
+	repo := gittest.New(t)
+	repo.Write("a.bin", pointer)
+	commit := repo.Commit("first")
+	repo.Write(commit, "untracked\n")
+
+	assertFound(t, repo, commit, nil, []string{"a.bin"})
 }
 
 func TestDamagedContent(t *testing.T) {

@@ -92,7 +92,7 @@ func requireCommit(ctx context.Context, repository *git.Repository, commit strin
 func read(ctx context.Context, repository *git.Repository, commit string) ([]git.TreeEntry, map[string]bool, error) {
 	// This stops at the first object that the repository lacks. The commands
 	// below may instead try to fetch each one, and be refused each time.
-	_, err := repository.Run(ctx, &git.Command{Args: []string{"rev-list", "--objects", "--quiet", "--no-walk", commit}})
+	_, err := repository.Run(ctx, &git.Command{Args: []string{"rev-list", "--objects", "--quiet", "--no-walk", commit, "--"}})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -151,30 +151,38 @@ func findPointers(ctx context.Context, repository *git.Repository, entries []git
 }
 
 func isPointer(content []byte) bool {
-	if startsPointer(content) {
-		return true
-	}
-
-	// With working-tree-encoding set to UTF-16, git takes the pointer that Git LFS
-	// made for UTF-16 and stores it converted to UTF-8. Every two of its bytes
-	// have become one character, and never an ASCII one.
-	if len(content) == 0 || content[0] < utf8.RuneSelf {
-		return false
-	}
-
-	var little, big []byte
-
-	for _, unit := range utf16.Encode([]rune(string(content))) {
-		little = binary.LittleEndian.AppendUint16(little, unit)
-		big = binary.BigEndian.AppendUint16(big, unit)
-	}
-
-	return startsPointer(little) || startsPointer(big)
+	return startsPointer(content) ||
+		startsPointer(inUTF16(content, binary.LittleEndian)) ||
+		startsPointer(inUTF16(content, binary.BigEndian))
 }
 
 func startsPointer(content []byte) bool {
 	// Git LFS ignores white space around a pointer.
 	return pointerPattern.Match(bytes.TrimSpace(content))
+}
+
+// inUTF16 undoes what git does to a pointer when working-tree-encoding is set to
+// UTF-16: it takes the pointer that Git LFS made for UTF-16 and stores it
+// converted to UTF-8. Every two bytes have become one character, and never an
+// ASCII one. The result is empty when the first byte cannot begin a pointer,
+// because converting every text would take longer than reading it.
+func inUTF16(content []byte, order binary.AppendByteOrder) []byte {
+	if len(content) == 0 || content[0] < utf8.RuneSelf {
+		return nil
+	}
+
+	first, _ := utf8.DecodeRune(content)
+	if start := order.AppendUint16(nil, utf16.AppendRune(nil, first)[0]); !bytes.ContainsAny(start[:1], "ve \t\n\v\f\r") {
+		return nil
+	}
+
+	var converted []byte
+
+	for _, unit := range utf16.Encode([]rune(string(content))) {
+		converted = order.AppendUint16(converted, unit)
+	}
+
+	return converted
 }
 
 type blob struct {
