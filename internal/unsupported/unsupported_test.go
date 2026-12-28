@@ -191,17 +191,25 @@ func TestEncodedLFSFiles(t *testing.T) {
 			repo := gittest.New(t)
 			repo.Write(".gitattributes", "*.txt working-tree-encoding="+encoding+"\n")
 			repo.Write("extension.txt", "ext-0-foo sha256:"+strings.Repeat("a", 64)+"\n"+even)
-			repo.Write("line-breaks.txt", "\n\n"+even)
-			repo.Write("spaces.txt", " \t"+even)
 			repo.Write("pointer.txt", even)
 			repo.Write("real.txt", "o\x00n\x00e\x00")
+
+			want := []string{"extension.txt", "pointer.txt"}
+
+			for _, char := range "\t\n\v\f\r " {
+				path := fmt.Sprintf("white-space-%02x.txt", char)
+				repo.Write(path, strings.Repeat(string(char), 2)+even)
+
+				want = append(want, path)
+			}
+
 			commit := commitWith(repo)
 
 			if stored := repo.Git("cat-file", "blob", commit+":pointer.txt"); strings.Contains(stored, "version") {
 				t.Fatalf("git stored %q, want it converted", stored)
 			}
 
-			assertFound(t, repo, commit, nil, []string{"extension.txt", "line-breaks.txt", "pointer.txt", "spaces.txt"})
+			assertFound(t, repo, commit, nil, want)
 		})
 	}
 }
@@ -313,6 +321,7 @@ func TestMessage(t *testing.T) {
 		"remove each submodule with `git rm` and commit that first",
 		"get their real content with `git lfs pull` and check that the files hold it",
 		"remove `filter=lfs diff=lfs merge=lfs` from every .gitattributes file",
+		"and from .git/info/attributes",
 		"keep the rest of each line, such as `-text`",
 		"  \"file-08\"\n  and 2 more\nTo store the files in git itself",
 	} {

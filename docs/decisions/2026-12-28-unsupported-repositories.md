@@ -16,7 +16,7 @@ A submodule is an entry of kind commit in the commit's tree. The `.gitmodules` f
 
 - it is a regular file, executable or not
 - it is at most 4096 bytes long
-- it starts with `version https://git-lfs.github.com/spec/`, `version https://hawser.github.com/spec/` or `version http://git-media.io/v/`, after any white space and any lines of the form `ext-0-name ...`. It may also start so only once its characters are written out as UTF-16, in either byte order
+- it starts with `version https://git-lfs.github.com/spec/`, `version https://hawser.github.com/spec/` or `version http://git-media.io/v/`, after any white space and any lines of the form `ext-0-name ...`. It may also start so only once its characters are written out as UTF-16, in either byte order. In that case only ASCII white space is skipped before the pointer
 
 Such a text is a pointer: what a checkout leaves in place of the file, or replaces by a download. The last two addresses are earlier names that git-lfs still accepts. The version number is not compared, so that a later format is noticed too. The rest of the pointer is not checked. This refuses a few files that git-lfs would leave alone, such as a damaged pointer, and that is the safe side.
 
@@ -31,9 +31,10 @@ Looking for attributes as well would find the pointers under other encodings des
 **Known gaps:**
 
 - **A pointer longer than 4096 bytes.** git-lfs has no limit when it writes one, but it needs only about 130 bytes and a line for each extension, whose length depends on the extension's name. An 850-character name gave 1055 bytes. When it reads, git-lfs decodes the first 1024 bytes and ignores the rest, so it accepts a pointer padded with white space to any size. Only deliberate editing, or extension names thousands of characters long in total, produces a pointer beyond the limit.
+- **A pointer with Unicode white space typed in front of it, under a UTF-16 `working-tree-encoding`.** With a no-break space there, `Check` returned nil. git-lfs never writes one, so this too takes deliberate editing.
 - **Any `working-tree-encoding`, other than the UTF-16 kinds, in which ASCII text has other bytes.** Examples are EBCDIC, such as `IBM037`, and UCS-4, which is UTF-32 under a name that git does not refuse. With `IBM037`, `UCS-4` and `UCS-4LE`, git-lfs wrote the pointer, `Check` returned nil and a checkout without git-lfs left the pointer. Which other names behave like this depends on the system's `iconv`.
 
-The clean copy pull request can close most of both gaps with a second check, described at the end.
+The clean copy pull request can close most of these gaps with a second check, described at the end.
 
 ## What it costs
 
@@ -68,6 +69,6 @@ The fourth row is the slowest kind of content that was found, and it was built f
 - **`Check` has no time limit of its own.** It waits for git as long as its context lives, so both callers must pass a context that Ctrl-C cancels.
 - **Verifying the copy cannot use `git status`, `git diff-files` or `git update-index --refresh`.** A file that was committed with its real content under an LFS attribute can show as modified in all three straight after a checkout when git-lfs is installed, because the filter would now store a pointer. All 11 files of a small test did. Checks that changed nothing would then fail. The engine must compare the files on disk with what the checkout wrote.
 - **Other checkout filters are not looked for, and the clean copy pull request must settle one case.** `eol` and `ident` work in the copy as in any checkout. A `filter=` runs there only if the developer's global or system configuration defines it. A stand-in for git-crypt, with clean and smudge commands and `required=true`, was set only in the project's own `.git/config`. The working file read `secret=on`, the copy held the encrypted bytes, the checkout exited with code 0 and `git status` was clean: git ignores a filter that no configuration defines, even when the project marks it as required. Checks would then run on files that the developer does not see.
-- **A second check for pointers belongs after the checkout of the clean copy.** For every file in the copy whose `filter` attribute resolves to `lfs`, or that has a `working-tree-encoding`, read the first 1024 bytes on disk, skip a byte order mark, and match the same pattern as here. No size limit is needed. This finds a pointer stored under any encoding, because the checkout has undone the encoding, and a padded pointer of any size that an attribute covers.
+- **A second check for pointers belongs after the checkout of the clean copy.** For every file in the copy whose `filter` attribute resolves to `lfs`, or that has a `working-tree-encoding`, read the first 1024 bytes on disk, skip a byte order mark and any white space, Unicode white space included, and match the same pattern as here. No size limit is needed. This finds a pointer stored under any encoding, because the checkout has undone the encoding, a padded pointer of any size that an attribute covers, and one behind Unicode white space.
   - Both attributes matter. With `working-tree-encoding=IBM037` committed and `filter=lfs` only in the project's `.git/info/attributes`, the `filter` attribute was unset in the copy and the file on disk was the pointer.
   - One case stays open even then: `filter=lfs` committed, and the encoding only in `.git/info/attributes`. The copy then held garbled text, in which no search for a pointer finds anything.
