@@ -20,8 +20,10 @@ import (
 )
 
 const (
-	pointerFacts = "oid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\nsize 12345\n"
-	pointer      = "version https://git-lfs.github.com/spec/v1\n" + pointerFacts
+	pointerFacts         = "oid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\nsize 12345\n"
+	adviceOnPartialClone = "run `git fetch --refetch --no-filter`"
+
+	pointer = "version https://git-lfs.github.com/spec/v1\n" + pointerFacts
 )
 
 func discover(t *testing.T, repo *gittest.Repo) *git.Repository {
@@ -141,8 +143,13 @@ func TestLFSFiles(t *testing.T) {
 		{"windows line endings", strings.ReplaceAll(pointer, "\n", "\r\n"), true},
 		{"white space before", "\n \t\n" + pointer, true},
 		{"cut short", strings.TrimSpace(start), true},
-		{"largest", pointer + strings.Repeat("\n", 1024-len(pointer)), true},
-		{"too large", pointer + strings.Repeat("\n", 1025-len(pointer)), false},
+		{"extension with a long name", start + "ext-0-" + strings.Repeat("a", 850) + " sha256:" + strings.Repeat("a", 64) + "\n" + pointerFacts, true},
+		{"extensions first", "ext-0-foo sha256:" + strings.Repeat("a", 64) + "\r\n\next-1-bar sha256:" + strings.Repeat("b", 64) + "\n" + pointer, true},
+		{"only extensions", "ext-0-foo\next-1-bar\n", false},
+		{"another line first", "extra line\n" + pointer, false},
+		{"largest", pointer + strings.Repeat("\n", 4096-len(pointer)), true},
+		{"too large", pointer + strings.Repeat("\n", 4097-len(pointer)), false},
+		{"other characters", "\u6576\u7372 is not a pointer\n", false},
 		{"empty", "", false},
 		{"ordinary", "one\n", false},
 		{"mentioned later", "A pointer starts with:\n" + pointer, false},
@@ -162,6 +169,37 @@ func TestLFSFiles(t *testing.T) {
 			}
 
 			assertFound(t, repo, commitWith(repo), nil, want)
+		})
+	}
+}
+
+// Git converts what Git LFS made of the file, which is the pointer. Here the
+// working file is the pointer already, so that no filter is needed.
+func TestEncodedLFSFiles(t *testing.T) {
+	t.Parallel()
+
+	for _, encoding := range []string{"UTF-16LE", "UTF-16BE"} {
+		t.Run(encoding, func(t *testing.T) {
+			t.Parallel()
+
+			// Only an even number of bytes can be taken for UTF-16.
+			even := pointer
+			if len(even)%2 != 0 {
+				even = strings.Replace(even, "size 12345", "size 123456", 1)
+			}
+
+			repo := gittest.New(t)
+			repo.Write(".gitattributes", "*.txt working-tree-encoding="+encoding+"\n")
+			repo.Write("extension.txt", "ext-0-foo sha256:"+strings.Repeat("a", 64)+"\n"+even)
+			repo.Write("pointer.txt", even)
+			repo.Write("real.txt", "o\x00n\x00e\x00")
+			commit := commitWith(repo)
+
+			if stored := repo.Git("cat-file", "blob", commit+":pointer.txt"); strings.Contains(stored, "version") {
+				t.Fatalf("git stored %q, want it converted", stored)
+			}
+
+			assertFound(t, repo, commit, nil, []string{"extension.txt", "pointer.txt"})
 		})
 	}
 }
@@ -268,9 +306,9 @@ func TestMessage(t *testing.T) {
 	for _, want := range []string{
 		"womm cannot test commit " + commit,
 		"\nSubmodules (12):\n  \"module-00\"\n",
-		"  \"module-09\"\n  and 2 more\nReplace each submodule",
+		"  \"module-09\"\n  and 2 more\nTo store their files",
 		"\nGit LFS files (12):\n  \"a\\nb\"\n  \"file-00\"\n",
-		"  \"file-08\"\n  and 2 more\nStore the files in git itself",
+		"  \"file-08\"\n  and 2 more\nTo store the files in git itself",
 	} {
 		if !strings.Contains(message, want) {
 			t.Errorf("the message lacks %q:\n%s", want, message)
@@ -308,11 +346,11 @@ func TestManyFiles(t *testing.T) {
 		want  []string
 	)
 
-	for i := range 20_001 {
+	for i := range 5001 {
 		content := fmt.Sprintf("file %d\n", i)
 		path := fmt.Sprintf("folder-%03d/file-%05d", i/1000, i)
 
-		if i%10_000 == 0 {
+		if i%2500 == 0 {
 			content = fmt.Sprintf("%s%d\n", strings.TrimSpace(pointer), i)
 
 			want = append(want, path)
@@ -323,7 +361,7 @@ func TestManyFiles(t *testing.T) {
 
 	input.WriteString("commit refs/heads/many\ncommitter womm test <test@example.com> 0 +0000\ndata 0\n")
 
-	for i := range 20_001 {
+	for i := range 5001 {
 		fmt.Fprintf(&input, "M 100644 :%d folder-%03d/file-%05d\n", i+1, i/1000, i)
 	}
 
@@ -414,76 +452,110 @@ func TestProjectIsUnchanged(t *testing.T) {
 	}
 }
 
-// What a partial clone lacks could be a pointer, so womm cannot say that there
-// is none, and it must not fetch the file into the project to find out.
+// What a partial clone lacks could be a pointer or a submodule, so womm cannot
+// say that there is none, and it must not fetch into the project to find out.
 func TestPartialClone(t *testing.T) {
 	t.Parallel()
 
-	origin := gittest.New(t)
-	origin.Write("a.txt", "one\n")
-	commit := origin.Commit("first")
+	for _, filter := range []string{"blob:none", "tree:0"} {
+		t.Run(filter, func(t *testing.T) {
+			t.Parallel()
 
-	clone := origin.Clone("--no-checkout", "--filter=blob:none")
-	repository := discover(t, clone)
+			origin := gittest.New(t)
+			origin.Write("a.txt", "one\n")
+			commit := origin.Commit("first")
 
-	gittest.AssertUnchanged(t, clone.Dir(), func() {
-		assertOtherError(t, unsupported.Check(t.Context(), repository, commit), "git fetch --refetch --no-filter")
-	})
+			clone := origin.Clone("--no-checkout", "--filter="+filter)
+			repository := discover(t, clone)
 
-	clone.Git("fetch", "--quiet", "--refetch", "--no-filter")
+			gittest.AssertUnchanged(t, clone.Dir(), func() {
+				assertOtherError(t, unsupported.Check(t.Context(), repository, commit), adviceOnPartialClone)
+			})
 
-	if err := unsupported.Check(t.Context(), repository, commit); err != nil {
-		t.Errorf("after the advice was followed: %v", err)
+			clone.Git("fetch", "--quiet", "--refetch", "--no-filter")
+
+			if err := unsupported.Check(t.Context(), repository, commit); err != nil {
+				t.Errorf("after the advice was followed: %v", err)
+			}
+		})
 	}
 }
 
-// Git 2.38 reports a file that a partial clone lacks in the same way.
-func TestMissingContent(t *testing.T) {
+func TestMissingObject(t *testing.T) {
 	t.Parallel()
 
-	repo := gittest.New(t)
-	repo.Write("a.bin", pointer)
-	commit := repo.Commit("first")
+	for _, name := range []string{"HEAD^{tree}", "HEAD:dir", "HEAD:dir/a.bin"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	if err := os.Remove(objectPath(repo, "HEAD:a.bin")); err != nil {
-		t.Fatal(err)
+			repo := gittest.New(t)
+			repo.Write("dir/a.bin", pointer)
+			commit := repo.Commit("first")
+
+			if err := os.Remove(objectPath(repo, name)); err != nil {
+				t.Fatal(err)
+			}
+
+			assertOtherError(t, unsupported.Check(t.Context(), discover(t, repo), commit), adviceOnPartialClone)
+		})
 	}
-
-	assertOtherError(t, unsupported.Check(t.Context(), discover(t, repo), commit), "lacks the content of some files")
 }
 
 func TestDamagedContent(t *testing.T) {
 	t.Parallel()
 
-	repo := gittest.New(t)
-	repo.Write("a.bin", pointer)
-	commit := repo.Commit("first")
+	for name, damage := range map[string]func(t *testing.T, object []byte) []byte{
+		"file cut in half": func(_ *testing.T, object []byte) []byte { return object[:len(object)/2] },
+		// Git may print such an object without complaint.
+		"less than its stated size": func(t *testing.T, _ []byte) []byte {
+			t.Helper()
 
-	// The object names its full size and holds less.
-	var damaged bytes.Buffer
+			return compress(t, fmt.Sprintf("blob %d\x00cut short", len(pointer)))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	compressor := zlib.NewWriter(&damaged)
-	if _, err := fmt.Fprintf(compressor, "blob %d\x00cut short", len(pointer)); err != nil {
-		t.Fatal(err)
+			repo := gittest.New(t)
+			repo.Write("a.bin", pointer)
+			commit := repo.Commit("first")
+			path := objectPath(repo, "HEAD:a.bin")
+
+			object, err := os.ReadFile(path) //nolint:gosec // The path is in the test's own folder.
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := os.WriteFile(path, damage(t, object), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			assertOtherError(t, unsupported.Check(t.Context(), discover(t, repo), commit), "in commit "+commit)
+		})
 	}
-
-	if err := compressor.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	path := objectPath(repo, "HEAD:a.bin")
-	if err := os.Remove(path); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := os.WriteFile(path, damaged.Bytes(), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	assertOtherError(t, unsupported.Check(t.Context(), discover(t, repo), commit), "could not look for Git LFS files in commit "+commit)
 }
 
-// Git 2.43 fails, though with another exit code, for a file that a partial clone lacks.
+func compress(t *testing.T, content string) []byte {
+	t.Helper()
+
+	var compressed bytes.Buffer
+
+	writer := zlib.NewWriter(&compressed)
+	if _, err := writer.Write([]byte(content)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	return compressed.Bytes()
+}
+
 func TestGitFails(t *testing.T) {
 	t.Parallel()
 
@@ -491,34 +563,79 @@ func TestGitFails(t *testing.T) {
 	repo.Write("a.bin", pointer)
 	commit := repo.Commit("first")
 
+	for _, command := range []string{"objecttype", "rev-list", "ls-tree", "objectsize", "--batch"} {
+		t.Run(command, func(t *testing.T) {
+			t.Parallel()
+
+			repository := discoverWith(t, repo, replaceCommand(t, repo, command, "exit 3"))
+			err := unsupported.Check(t.Context(), repository, commit)
+
+			want := adviceOnPartialClone
+			if command == "objecttype" {
+				want = "exit code 3"
+			}
+
+			assertOtherError(t, err, want)
+
+			if failure, ok := errors.AsType[*git.CommandError](err); !ok || failure.ExitCode != 3 {
+				t.Errorf("error = %v, want one that wraps git's own", err)
+			}
+		})
+	}
+}
+
+func TestGitPrintsNonsense(t *testing.T) {
+	t.Parallel()
+
+	repo := gittest.New(t)
+	repo.Write("a.bin", pointer)
+	commit := repo.Commit("first")
+	hash := repo.Git("rev-parse", "HEAD:a.bin")
+
+	for _, test := range []struct {
+		name, command, output string
+	}{
+		{"no size", "objectsize", ""},
+		{"size without its hash", "objectsize", "5000\n"},
+		{"size cut short", "objectsize", hash + " 5000"},
+		{"size that is not a number", "objectsize", hash + " large\n"},
+		{"file reported as missing", "objectsize", hash + " missing\n"},
+		{"no content", "--batch", ""},
+		{"content without its header", "--batch", strings.Repeat("nonsense\n", 100)},
+		{"content of another size", "--batch", hash + " blob 4\none\n\n" + strings.Repeat("nonsense\n", 100)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			environ := replaceCommand(t, repo, test.command, "printf '%s' '"+test.output+"'; exit 0")
+			err := unsupported.Check(t.Context(), discoverWith(t, repo, environ), commit)
+			assertOtherError(t, err, "something womm does not understand")
+		})
+	}
+}
+
+// replaceCommand returns an environment whose git runs a line of shell for the
+// commands with an argument that ends in a given text, and is the real git for
+// all others.
+func replaceCommand(t *testing.T, repo *gittest.Repo, ending, line string) []string {
+	t.Helper()
+
 	program, err := exec.LookPath("git")
 	if err != nil {
 		t.Fatal(err)
 	}
 
+	content := fmt.Sprintf("#!/bin/sh\nfor argument; do case \"$argument\" in *'%s' | *'%s)') %s ;; esac; done\nexec '%s' \"$@\"\n", ending, ending, line, program)
 	folder := t.TempDir()
-	script := fmt.Sprintf("#!/bin/sh\ncase \"$*\" in *objectsize*) exit 3 ;; esac\nexec '%s' \"$@\"\n", program)
-
-	writeProgram(t, filepath.Join(folder, "git"), script)
-
-	repository := discoverWith(t, repo, append(repo.Environ(), "PATH="+folder+":"+os.Getenv("PATH")))
-	err = unsupported.Check(t.Context(), repository, commit)
-	assertOtherError(t, err, "git fetch --refetch --no-filter")
-
-	if failure, ok := errors.AsType[*git.CommandError](err); !ok || failure.ExitCode != 3 {
-		t.Errorf("error = %v, want one that wraps git's own", err)
-	}
-}
-
-func writeProgram(t *testing.T, path, content string) {
-	t.Helper()
 
 	// A process forked by another test while the file is open for writing would
 	// hold it open too, and Linux refuses to run a file in that state.
 	syscall.ForkLock.RLock()
 	defer syscall.ForkLock.RUnlock()
 
-	if err := os.WriteFile(path, []byte(content), 0o700); err != nil { //nolint:gosec // It has to be executable.
+	if err := os.WriteFile(filepath.Join(folder, "git"), []byte(content), 0o700); err != nil { //nolint:gosec // It has to be executable.
 		t.Fatal(err)
 	}
+
+	return append(repo.Environ(), "PATH="+folder+":"+os.Getenv("PATH"))
 }

@@ -8,8 +8,14 @@ import (
 	"github.com/AdamAkhlaq/womm/internal/git"
 )
 
-// maxListed is how many paths of each kind an error names.
-const maxListed = 10
+const (
+	// maxListed is how many paths of each kind an error names.
+	maxListed = 10
+
+	// The decision note says how each piece of advice was tried.
+	adviceOnSubmodules = "To store their files in the repository itself, remove each submodule with `git rm` and commit that first. Then add the files, for example with `git subtree add --prefix=<path> <address> <branch>`"
+	adviceOnLFSFiles   = "To store the files in git itself, get their real content with `git lfs pull` and check that the files hold it. Then remove every line that sets `filter=lfs` from every .gitattributes file, and from .git/info/attributes, run `git add --renormalize .` and commit. A file that is still listed after that still holds a pointer: replace it with the real file or remove it"
+)
 
 // ContentError means that a commit holds something womm cannot test. At least
 // one of its lists is not empty.
@@ -42,8 +48,8 @@ func (e *ContentError) Error() string {
 
 	fmt.Fprintf(&message, "womm cannot test commit %s, because git does not hold the content of everything in it. Checks would run without these files, and could pass wrongly", e.Commit)
 
-	e.Submodules.describe(&message, "Submodules", "Replace each submodule with the files themselves, for example with `git subtree`, and commit the change")
-	e.LFSFiles.describe(&message, "Git LFS files", "Store the files in git itself. With their real content in your working folder, run `git lfs untrack` for each pattern in .gitattributes that covers them, then `git add --renormalize .`, and commit the change")
+	e.Submodules.describe(&message, "Submodules", adviceOnSubmodules)
+	e.LFSFiles.describe(&message, "Git LFS files", adviceOnLFSFiles)
 
 	message.WriteString("\nIf the repository needs them as they are, run its checks in cloud CI instead")
 
@@ -70,18 +76,14 @@ func (p *Paths) describe(message *strings.Builder, kind, advice string) {
 	fmt.Fprintf(message, "\n%s", advice)
 }
 
-// errMissing means that git listed a file whose content the repository lacks.
-var errMissing = errors.New("the repository lacks the content of some files")
-
-// searchError explains why the search for Git LFS files did not finish. Some
-// versions of git fail when a partial clone lacks a file and others report it as
-// missing, so both get the same advice.
-func searchError(commit string, err error) error {
+// readError explains why womm could not find out what a commit holds. Git fails
+// when a partial clone lacks something, and only its wording tells this from
+// other failures.
+func readError(commit string, err error) error {
 	_, gitFailed := errors.AsType[*git.CommandError](err)
-	isMissing := errors.Is(err, errMissing)
 
-	err = fmt.Errorf("womm could not look for Git LFS files in commit %s: %w", commit, err)
-	if gitFailed || isMissing {
+	err = fmt.Errorf("womm could not look for submodules and Git LFS files in commit %s: %w", commit, err)
+	if gitFailed {
 		err = fmt.Errorf("%w. If the project is a partial clone, run `git fetch --refetch --no-filter` in it to get every file, then try again", err)
 	}
 

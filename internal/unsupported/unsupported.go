@@ -6,10 +6,14 @@ package unsupported
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/AdamAkhlaq/womm/internal/git"
 )
@@ -17,21 +21,19 @@ import (
 const (
 	modeSymlink = "120000"
 
-	// maxPointerSize is how much of a file Git LFS looks at to decide whether it
-	// is a pointer.
-	maxPointerSize = 1024
+	// maxPointerSize is well above what Git LFS writes, which is about 130 bytes
+	// and a line for each extension.
+	maxPointerSize = 4096
 	// blobsPerRead bounds the memory for file contents to about 10 MiB.
-	blobsPerRead = 10_000
+	blobsPerRead = 2500
 )
 
-// pointerStarts are what a pointer begins with: the address of its format, under
-// the name Git LFS has now and the two it had before. The version number is left
-// out, so that a later one is noticed too.
-var pointerStarts = [][]byte{
-	[]byte("version https://git-lfs.github.com/spec/"),
-	[]byte("version https://hawser.github.com/spec/"),
-	[]byte("version http://git-media.io/v/"),
-}
+// pointerPattern matches the start of a pointer: the address of its format,
+// under the name Git LFS has now and the two it had before. The version number
+// is left out, so that a later one is noticed too. Git LFS writes the lines of
+// its extensions after this one, but also reads them before it.
+var pointerPattern = regexp.MustCompile(
+	`^(?:ext-[0-9]-[^\n]*\n\s*)*version (?:https://git-lfs\.github\.com/spec/|https://hawser\.github\.com/spec/|http://git-media\.io/v/)`)
 
 // Check returns nil when womm can test the commit, and a ContentError when the
 // commit holds submodules or Git LFS files. Any other error means that womm
@@ -45,14 +47,9 @@ func Check(ctx context.Context, repository *git.Repository, commit string) error
 		return err
 	}
 
-	entries, err := repository.Tree(ctx, commit)
+	entries, pointers, err := read(ctx, repository, commit)
 	if err != nil {
-		return err
-	}
-
-	pointers, err := findPointers(ctx, repository, entries)
-	if err != nil {
-		return searchError(commit, err)
+		return readError(commit, err)
 	}
 
 	found := ContentError{Commit: commit}
@@ -88,6 +85,26 @@ func requireCommit(ctx context.Context, repository *git.Repository, commit strin
 	default:
 		return fmt.Errorf("%q is not the full hash of a commit. Resolve it to one first", commit)
 	}
+}
+
+// read returns everything in a commit, and the hashes of the files whose content
+// is a pointer.
+func read(ctx context.Context, repository *git.Repository, commit string) ([]git.TreeEntry, map[string]bool, error) {
+	// This stops at the first object that the repository lacks. The commands
+	// below may instead try to fetch each one, and be refused each time.
+	_, err := repository.Run(ctx, &git.Command{Args: []string{"rev-list", "--objects", "--quiet", "--no-walk", commit}})
+	if err != nil {
+		return nil, nil, err
+	}
+
+	entries, err := repository.Tree(ctx, commit)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	pointers, err := findPointers(ctx, repository, entries)
+
+	return entries, pointers, err
 }
 
 // isFile is false for a symbolic link, which Git LFS leaves alone.
@@ -134,10 +151,30 @@ func findPointers(ctx context.Context, repository *git.Repository, entries []git
 }
 
 func isPointer(content []byte) bool {
-	// Git LFS ignores white space around a pointer.
-	content = bytes.TrimSpace(content)
+	if startsPointer(content) {
+		return true
+	}
 
-	return slices.ContainsFunc(pointerStarts, func(start []byte) bool { return bytes.HasPrefix(content, start) })
+	// With working-tree-encoding set to UTF-16, git takes the pointer that Git LFS
+	// made for UTF-16 and stores it converted to UTF-8. Every two of its bytes
+	// have become one character, and never an ASCII one.
+	if len(content) == 0 || content[0] < utf8.RuneSelf {
+		return false
+	}
+
+	var little, big []byte
+
+	for _, unit := range utf16.Encode([]rune(string(content))) {
+		little = binary.LittleEndian.AppendUint16(little, unit)
+		big = binary.BigEndian.AppendUint16(big, unit)
+	}
+
+	return startsPointer(little) || startsPointer(big)
+}
+
+func startsPointer(content []byte) bool {
+	// Git LFS ignores white space around a pointer.
+	return pointerPattern.Match(bytes.TrimSpace(content))
 }
 
 type blob struct {
@@ -179,10 +216,6 @@ func smallBlobs(ctx context.Context, repository *git.Repository, entries []git.T
 		answer, isNext := strings.CutPrefix(line, hash+" ")
 		if !ended || !isNext {
 			return nil, unexpectedOutput([]byte(line))
-		}
-
-		if answer == "missing" {
-			return nil, errMissing
 		}
 
 		size, err := strconv.Atoi(answer)
