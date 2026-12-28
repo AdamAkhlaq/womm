@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/storage"
@@ -37,8 +38,12 @@ var settings = []string{
 // Store is a bare repository of womm's own that borrows the project's objects.
 // Every worktree of the project shares it, and several runs may use it at once.
 type Store struct {
+	git        *git.Git
 	repository *git.Repository
+	project    *git.Repository
+	format     string
 	hashLength int
+	fetchLimit time.Duration
 }
 
 // Open returns the project's store, and makes it if it is missing. It returns
@@ -67,7 +72,7 @@ func open(ctx context.Context, g *git.Git, s *storage.Storage, project *git.Repo
 		}
 	}
 
-	store := &Store{repository: g.Bare(path, settings...), hashLength: sha1Length}
+	store := &Store{git: g, repository: g.Bare(path, settings...), project: project, format: format, hashLength: sha1Length, fetchLimit: fetchLimit}
 	if format == "sha256" {
 		store.hashLength = sha256Length
 	}
@@ -107,14 +112,7 @@ func create(ctx context.Context, g *git.Git, path, format string, beforeRename f
 
 	defer func() { _ = os.RemoveAll(temporary) }()
 
-	// Every choice is spelled out, because the developer's configuration can
-	// change git's own defaults. Older versions of git cannot read a repository
-	// with another reference format, and one store may meet several versions.
-	_, err = g.Bare(temporary, settings...).Run(ctx, &git.Command{Args: []string{
-		"-c", "init.defaultRefFormat=files",
-		"init", "--quiet", "--bare", "--template=", "--initial-branch=main", "--object-format=" + format,
-	}})
-	if err != nil {
+	if _, err := initialise(ctx, g, temporary, format); err != nil {
 		return err
 	}
 
@@ -125,6 +123,21 @@ func create(ctx context.Context, g *git.Git, path, format string, beforeRename f
 	}
 
 	return nil
+}
+
+// initialise makes a bare repository in an empty folder.
+func initialise(ctx context.Context, g *git.Git, path, format string) (*git.Repository, error) {
+	repository := g.Bare(path, settings...)
+
+	// Every choice is spelled out, because the developer's configuration can
+	// change git's own defaults. Older versions of git cannot read a repository
+	// with another reference format, and one store may meet several versions.
+	_, err := repository.Run(ctx, &git.Command{Args: []string{
+		"-c", "init.defaultRefFormat=files",
+		"init", "--quiet", "--bare", "--template=", "--initial-branch=main", "--object-format=" + format,
+	}})
+
+	return repository, err
 }
 
 func (s *Store) inspect(ctx context.Context, format string) error {

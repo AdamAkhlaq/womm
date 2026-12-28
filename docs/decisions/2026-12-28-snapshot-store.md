@@ -17,7 +17,7 @@ These choices add to section 7 of the [build plan](../plan.md). None of them cha
 ## Making it
 
 - **Under another name first:** the repository is made in a folder called `git.new-` and a random number, next to its final place, and then renamed. Nobody ever sees half a store. No lock is needed: when several runs make one at once, the first to rename wins and the others remove theirs and use it.
-- **A hard kill** can leave a `git.new-` folder of a few kilobytes. Nothing reads it.
+- **A hard kill** can leave a `git.new-` folder of a few kilobytes. Nothing reads it. A [fetch of the base](2026-12-28-base-fetch.md) makes and removes such a folder too.
 - **Git's defaults are not used,** since the developer's configuration can change them. The template is empty, so it brings no hooks. The first branch, the object format and the reference format are given. The reference format is always `files`, because git before 2.45 cannot read the newer one, and one machine may have several versions of git.
 
 ## When womm refuses it
@@ -93,8 +93,8 @@ Everything used is in git 2.38: `git init` with `--object-format`, `--initial-br
 ## For the pull requests that follow
 
 - **Use `Store.Run`** for every command in the store. A command that can cause a hook other than the two above must turn that event off too.
-- **Fetching:** git asks each repository it borrows from for its refs, so as not to fetch what is there. It does so with `core.alternateRefsCommand` if the developer has set that, which is a command of the developer's own, and an empty value does not turn it off. `-c core.alternateRefsCommand=true` does: it runs the program `true`, which names no refs. The price is a larger first fetch.
-- **Fetching for a shallow or partial clone** can fail without that setting. Git tells the server that it has the project's commits, and a server that uses pack bitmaps then leaves out old objects that the clone lacks. With `git repack -adb` in the origin and a new tip that goes back to old content, `fetch` in the store failed for clones made with `--depth=1`, `--filter=blob:none` and `--filter=tree:0`, and said that the origin "did not send all necessary objects". It succeeded with the setting, and for a full clone. This was not tried against GitHub.
+- **Fetching:** git asks each repository it borrows from for its refs, so as not to fetch what is there. It does so with `core.alternateRefsCommand` if the developer has set that, which is a command of the developer's own, and an empty value does not turn it off. Another value does: with `true`, for example, no refs are named, at the price of a first fetch of the whole history. The fetch of the base therefore names two commits of its own choice, as the note on [fetching the base](2026-12-28-base-fetch.md) says.
+- **Fetching for a shallow or partial clone** can fail when commits of the project are named. Git tells the server that it has the project's commits, and a server that uses pack bitmaps then leaves out old objects that the clone lacks. With `git repack -adb` in the origin and a new tip that goes back to old content, `fetch` in the store failed for clones made with `--depth=1`, `--filter=blob:none` and `--filter=tree:0`, and said that the origin "did not send all necessary objects". It succeeded with `core.alternateRefsCommand=true`, and for a full clone. This was not tried against GitHub.
 - **A shallow clone's history** cannot be walked in the store, which does not see the project's `shallow` file: `git rev-list --count` of its HEAD fails with "Failed to traverse parents". That matters for finding the merge base, and for `uses_git` checks in the clean copy.
 - **Merging and other commands that read configuration or attributes** see the developer's global settings in the store, but not the project's own `.git/config` or `.git/info/attributes`.
 - **`GIT_ALTERNATE_OBJECT_DIRECTORIES`** takes the same quoted form as the alternates file, and there a colon also ends a path.
