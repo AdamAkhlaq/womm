@@ -62,10 +62,12 @@ func (c *copier) read(ctx context.Context, entry string) (*File, error) {
 // between two looks at it, and follows only the target it saw both times.
 //
 // Git may change the working folder meanwhile, and writes the files before the
-// index. So a link that it has just brought still counts as untracked, but git
-// holds index.lock until both agree. No lock after reading the link, and the same
-// index before and after everything else, mean that the answers are about the
-// link that was read. The order of these steps matters.
+// index. So a link that it has just brought still counts as untracked, and one that
+// it has just written again is no longer the same file. But git holds index.lock
+// from before the first file until the new index is in place. Whatever it did
+// between opening the index here and looking for the lock therefore shows, as the
+// lock or as another index. So everything else has to happen between those two,
+// and the index is compared last.
 func (c *copier) readLink(ctx context.Context, entry string) (*File, error) {
 	index, err := openIndex(c.repository.GitDir)
 	if err != nil {
@@ -78,11 +80,6 @@ func (c *copier) readLink(ctx context.Context, entry string) (*File, error) {
 		return nil, ErrChanged
 	}
 
-	lock := filepath.Join(c.repository.GitDir, "index.lock")
-	if _, err := os.Lstat(lock); !errors.Is(err, fs.ErrNotExist) {
-		return nil, fmt.Errorf("%q: %w", lock, ErrIndexLocked)
-	}
-
 	if err := c.requireOwnLink(ctx, entry); err != nil {
 		return nil, err
 	}
@@ -91,7 +88,16 @@ func (c *copier) readLink(ctx context.Context, entry string) (*File, error) {
 		return nil, err
 	}
 
-	if again, err := c.readlink(c.project, entry); err != nil || again != target || !index.isCurrent() {
+	if again, err := c.readlink(c.project, entry); err != nil || again != target {
+		return nil, ErrChanged
+	}
+
+	lock := filepath.Join(c.repository.GitDir, "index.lock")
+	if _, err := os.Lstat(lock); !errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("%q: %w", lock, ErrIndexLocked)
+	}
+
+	if !index.isCurrent() {
 		return nil, ErrChanged
 	}
 

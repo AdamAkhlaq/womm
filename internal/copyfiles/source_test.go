@@ -376,6 +376,32 @@ func TestLinkBetweenGitSwitches(t *testing.T) {
 	assertHolds(t, cleanCopy, nil)
 }
 
+// Git takes the lock when only the second look at the link is left to do.
+func TestLockIsLookedForLast(t *testing.T) {
+	t.Parallel()
+
+	repo, cleanCopy := project(t)
+	repo.Write("mine", "inside")
+	link(t, "mine", filepath.Join(repo.Dir(), ".env.local"))
+
+	looks := 0
+	c := newCopier(discover(t, repo))
+	c.readlink = func(root *os.Root, name string) (string, error) {
+		looks++
+		if looks == 2 {
+			repo.Write(".git/index.lock", "")
+		}
+
+		return root.Readlink(name)
+	}
+
+	if _, err := c.copy(t.Context(), []string{".env.local"}, cleanCopy); !errors.Is(err, ErrIndexLocked) {
+		t.Errorf("error = %v, want %v", err, ErrIndexLocked)
+	}
+
+	assertHolds(t, cleanCopy, nil)
+}
+
 // Whatever the link says after the second look is not followed.
 func TestLinkIsReadTwice(t *testing.T) {
 	t.Parallel()
@@ -395,6 +421,37 @@ func TestLinkIsReadTwice(t *testing.T) {
 	if _, err := c.copy(t.Context(), []string{".env.local"}, cleanCopy); err != nil || looks != 2 {
 		t.Errorf("error = %v after %d looks, want none after 2", err, looks)
 	}
+}
+
+// A switch starts between the look at the link and the look at git's own, and
+// writes that link again under a name that only the disk takes for the entry's. It
+// is then another file with the same target, and nothing but the lock shows it.
+func TestTrackedLinkIsWrittenAgain(t *testing.T) {
+	t.Parallel()
+
+	const entry, tracked = "conf/\u00c9/key", "conf/\u00e9/key"
+
+	repo, cleanCopy := project(t)
+	_, file := outsideFile(t)
+
+	repo.Write(filepath.Dir(entry)+"/a", "")
+	link(t, file, filepath.Join(repo.Dir(), entry))
+	addLink(t, repo, tracked, file)
+	makeOneFile(t, repo, entry, tracked)
+	assertRefused(t, repo, cleanCopy, ErrTracked, entry)
+
+	// The new link is made while the old one is there, so that it gets another
+	// file number.
+	switching := gitThen(t, "ls-files --stage -z", "cd '"+repo.Dir()+"' && { [ -e .git/index.lock ] || {\n"+
+		": >.git/index.lock && ln -s '"+file+"' new && rm '"+tracked+"' && mv -f new '"+entry+"' &&\n"+
+		"{ [ -L '"+tracked+"' ] || ln '"+entry+"' '"+tracked+"'; }; }; } || code=99")
+
+	files, err := Copy(t.Context(), discover(t, repo, switching), []string{entry}, cleanCopy)
+	if !errors.Is(err, ErrIndexLocked) || files != nil {
+		t.Errorf("Copy = %d files and error %v, want %v", len(files), err, ErrIndexLocked)
+	}
+
+	assertHolds(t, cleanCopy, nil)
 }
 
 func TestIndexIsCurrent(t *testing.T) {
@@ -446,8 +503,36 @@ func TestIndexIsCurrent(t *testing.T) {
 func addLink(t *testing.T, repo *gittest.Repo, name, target string) {
 	t.Helper()
 
+	addLinkAt(t, repo, "0", name, target)
+}
+
+// addLinkAt is addLink for a stage. A file that a merge left in conflict has some
+// of the stages 1 to 3, and not 0.
+func addLinkAt(t *testing.T, repo *gittest.Repo, stage, name, target string) {
+	t.Helper()
+
 	hash := repo.GitInput([]byte(target), "hash-object", "-w", "--stdin")
-	repo.GitInput([]byte("120000 "+hash+"\t"+name+"\x00"), "update-index", "-z", "--index-info")
+	repo.GitInput([]byte("120000 "+hash+" "+stage+"\t"+name+"\x00"), "update-index", "-z", "--index-info")
+}
+
+// makeOneFile makes two paths lead to the same link. Where the file system takes
+// them for one name, they already do.
+func makeOneFile(t *testing.T, repo *gittest.Repo, name, other string) {
+	t.Helper()
+
+	if _, err := os.Lstat(filepath.Join(repo.Dir(), other)); err == nil {
+		return
+	}
+
+	if runtime.GOOS == "darwin" {
+		t.Fatalf("this test proves nothing on macOS when the temporary folder keeps %q and %q apart. Set TMPDIR to a folder that does not", name, other)
+	}
+
+	repo.Write(filepath.Dir(other)+"/a", "")
+
+	if err := os.Link(filepath.Join(repo.Dir(), name), filepath.Join(repo.Dir(), other)); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // What git and the disk hold on a file system for which two spellings are one
@@ -528,11 +613,14 @@ func TestTrackedLinkInOtherCapitals(t *testing.T) {
 func TestTrackedLinkUnderNameOnlyTheDiskKnows(t *testing.T) {
 	t.Parallel()
 
-	for name, test := range map[string]struct{ entry, tracked string }{
-		"capitals beyond ASCII": {"\u00c9", "\u00e9"},
-		"sign for the same":     {"k", "\u212a"},
-		"composed on the disk":  {"\u00e9", "e\u0301"},
-		"sign and decomposed":   {"A\u030a", "\u212b"},
+	for name, test := range map[string]struct{ entry, tracked, stage string }{
+		"capitals beyond ASCII":                 {"\u00c9", "\u00e9", "0"},
+		"sign for the same":                     {"k", "\u212a", "0"},
+		"composed on the disk":                  {"\u00e9", "e\u0301", "0"},
+		"sign and decomposed":                   {"A\u030a", "\u212b", "0"},
+		"only the common version of a conflict": {"\u00c9", "\u00e9", "1"},
+		"only our version of a conflict":        {"\u00c9", "\u00e9", "2"},
+		"only their version of a conflict":      {"\u00c9", "\u00e9", "3"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -543,20 +631,8 @@ func TestTrackedLinkUnderNameOnlyTheDiskKnows(t *testing.T) {
 
 			repo.Write(filepath.Dir(entry)+"/a", "")
 			link(t, file, filepath.Join(repo.Dir(), entry))
-			addLink(t, repo, tracked, file)
-
-			// Where these are two names, a hard link makes them one file.
-			if _, err := os.Lstat(filepath.Join(repo.Dir(), tracked)); err != nil {
-				if runtime.GOOS == "darwin" {
-					t.Fatalf("this test proves nothing on macOS when the temporary folder keeps %q and %q apart. Set TMPDIR to a folder that does not", entry, tracked)
-				}
-
-				repo.Write(filepath.Dir(tracked)+"/a", "")
-
-				if err := os.Link(filepath.Join(repo.Dir(), entry), filepath.Join(repo.Dir(), tracked)); err != nil {
-					t.Fatal(err)
-				}
-			}
+			addLinkAt(t, repo, test.stage, tracked, file)
+			makeOneFile(t, repo, entry, tracked)
 
 			_, err := Copy(t.Context(), discover(t, repo), []string{entry}, cleanCopy)
 			if !errors.Is(err, ErrTracked) || !strings.Contains(err.Error(), strconv.Quote(tracked)) {
