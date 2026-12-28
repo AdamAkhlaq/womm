@@ -2,6 +2,7 @@ package git
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -286,32 +287,272 @@ func TestHead(t *testing.T) {
 	assertHead(repo, Head{Commit: first})
 }
 
-// Another branch is checked out just after the first command has read HEAD.
+// HEAD is moved just before each of the commands that Head runs, in turn. Any
+// command that read HEAD again would mix the two states.
 func TestHeadDuringCheckout(t *testing.T) {
 	t.Parallel()
 
+	for _, move := range []struct{ name, from, to string }{
+		{"from detached to a branch", "", "feature"},
+		{"from a branch to detached", "feature", ""},
+		{"from a branch to another", "feature", "other"},
+	} {
+		t.Run(move.name, func(t *testing.T) {
+			t.Parallel()
+
+			repo, first := committed(t)
+			heads := map[string]Head{"": {Commit: first}}
+
+			for _, branch := range []string{"feature", "other"} {
+				repo.Checkout(branch)
+				heads[branch] = Head{Commit: repo.Commit(branch), Branch: branch}
+			}
+
+			for _, place := range []*gittest.Repo{repo, repo.AddWorktree("linked")} {
+				assertHeadDuringMove(t, place, heads[move.from], heads[move.to])
+			}
+		})
+	}
+}
+
+func assertHeadDuringMove(t *testing.T, repo *gittest.Repo, from, to Head) {
+	t.Helper()
+
+	const enough = 10
+
+	for start := 1; start <= enough; start++ {
+		repo.Git(moveTo(from)...)
+
+		got, err := headMovedBefore(t, repo, start, moveTo(to))
+		if err != nil || (got != from && got != to) {
+			t.Errorf("moved before command %d: head = %+v, %v, want %+v or %+v", start, got, err, from, to)
+		}
+
+		// Head ran fewer commands than this, so every one has had its turn.
+		if repo.Git("rev-parse", "HEAD") == from.Commit {
+			if start == 1 {
+				t.Error("HEAD was never moved, so this test shows nothing")
+			}
+
+			return
+		}
+	}
+
+	t.Errorf("Head ran %d commands or more", enough)
+}
+
+// moveTo returns the git command that changes HEAD and nothing else.
+func moveTo(head Head) []string {
+	if head.Branch == "" {
+		return []string{"update-ref", "--no-deref", "HEAD", head.Commit}
+	}
+
+	return []string{"symbolic-ref", "HEAD", branchPrefix + head.Branch}
+}
+
+// headMovedBefore calls Head with a git that first runs another git command when
+// it is started for the given time, counted from 1.
+func headMovedBefore(t *testing.T, repo *gittest.Repo, start int, command []string) (Head, error) {
+	t.Helper()
+
+	repository := discover(t, repo)
+	installed := repository.git.path
+	count := filepath.Join(gittest.TempDir(t), "count")
+	wrapper := script(t, "git", fmt.Sprintf(`printf x >> '%s'
+if [ $(wc -c < '%s') -eq %d ]; then '%s' %s || exit 99; fi
+exec '%s' "$@"
+`, count, count, start, installed, strings.Join(command, " "), installed))
+
+	repository.git = &Git{path: wrapper, environment: repository.git.environment, stopDelay: repository.git.stopDelay}
+
+	return repository.Head(t.Context())
+}
+
+// Checkouts go on for as long as it takes to read HEAD a fixed number of times.
+func TestHeadWhileCheckingOut(t *testing.T) {
+	t.Parallel()
+
+	const reads = 100
+
 	repo, first := committed(t)
-	repo.Checkout("other")
-	repo.Commit("second")
-	repo.Git("checkout", "--quiet", gittest.Branch)
+	repo.Checkout("feature")
+	second := repo.Commit("second")
+	repository := discover(t, repo)
 
-	installed := find(t, repo.Environ()).path
-	switching := script(t, "git", `"`+installed+`" "$@" || exit
-case "$*" in *symbolic-ref*) "`+installed+`" symbolic-ref HEAD refs/heads/other ;; esac
-`)
+	heads := make(map[Head]int)
+	problems := make([]error, 0)
+	done := make(chan struct{})
 
-	repository, err := find(t, append(repo.Environ(), "PATH="+filepath.Dir(switching)+":/usr/bin:/bin")).Discover(t.Context(), repo.Dir())
-	if err != nil {
+	go func() {
+		defer close(done)
+
+		for range reads {
+			head, err := repository.Head(t.Context())
+			if err != nil {
+				problems = append(problems, err)
+			}
+
+			heads[head]++
+		}
+	}()
+
+	for reading := true; reading; {
+		repo.Git("checkout", "--quiet", "--detach", gittest.Branch)
+		repo.Git("checkout", "--quiet", "feature")
+
+		select {
+		case <-done:
+			reading = false
+		default:
+		}
+	}
+
+	if err := errors.Join(problems...); err != nil {
+		t.Error(err)
+	}
+
+	delete(heads, Head{Commit: first})
+	delete(heads, Head{Commit: second, Branch: "feature"})
+
+	if len(heads) != 0 {
+		t.Errorf("Head gave states that never were, and how often: %+v", heads)
+	}
+}
+
+func TestHeadOfUnusualReferences(t *testing.T) {
+	t.Parallel()
+
+	repo, commit := committed(t)
+	repo.Git("tag", "--annotate", "--message=v1", "v1")
+	repo.Git("update-ref", "refs/other/thing", commit)
+	repo.Git("symbolic-ref", "refs/heads/alias", "refs/heads/"+gittest.Branch)
+
+	for reference, branch := range map[string]string{
+		"refs/heads/alias": gittest.Branch,
+		"refs/other/thing": "",
+		"refs/tags/v1":     "",
+	} {
+		repo.Git("symbolic-ref", "HEAD", reference)
+
+		want := Head{Commit: commit, Branch: branch}
+		if got, err := discover(t, repo).Head(t.Context()); err != nil || got != want {
+			t.Errorf("HEAD on %s: head = %+v, %v, want %+v", reference, got, err, want)
+		}
+	}
+}
+
+// Git lists all the worktrees, and each must find itself.
+func TestHeadInEachWorktree(t *testing.T) {
+	t.Parallel()
+
+	repo, first := committed(t)
+	bare := filepath.Join(gittest.TempDir(t), "bare")
+	repo.Git("clone", "--quiet", "--bare", ".", bare)
+
+	assertHead := func(folder *gittest.Repo, want Head) {
+		t.Helper()
+
+		if got, err := discover(t, folder).Head(t.Context()); err != nil || got != want {
+			t.Errorf("in %s: head = %+v, %v, want %+v", folder.Dir(), got, err, want)
+		}
+	}
+
+	locked := repo.AddWorktree("locked")
+	lockedHead := Head{Commit: locked.Commit("on locked"), Branch: "locked"}
+	repo.Git("worktree", "lock", "--reason=detached\nbranch refs/heads/wrong", locked.Dir())
+
+	detached := repo.AddWorktree("detached")
+	detachedHead := Head{Commit: detached.Commit("on detached")}
+	detached.Git("checkout", "--quiet", "--detach")
+
+	unborn := repo.AddWorktree("unborn")
+	unborn.Git("checkout", "--quiet", "--orphan", "fresh")
+
+	gone := repo.AddWorktree("gone")
+	if err := os.RemoveAll(gone.Dir()); err != nil {
 		t.Fatal(err)
 	}
 
-	want := Head{Commit: first, Branch: gittest.Branch}
-	if got, err := repository.Head(t.Context()); err != nil || got != want {
-		t.Errorf("head = %+v, %v, want %+v", got, err, want)
+	// Git still has the old path of a folder that was moved by other means.
+	moved := repo.AddWorktree("moved")
+	movedHead := Head{Commit: moved.Commit("on moved"), Branch: "moved"}
+	newPlace := gittest.TempDir(t) + "/new\n\nplace "
+
+	if err := os.Rename(moved.Dir(), newPlace); err != nil {
+		t.Fatal(err)
 	}
 
-	if got := repo.Git("symbolic-ref", "HEAD"); got != "refs/heads/other" {
-		t.Errorf("HEAD = %s, so the test did not switch branches", got)
+	assertHead(repo, Head{Commit: first, Branch: gittest.Branch})
+	assertHead(locked, lockedHead)
+	assertHead(detached, detachedHead)
+	assertHead(gittest.Open(t, newPlace), movedHead)
+
+	if _, err := discover(t, unborn).Head(t.Context()); !errors.Is(err, ErrNoCommits) {
+		t.Errorf("error = %v, want ErrNoCommits", err)
+	}
+
+	ofBare := filepath.Join(gittest.TempDir(t), "of bare")
+	gittest.Open(t, bare).Git("worktree", "add", "--quiet", "-b", "from-bare", ofBare)
+	assertHead(gittest.Open(t, ofBare), Head{Commit: first, Branch: "from-bare"})
+}
+
+func TestHeadWithRelativeWorktreePath(t *testing.T) {
+	t.Parallel()
+
+	repo, commit := committed(t)
+	worktree := repo.AddWorktree("other")
+	repository := discover(t, worktree)
+
+	// Git before 2.48 neither writes a relative path nor resolves it.
+	if _, err := repository.run(t.Context(), "worktree", "repair", "--relative-paths", worktree.Dir()); err != nil {
+		t.Skip("this git has no relative worktree paths")
+	}
+
+	if recorded, err := os.ReadFile(filepath.Join(repository.GitDir, "gitdir")); err != nil || filepath.IsAbs(string(recorded)) {
+		t.Fatalf("git recorded %q, %v, want a relative path", recorded, err)
+	}
+
+	want := Head{Commit: commit, Branch: "other"}
+	if got, err := discover(t, worktree).Head(t.Context()); err != nil || got != want {
+		t.Errorf("head = %+v, %v, want %+v", got, err, want)
+	}
+}
+
+func TestHeadWithoutOneWorktreeEntry(t *testing.T) {
+	t.Parallel()
+
+	repo, _ := committed(t)
+	worktree := repo.AddWorktree("other")
+	second := repo.AddWorktree("second")
+	repository := discover(t, worktree)
+	record := filepath.Join(repository.GitDir, "gitdir")
+
+	// Two worktrees that claim one path cannot be told apart.
+	if err := os.WriteFile(record, []byte(second.Dir()+"/.git\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if head, err := repository.Head(t.Context()); err == nil || !strings.Contains(err.Error(), "git lists 2 worktrees") {
+		t.Errorf("with a shared path: head = %+v, %v, want an error", head, err)
+	}
+
+	if err := os.Remove(record); err != nil {
+		t.Fatal(err)
+	}
+
+	if head, err := repository.Head(t.Context()); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("without a path: head = %+v, %v, want an error", head, err)
+	}
+}
+
+func TestHeadOnDamagedBranch(t *testing.T) {
+	t.Parallel()
+
+	repo, _ := committed(t)
+	repo.Write(".git/refs/heads/"+gittest.Branch, "damaged\n")
+
+	if head, err := discover(t, repo).Head(t.Context()); !errors.Is(err, errUnreadableHead) {
+		t.Errorf("head = %+v, %v, want errUnreadableHead", head, err)
 	}
 }
 
