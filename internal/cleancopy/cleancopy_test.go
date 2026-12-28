@@ -508,11 +508,12 @@ func TestTooDeep(t *testing.T) {
 
 	must(t, folder.claim(t.Context()))
 
-	long := strings.Repeat("d", 250)
+	// A path on macOS cannot have more than 1,024 bytes.
+	long := strings.Repeat("d", 120)
 	must(t, os.MkdirAll(filepath.Join(folder.path, strings.Repeat(long+"/", limit)), 0o700))
 
 	err := folder.Remove(t.Context())
-	if !errors.Is(err, ErrTooDeep) || len(err.Error()) > 1000 {
+	if !errors.Is(err, ErrTooDeep) || len(err.Error()) > 600 {
 		t.Errorf("error = %v, want a short ErrTooDeep", err)
 	}
 
