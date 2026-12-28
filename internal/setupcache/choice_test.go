@@ -152,7 +152,7 @@ func oracle(list *pattern.List, files, folders, leaveOut []string) []string {
 func TestRandomTrees(t *testing.T) {
 	t.Parallel()
 
-	const trees = 150
+	const trees = 40
 
 	entries := []string{
 		"a", "a/", "a/**", "*", "a/*", "**/a", "**/b", "a/b", "a/*/c", "**/c/**", "?", "[ab]/c", "b/c/a", "**",

@@ -279,17 +279,10 @@ func (t *transfer) file(from, to *os.Root, name string, info fs.FileInfo) error 
 	return err
 }
 
-// settle gives what was written its time and mode, and makes sure that it still has
-// its name. The mode comes last, because it may forbid the rest.
+// settle makes sure that what was written still has its name, and gives it its time
+// and mode. The name comes first, because on macOS nothing leads to a file without
+// one. The mode comes last, because it may forbid the rest.
 func (t *transfer) settle(handle *os.File, parent *os.Root, name string, info fs.FileInfo) error {
-	if err := t.setTime(handle, info.ModTime()); err != nil {
-		return err
-	}
-
-	if err := t.setMode(handle, info.Mode().Perm()); err != nil {
-		return err
-	}
-
 	written, err := handle.Stat()
 	if err != nil {
 		return err
@@ -299,7 +292,11 @@ func (t *transfer) settle(handle *os.File, parent *os.Root, name string, info fs
 		return errChanged
 	}
 
-	return nil
+	if err := t.setTime(handle, info.ModTime()); err != nil {
+		return err
+	}
+
+	return t.setMode(handle, info.Mode().Perm())
 }
 
 // setTime goes by the open handle and not by a name, which could lead to a hard link
