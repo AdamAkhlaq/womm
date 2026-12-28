@@ -16,6 +16,9 @@ const (
 // it out. Any other setting that was left out is nil, or empty for a string.
 // Parse refuses blank text, so an empty string always means "not set". An empty
 // list in the file is kept as an empty list that is not nil.
+//
+// Patterns are held as the file writes them. pattern.Compile accepts every list
+// of them, so an error from it for a parsed Config is a fault in womm.
 type Config struct {
 	Version  int
 	Requires string

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"path"
 	"regexp"
 	"slices"
@@ -9,6 +10,8 @@ import (
 	"unicode"
 
 	"go.yaml.in/yaml/v4"
+
+	"github.com/AdamAkhlaq/womm/internal/pattern"
 )
 
 // noBase is the value of base for a project with no base branch.
@@ -139,16 +142,43 @@ func (p *parser) path(label string, node *yaml.Node) string {
 	return text
 }
 
-// pathPattern is like path, but takes a "!" at the start as an exclusion.
-func (p *parser) pathPattern(label string, node *yaml.Node) string {
-	text := p.text(label, node)
-	target, excludes := strings.CutPrefix(text, "!")
+// patterns returns a function that reads a list of patterns. The entries are
+// read one by one with read, which returns "" for one that it reports, and then
+// go through pattern.Compile together. Every list of patterns in womm.yml must
+// be read this way.
+func (p *parser) patterns(read func(string, *yaml.Node) string) func(string, *yaml.Node) []string {
+	return func(label string, node *yaml.Node) []string {
+		patterns := listOf(p, read)(label, node)
+		_, err := pattern.Compile(patterns)
 
+		if malformed, ok := errors.AsType[*pattern.CompileError](err); ok {
+			for _, problem := range malformed.Problems {
+				if problem.Pattern != "" {
+					p.report(node.Content[problem.Index], "%s is not a valid pattern: %s", itemIn(label), problem.Message)
+				}
+			}
+		}
+
+		return patterns
+	}
+}
+
+// pattern reads one pattern, without judging its form.
+func (p *parser) pattern(label string, node *yaml.Node) string {
+	text := p.text(label, node)
 	if text == "!" {
 		p.report(node, `%s is only a "!", which excludes nothing. Write the pattern to exclude after it, or remove it`, label)
 
 		return ""
 	}
+
+	return text
+}
+
+// pathPattern is like path, but takes a "!" at the start as an exclusion.
+func (p *parser) pathPattern(label string, node *yaml.Node) string {
+	text := p.pattern(label, node)
+	target, excludes := strings.CutPrefix(text, "!")
 
 	mark := ""
 	if excludes {
@@ -219,7 +249,7 @@ func (p *parser) folder(label string, node *yaml.Node) string {
 // files refuses a list that includes nothing. It would mean that the check
 // depends on nothing, and its pass would fit every commit.
 func (p *parser) files(label string, node *yaml.Node) []string {
-	files := listOf(p, p.text)(label, node)
+	files := p.patterns(p.pattern)(label, node)
 
 	switch {
 	case files == nil || includesAny(files):
@@ -232,8 +262,13 @@ func (p *parser) files(label string, node *yaml.Node) []string {
 	return files
 }
 
+// includesAny reports whether any entry could include files. One that starts
+// with "!!" could, because it is malformed and may be meant as a name that
+// starts with "!".
 func includesAny(patterns []string) bool {
-	return slices.ContainsFunc(patterns, func(pattern string) bool { return !strings.HasPrefix(pattern, "!") })
+	return slices.ContainsFunc(patterns, func(text string) bool {
+		return !strings.HasPrefix(text, "!") || strings.HasPrefix(text, "!!")
+	})
 }
 
 func (p *parser) env(label string, node *yaml.Node) Env {
