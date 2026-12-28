@@ -77,7 +77,7 @@ func open(cacheDir string, repository *git.Repository, user int) (*Storage, erro
 
 	inside, err := insideProject(root, repository)
 	if err != nil {
-		return nil, fmt.Errorf("womm could not tell whether %q is outside the project: %w. Make sure that you can read the project and the folders above both, then try again", root, err)
+		return nil, fmt.Errorf("womm could not tell whether %q is outside the project: %w", root, err)
 	}
 
 	if inside {
@@ -116,26 +116,31 @@ func resolve(path string) (string, error) {
 func insideProject(path string, repository *git.Repository) (bool, error) {
 	workTree, err := os.Stat(repository.Root)
 	if err != nil {
-		return false, err
+		return false, cannotRead(err)
 	}
 
 	commonDir, err := os.Stat(repository.CommonDir)
 	if err != nil {
-		return false, err
+		return false, cannotRead(err)
 	}
 
 	for {
 		info, err := os.Lstat(path)
 		if err != nil && !isMissing(err) {
-			return false, err
+			return false, cannotRead(err)
 		}
 
 		if err == nil && (os.SameFile(info, workTree) || os.SameFile(info, commonDir)) {
 			return true, nil
 		}
 
-		if worktree, err := isWorktreeOf(path, commonDir); worktree || err != nil {
-			return worktree, err
+		worktree, err := isWorktreeOf(path, commonDir)
+		if err != nil {
+			return false, fmt.Errorf("%q may be a worktree of the project, because its .git cannot be followed: %w. Correct or remove that .git if you may, or ask its owner to. Otherwise, on Linux, set XDG_CACHE_HOME to a folder that is not below %[1]q. Then try again", path, err)
+		}
+
+		if worktree {
+			return true, nil
 		}
 
 		parent := filepath.Dir(path)
@@ -145,6 +150,10 @@ func insideProject(path string, repository *git.Repository) (bool, error) {
 
 		path = parent
 	}
+}
+
+func cannotRead(err error) error {
+	return fmt.Errorf("%w. Make sure that you can read the project and the folders above womm's, then try again", err)
 }
 
 // isWorktreeOf says whether the .git of a folder leads to a common git directory.
@@ -163,12 +172,17 @@ func isWorktreeOf(folder string, commonDir fs.FileInfo) (bool, error) {
 func findCommonDir(worktree string) (fs.FileInfo, error) {
 	gitDir := filepath.Join(worktree, ".git")
 
-	info, err := os.Stat(gitDir)
+	entry, err := os.Lstat(gitDir)
 	if err != nil {
 		return nil, err
 	}
 
-	if info.Mode().IsRegular() {
+	target, err := os.Stat(gitDir)
+	if err != nil {
+		return nil, err
+	}
+
+	if target.Mode().IsRegular() {
 		gitDir, err = readPath(gitDir, "gitdir: ", worktree)
 		if err != nil {
 			return nil, err
@@ -176,7 +190,11 @@ func findCommonDir(worktree string) (fs.FileInfo, error) {
 	}
 
 	commonDir, err := readPath(filepath.Join(gitDir, "commondir"), "", gitDir)
-	if errors.Is(err, fs.ErrNotExist) {
+
+	// Git names a common directory only in the git directory of a linked worktree,
+	// which is never a real folder called .git. Such a folder is its own common
+	// directory, even when another user's cannot be read.
+	if errors.Is(err, fs.ErrNotExist) || (err != nil && entry.IsDir()) {
 		return os.Stat(gitDir)
 	}
 
@@ -195,6 +213,16 @@ func isMissing(err error) bool {
 // readPath reads a file in which git keeps one path, which may be relative to
 // base. A file without the prefix is not one of git's, so it names nothing.
 func readPath(file, prefix, base string) (string, error) {
+	// Reading a named pipe would wait for ever.
+	info, err := os.Stat(file)
+	if err != nil {
+		return "", err
+	}
+
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%q is not a regular file", file)
+	}
+
 	content, err := os.ReadFile(file) //nolint:gosec // Git wrote the file, and only the path in it is used.
 	if err != nil {
 		return "", err

@@ -2,6 +2,7 @@ package storage
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -220,10 +221,35 @@ func TestOpenRefusesInsideTheProject(t *testing.T) {
 	fromRelative := relative.AddWorktree("feature")
 	write(t, filepath.Join(relative.Dir(), ".git"), "gitdir: ../dotfiles.git\n")
 
+	// Path files that git accepts and does not write itself.
+	returns := homeWithSeparateGitDir(t)
+	fromReturns := returns.AddWorktree("feature")
+	write(t, filepath.Join(returns.Dir(), ".git"), "gitdir: ../dotfiles.git\r\n")
+
+	returnsHome, fromReturnsHome := homeLinkedToBare(t)
+	write(t, filepath.Join(discover(t, returnsHome, returnsHome.Dir()).GitDir, "commondir"), "../..\r\n")
+
+	// The link leads beside the git directory, so ".." after it does too.
+	linkedPath := homeWithSeparateGitDir(t)
+	fromLinkedPath := linkedPath.AddWorktree("feature")
+	beside := filepath.Join(filepath.Dir(linkedPath.Dir()), "beside")
+	mkdir(t, beside)
+	symlink(t, beside, filepath.Join(linkedPath.Dir(), "link"))
+	write(t, filepath.Join(linkedPath.Dir(), ".git"), "gitdir: link/../dotfiles.git\n")
+
 	tests := map[string]struct {
 		cacheDir   string
 		repository *git.Repository
 	}{
+		"a .git that ends in a carriage return": {
+			filepath.Join(returns.Dir(), ".cache"), discover(t, fromReturns, fromReturns.Dir()),
+		},
+		"a commondir that ends in a carriage return": {
+			filepath.Join(returnsHome.Dir(), ".cache"), discover(t, fromReturnsHome, fromReturnsHome.Dir()),
+		},
+		"a .git that goes up from a link": {
+			filepath.Join(linkedPath.Dir(), ".cache"), discover(t, fromLinkedPath, fromLinkedPath.Dir()),
+		},
 		"a home with a separate git directory": {
 			filepath.Join(separate.Dir(), ".cache"), discover(t, fromSeparate, fromSeparate.Dir()),
 		},
@@ -253,7 +279,7 @@ func TestOpenRefusesInsideTheProject(t *testing.T) {
 		}{filepath.Join(other, "a"), main}
 	}
 
-	for _, folder := range []string{repo.Dir(), worktree.Dir(), separate.Dir(), relative.Dir(), linkedHome.Dir()} {
+	for _, folder := range []string{repo.Dir(), worktree.Dir(), separate.Dir(), relative.Dir(), linkedHome.Dir(), returns.Dir(), returnsHome.Dir(), linkedPath.Dir()} {
 		gittest.AssertUnchanged(t, folder, func() {
 			for name, test := range tests {
 				if _, err := Open(test.cacheDir, test.repository); !errors.Is(err, ErrInsideProject) {
@@ -312,22 +338,157 @@ func TestOpenWhenAWorktreeCannotBeRead(t *testing.T) {
 
 	// A .git that cannot be followed for another reason than being absent. As
 	// root, a mode cannot bring that about, but links in a circle can.
-	folder := gittest.TempDir(t)
-	symlink(t, ".git", filepath.Join(folder, ".git"))
-
-	_, err := Open(folder, project(t))
-	assertRefusal(t, err, syscall.ELOOP, "Make sure that you can read")
-	assertMissing(t, filepath.Join(folder, "womm"))
+	circle := gittest.TempDir(t)
+	symlink(t, ".git", filepath.Join(circle, ".git"))
 
 	gitDir := gittest.TempDir(t)
 	symlink(t, "commondir", filepath.Join(gitDir, "commondir"))
 
-	folder = gittest.TempDir(t)
-	write(t, filepath.Join(folder, ".git"), "gitdir: "+gitDir+"\n")
+	named := gittest.TempDir(t)
+	write(t, filepath.Join(named, ".git"), "gitdir: "+gitDir+"\n")
 
-	_, err = Open(folder, project(t))
-	assertRefusal(t, err, syscall.ELOOP, "Make sure that you can read")
-	assertMissing(t, filepath.Join(folder, "womm"))
+	linked := gittest.TempDir(t)
+	symlink(t, gitDir, filepath.Join(linked, ".git"))
+
+	for _, folder := range []string{circle, named, linked} {
+		cacheDir := filepath.Join(folder, "a")
+
+		_, err := Open(cacheDir, project(t))
+		assertRefusal(t, err, syscall.ELOOP, "ask its owner")
+		assertRefusal(t, err, syscall.ELOOP, fmt.Sprintf("set XDG_CACHE_HOME to a folder that is not below %q", folder))
+		assertMissing(t, cacheDir)
+	}
+}
+
+func TestOpenBelowAnUnreadableFile(t *testing.T) {
+	t.Parallel()
+
+	folder := gittest.TempDir(t)
+	path := filepath.Join(folder, ".git")
+	write(t, path, "gitdir: missing\n")
+	chmod(t, path, 0)
+
+	// Root can read it all the same, and finds that it leads nowhere.
+	var want error
+	if os.Geteuid() != 0 {
+		want = fs.ErrPermission
+	}
+
+	if _, err := Open(folder, project(t)); !errors.Is(err, want) {
+		t.Errorf("got the error %v, want %v", err, want)
+	}
+}
+
+// An ordinary .git folder is another project, or this one, whether or not womm
+// may look into it.
+func TestOpenBelowAnUnreadableGitFolder(t *testing.T) {
+	t.Parallel()
+
+	// This one stops an ordinary user, but not root.
+	closed := gittest.TempDir(t)
+	closedGitDir := filepath.Join(closed, ".git")
+	mkdir(t, closedGitDir)
+	chmod(t, closedGitDir, 0)
+	t.Cleanup(func() { chmod(t, closedGitDir, 0o700) })
+
+	// This one stops both.
+	circle := gittest.TempDir(t)
+	circleGitDir := filepath.Join(circle, ".git")
+	mkdir(t, circleGitDir)
+	symlink(t, "commondir", filepath.Join(circleGitDir, "commondir"))
+
+	for folder, gitDir := range map[string]string{closed: closedGitDir, circle: circleGitDir} {
+		worktree := &git.Repository{Root: gittest.TempDir(t), GitDir: gitDir, CommonDir: gitDir}
+
+		_, err := Open(folder, worktree)
+		assertRefusal(t, err, ErrInsideProject, "Move the project")
+
+		openedFor(t, folder, project(t))
+	}
+}
+
+func TestOpenDoesNotReadANamedPipe(t *testing.T) {
+	t.Parallel()
+
+	inDotGit := gittest.TempDir(t)
+	mkdir(t, filepath.Join(inDotGit, ".git"))
+	dotGitUntouched := namedPipe(t, filepath.Join(inDotGit, ".git", "commondir"))
+
+	openedFor(t, inDotGit, project(t))
+	dotGitUntouched()
+
+	asDotGit := gittest.TempDir(t)
+	asDotGitUntouched := namedPipe(t, filepath.Join(asDotGit, ".git"))
+
+	openedFor(t, asDotGit, project(t))
+	asDotGitUntouched()
+
+	gitDir := gittest.TempDir(t)
+	namedUntouched := namedPipe(t, filepath.Join(gitDir, "commondir"))
+	named := gittest.TempDir(t)
+	write(t, filepath.Join(named, ".git"), "gitdir: "+gitDir+"\n")
+
+	if _, err := Open(named, project(t)); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Errorf("got the error %v, want one that says what is wrong with commondir", err)
+	}
+
+	namedUntouched()
+}
+
+// namedPipe makes a named pipe and returns a check that nobody has read it. A
+// reader does not wait for ever, because a writer comes, says so and leaves.
+func namedPipe(t *testing.T, path string) (assertUntouched func()) {
+	t.Helper()
+
+	if err := syscall.Mkfifo(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	met := make(chan struct{})
+
+	go func() {
+		// This waits until somebody opens the pipe to read it.
+		writer, err := os.OpenFile(path, os.O_WRONLY, 0) //nolint:gosec // The path is in the test's own folder.
+
+		close(met)
+
+		if err == nil {
+			_ = writer.Close()
+		}
+	}()
+
+	t.Cleanup(func() {
+		reader, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0) //nolint:gosec // The path is in the test's own folder.
+		if err != nil {
+			t.Error(err)
+
+			return
+		}
+
+		<-met
+
+		if err := reader.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+
+	return func() {
+		t.Helper()
+
+		select {
+		case <-met:
+			t.Errorf("the named pipe %s was opened for reading", path)
+		default:
+		}
+	}
+}
+
+func chmod(t *testing.T, path string, mode fs.FileMode) {
+	t.Helper()
+
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestOpenSaysThatThePathMustBeFolders(t *testing.T) {
@@ -510,9 +671,7 @@ func withMode(mode fs.FileMode) func(*testing.T, string) {
 		mkdir(t, path)
 
 		// Not left to Mkdir, which the umask limits.
-		if err := os.Chmod(path, mode); err != nil {
-			t.Fatal(err)
-		}
+		chmod(t, path, mode)
 	}
 }
 
