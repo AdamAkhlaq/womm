@@ -107,7 +107,7 @@ func assertExact(t *testing.T, store *Store, repo *gittest.Repo, commit string) 
 	}
 }
 
-func run(t *testing.T, store *Store, command *git.Command) string {
+func gitOutput(t *testing.T, store *Store, command *git.Command) string {
 	t.Helper()
 
 	output, err := store.Run(t.Context(), command)

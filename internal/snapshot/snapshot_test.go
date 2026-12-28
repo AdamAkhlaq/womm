@@ -1,6 +1,7 @@
 package snapshot
 
 import (
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -94,7 +95,7 @@ func TestExactRefuses(t *testing.T) {
 		want   error
 	}{
 		"an unknown hash":              {strings.Repeat("1", 40), ErrUnknownCommit},
-		"a hash of the other length":   {strings.Repeat("1", 64), ErrUnknownCommit},
+		"a hash of the other length":   {commit + strings.Repeat("1", 24), ErrNotFullHash},
 		"nothing":                      {"", ErrNotFullHash},
 		"a short hash":                 {commit[:12], ErrNotFullHash},
 		"a hash in capitals":           {strings.ToUpper(commit), ErrNotFullHash},
@@ -113,6 +114,25 @@ func TestExactRefuses(t *testing.T) {
 				t.Errorf("got %+v and %v, want %v", got, err, test.want)
 			}
 		})
+	}
+}
+
+// 40 digits are a full hash in most projects, and an abbreviation here.
+func TestAbbreviatedSHA256IsRefused(t *testing.T) {
+	t.Parallel()
+
+	repo, commit := committed(t, "--object-format=sha256")
+	store := opened(t, repo)
+	short := commit[:40]
+
+	_, exactErr := store.Exact(t.Context(), short)
+	_, treeErr := store.Tree(t.Context(), short)
+	_, readErr := store.ReadFile(t.Context(), short, "womm.yml")
+
+	for name, err := range map[string]error{"Exact": exactErr, "Tree": treeErr, "ReadFile": readErr} {
+		if !errors.Is(err, ErrNotFullHash) {
+			t.Errorf("%s: error = %v, want ErrNotFullHash", name, err)
+		}
 	}
 }
 
@@ -187,4 +207,93 @@ func TestExactAfterProjectWasRepackedAndPruned(t *testing.T) {
 	}
 
 	assertExact(t, store, repo, repo.Git("rev-parse", "HEAD"))
+}
+
+// objectPath returns the file of a loose object, which can then be written.
+func objectPath(t *testing.T, repo *gittest.Repo, name string) string {
+	t.Helper()
+
+	hash := repo.Git("rev-parse", name)
+	path := filepath.Join(repo.Dir(), ".git", "objects", hash[:2], hash[2:])
+
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	return path
+}
+
+func assertUnreadable(t *testing.T, store *Store, commit, reason string) {
+	t.Helper()
+
+	got, err := store.Exact(t.Context(), commit)
+	if !errors.Is(err, ErrUnreadable) || !strings.Contains(err.Error(), reason) || got != (Snapshot{}) {
+		t.Errorf("got %+v and %v, want ErrUnreadable with git's reason, which has %q in it", got, err, reason)
+	}
+}
+
+func TestExactWithDamagedObject(t *testing.T) {
+	t.Parallel()
+
+	for content, damage := range map[string]string{"empty": "", "garbage": "garbage"} {
+		for _, object := range []string{"HEAD", "HEAD^{tree}", "HEAD:src", "HEAD:src/deep"} {
+			t.Run(content+" "+object, func(t *testing.T) {
+				t.Parallel()
+
+				repo, commit := committed(t)
+				hash := repo.Git("rev-parse", object)
+				path := objectPath(t, repo, object)
+
+				// Without the folder, git does not see that this is missing.
+				remove(t, objectPath(t, repo, "HEAD:src/deep/a.txt"))
+				write(t, path, damage)
+
+				assertUnreadable(t, opened(t, repo), commit, hash[2:])
+			})
+		}
+	}
+}
+
+// One object cannot be a file and a folder. Listing the tree does not notice.
+func TestExactOfContradictoryTree(t *testing.T) {
+	t.Parallel()
+
+	repo, _ := committed(t)
+	folder := repo.Git("rev-parse", "HEAD:src")
+
+	hash, err := hex.DecodeString(folder)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tree := repo.GitInput([]byte("100644 file\x00"+string(hash)+"40000 folder\x00"+string(hash)),
+		"hash-object", "-t", "tree", "-w", "--stdin", "--literally")
+
+	assertUnreadable(t, opened(t, repo), repo.Git("commit-tree", "-m", "damaged", tree), folder)
+}
+
+func TestExactAtEndOfLongChain(t *testing.T) {
+	t.Parallel()
+
+	repo, commit := committed(t)
+	cacheDir := t.TempDir()
+
+	// Each clone borrows from the one before. Git follows six such steps.
+	for step := 1; step <= 6; step++ {
+		dir := filepath.Join(gittest.TempDir(t), "clone")
+		repo.Git("clone", "--quiet", "--shared", repo.Dir(), dir)
+		repo = gittest.Open(t, dir)
+
+		if step == 5 {
+			assertExact(t, prepared(t, repo, cacheDir).opened(t), repo, commit)
+		}
+	}
+
+	run := prepared(t, repo, cacheDir)
+	assertUnreadable(t, run.opened(t), commit, "alternate")
+
+	// What the error says to do.
+	repo.Git("repack", "-a", "-d", "--quiet")
+	remove(t, filepath.Join(repo.Dir(), ".git", "objects", "info", "alternates"))
+	assertExact(t, run.opened(t), repo, commit)
 }

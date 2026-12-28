@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/AdamAkhlaq/womm/internal/git"
@@ -48,14 +49,14 @@ func TestStoreIsKeptAndShared(t *testing.T) {
 	cacheDir := t.TempDir()
 
 	first := prepared(t, repo, cacheDir)
-	hash := run(t, first.opened(t), &git.Command{Args: []string{"hash-object", "-w", "--stdin"}, Stdin: []byte("kept")})
+	hash := gitOutput(t, first.opened(t), &git.Command{Args: []string{"hash-object", "-w", "--stdin"}, Stdin: []byte("kept")})
 	before := gittest.Fingerprint(t, first.snapshots)
 
 	for _, from := range []*gittest.Repo{repo, worktree} {
 		store := prepared(t, from, cacheDir).opened(t)
 		assertExact(t, store, repo, commit)
 
-		if got := run(t, store, &git.Command{Args: []string{"cat-file", "blob", hash}}); got != "kept" {
+		if got := gitOutput(t, store, &git.Command{Args: []string{"cat-file", "blob", hash}}); got != "kept" {
 			t.Errorf("the object holds %q", got)
 		}
 	}
@@ -150,11 +151,28 @@ func TestOpenRepairsAlternates(t *testing.T) {
 
 	info := filepath.Join(run.snapshots, "objects", "info")
 	alternates := filepath.Join(info, "alternates")
+	want := filepath.Join(repo.Dir(), ".git", "objects") + "\n"
 
 	for name, damage := range map[string]func(){
-		"missing":         func() { remove(t, alternates) },
-		"without folder":  func() { remove(t, info) },
-		"empty":           func() { write(t, alternates, "") },
+		"missing":        func() { remove(t, alternates) },
+		"without folder": func() { remove(t, info) },
+		"empty":          func() { write(t, alternates, "") },
+		// Opening the first would wait for a writer, and reading the second for what
+		// its writer sends.
+		"a named pipe": func() { pipe(t, alternates) },
+		"a named pipe with a writer": func() {
+			pipe(t, alternates)
+
+			writer, err := os.OpenFile(alternates, os.O_RDWR, 0) //nolint:gosec // The path is in the test's own folder.
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			t.Cleanup(func() { _ = writer.Close() })
+		},
+		"longer": func() {
+			write(t, alternates, want+"/missing\n")
+		},
 		"another project": func() { write(t, alternates, filepath.Join(other.Dir(), ".git", "objects")+"\n") },
 	} {
 		damage()
@@ -167,6 +185,20 @@ func TestOpenRepairsAlternates(t *testing.T) {
 		}
 
 		assertExact(t, store, repo, commit)
+
+		got, err := os.ReadFile(alternates) //nolint:gosec // The path is in the test's own folder.
+		if err != nil || string(got) != want {
+			t.Errorf("%s: the alternates are %q, %v, want %q", name, got, err, want)
+		}
+	}
+}
+
+func pipe(t *testing.T, path string) {
+	t.Helper()
+	remove(t, path)
+
+	if err := syscall.Mkfifo(path, 0o600); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -185,15 +217,15 @@ func TestOpenRefusesWhatIsNotItsStore(t *testing.T) {
 		reason string
 		place  func(t *testing.T, repo *gittest.Repo, path string)
 	}{
-		"a file": {"is not a folder", func(t *testing.T, _ *gittest.Repo, path string) {
+		"a file": {"is not a real folder", func(t *testing.T, _ *gittest.Repo, path string) {
 			t.Helper()
 			write(t, path, "mine")
 		}},
-		"a link to nothing": {"is not a folder", func(t *testing.T, _ *gittest.Repo, path string) {
+		"a link to nothing": {"is not a real folder", func(t *testing.T, _ *gittest.Repo, path string) {
 			t.Helper()
 			link(t, path+"-missing", path)
 		}},
-		"an empty folder": {"is not a sound repository", func(t *testing.T, _ *gittest.Repo, path string) {
+		"an empty folder": {"has no real folder objects", func(t *testing.T, _ *gittest.Repo, path string) {
 			t.Helper()
 			gittest.NewIn(t, path)
 			remove(t, filepath.Join(path, ".git"))
@@ -208,19 +240,37 @@ func TestOpenRefusesWhatIsNotItsStore(t *testing.T) {
 			gittest.NewIn(t, path, "--bare")
 			write(t, filepath.Join(path, "config"), "[core")
 		}},
-		"a repository with a working tree": {"is not a sound repository", func(t *testing.T, _ *gittest.Repo, path string) {
+		"a repository with a working tree": {"has no real folder objects", func(t *testing.T, _ *gittest.Repo, path string) {
 			t.Helper()
 			gittest.NewIn(t, path)
 		}},
 		"a git directory with a working tree": {"is not a bare repository", func(t *testing.T, _ *gittest.Repo, path string) {
 			t.Helper()
-			link(t, filepath.Join(gittest.New(t).Dir(), ".git"), path)
+
+			if err := os.Rename(filepath.Join(gittest.New(t).Dir(), ".git"), path); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		"a repository that does not say what it is": {"is not a bare repository", func(t *testing.T, _ *gittest.Repo, path string) {
+			t.Helper()
+			gittest.NewIn(t, path, "--bare")
+			write(t, filepath.Join(path, "config"), "")
 		}},
 		"other objects": {"holds sha256 objects", func(t *testing.T, _ *gittest.Repo, path string) {
 			t.Helper()
 			gittest.NewIn(t, path, "--bare", "--object-format=sha256")
 		}},
-		"the project's objects": {"leads to the project's own objects", func(t *testing.T, repo *gittest.Repo, path string) {
+		"a link to a bare repository": {"is not a real folder", func(t *testing.T, _ *gittest.Repo, path string) {
+			t.Helper()
+			link(t, gittest.New(t, "--bare").Dir(), path)
+		}},
+		"a link to the project's objects/info": {"has no real folder objects/info", func(t *testing.T, repo *gittest.Repo, path string) {
+			t.Helper()
+			gittest.NewIn(t, path, "--bare")
+			remove(t, filepath.Join(path, "objects", "info"))
+			link(t, filepath.Join(repo.Dir(), ".git", "objects", "info"), filepath.Join(path, "objects", "info"))
+		}},
+		"a link to the project's objects": {"has no real folder objects", func(t *testing.T, repo *gittest.Repo, path string) {
 			t.Helper()
 			gittest.NewIn(t, path, "--bare")
 			remove(t, filepath.Join(path, "objects"))
@@ -267,8 +317,8 @@ func TestOpenLeavesNothingWhenItFails(t *testing.T) {
 	// Something that is not a folder takes the place at the last moment.
 	run.beforeRename = func() { write(t, run.snapshots, "mine") }
 
-	if _, err := run.open(t.Context()); err == nil || !strings.Contains(err.Error(), "try again") {
-		t.Errorf("error = %v, want one that gives advice", err)
+	if _, err := run.open(t.Context()); !errors.Is(err, syscall.ENOTDIR) || !strings.Contains(err.Error(), "try again") {
+		t.Errorf("error = %v, want the reason and advice", err)
 	}
 
 	assertOnlyStore(t, run.snapshots)
@@ -285,6 +335,14 @@ func TestOpenLeavesNothingWhenItFails(t *testing.T) {
 
 	assertOnlyStore(t, run.snapshots)
 	assertMissing(t, run.snapshots, "a store was made after the context ended")
+
+	// The context ends between making the store and looking at it.
+	ctx, cancel = context.WithCancel(t.Context())
+	run.beforeRename = cancel
+
+	if _, err := run.open(ctx); !errors.Is(err, context.Canceled) || errors.Is(err, ErrUnusableStore) {
+		t.Errorf("error = %v, want the context's and not a complaint about the store", err)
+	}
 }
 
 func TestOpenWhileAnotherIsHalfWay(t *testing.T) {

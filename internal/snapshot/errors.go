@@ -13,6 +13,9 @@ var (
 	ErrUnknownCommit = errors.New("the project does not have this commit. Check the hash, or fetch the commit, and try again")
 	// ErrNotCommit means that the hash names a tag, a tree or a file.
 	ErrNotCommit = errors.New("this hash does not name a commit. Use the hash of a commit and try again")
+	// ErrUnreadable means that git reported a problem while it read the project's
+	// objects, so nothing is certain about the commit.
+	ErrUnreadable = errors.New("git could not read all that it needs from the project. Correct what git reports and try again. If an object is damaged, `git fsck` in the project says more. If the project borrows objects through too many other clones, `git repack -a -d` in it makes copies of its own, and its .git/objects/info/alternates can then be removed")
 	// ErrIncompleteCommit means that the project lacks files or folders of the
 	// commit.
 	ErrIncompleteCommit = errors.New("the project does not hold everything in this commit, and womm never fetches into a project. If it is a partial clone, made with --filter, run `git fetch --refetch --no-filter origin` in it to get the rest. If it is not, it is damaged, and `git fsck` says how. Then try again")

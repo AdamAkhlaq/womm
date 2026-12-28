@@ -1,24 +1,33 @@
-// Package snapshot keeps what a run tests as a commit in womm's own git storage,
-// and never writes to the project.
+// Package snapshot keeps what a run tests as a commit in womm's own git storage.
+// Opening the storage and reading from it never touch the project. See Store.Run
+// for commands that write.
 package snapshot
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/storage"
+)
+
+const (
+	sha1Length   = 40
+	sha256Length = 64
 )
 
 // settings go on every command in the store, because configuration that the
 // developer passes in the environment wins over the store's own file. The
 // decision note on the snapshot store explains each one.
 var settings = []string{
+	"core.bare=true",
 	"core.hooksPath=/dev/null",
 	"hook.reference-transaction.enabled=false",
 	"hook.post-index-change.enabled=false",
@@ -29,6 +38,7 @@ var settings = []string{
 // Every worktree of the project shares it, and several runs may use it at once.
 type Store struct {
 	repository *git.Repository
+	hashLength int
 }
 
 // Open returns the project's store, and makes it if it is missing. It returns
@@ -58,9 +68,12 @@ func open(ctx context.Context, g *git.Git, s *storage.Storage, project *git.Repo
 		}
 	}
 
-	store := &Store{repository: g.Bare(path, settings...)}
+	store := &Store{repository: g.Bare(path, settings...), hashLength: sha1Length}
+	if format == "sha256" {
+		store.hashLength = sha256Length
+	}
 
-	if err := store.inspect(ctx, format, borrowed); err != nil {
+	if err := store.inspect(ctx, format); err != nil {
 		return nil, err
 	}
 
@@ -102,14 +115,26 @@ func create(ctx context.Context, g *git.Git, path, format string, beforeRename f
 	return nil
 }
 
-func (s *Store) inspect(ctx context.Context, format, borrowed string) error {
+func (s *Store) inspect(ctx context.Context, format string) error {
 	path := s.repository.GitDir
 
-	if info, err := os.Stat(path); err != nil || !info.IsDir() {
-		return unusable(path, "is not a folder")
+	// Through a link, womm would write to another repository, or to the project.
+	if info, err := os.Lstat(path); err != nil || !info.IsDir() {
+		return unusable(path, "is not a real folder")
 	}
 
-	facts, err := s.Run(ctx, &git.Command{Args: []string{"rev-parse", "--is-bare-repository", "--show-object-format"}})
+	for _, name := range []string{"objects", "objects/info"} {
+		info, err := os.Lstat(filepath.Join(path, name))
+		if name == "objects/info" && errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+
+		if err != nil || !info.IsDir() {
+			return unusable(path, "has no real folder "+name)
+		}
+	}
+
+	found, err := s.Run(ctx, &git.Command{Args: []string{"rev-parse", "--show-object-format"}})
 	if failure, ok := errors.AsType[*git.CommandError](err); ok {
 		return unusable(path, "is not a sound repository. Git printed: "+failure.Stderr)
 	}
@@ -118,25 +143,19 @@ func (s *Store) inspect(ctx context.Context, format, borrowed string) error {
 		return err
 	}
 
-	bare, found, _ := strings.Cut(strings.TrimSpace(string(facts)), "\n")
-
-	switch {
-	case bare != "true":
-		return unusable(path, "is not a bare repository")
-	case found != format:
+	if found := strings.TrimSpace(string(found)); found != format {
 		return unusable(path, fmt.Sprintf("holds %s objects, and the project holds %s", found, format))
 	}
 
-	// With a link in between, womm would write to the project.
-	own, err := os.Stat(filepath.Join(path, "objects"))
-	if err != nil {
-		return unusable(path, "has no objects folder that can be read")
+	// Only the file says what the store is. Everything else that git reads can
+	// be changed by womm's own settings and by the developer's.
+	bare, err := s.Run(ctx, &git.Command{Args: []string{"config", "--file", filepath.Join(path, "config"), "--type=bool", "core.bare"}})
+	if _, ok := errors.AsType[*git.CommandError](err); err != nil && !ok {
+		return err
 	}
 
-	if theirs, err := os.Stat(borrowed); err != nil {
-		return fmt.Errorf("womm could not read the project's objects: %w. Make sure that you can read the project, then try again", err)
-	} else if os.SameFile(own, theirs) {
-		return unusable(path, "leads to the project's own objects")
+	if strings.TrimSpace(string(bare)) != "true" {
+		return unusable(path, "is not a bare repository")
 	}
 
 	return nil
@@ -152,11 +171,30 @@ func borrow(s *storage.Storage, path, borrowed string) error {
 	alternates := filepath.Join(path, "objects", "info", "alternates")
 	want := alternatesLine(borrowed)
 
-	if got, err := os.ReadFile(alternates); err == nil && string(got) == want { //nolint:gosec // The file is in womm's own folder.
+	if holds(alternates, want) {
 		return nil
 	}
 
 	return s.WriteFile(alternates, []byte(want))
+}
+
+// holds says whether a regular file has exactly this content. Opening a named
+// pipe in the ordinary way would wait for ever, and so would reading one.
+func holds(path, want string) bool {
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0) //nolint:gosec // The file is in womm's own folder.
+	if err != nil {
+		return false
+	}
+	defer func() { _ = file.Close() }()
+
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+
+	got, err := io.ReadAll(io.LimitReader(file, int64(len(want))+1))
+
+	return err == nil && string(got) == want
 }
 
 // alternatesLine writes an absolute path as git reads it from an alternates
@@ -169,19 +207,43 @@ func alternatesLine(path string) string {
 	return path + "\n"
 }
 
-// Run runs git in the store. Nothing of the developer's runs there, and no
-// maintenance starts. See the decision note on the snapshot store before adding
-// a command that writes.
+// Run runs git in the store, with the developer's hooks and automatic
+// maintenance turned off as far as git can do that.
+//
+// A command that only reads never touches the project. One that writes an object
+// which the project already has makes git renew the modification time of the
+// project's own object file or pack. See the decision note on the snapshot store
+// before adding a command that writes.
 func (s *Store) Run(ctx context.Context, command *git.Command) ([]byte, error) {
 	return s.repository.Run(ctx, command)
 }
 
-// Tree lists everything in a commit, as git.Repository.Tree does.
+// Tree lists everything in a commit, as git.Repository.Tree does. It returns
+// ErrNotFullHash when the commit is not named by its full hash.
 func (s *Store) Tree(ctx context.Context, commit string) ([]git.TreeEntry, error) {
+	if err := s.checkHash(commit); err != nil {
+		return nil, err
+	}
+
 	return s.repository.Tree(ctx, commit)
 }
 
-// ReadFile returns one file of a commit, as git.Repository.ReadFile does.
+// ReadFile returns one file of a commit, as git.Repository.ReadFile does. It
+// returns ErrNotFullHash when the commit is not named by its full hash.
 func (s *Store) ReadFile(ctx context.Context, commit, name string) ([]byte, error) {
+	if err := s.checkHash(commit); err != nil {
+		return nil, err
+	}
+
 	return s.repository.ReadFile(ctx, commit, name)
+}
+
+// checkHash refuses the start of a longer hash too: 40 digits are a full hash
+// with SHA-1 and an abbreviation with SHA-256.
+func (s *Store) checkHash(commit string) error {
+	if len(commit) != s.hashLength || strings.Trim(commit, "0123456789abcdef") != "" {
+		return fmt.Errorf("%q: %w", commit, ErrNotFullHash)
+	}
+
+	return nil
 }

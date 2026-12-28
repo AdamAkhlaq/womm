@@ -200,12 +200,17 @@ func TestStoreIgnoresDefaultsForNewRepositories(t *testing.T) {
 		{"init.defaultBranch", "not..valid"},
 		{"init.defaultObjectFormat", "sha256"},
 		{"init.defaultRefFormat", "reftable"},
+		{"core.bare", "false"},
 		{"safe.bareRepository", "explicit"},
 	}) {
 		for range 2 {
 			if _, err := run.opened(t).Exact(t.Context(), head(t, run)); err != nil {
 				t.Errorf("%s: %v", place, err)
 			}
+		}
+
+		if got := gitOutput(t, run.opened(t), &git.Command{Args: []string{"rev-parse", "--is-bare-repository"}}); got != "true" {
+			t.Errorf("%s: git takes the store for a repository with a working tree", place)
 		}
 
 		for _, name := range []string{"planted", "reftable"} {

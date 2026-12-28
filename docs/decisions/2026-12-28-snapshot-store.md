@@ -6,9 +6,10 @@ These choices add to section 7 of the [build plan](../plan.md). None of them cha
 
 ## The store
 
-- **What it is:** one bare repository for each project, at the path that `internal/storage` gives, shared by all worktrees of the project. It holds only what womm makes. Everything else is read from the project through `objects/info/alternates`, which names the `objects` folder of the project's common git directory.
-- **A project that borrows objects itself,** as after `git clone --reference`, needs nothing more, because git follows the project's own alternates from there, relative ones included. Git follows at most five such steps, and the store adds one. The clean copy will add another. A project at the end of a longer chain gets an error about missing objects.
-- **Checked at every opening:** the alternates file is compared with what it should hold and written whole if it differs. womm therefore repairs a store whose alternates are missing or lead elsewhere.
+- **What it is:** one bare repository for each project, at the path that `internal/storage` gives, shared by all worktrees of the project. It holds only what womm makes or fetches. Everything else is read from the project through `objects/info/alternates`, which names the `objects` folder of the project's common git directory.
+- **A project that borrows objects itself,** as after `git clone --reference`, needs nothing more, because git follows the project's own alternates from there, relative ones included. Git follows at most six such steps. The store takes one of them and the clean copy will take another, so a project that is six steps from its objects works by itself but not through the store. womm then shows git's own reason and says how to give the project copies of its own.
+- **Reading never touches the project.** Opening the store, `Exact`, `Tree` and `ReadFile` leave every file and time in it as they were, which the tests check. Writing through the store can change times in the project: see "Writing can renew times in the project" below.
+- **Checked at every opening:** the alternates file is compared with what it should hold and written whole if it differs. womm therefore repairs a store whose alternates are missing, lead elsewhere or are not a regular file. It never waits on a named pipe there.
 - **Paths:** a path is written as it is, and only one that holds a line break is put in quotes with escapes, which git understands. On macOS and Linux that covers every path, so none is refused.
 - **A project that moves** gets a new id and so a new store. The old one stays until it is removed. If another project takes the old place, it takes over the old store, whose borrowed objects are then the new project's.
 - **Object format:** the store has the format of its project, SHA-1 or SHA-256, and both are tested. If a project of the other format takes the place of the first, womm refuses the store.
@@ -21,7 +22,9 @@ These choices add to section 7 of the [build plan](../plan.md). None of them cha
 
 ## When womm refuses it
 
-womm refuses anything in the store's place that is not a folder, that git cannot read as a repository, that is not bare, that has the other object format, or whose `objects` folder is the project's own through a link. It changes and deletes nothing then. The error names the place and says to remove it when no womm is running, which costs nothing but time. The error does not name `womm clean`, which does not exist yet.
+womm refuses anything in the store's place that is not a real folder, that git cannot read as a repository, that is not bare, or that has the other object format. The folders `objects` and `objects/info` in it must be real too, because through a link womm would replace the alternates of the project or of another repository. Only `objects/info` may be missing, and womm makes it. It changes and deletes nothing then. The error names the place and says to remove it when no womm is running, which costs nothing but time. The error does not name `womm clean`, which does not exist yet.
+
+Whether the store is bare is read from its own configuration file. `git rev-parse --is-bare-repository` also believes a `core.bare` in the environment, and would call a good store bad.
 
 A sound bare repository in that place is taken to be womm's, whoever made it, and its alternates are replaced. Only the user can reach the folder, and its name holds a hash, so nothing else belongs there.
 
@@ -33,6 +36,7 @@ These settings go on every command in the store, with `-c`. The store's own conf
 
 | Setting | Why |
 |---|---|
+| `core.bare=true` | A `core.bare=false` in the environment would make git take the store for a repository with a working tree |
 | `core.hooksPath=/dev/null` | No hook from a folder that the developer has configured, nor from the store's own |
 | `hook.reference-transaction.enabled=false`, `hook.post-index-change.enabled=false` | Since 2.54 git also runs hooks that are written in configuration files, and `core.hooksPath` does not stop them. These two events are the ones that commands in a bare repository cause |
 | `maintenance.auto=false` | No clean-up or background process after a fetch |
@@ -40,15 +44,36 @@ These settings go on every command in the store, with `-c`. The store's own conf
 - **Git 2.54 has a gap.** It runs hooks from configuration files but can turn them off only one by one, by the name the developer gave them. Turning off an event came in 2.55. With 2.54, a developer who has configured such a hook for every repository will see it run for the store too. It can make a command fail, but it cannot change what a commit holds.
 - **Signing:** `git commit-tree` ignores `commit.gpgSign`, so no setting is needed. Do not pass `-S`.
 - **Prompts** are already turned off for every git command.
-- **Missing objects:** the store has no remote and does not know that a project is a partial clone, so git has nowhere to fetch a missing object from.
+- **Missing objects** are never fetched, because `internal/git` sets `GIT_NO_LAZY_FETCH` and `GIT_ALLOW_PROTOCOL=none`. The store has no remote of its own, but that alone is not enough: plain git in the store does fetch when the developer's global file names a promisor remote and its address.
 
 ## The exact snapshot
 
-- **Named by full hash,** in lowercase. A hash of a tag, a tree or a file is refused, even when a tag leads to a commit.
-- **The check that everything is there** is `git rev-list --objects --quiet --missing=print` on the commit's tree. It reads every folder and looks up every file without reading it, and prints only what is missing. For 100,000 files it took 0.1 to 0.2 seconds, and 1 to 2 seconds when all of them were missing. It does not notice an object that is there but damaged. Submodules are skipped, since their commits are not in the project.
+- **Named by full hash,** in lowercase and of the length that the store's object format has: 40 digits are a full hash with SHA-1 and an abbreviation with SHA-256. `Tree` and `ReadFile` ask for the same. A hash of a tag, a tree or a file is refused, even when a tag leads to a commit.
+- **The check that everything is there** takes two commands. `git rev-list --objects --no-walk --quiet --missing=print` looks up every folder and file of the commit and prints what is missing. `git ls-tree -r` then reads every folder. Both are needed: where the file of a folder's object is empty, as after a power loss, `rev-list` leaves out all that the folder holds and still succeeds, with git 2.43, 2.54 and 2.55. `ls-tree` fails there, but does not look for the files.
+- **What the check does not see:** a file whose object is there but damaged, since no file is read. Submodules are skipped, since their commits are not in the project.
+- **What it costs:** for 100,000 files, 0.1 to 0.2 seconds for the first command and under 0.1 for the second. The first takes 1 to 2 seconds when all the files are missing.
+- **When git itself reports a problem,** such as a damaged object or alternates that it does not follow, the error shows git's own words and does not say that the commit is unknown or incomplete.
 - **A partial clone** passes if it happens to hold every file of the commit, as it does for the commit that is checked out. Otherwise womm stops and suggests `git fetch --refetch --no-filter origin`, which was tested. A history with holes in it is not looked for.
 - **A shallow clone** is fine.
-- **What can mark a commit:** a snapshot whose `Kind` is `Exact`, and then only the commit in its `Commit`. Later kinds are new values of `Kind`, and none of them can mark anything. When a branch already contains its base, the merge result is the branch's own files, so the snapshot to take is the exact one. The zero value of `Kind` is no kind, so an empty `Snapshot` never passes for an exact one.
+- **What can mark a commit:** a snapshot whose `Kind` is `Exact`, and then only the commit in its `Commit`. Later kinds are new values of `Kind`, and none of them can mark anything. When a branch already contains its base, the merge result is the branch's own files, so the snapshot to take is the exact one. The zero value of `Kind` is no kind, so an empty `Snapshot` never passes for an exact one. The fields are exported for now. The milestone that marks commits will hide them, or accept only a value that `Exact` has just returned.
+
+## Writing can renew times in the project
+
+When git is asked to write an object that already exists in a repository it borrows from, it writes nothing. It sets the modification time of the file that holds the object to the current time, so that a prune does not take it. In the store, that file is one of the project's: a loose object, or a whole pack. Only the time changes, never the content. No setting turns this off, as the source of git 2.38.0, 2.54.0 and 2.55.0 shows, and it was seen with those versions and 2.43.0.
+
+| Command in the store | What it renews in the project |
+|---|---|
+| `hash-object -w` of a file that the project has | That loose object, or the pack that holds it |
+| `merge-tree --write-tree` of a branch and its own ancestor | The top folder's loose object, or the pack |
+| `fetch` of a tip that brings back old content | The pack |
+| `add -A` and `write-tree` with a new, empty index | Every file and folder of the commit |
+
+Nothing in womm does such a write yet. The pull requests that follow will, and two things make it rare:
+
+- **Merging:** when the branch already contains its base, take the exact snapshot and do not merge.
+- **Work in progress:** start from a copy of the project's index, so that files which have not changed are not hashed again.
+
+**This is open.** Principle 3 of the plan says that a run writes nothing into the project, including its `.git` folder. Whether a renewed time may happen at all is for the maintainer to decide, and nothing here decides it.
 
 ## Refs, growth and pruning
 
@@ -64,6 +89,8 @@ Everything used is in git 2.38: `git init` with `--object-format`, `--initial-br
 ## For the pull requests that follow
 
 - **Use `Store.Run`** for every command in the store. A command that can cause a hook other than the two above must turn that event off too.
-- **Fetching:** git asks each repository it borrows from for its refs, so as not to fetch what is there. It does so with `core.alternateRefsCommand` if the developer has set that. This is a command of the developer's own, and an empty value does not turn it off. Decide there what to do about it.
+- **Fetching:** git asks each repository it borrows from for its refs, so as not to fetch what is there. It does so with `core.alternateRefsCommand` if the developer has set that, which is a command of the developer's own, and an empty value does not turn it off. `-c core.alternateRefsCommand=true` does: it runs the program `true`, which names no refs. The price is a larger first fetch.
+- **Fetching for a shallow or partial clone** can fail without that setting. Git tells the server that it has the project's commits, and a server that uses pack bitmaps then leaves out old objects that the clone lacks. With `git repack -adb` in the origin and a new tip that goes back to old content, `fetch` in the store failed for clones made with `--depth=1`, `--filter=blob:none` and `--filter=tree:0`, and said that the origin "did not send all necessary objects". It succeeded with the setting, and for a full clone. This was not tried against GitHub.
+- **A shallow clone's history** cannot be walked in the store, which does not see the project's `shallow` file: `git rev-list --count` of its HEAD fails with "Failed to traverse parents". That matters for finding the merge base, and for `uses_git` checks in the clean copy.
 - **Merging and other commands that read configuration or attributes** see the developer's global settings in the store, but not the project's own `.git/config` or `.git/info/attributes`.
 - **`GIT_ALTERNATE_OBJECT_DIRECTORIES`** takes the same quoted form as the alternates file, and there a colon also ends a path.
