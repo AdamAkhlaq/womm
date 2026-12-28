@@ -31,9 +31,9 @@ type Repository struct {
 }
 
 // Discover finds the repository that a folder is in. It returns
-// ErrNotRepository, ErrBareRepository, ErrInsideGitDir or ErrOutsideWorkTree when
-// the folder is not in a working tree, and a CommandError when git refuses the repository, for
-// example because another user owns it.
+// ErrNotRepository, ErrBareRepository, ErrInsideGitDir or ErrOutsideWorkTree
+// when the folder is not in a working tree, and a CommandError when git refuses
+// the repository, for example because another user owns it.
 func (g *Git) Discover(ctx context.Context, folder string) (*Repository, error) {
 	folder, err := filepath.Abs(folder)
 	if err != nil {
@@ -166,8 +166,9 @@ func (r *Repository) Head(ctx context.Context) (Head, error) {
 }
 
 // DefaultBranch returns the default branch the project has recorded for origin,
-// without refs/remotes/origin/. The project may no longer have that branch, since
-// git does not update the record when it is renamed or deleted. The second result is false when none is recorded.
+// without refs/remotes/origin/. The project may no longer have that branch,
+// since git does not update the record when it is renamed or deleted. The second
+// result is false when none is recorded.
 func (r *Repository) DefaultBranch(ctx context.Context) (branch string, recorded bool, err error) {
 	reference, err := r.symbolicRef(ctx, originBranchPrefix+"HEAD")
 	if err != nil {

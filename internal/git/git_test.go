@@ -92,15 +92,51 @@ func TestRunReadsStdin(t *testing.T) {
 	}
 }
 
-func fifo(t *testing.T, dir, name string) string {
+// fifo makes a named pipe and opens it for writing. A script that reads from it
+// waits until the test closes that end, or until the test's process is gone,
+// however it ends. So no script outlives the tests, even when they time out.
+func fifo(t *testing.T, name string) (path string, writer *os.File) {
 	t.Helper()
 
-	path := filepath.Join(dir, name)
+	path = filepath.Join(gittest.TempDir(t), name)
 	if err := syscall.Mkfifo(path, 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	return path
+	// Opening for writing alone would wait for a reader.
+	writer, err := os.OpenFile(path, os.O_RDWR, 0) //nolint:gosec // The test made this path.
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = writer.Close() })
+
+	return path, writer
+}
+
+// scriptOutput is fifo for a script that writes. The reader reaches the end once
+// the test has closed the writer and every process that holds the pipe is gone.
+func scriptOutput(t *testing.T, name string) (path string, writer, reader *os.File) {
+	t.Helper()
+
+	path, writer = fifo(t, name)
+
+	reader, err := os.Open(path) //nolint:gosec // The test made this path.
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = reader.Close() })
+
+	return path, writer, reader
+}
+
+func closeFile(t *testing.T, file *os.File) {
+	t.Helper()
+
+	if err := file.Close(); err != nil {
+		t.Error(err)
+	}
 }
 
 func TestRunStopsGitAndWhatItStarted(t *testing.T) {
@@ -118,36 +154,31 @@ func TestRunStopsGitAndWhatItStarted(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			dir := gittest.TempDir(t)
-			started, never := fifo(t, dir, "started"), fifo(t, dir, "never")
+			release, _ := fifo(t, "release")
+			started, startedWriter, reader := scriptOutput(t, "started")
 
-			// The script keeps the first pipe open for as long as it lives, then
-			// waits on one that nobody writes to.
-			ssh := script(t, "ssh", test.trap+"exec 3>'"+started+"'\necho started >&3\nread -r line <'"+never+"'\n")
+			// The script holds the second pipe open for as long as it lives, and
+			// nothing releases it from the first.
+			ssh := script(t, "ssh", test.trap+"exec 4<'"+release+"' 3>'"+started+"'\necho started >&3\nread -r line <&4\n")
 			git := find(t, append(gittest.Environ(t), "GIT_SSH_COMMAND="+ssh, "GIT_SSH_VARIANT=ssh"))
 			git.stopDelay = test.delay
 
 			reason := errors.New("the test stopped it")
 			ctx, cancel := context.WithCancelCause(t.Context())
 			result := make(chan error, 1)
+			dir := t.TempDir()
 
 			go func() {
 				_, err := git.Run(ctx, &Command{Dir: dir, Args: []string{"ls-remote", "ssh://user:secret@host.invalid/x"}, Network: true})
 				result <- err
 			}()
 
-			pipe, err := os.Open(started) //nolint:gosec // The test made this path.
-			if err != nil {
+			lines := bufio.NewReader(reader)
+			if _, err := lines.ReadString('\n'); err != nil {
 				t.Fatal(err)
 			}
 
-			defer func() { _ = pipe.Close() }()
-
-			reader := bufio.NewReader(pipe)
-			if _, err := reader.ReadString('\n'); err != nil {
-				t.Fatal(err)
-			}
-
+			closeFile(t, startedWriter)
 			cancel(reason)
 
 			if err := <-result; !errors.Is(err, reason) || strings.Contains(err.Error(), "secret") {
@@ -155,10 +186,33 @@ func TestRunStopsGitAndWhatItStarted(t *testing.T) {
 			}
 
 			// The end of the pipe comes only once the script is gone.
-			if _, err := io.Copy(io.Discard, reader); err != nil {
+			if _, err := io.Copy(io.Discard, lines); err != nil {
 				t.Error(err)
 			}
 		})
+	}
+}
+
+// background returns the start of a script that leaves a process behind, and a
+// function that lets that process go and reports if it was not there any more.
+func background(t *testing.T) (start string, letGo func()) {
+	t.Helper()
+
+	release, releaseWriter := fifo(t, "release")
+	answer, answerWriter, reader := scriptOutput(t, "answer")
+
+	// Both pipes are open before the process starts, so it cannot get stuck on
+	// opening one after the test has gone.
+	start = "exec 3<&0 4<'" + release + "' 5>'" + answer + "'; (read -r line <&4; echo released >&5) & exec 4<&- 5>&-; "
+
+	return start, func() {
+		t.Helper()
+		closeFile(t, answerWriter)
+		closeFile(t, releaseWriter)
+
+		if got, err := io.ReadAll(reader); err != nil || string(got) != "released\n" {
+			t.Errorf("the background process answered %q, %v, so it did not outlive git", got, err)
+		}
 	}
 }
 
@@ -166,11 +220,11 @@ func TestRunDoesNotWaitForBackgroundProcess(t *testing.T) {
 	t.Parallel()
 
 	repo, commit := committed(t)
-	release := fifo(t, gittest.TempDir(t), "release")
+	start, letGo := background(t)
 
 	// Like a connection that ssh keeps open for later: it holds standard error
 	// until the test lets it go.
-	ssh := script(t, "ssh", "(read -r line <'"+release+"') </dev/null >/dev/null &\nfor last; do :; done\neval \"git ${last#git-}\"\n")
+	ssh := script(t, "ssh", start+"\nfor last; do :; done\neval \"git ${last#git-}\"\n")
 	git := find(t, append(repo.Environ(), "GIT_SSH_COMMAND="+ssh, "GIT_SSH_VARIANT=ssh"))
 	git.stopDelay = time.Hour
 
@@ -181,42 +235,59 @@ func TestRunDoesNotWaitForBackgroundProcess(t *testing.T) {
 		t.Errorf("output = %q, %v, want %s", output, err, commit)
 	}
 
-	// Opening the pipe succeeds only while the background process is there.
-	pipe, err := os.OpenFile(release, os.O_WRONLY, 0) //nolint:gosec // The test made this path.
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if err := pipe.Close(); err != nil {
-		t.Error(err)
-	}
+	letGo()
 }
 
 func TestRunSucceedsWhenBackgroundProcessKeepsStdin(t *testing.T) {
 	t.Parallel()
 
-	release := fifo(t, gittest.TempDir(t), "release")
+	start, letGo := background(t)
 	git := find(t, gittest.Environ(t))
 	git.stopDelay = 50 * time.Millisecond
 
 	// The input is more than a pipe holds, so womm is still writing it when git
 	// exits.
 	output, err := git.Run(t.Context(), &Command{
-		Dir:   t.TempDir(),
-		Args:  []string{"-c", "alias.leave=!exec 3<&0; (read -r line <'" + release + "') & echo left", "leave"},
-		Stdin: make([]byte, 4<<20),
+		Dir: t.TempDir(), Args: []string{"-c", "alias.leave=!" + start + "echo left", "leave"}, Stdin: make([]byte, 4<<20),
 	})
 	if err != nil || string(output) != "left\n" {
 		t.Errorf("output = %q, %v, want success", output, err)
 	}
 
-	pipe, err := os.OpenFile(release, os.O_WRONLY, 0) //nolint:gosec // The test made this path.
+	letGo()
+}
+
+// The reading stops before anything is written, so only the last read, once git
+// has exited, can return it.
+func TestFinishReadsWhatIsStillInPipe(t *testing.T) {
+	t.Parallel()
+
+	captured, err := newOutput()
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if err := pipe.Close(); err != nil {
-		t.Error(err)
+	held, err := syscall.Dup(int(captured.writer.Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer func() { _ = syscall.Close(held) }()
+
+	if err := captured.reader.SetReadDeadline(time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	captured.start()
+	<-captured.done
+
+	const want = "written last"
+	if _, err := syscall.Write(held, []byte(want)); err != nil {
+		t.Fatal(err)
+	}
+
+	if got, err := captured.finish(); err != nil || string(got) != want {
+		t.Errorf("got %q and %v, want %q", got, err, want)
 	}
 }
 

@@ -48,8 +48,9 @@ type CommandError struct {
 	Args []string
 	// ExitCode is -1 when a signal ended git.
 	ExitCode int
-	// Stderr is the end of what git printed, cleaned like Args. It is for people to read: the
-	// wording changes between versions of git, so no code may depend on it.
+	// Stderr is the end of what git printed, cleaned like Args. It is for people
+	// to read: the wording changes between versions of git, so no code may depend
+	// on it.
 	Stderr string
 }
 

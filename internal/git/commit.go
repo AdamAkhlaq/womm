@@ -42,10 +42,11 @@ func (r *Repository) Tree(ctx context.Context, commit string) ([]TreeEntry, erro
 }
 
 // ReadFile returns the bytes git stores for one file of a commit, before any
-// checkout filter. The name is the file's path from the top of the repository. It returns
-// ErrFileNotInCommit when the commit has nothing there, ErrNotRegularFile when
-// what is there is a folder, a symbolic link or a submodule, and ErrUncleanPath
-// for a path that git could not have stored, such as "./a" or "a//b".
+// checkout filter. The name is the file's path from the top of the repository.
+// It returns ErrFileNotInCommit when the commit has nothing there,
+// ErrNotRegularFile when what is there is a folder, a symbolic link or a
+// submodule, and ErrUncleanPath for a path that git could not have stored, such
+// as "./a" or "a//b".
 func (r *Repository) ReadFile(ctx context.Context, commit, name string) ([]byte, error) {
 	if !isClean(name) {
 		return nil, fmt.Errorf("%q: %w", name, ErrUncleanPath)

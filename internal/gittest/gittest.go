@@ -206,8 +206,8 @@ func (r *Repo) AddWorktree(newBranch string) *Repo {
 	return &Repo{tb: r.tb, dir: dir, environ: r.environ}
 }
 
-// Clone clones the repository as from a server and not by copying its
-// files, so that arguments such as --depth=1 and --filter=blob:none work. The clone's
+// Clone clones the repository as from a server and not by copying its files, so
+// that arguments such as --depth=1 and --filter=blob:none work. The clone's
 // origin is this repository.
 func (r *Repo) Clone(cloneArgs ...string) *Repo {
 	r.tb.Helper()
