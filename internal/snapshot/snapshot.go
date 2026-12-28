@@ -18,8 +18,10 @@ type Kind string
 const Exact Kind = "exact"
 
 // Snapshot is what a run tests. When it was taken, every folder in it could be
-// read through the store and every file was there. Whether a file is damaged is
-// not known until it is read.
+// read through the store and every file was there. The content of files was not
+// read. Git refuses a file that is cut short, has a changed bit or is of the
+// wrong type only when it reads it. It does not notice an object that is intact
+// but holds other content than its name says, neither here nor in a checkout.
 type Snapshot struct {
 	Kind Kind
 	// Commit is the full hash of the commit to check out.

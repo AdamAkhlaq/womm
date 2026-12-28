@@ -19,6 +19,17 @@ var (
 	// ErrIncompleteCommit means that the project lacks files or folders of the
 	// commit.
 	ErrIncompleteCommit = errors.New("the project does not hold everything in this commit, and womm never fetches into a project. If it is a partial clone, made with --filter, run `git fetch --refetch --no-filter origin` in it to get the rest. If it is not, it is damaged, and `git fsck` says how. Then try again")
+	// ErrNotBranchName means that a base is not the name of a branch.
+	ErrNotBranchName = errors.New(`a base must be the name of a branch, without anything before it, such as "main". It cannot be a commit hash or a tag. Correct it and try again`)
+	// ErrNoSuchBranch means that origin does not have the base branch.
+	ErrNoSuchBranch = errors.New("origin has no branch of this name. It may have been renamed or deleted, or never pushed. Set the base to a branch that origin has, or use --base none to test the commit exactly as it is")
+	// ErrNoBase means that the base branch could not be fetched and the project
+	// has no copy of it.
+	ErrNoBase = errors.New("womm could not fetch this base from origin, and the project has no usable copy of it from an earlier fetch. Correct the problem below and try again, or use --base none to test the commit exactly as it is")
+
+	errNoOrigin       = errors.New("the project has no remote called origin with an address. Add one with `git remote add origin` and the address")
+	errNothingFetched = errors.New("git fetched nothing and reported no error. That happens when origin is itself a shallow clone, in which case run `git fetch --unshallow` there")
+	errIncompleteTip  = errors.New("the project lacks some files of the commit, so origin did not send them. If the project is a partial clone, made with --filter, run `git fetch --refetch --no-filter origin` in it. If it is not, run `git fetch origin` in it. Then try again")
 )
 
 // chainAdvice goes with git's own words when it did not find an object, because
