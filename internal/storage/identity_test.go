@@ -96,10 +96,12 @@ func TestIDsAreSafeAndDistinct(t *testing.T) {
 func TestIDsIgnoreTheCapitalsTyped(t *testing.T) {
 	t.Parallel()
 
-	repo := gittest.NewIn(t, filepath.Join(gittest.TempDir(t), "Project"))
-	other := otherCapitals(repo.Dir())
+	parent := filepath.Join(gittest.TempDir(t), "Parent")
+	repo := gittest.NewIn(t, filepath.Join(parent, "Project"))
+	repo.Write("Sub/file", "")
+	repo.Commit("first")
 
-	if !sameFolder(repo.Dir(), other) {
+	if !sameFolder(parent, otherCapitals(parent)) {
 		if runtime.GOOS == "darwin" && os.Getenv("CI") != "" {
 			t.Fatal("the temporary folder of this macOS runner does not ignore case, so nothing tests that a folder has one id: use a runner whose disk does")
 		}
@@ -107,15 +109,28 @@ func TestIDsIgnoreTheCapitalsTyped(t *testing.T) {
 		t.Skip("the file system of the temporary folder does not ignore case, so a folder has only one path here")
 	}
 
-	typed := discover(t, repo, repo.Dir())
-	retyped := discover(t, repo, other)
+	worktree := repo.AddWorktree("other")
 
-	if a, b := folderID(typed.Root), folderID(retyped.Root); a != b {
-		t.Errorf("%q is seen as %q and then as %q, with the ids %q and %q", other, typed.Root, retyped.Root, a, b)
-	}
+	for name, test := range map[string]struct {
+		repo  *gittest.Repo
+		typed string
+	}{
+		"the project":           {repo, otherCapitals(repo.Dir())},
+		"a folder above it":     {repo, filepath.Join(otherCapitals(parent), "Project")},
+		"a folder in it":        {repo, filepath.Join(repo.Dir(), "SUB")},
+		"all, from a subfolder": {repo, filepath.Join(otherCapitals(parent), "PROJECT", "SUB")},
+		"a linked worktree":     {worktree, otherCapitals(worktree.Dir())},
+	} {
+		want := discover(t, test.repo, test.repo.Dir())
+		got := discover(t, test.repo, test.typed)
 
-	if a, b := projectID(typed.CommonDir), projectID(retyped.CommonDir); a != b {
-		t.Errorf("%q has the git directory %q and then %q, with the ids %q and %q", other, typed.CommonDir, retyped.CommonDir, a, b)
+		if a, b := folderID(want.Root), folderID(got.Root); a != b {
+			t.Errorf("%s: from %q git reports %q, not %q, with the ids %q and %q", name, test.typed, got.Root, want.Root, b, a)
+		}
+
+		if a, b := projectID(want.CommonDir), projectID(got.CommonDir); a != b {
+			t.Errorf("%s: from %q git reports %q, not %q, with the ids %q and %q", name, test.typed, got.CommonDir, want.CommonDir, b, a)
+		}
 	}
 }
 

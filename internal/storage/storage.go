@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"github.com/AdamAkhlaq/womm/internal/git"
@@ -32,6 +33,7 @@ type Storage struct {
 	root    string
 	folder  string
 	project string
+	write   func(*os.File, []byte) (int, error)
 	sync    func(*os.File) error
 }
 
@@ -55,7 +57,8 @@ func CacheDir() (string, error) {
 // Open returns womm's folder in the user's cache folder, and makes it if it is
 // missing. It returns ErrInsideProject, ErrSymbolicLink, ErrNotFolder,
 // ErrOtherOwner or ErrOpenToOthers when that folder must not be used. It makes
-// nothing inside the project, whatever it returns.
+// nothing inside any worktree of the project that has a .git, whatever it
+// returns.
 func Open(cacheDir string, repository *git.Repository) (*Storage, error) {
 	return open(cacheDir, repository, os.Geteuid())
 }
@@ -67,7 +70,7 @@ func open(cacheDir string, repository *git.Repository, user int) (*Storage, erro
 
 	parent, err := resolve(filepath.Clean(cacheDir))
 	if err != nil {
-		return nil, cannotUse(cacheDir, err)
+		return nil, cannotUse(filepath.Join(cacheDir, rootName), err)
 	}
 
 	root := filepath.Join(parent, rootName)
@@ -90,6 +93,7 @@ func open(cacheDir string, repository *git.Repository, user int) (*Storage, erro
 		root:    root,
 		folder:  folderID(repository.Root),
 		project: projectID(repository.CommonDir),
+		write:   (*os.File).Write,
 		sync:    (*os.File).Sync,
 	}, nil
 }
@@ -106,7 +110,8 @@ func resolve(path string) (string, error) {
 	return filepath.Join(parent, filepath.Base(path)), err
 }
 
-// insideProject compares the folders themselves and not their paths, because a
+// insideProject says whether a path is in the git directory or in any worktree of
+// the project. It compares the folders themselves and not their paths, because a
 // file system that ignores case gives one folder many paths.
 func insideProject(path string, repository *git.Repository) (bool, error) {
 	workTree, err := os.Stat(repository.Root)
@@ -121,7 +126,7 @@ func insideProject(path string, repository *git.Repository) (bool, error) {
 
 	for {
 		info, err := os.Lstat(path)
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err != nil && !isMissing(err) {
 			return false, err
 		}
 
@@ -129,9 +134,8 @@ func insideProject(path string, repository *git.Repository) (bool, error) {
 			return true, nil
 		}
 
-		// From a linked worktree, this recognises the main one.
-		if info, err := os.Stat(filepath.Join(path, ".git")); err == nil && os.SameFile(info, commonDir) {
-			return true, nil
+		if worktree, err := isWorktreeOf(path, commonDir); worktree || err != nil {
+			return worktree, err
 		}
 
 		parent := filepath.Dir(path)
@@ -141,6 +145,73 @@ func insideProject(path string, repository *git.Repository) (bool, error) {
 
 		path = parent
 	}
+}
+
+// isWorktreeOf says whether the .git of a folder leads to a common git directory.
+// Without a .git, or with one that leads nowhere, the folder is no worktree.
+func isWorktreeOf(folder string, commonDir fs.FileInfo) (bool, error) {
+	found, err := findCommonDir(folder)
+	if isMissing(err) {
+		return false, nil
+	}
+
+	return err == nil && os.SameFile(found, commonDir), err
+}
+
+// findCommonDir follows what git leaves in a worktree: a .git that is a file
+// names a git directory, and a git directory may name the common one.
+func findCommonDir(worktree string) (fs.FileInfo, error) {
+	gitDir := filepath.Join(worktree, ".git")
+
+	info, err := os.Stat(gitDir)
+	if err != nil {
+		return nil, err
+	}
+
+	if info.Mode().IsRegular() {
+		gitDir, err = readPath(gitDir, "gitdir: ", worktree)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	commonDir, err := readPath(filepath.Join(gitDir, "commondir"), "", gitDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return os.Stat(gitDir)
+	}
+
+	if err != nil {
+		return nil, err
+	}
+
+	return os.Stat(commonDir)
+}
+
+// isMissing also covers a path that goes through something other than a folder.
+func isMissing(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
+}
+
+// readPath reads a file in which git keeps one path, which may be relative to
+// base. A file without the prefix is not one of git's, so it names nothing.
+func readPath(file, prefix, base string) (string, error) {
+	content, err := os.ReadFile(file) //nolint:gosec // Git wrote the file, and only the path in it is used.
+	if err != nil {
+		return "", err
+	}
+
+	path, found := strings.CutPrefix(string(content), prefix)
+	if !found {
+		return "", fs.ErrNotExist
+	}
+
+	path = strings.TrimRight(path, "\r\n")
+	if filepath.IsAbs(path) {
+		return path, nil
+	}
+
+	// Not Join, which would drop a ".." together with a link before it.
+	return base + "/" + path, nil
 }
 
 // makePrivate makes a folder if it is missing, and says whether womm may use what
@@ -247,5 +318,5 @@ func (s *Storage) makeDir(elements ...string) (string, error) {
 }
 
 func cannotUse(path string, err error) error {
-	return fmt.Errorf("womm cannot use %q for its files: %w. Make sure that you may write there and that the disk is not full, then try again", path, err)
+	return fmt.Errorf("womm cannot use %q for its files: %w. Make sure that every part of the path is a folder or a link to one, that you may write there and that the disk is not full, then try again", path, err)
 }

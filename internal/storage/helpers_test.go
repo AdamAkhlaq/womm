@@ -96,8 +96,9 @@ func assertMode(t *testing.T, path string, want fs.FileMode) {
 		return
 	}
 
-	if info.Mode() != want {
-		t.Errorf("%s has mode %v, want %v", path, info.Mode(), want)
+	// A folder made in a setgid one is setgid too, which gives nobody access.
+	if got := info.Mode() & (fs.ModeType | fs.ModePerm); got != want {
+		t.Errorf("%s has mode %v, want %v", path, got, want)
 	}
 }
 

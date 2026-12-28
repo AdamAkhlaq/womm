@@ -8,7 +8,8 @@ import (
 
 // WriteFile writes a file in womm's folder so that a reader finds the old
 // content or the new, whole, and never a mixture. It makes the file's folder if
-// it is missing, and leaves nothing behind when it fails.
+// it is missing, and leaves nothing behind when it fails. It refuses a path that
+// is not in womm's folder, but follows links below that folder.
 //
 // The content is on the disk before the file appears under its name, but the
 // name itself may not survive a power loss. The old content can then come back.
@@ -33,7 +34,7 @@ func (s *Storage) WriteFile(path string, content []byte) error {
 		return cannotUse(folder, err)
 	}
 
-	_, err = temporary.Write(content)
+	_, err = s.write(temporary, content)
 	if err == nil {
 		err = s.sync(temporary)
 	}
@@ -49,7 +50,7 @@ func (s *Storage) WriteFile(path string, content []byte) error {
 	if err != nil {
 		_ = os.Remove(temporary.Name())
 
-		return cannotUse(path, err)
+		return fmt.Errorf("womm could not write %q: %w. Make sure that it is not a folder, that you may write there and that the disk is not full, then try again", path, err)
 	}
 
 	return nil

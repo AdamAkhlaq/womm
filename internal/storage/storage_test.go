@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/AdamAkhlaq/womm/internal/git"
@@ -44,10 +45,20 @@ func TestCacheDir(t *testing.T) {
 }
 
 func TestCacheDirUnknown(t *testing.T) {
-	for name, home := range map[string]string{"empty": "", "relative": "home"} {
+	tests := map[string]struct{ home, xdg string }{
+		"empty":    {},
+		"relative": {home: "home"},
+	}
+
+	// A usable HOME does not make up for it, or there would be a second store.
+	if runtime.GOOS != "darwin" {
+		tests["relative XDG_CACHE_HOME"] = struct{ home, xdg string }{t.TempDir(), "cache"}
+	}
+
+	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
-			t.Setenv("HOME", home)
-			t.Setenv("XDG_CACHE_HOME", "")
+			t.Setenv("HOME", test.home)
+			t.Setenv("XDG_CACHE_HOME", test.xdg)
 
 			_, err := CacheDir()
 			assertRefusal(t, err, ErrNoCacheDir, "Set HOME")
@@ -200,20 +211,39 @@ func TestOpenRefusesInsideTheProject(t *testing.T) {
 	apart.CommonDir = apart.GitDir
 	mkdir(t, apart.GitDir)
 
+	// Homes whose .git is a file. The cache folder is in one by default.
+	separate := homeWithSeparateGitDir(t)
+	fromSeparate := separate.AddWorktree("feature")
+	linkedHome, fromBare := homeLinkedToBare(t)
+
+	relative := homeWithSeparateGitDir(t)
+	fromRelative := relative.AddWorktree("feature")
+	write(t, filepath.Join(relative.Dir(), ".git"), "gitdir: ../dotfiles.git\n")
+
 	tests := map[string]struct {
 		cacheDir   string
 		repository *git.Repository
 	}{
-		"the top folder":                      {repo.Dir(), main},
-		"a folder that exists":                {filepath.Join(repo.Dir(), "Folder"), main},
-		"a folder that does not exist":        {filepath.Join(repo.Dir(), "a", "b"), main},
-		"through a link":                      {filepath.Join(link, "a"), main},
-		"the git directory":                   {main.CommonDir, main},
-		"a linked worktree":                   {worktree.Dir(), linked},
-		"the git directory of a worktree":     {linked.GitDir, linked},
-		"the main worktree, from another one": {filepath.Join(repo.Dir(), "a"), linked},
-		"a separate working tree":             {apart.Root, &apart},
-		"a separate git directory":            {filepath.Join(apart.GitDir, "a"), &apart},
+		"a home with a separate git directory": {
+			filepath.Join(separate.Dir(), ".cache"), discover(t, fromSeparate, fromSeparate.Dir()),
+		},
+		"a home that names its git directory by a relative path": {
+			filepath.Join(relative.Dir(), ".cache"), discover(t, fromRelative, fromRelative.Dir()),
+		},
+		"a home that is a worktree of a bare repository": {
+			filepath.Join(linkedHome.Dir(), ".cache"), discover(t, fromBare, fromBare.Dir()),
+		},
+		"a linked worktree, from the main one": {filepath.Join(worktree.Dir(), "a"), main},
+		"the top folder":                       {repo.Dir(), main},
+		"a folder that exists":                 {filepath.Join(repo.Dir(), "Folder"), main},
+		"a folder that does not exist":         {filepath.Join(repo.Dir(), "a", "b"), main},
+		"through a link":                       {filepath.Join(link, "a"), main},
+		"the git directory":                    {main.CommonDir, main},
+		"a linked worktree":                    {worktree.Dir(), linked},
+		"the git directory of a worktree":      {linked.GitDir, linked},
+		"the main worktree, from another one":  {filepath.Join(repo.Dir(), "a"), linked},
+		"a separate working tree":              {apart.Root, &apart},
+		"a separate git directory":             {filepath.Join(apart.GitDir, "a"), &apart},
 	}
 
 	if other := otherCapitals(repo.Dir()); sameFolder(repo.Dir(), other) {
@@ -223,7 +253,7 @@ func TestOpenRefusesInsideTheProject(t *testing.T) {
 		}{filepath.Join(other, "a"), main}
 	}
 
-	for _, folder := range []string{repo.Dir(), worktree.Dir()} {
+	for _, folder := range []string{repo.Dir(), worktree.Dir(), separate.Dir(), relative.Dir(), linkedHome.Dir()} {
 		gittest.AssertUnchanged(t, folder, func() {
 			for name, test := range tests {
 				if _, err := Open(test.cacheDir, test.repository); !errors.Is(err, ErrInsideProject) {
@@ -235,6 +265,108 @@ func TestOpenRefusesInsideTheProject(t *testing.T) {
 
 	_, err := Open(repo.Dir(), main)
 	assertRefusal(t, err, ErrInsideProject, "Move the project")
+}
+
+// homeWithSeparateGitDir returns a working tree whose git directory is beside it.
+func homeWithSeparateGitDir(t *testing.T) *gittest.Repo {
+	t.Helper()
+
+	folder := gittest.TempDir(t)
+	home := gittest.NewIn(t, filepath.Join(folder, "home"), "--separate-git-dir="+filepath.Join(folder, "dotfiles.git"))
+	home.Commit("first")
+
+	return home
+}
+
+// homeLinkedToBare returns two linked worktrees of one bare repository.
+func homeLinkedToBare(t *testing.T) (home, feature *gittest.Repo) {
+	t.Helper()
+
+	origin := gittest.New(t)
+	origin.Commit("first")
+
+	bare := origin.Clone("--bare")
+
+	return bare.AddWorktree("home"), bare.AddWorktree("feature")
+}
+
+// Other projects, and what is left of one, do not stop womm.
+func TestOpenBelowAnotherProject(t *testing.T) {
+	t.Parallel()
+
+	home := homeWithSeparateGitDir(t)
+	openedFor(t, filepath.Join(home.Dir(), ".cache"), project(t))
+
+	linked, _ := homeLinkedToBare(t)
+	openedFor(t, filepath.Join(linked.Dir(), ".cache"), project(t))
+
+	for _, content := range []string{"", "gitdir: ", "gitdir: missing\n", "gitdir: .git/a\n", "no\x00path"} {
+		folder := gittest.TempDir(t)
+		write(t, filepath.Join(folder, ".git"), content)
+		openedFor(t, folder, project(t))
+	}
+}
+
+func TestOpenWhenAWorktreeCannotBeRead(t *testing.T) {
+	t.Parallel()
+
+	// A .git that cannot be followed for another reason than being absent. As
+	// root, a mode cannot bring that about, but links in a circle can.
+	folder := gittest.TempDir(t)
+	symlink(t, ".git", filepath.Join(folder, ".git"))
+
+	_, err := Open(folder, project(t))
+	assertRefusal(t, err, syscall.ELOOP, "Make sure that you can read")
+	assertMissing(t, filepath.Join(folder, "womm"))
+
+	gitDir := gittest.TempDir(t)
+	symlink(t, "commondir", filepath.Join(gitDir, "commondir"))
+
+	folder = gittest.TempDir(t)
+	write(t, filepath.Join(folder, ".git"), "gitdir: "+gitDir+"\n")
+
+	_, err = Open(folder, project(t))
+	assertRefusal(t, err, syscall.ELOOP, "Make sure that you can read")
+	assertMissing(t, filepath.Join(folder, "womm"))
+}
+
+func TestOpenSaysThatThePathMustBeFolders(t *testing.T) {
+	t.Parallel()
+
+	folder := gittest.TempDir(t)
+	symlink(t, "loop", filepath.Join(folder, "loop"))
+	symlink(t, "missing", filepath.Join(folder, "dangling"))
+	write(t, filepath.Join(folder, "file"), "")
+
+	for _, name := range []string{"loop", "dangling", "file"} {
+		if _, err := Open(filepath.Join(folder, name), project(t)); err == nil || !strings.Contains(err.Error(), "every part of the path is a folder") {
+			t.Errorf("%s: got the error %v, want one that says what the path must be", name, err)
+		}
+	}
+}
+
+type fakeInfo struct {
+	fs.FileInfo
+
+	status syscall.Stat_t
+}
+
+func (*fakeInfo) Mode() fs.FileMode { return privateDir }
+func (*fakeInfo) IsDir() bool       { return true }
+func (f *fakeInfo) Sys() any        { return &f.status }
+
+// The user and group that run the test are often both 0, so this names others.
+func TestInspectComparesTheOwner(t *testing.T) {
+	t.Parallel()
+
+	const owner, group = 1234, 5678
+
+	info := &fakeInfo{status: syscall.Stat_t{Uid: owner, Gid: group}}
+	for user, want := range map[int]error{owner: nil, group: ErrOtherOwner, 0: ErrOtherOwner} {
+		if err := inspect(info, user); !errors.Is(err, want) {
+			t.Errorf("for the user %d, inspect gave %v, want %v", user, err, want)
+		}
+	}
 }
 
 func TestOpenRefusesAProjectInItsOwnPlace(t *testing.T) {

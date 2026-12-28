@@ -125,6 +125,17 @@ func TestWriteFileCleansUpWhenItFails(t *testing.T) {
 	err := storage.WriteFile(occupied, []byte("new"))
 	assertWriteFailed(t, storage, err, occupied)
 
+	storage.write = func(file *os.File, content []byte) (int, error) {
+		written, _ := file.Write(content[:1])
+
+		return written, syscall.ENOSPC
+	}
+
+	err = storage.WriteFile(path, []byte("new"))
+	assertWriteFailed(t, storage, err, path)
+	assertContent(t, path, "old")
+
+	storage.write = (*os.File).Write
 	storage.sync = func(*os.File) error { return syscall.ENOSPC }
 
 	err = storage.WriteFile(path, []byte("new"))
