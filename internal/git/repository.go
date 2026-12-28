@@ -147,9 +147,13 @@ type Head struct {
 	Branch string
 }
 
-// Head reads HEAD once, so the commit and the branch belong together whatever is
-// checked out while this runs. It returns ErrNoCommits when the current branch
-// has none. It is not for a repository from Bare, for which git lists no HEAD.
+// Head reads HEAD once, whatever is checked out while this runs. When HEAD is
+// detached, the commit comes from that one reading. On a branch, the commit is
+// the branch's own, read just after. It returns ErrNoCommits when the branch has
+// none. It is not for a repository from Bare, for which git lists no HEAD.
+//
+// Git looks at the project's other worktrees too, and one on a disk that does not
+// answer holds this up until the context ends. Give it one that can be cancelled.
 func (r *Repository) Head(ctx context.Context) (Head, error) {
 	// For each working tree it lists, git takes both facts from one reading of
 	// HEAD. `git rev-parse` and `git symbolic-ref` read it once for each fact, and
@@ -159,7 +163,7 @@ func (r *Repository) Head(ctx context.Context) (Head, error) {
 		return Head{}, err
 	}
 
-	entry, err := r.ownEntry(string(list))
+	entry, err := r.ownEntry(ctx, string(list))
 	if err != nil {
 		return Head{}, err
 	}
@@ -193,71 +197,6 @@ func (r *Repository) Head(ctx context.Context) (Head, error) {
 	}
 
 	return Head{Commit: commit, Branch: branch}, nil
-}
-
-// ownEntry finds this working tree in the output of `git worktree list
-// --porcelain -z`, and returns what it says by label. The main one is always
-// first. A linked one is listed by the path recorded in its git directory, which
-// is out of date when the folder was moved, so that record is what this looks
-// for and not Root.
-func (r *Repository) ownEntry(list string) (map[string]string, error) {
-	// Each line ends with a zero byte, and each entry with one more.
-	entries := strings.Split(strings.TrimSuffix(list, "\x00\x00"), "\x00\x00")
-
-	if r.GitDir == r.CommonDir {
-		return parseEntry(entries[0]), nil
-	}
-
-	recorded, err := r.recordedPath()
-	if err != nil {
-		return nil, err
-	}
-
-	var found []map[string]string
-
-	for _, text := range entries[1:] {
-		if entry := parseEntry(text); entry["worktree"] == recorded {
-			found = append(found, entry)
-		}
-	}
-
-	if len(found) != 1 {
-		return nil, fmt.Errorf("git lists %d worktrees at %q, where the one in %q should be the only one. Run `git worktree repair` in it and try again", len(found), recorded, r.Root)
-	}
-
-	return found[0], nil
-}
-
-func parseEntry(text string) map[string]string {
-	entry := map[string]string{}
-
-	for line := range strings.SplitSeq(text, "\x00") {
-		label, value, _ := strings.Cut(line, " ")
-		entry[label] = value
-	}
-
-	return entry
-}
-
-// recordedPath returns the path that git lists a linked worktree by, worked out
-// from the same file and in the same way as git does.
-func (r *Repository) recordedPath() (string, error) {
-	content, err := os.ReadFile(filepath.Join(r.GitDir, "gitdir"))
-	if err != nil {
-		return "", fmt.Errorf("could not read where git recorded this worktree: %w. Run `git worktree repair` in it and try again", err)
-	}
-
-	recorded := strings.TrimSuffix(strings.TrimRight(string(content), " \t\r\n"), "/.git")
-	if filepath.IsAbs(recorded) {
-		return recorded, nil
-	}
-
-	recorded = filepath.Join(r.GitDir, recorded)
-	if resolved, err := filepath.EvalSymlinks(recorded); err == nil {
-		recorded = resolved
-	}
-
-	return recorded, nil
 }
 
 // DefaultBranch returns the default branch the project has recorded for origin,
