@@ -1,0 +1,445 @@
+package snapshot
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+
+	"github.com/AdamAkhlaq/womm/internal/git"
+	"github.com/AdamAkhlaq/womm/internal/gittest"
+)
+
+func TestNothingIsWrittenToProject(t *testing.T) {
+	t.Parallel()
+
+	repo, commit := committed(t)
+	worktree := repo.AddWorktree("other")
+
+	for name, from := range map[string]*gittest.Repo{"clone": repo, "worktree": worktree} {
+		from.MakeIndexStale("womm.yml")
+
+		run := prepared(t, from, t.TempDir())
+
+		for _, folder := range []string{repo.Dir(), worktree.Dir()} {
+			gittest.AssertUnchanged(t, folder, func() {
+				store := run.opened(t)
+				assertExact(t, store, repo, commit)
+
+				if _, err := store.ReadFile(t.Context(), commit, "womm.yml"); err != nil {
+					t.Errorf("%s: %v", name, err)
+				}
+
+				if _, err := run.opened(t).Tree(t.Context(), commit); err != nil {
+					t.Errorf("%s: %v", name, err)
+				}
+			})
+		}
+	}
+}
+
+func TestStoreIsKeptAndShared(t *testing.T) {
+	t.Parallel()
+
+	repo, commit := committed(t)
+	worktree := repo.AddWorktree("other")
+	cacheDir := t.TempDir()
+
+	first := prepared(t, repo, cacheDir)
+	hash := gitOutput(t, first.opened(t), &git.Command{Args: []string{"hash-object", "-w", "--stdin"}, Stdin: []byte("kept")})
+	before := gittest.Fingerprint(t, first.snapshots)
+
+	for _, from := range []*gittest.Repo{repo, worktree} {
+		store := prepared(t, from, cacheDir).opened(t)
+		assertExact(t, store, repo, commit)
+
+		if got := gitOutput(t, store, &git.Command{Args: []string{"cat-file", "blob", hash}}); got != "kept" {
+			t.Errorf("the object holds %q", got)
+		}
+	}
+
+	for _, path := range gittest.Changes(before, gittest.Fingerprint(t, first.snapshots)) {
+		t.Errorf("opening the store again changed %q", path)
+	}
+
+	assertOnlyStore(t, first.snapshots)
+}
+
+func TestStoreReadsBorrowedObjects(t *testing.T) {
+	t.Parallel()
+
+	lender, commit := committed(t)
+	cacheDir := t.TempDir()
+
+	for name, objects := range map[string]string{
+		"absolute": filepath.Join(lender.Dir(), ".git", "objects"),
+		"relative": "../../../lender/.git/objects",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			parent := gittest.TempDir(t)
+			if err := os.Symlink(lender.Dir(), filepath.Join(parent, "lender")); err != nil {
+				t.Fatal(err)
+			}
+
+			repo := gittest.NewIn(t, filepath.Join(parent, "project"))
+			write(t, filepath.Join(repo.Dir(), ".git", "objects", "info", "alternates"), objects+"\n")
+			repo.Git("update-ref", "refs/heads/"+gittest.Branch, commit)
+
+			assertExact(t, prepared(t, repo, cacheDir).opened(t), repo, commit)
+		})
+	}
+}
+
+func TestStoreOfProjectWithUnusualPath(t *testing.T) {
+	t.Parallel()
+
+	for _, name := range []string{
+		"with space", "line\nbreak", "\nstart", "end\n", `quo"te`, `"quoted"`, `back\slash`, "both\\n\n\"", "co:lon", "#hash", "tab\t", "return\r", "é",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			repo := gittest.NewIn(t, filepath.Join(gittest.TempDir(t), name))
+			repo.Write("a.txt", "one\n")
+
+			commit := repo.Commit("first")
+			assertExact(t, opened(t, repo), repo, commit)
+		})
+	}
+}
+
+func TestStoreAfterProjectMoved(t *testing.T) {
+	t.Parallel()
+
+	repo, commit := committed(t)
+	cacheDir := t.TempDir()
+	old := prepared(t, repo, cacheDir)
+	old.opened(t)
+
+	moved := repo.Dir() + "-moved"
+	if err := os.Rename(repo.Dir(), moved); err != nil {
+		t.Fatal(err)
+	}
+
+	assertExact(t, prepared(t, gittest.Open(t, moved), cacheDir).opened(t), gittest.Open(t, moved), commit)
+
+	// Another project takes the old place, and with it the old store.
+	replacement := gittest.NewIn(t, repo.Dir())
+	replacement.Write("a.txt", "another project\n")
+	next := replacement.Commit("first")
+
+	store := prepared(t, replacement, cacheDir).opened(t)
+	assertExact(t, store, replacement, next)
+
+	if _, err := store.Exact(t.Context(), commit); !errors.Is(err, ErrUnknownCommit) {
+		t.Errorf("error = %v for a commit of the project that moved away, want ErrUnknownCommit", err)
+	}
+}
+
+func TestOpenRepairsAlternates(t *testing.T) {
+	t.Parallel()
+
+	repo, commit := committed(t)
+	other := gittest.New(t)
+	run := prepared(t, repo, t.TempDir())
+	run.opened(t)
+
+	info := filepath.Join(run.snapshots, "objects", "info")
+	alternates := filepath.Join(info, "alternates")
+	want := filepath.Join(repo.Dir(), ".git", "objects") + "\n"
+
+	for name, damage := range map[string]func(){
+		"missing":        func() { remove(t, alternates) },
+		"without folder": func() { remove(t, info) },
+		"empty":          func() { write(t, alternates, "") },
+		"longer": func() {
+			write(t, alternates, want+"/missing\n")
+		},
+		"another project": func() { write(t, alternates, filepath.Join(other.Dir(), ".git", "objects")+"\n") },
+	} {
+		damage()
+
+		store, err := run.open(t.Context())
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+
+			continue
+		}
+
+		assertExact(t, store, repo, commit)
+
+		got, err := os.ReadFile(alternates) //nolint:gosec // The path is in the test's own folder.
+		if err != nil || string(got) != want {
+			t.Errorf("%s: the alternates are %q, %v, want %q", name, got, err, want)
+		}
+	}
+}
+
+func makePipe(t *testing.T, path string) {
+	t.Helper()
+
+	if err := syscall.Mkfifo(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// openPipe makes a named pipe and holds it open for writing.
+func openPipe(t *testing.T, path string) {
+	t.Helper()
+	makePipe(t, path)
+
+	writer, err := os.OpenFile(path, os.O_RDWR, 0) //nolint:gosec // The path is in the test's own folder.
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = writer.Close() })
+}
+
+// Opening the first pipe in the ordinary way would wait for a writer, and
+// reading the second for what its writer sends.
+func TestReadRegularNeverWaits(t *testing.T) {
+	t.Parallel()
+
+	folder := t.TempDir()
+	quiet, open := filepath.Join(folder, "quiet"), filepath.Join(folder, "open")
+
+	makePipe(t, quiet)
+	openPipe(t, open)
+
+	for _, path := range []string{quiet, open, folder} {
+		if got, err := readRegular(path); err == nil {
+			t.Errorf("%s: got %q, want an error", path, got)
+		}
+	}
+}
+
+func remove(t *testing.T, path string) {
+	t.Helper()
+
+	if err := os.RemoveAll(path); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOpenRefusesWhatIsNotItsStore(t *testing.T) {
+	t.Parallel()
+
+	for name, test := range map[string]struct {
+		reason string
+		place  func(t *testing.T, repo *gittest.Repo, path string)
+	}{
+		"a file": {"is not a real folder", func(t *testing.T, _ *gittest.Repo, path string) {
+			t.Helper()
+			write(t, path, "mine")
+		}},
+		"a link to nothing": {"is not a real folder", func(t *testing.T, _ *gittest.Repo, path string) {
+			t.Helper()
+			link(t, path+"-missing", path)
+		}},
+		"an empty folder": {"has no real folder objects", func(t *testing.T, _ *gittest.Repo, path string) {
+			t.Helper()
+			gittest.NewIn(t, path)
+			remove(t, filepath.Join(path, ".git"))
+		}},
+		"a half-made repository": {"is not a sound repository", func(t *testing.T, _ *gittest.Repo, path string) {
+			t.Helper()
+			gittest.NewIn(t, path, "--bare")
+			remove(t, filepath.Join(path, "refs"))
+		}},
+		"a repository with a broken setting": {"is not a sound repository", func(t *testing.T, _ *gittest.Repo, path string) {
+			t.Helper()
+			gittest.NewIn(t, path, "--bare")
+			write(t, filepath.Join(path, "config"), "[core")
+		}},
+		"a repository with a working tree": {"has no real folder objects", func(t *testing.T, _ *gittest.Repo, path string) {
+			t.Helper()
+			gittest.NewIn(t, path)
+		}},
+		"a git directory with a working tree": {"is not a bare repository", func(t *testing.T, _ *gittest.Repo, path string) {
+			t.Helper()
+
+			if err := os.Rename(filepath.Join(gittest.New(t).Dir(), ".git"), path); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		"a named pipe for alternates": {"has something other than a file at", func(t *testing.T, _ *gittest.Repo, path string) {
+			t.Helper()
+			gittest.NewIn(t, path, "--bare")
+
+			// With a writer, a git that opens the pipe ends when this process does.
+			openPipe(t, filepath.Join(path, "objects", "info", "alternates"))
+		}},
+		"a folder for alternates": {"has something other than a file at", func(t *testing.T, _ *gittest.Repo, path string) {
+			t.Helper()
+			gittest.NewIn(t, path, "--bare")
+
+			if err := os.Mkdir(filepath.Join(path, "objects", "info", "alternates"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		"a repository that does not say what it is": {"is not a bare repository", func(t *testing.T, _ *gittest.Repo, path string) {
+			t.Helper()
+			gittest.NewIn(t, path, "--bare")
+			write(t, filepath.Join(path, "config"), "")
+		}},
+		"other objects": {"holds sha256 objects", func(t *testing.T, _ *gittest.Repo, path string) {
+			t.Helper()
+			gittest.NewIn(t, path, "--bare", "--object-format=sha256")
+		}},
+		"a link to a bare repository": {"is not a real folder", func(t *testing.T, _ *gittest.Repo, path string) {
+			t.Helper()
+			link(t, gittest.New(t, "--bare").Dir(), path)
+		}},
+		"a link to the project's objects/info": {"has no real folder objects/info", func(t *testing.T, repo *gittest.Repo, path string) {
+			t.Helper()
+			gittest.NewIn(t, path, "--bare")
+			remove(t, filepath.Join(path, "objects", "info"))
+			link(t, filepath.Join(repo.Dir(), ".git", "objects", "info"), filepath.Join(path, "objects", "info"))
+		}},
+		"a link to the project's objects": {"has no real folder objects", func(t *testing.T, repo *gittest.Repo, path string) {
+			t.Helper()
+			gittest.NewIn(t, path, "--bare")
+			remove(t, filepath.Join(path, "objects"))
+			link(t, filepath.Join(repo.Dir(), ".git", "objects"), filepath.Join(path, "objects"))
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			repo, _ := committed(t)
+			run := prepared(t, repo, t.TempDir())
+			test.place(t, repo, run.snapshots)
+
+			gittest.AssertUnchanged(t, repo.Dir(), func() {
+				gittest.AssertUnchanged(t, run.cacheDir, func() {
+					_, err := run.open(t.Context())
+					if !errors.Is(err, ErrUnusableStore) || !strings.Contains(err.Error(), test.reason) || !strings.Contains(err.Error(), run.snapshots) {
+						t.Errorf("error = %v, want one that says %q and names %s", err, test.reason, run.snapshots)
+					}
+				})
+			})
+
+			// What the error says to do.
+			remove(t, run.snapshots)
+			run.opened(t)
+		})
+	}
+}
+
+func link(t *testing.T, target, path string) {
+	t.Helper()
+
+	if err := os.Symlink(target, path); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOpenLeavesNothingWhenItFails(t *testing.T) {
+	t.Parallel()
+
+	repo, _ := committed(t)
+	run := prepared(t, repo, t.TempDir())
+
+	// Something that is not a folder takes the place at the last moment.
+	run.beforeRename = func() { write(t, run.snapshots, "mine") }
+
+	if _, err := run.open(t.Context()); !errors.Is(err, syscall.ENOTDIR) || !strings.Contains(err.Error(), "try again") {
+		t.Errorf("error = %v, want the reason and advice", err)
+	}
+
+	assertOnlyStore(t, run.snapshots)
+	remove(t, run.snapshots)
+
+	run.beforeRename = func() {}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	if _, err := run.open(ctx); !errors.Is(err, context.Canceled) {
+		t.Errorf("error = %v, want the context's", err)
+	}
+
+	assertOnlyStore(t, run.snapshots)
+	assertMissing(t, run.snapshots, "a store was made after the context ended")
+
+	// The context ends between making the store and looking at it.
+	ctx, cancel = context.WithCancel(t.Context())
+	run.beforeRename = cancel
+
+	if _, err := run.open(ctx); !errors.Is(err, context.Canceled) || errors.Is(err, ErrUnusableStore) {
+		t.Errorf("error = %v, want the context's and not a complaint about the store", err)
+	}
+}
+
+func TestOpenWhileAnotherIsHalfWay(t *testing.T) {
+	t.Parallel()
+
+	repo, commit := committed(t)
+	run := prepared(t, repo, t.TempDir())
+	other := startHelper(t, repo, run.cacheDir, commit)
+
+	assertMissing(t, run.snapshots, "a store that is not ready can be seen")
+
+	store := run.opened(t)
+	assertExact(t, store, repo, commit)
+
+	before := gittest.Fingerprint(t, run.snapshots)
+
+	other.letGo(t)
+	other.assertPrints(t, repo.Git("rev-parse", "HEAD^{tree}"))
+
+	for _, path := range gittest.Changes(before, gittest.Fingerprint(t, run.snapshots)) {
+		t.Errorf("the slower womm changed %q in the store", path)
+	}
+
+	assertOnlyStore(t, run.snapshots)
+}
+
+func TestOpenByManyAtOnce(t *testing.T) {
+	t.Parallel()
+
+	repo, commit := committed(t)
+	folders := []*gittest.Repo{repo, repo.AddWorktree("second"), repo.AddWorktree("third"), repo.AddWorktree("fourth")}
+	run := prepared(t, repo, t.TempDir())
+
+	others := make([]*helper, 0, len(folders))
+	for _, folder := range folders {
+		others = append(others, startHelper(t, folder, run.cacheDir, commit))
+	}
+
+	for _, other := range others {
+		other.letGo(t)
+	}
+
+	for _, other := range others {
+		other.assertPrints(t, repo.Git("rev-parse", "HEAD^{tree}"))
+	}
+
+	assertOnlyStore(t, run.snapshots)
+	assertExact(t, run.opened(t), repo, commit)
+}
+
+func TestOpenAfterAnotherWasKilledHalfWay(t *testing.T) {
+	t.Parallel()
+
+	repo, commit := committed(t)
+	run := prepared(t, repo, t.TempDir())
+	other := startHelper(t, repo, run.cacheDir, commit)
+
+	if err := other.cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := other.cmd.Wait(); err == nil {
+		t.Error("the other womm was not killed")
+	}
+
+	assertMissing(t, run.snapshots, "the killed womm left something where the store goes")
+	assertExact(t, run.opened(t), repo, commit)
+}

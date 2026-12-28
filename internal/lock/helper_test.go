@@ -250,7 +250,13 @@ func startHelper(tb testing.TB, role, path string, extra ...*os.File) *helper {
 	h := &helper{tb: tb, cmd: cmd, input: input, output: bufio.NewReader(output)}
 
 	tb.Cleanup(func() {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		// Once the helper has been waited for and its group is empty, the group's
+		// number can belong to a stranger. A child that was left behind has to be
+		// ended all the same. Whether it has ended already is not known here, so
+		// for that role a small risk remains.
+		if !h.ended || role == roleHoldWithChild {
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
 
 		if !h.ended {
 			_ = cmd.Wait()

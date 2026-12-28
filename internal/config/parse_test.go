@@ -577,6 +577,7 @@ func FuzzParse(f *testing.F) {
 		"version: 2\nrequires: '>=9.0.0'\n", "ports: [a, a]\n", "env: {set: {A: x}, inherit: [A, PATH]}\n", "copy: [../a, ./b, c/]\n",
 		"checks: [{name: a, needs: [b, b, c]}, {name: b, needs: [a], advisory: true}, {name: a, needs: [a]}]\n",
 		"checks: [{name: a, !!str needs: [b, c], needs: [b]}]\n", "setup: {run: x, cache: [a], files: ['!b']}\n",
+		"version: 1\nsetup: {run: x, files: ['!!a', 'b**'], cache: ['c[', 'd/**/']}\nchecks: [{name: a, run: x, files: ['e\\', '[z-a]', '!f']}]\n",
 	} {
 		f.Add([]byte(seed))
 	}
@@ -591,6 +592,8 @@ func FuzzParse(f *testing.F) {
 			if !slices.ContainsFunc(config.Checks, func(check Check) bool { return !check.Advisory }) {
 				t.Errorf("accepted a config with no blocking check: %+v", config)
 			}
+
+			assertPatternsCompile(t, config)
 
 			return
 		}
