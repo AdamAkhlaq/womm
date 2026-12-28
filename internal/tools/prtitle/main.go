@@ -7,6 +7,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -25,10 +26,12 @@ func main() {
 
 	problems := checkTitle(title)
 	if len(problems) == 0 {
+		fmt.Printf("The pull request title %s is valid.\n", quote(title))
+
 		return
 	}
 
-	fmt.Fprintf(os.Stderr, "The pull request title %q is not valid:\n", title)
+	fmt.Fprintf(os.Stderr, "The pull request title %s is not valid:\n", quote(title))
 
 	for _, problem := range problems {
 		fmt.Fprintf(os.Stderr, "- %s\n", problem)
@@ -36,6 +39,12 @@ func main() {
 
 	fmt.Fprintln(os.Stderr, "Edit the title and this check runs again. CONTRIBUTING.md describes the rules.")
 	os.Exit(1)
+}
+
+// quote makes text from a title safe to print in a GitHub Actions log. The
+// runner obeys ##[command] anywhere in a line, and ::command:: at its start.
+func quote(text string) string {
+	return strings.ReplaceAll(strconv.Quote(text), "##[", `#\x23[`)
 }
 
 func checkTitle(title string) []string {
@@ -53,7 +62,7 @@ func checkTitle(title string) []string {
 	var problems []string
 
 	if !slices.Contains(types, kind) {
-		problems = append(problems, fmt.Sprintf("%q is not a known type, use one of: %s", kind, strings.Join(types, ", ")))
+		problems = append(problems, fmt.Sprintf("%s is not a known type, use one of: %s", quote(kind), strings.Join(types, ", ")))
 	}
 
 	if scope != "" && !scopePattern.MatchString(scope) {
