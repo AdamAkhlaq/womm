@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"syscall"
@@ -88,9 +90,21 @@ func (t *transfer) run(ctx context.Context, from, to string) error {
 	}
 	defer func() { _ = target.Close() }()
 
-	_, err = t.folder(ctx, source, target, "")
+	return t.tree(ctx, source, target)
+}
 
-	return err
+// assertFails checks the side, the path and the cause that an error names.
+func assertFails(t *testing.T, err error, side, path string, cause error) {
+	t.Helper()
+
+	if err == nil || !errors.Is(err, cause) || !strings.HasPrefix(err.Error(), fmt.Sprintf("%s %q: ", side, path)) {
+		t.Errorf("error = %v, want %v from %s %q", err, cause, side, path)
+	}
+
+	// It would repeat the text of the link, which can be long.
+	if _, long := errors.AsType[*os.LinkError](err); long {
+		t.Errorf("error = %#v, want only the cause", err)
+	}
 }
 
 // tree describes everything below a folder. Times of links are not copied, so they
@@ -169,7 +183,7 @@ func TestCopyIsTheSame(t *testing.T) {
 	write(t, in(".bin/run"), in("read-only/file"), in("read-only/below/file"), in("a/node_modules/b"), in("line\nbreak"), in("closed to others/file"))
 	must(t,
 		os.Mkdir(in("empty"), 0o700),
-		os.Symlink(p.outside, in("out")), os.Symlink("../a", in(".bin/a")), os.Symlink("nowhere", in("broken")),
+		os.Symlink(p.outside, in("out")), os.Symlink("./x//y/../z", in(".bin/a")), os.Symlink("nowhere", in("broken")),
 		os.Link(in("a/node_modules/b"), in("hard link")),
 		chmod(in(".bin/run"), 0o755), chmod(in("read-only/file"), 0o444), chmod(in("empty"), 0o750),
 		os.Chtimes(in(".bin/run"), past, past), os.Chtimes(in("read-only/file"), past.Add(time.Hour), past.Add(time.Hour)),
@@ -292,9 +306,7 @@ func TestWhatIsThereStays(t *testing.T) {
 			copying := newTransfer(nil)
 
 			gittest.AssertUnchanged(t, p.outside, func() {
-				if err := copying.run(t.Context(), p.from, p.to); !errors.Is(err, test.cause) || copying.at != test.at {
-					t.Errorf("error = %v at %q, want %v at %q", err, copying.at, test.cause, test.at)
-				}
+				assertFails(t, copying.run(t.Context(), p.from, p.to), "writing", test.at, test.cause)
 			})
 		})
 	}
@@ -306,7 +318,7 @@ func TestFolderThatIsThereKeepsItsMode(t *testing.T) {
 	p := prepared(t)
 	write(t, p.from+"/vendor/made", p.to+"/vendor/tracked")
 	must(t, os.Mkdir(p.from+"/vendor/both", 0o700), os.Mkdir(p.to+"/vendor/both", 0o700))
-	must(t, chmod(p.to+"/vendor", 0o750), os.Chtimes(p.to+"/vendor/both", past, past))
+	must(t, chmod(p.to+"/vendor", 0o750), os.Chtimes(p.to+"/vendor/both", past, past), os.Chtimes(p.from+"/vendor", past, past))
 
 	copying := newTransfer(nil)
 	must(t, copying.run(t.Context(), p.from, p.to))
@@ -318,8 +330,9 @@ func TestFolderThatIsThereKeepsItsMode(t *testing.T) {
 	both, err := os.Stat(p.to + "/vendor/both")
 	must(t, err)
 
-	if folder.Mode().Perm() != 0o750 || !both.ModTime().Equal(past) {
-		t.Errorf("the folders became %v and %v", folder.Mode(), both.ModTime())
+	// Writing into it gave the first a new time, and the other had nothing written.
+	if folder.Mode().Perm() != 0o750 || folder.ModTime().Equal(past) || !both.ModTime().Equal(past) {
+		t.Errorf("the folders became %v of %v, and one of %v", folder.Mode(), folder.ModTime(), both.ModTime())
 	}
 
 	if copying.total.Folders != 2 {
@@ -336,6 +349,39 @@ func (t *transfer) when(point, path string, action func()) {
 			action()
 		}
 	}
+}
+
+// releasePipe keeps a copy that waits for a named pipe from waiting for ever. A
+// correct one never does, however slow it is: a pipe can only be opened in this way
+// while someone waits to read it.
+func releasePipe(t *testing.T, path string) {
+	t.Helper()
+
+	const patience = 10 * time.Second
+
+	finished, released := make(chan struct{}), make(chan struct{})
+	t.Cleanup(func() { close(finished); <-released })
+
+	go func() {
+		defer close(released)
+
+		again := time.NewTicker(patience)
+		defer again.Stop()
+
+		for {
+			select {
+			case <-finished:
+				return
+			case <-again.C:
+			}
+
+			if pipe, err := os.OpenFile(path, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil { //nolint:gosec // The test made it.
+				_ = pipe.Close()
+
+				t.Error("the copy waited for a named pipe")
+			}
+		}
+	}()
 }
 
 // A process that setup left behind can put anything where a file or a folder was,
@@ -363,12 +409,17 @@ func TestReplacedDuringCopy(t *testing.T) {
 				write(t, p.outside+"/file", p.from+"/a/file", p.from+"/a/other file", p.from+"/a/deep/file", p.from+"/a/other deep/file")
 
 				path := p.from + "/" + replaced.path
+				if name == "pipe" {
+					releasePipe(t, path)
+				}
+
 				copying := selecting(t, replaced.path)
 				copying.when(replaced.point, replaced.path, func() { must(t, os.Rename(path, path+".moved"), put(p, path)) })
 
 				gittest.AssertUnchanged(t, p.outside, func() {
-					if err := copying.run(t.Context(), p.from, p.to); err == nil || copying.at != replaced.path {
-						t.Errorf("error = %v at %q, want one at %q", err, copying.at, replaced.path)
+					err := copying.run(t.Context(), p.from, p.to)
+					if err == nil || !strings.HasPrefix(err.Error(), fmt.Sprintf("reading %q: ", replaced.path)) {
+						t.Errorf("error = %v, want one from reading %q", err, replaced.path)
 					}
 				})
 				assertSame(t, "the copy", slices.DeleteFunc(names(t, p.to), func(name string) bool { return strings.HasSuffix(name, "/") }), nil)
@@ -416,9 +467,7 @@ func TestFolderOnTheWayCannotBeRemoved(t *testing.T) {
 	copying := selecting(t, "**/node_modules")
 	copying.when("folder looked at", "a/b", func() { write(t, p.to+"/a/file") })
 
-	if err := copying.run(t.Context(), p.from, p.to); !errors.Is(err, syscall.ENOTEMPTY) || copying.at != "a" {
-		t.Errorf("error = %v at %q, want one at the folder that is not empty", err, copying.at)
-	}
+	assertFails(t, copying.run(t.Context(), p.from, p.to), "writing", "a", syscall.ENOTEMPTY)
 }
 
 func TestStoppedInTheMiddle(t *testing.T) {
@@ -450,14 +499,11 @@ func TestContentCannotBeCopied(t *testing.T) {
 
 	for name, test := range map[string]struct {
 		copied func(to, from *os.File) (int64, error)
+		side   string
 		cause  error
 	}{
-		"full disk": {func(*os.File, *os.File) (int64, error) { return 0, syscall.ENOSPC }, syscall.ENOSPC},
-		"file grows": {func(to, from *os.File) (int64, error) {
-			size, err := copyContent(to, from)
-
-			return size + 1, err
-		}, errChanged},
+		"full disk": {func(*os.File, *os.File) (int64, error) { return 0, &fs.PathError{Op: "write", Err: syscall.ENOSPC} }, "writing", syscall.ENOSPC},
+		"bad disk":  {func(*os.File, *os.File) (int64, error) { return 0, &fs.PathError{Op: "read", Err: syscall.EIO} }, "reading", syscall.EIO},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -468,10 +514,261 @@ func TestContentCannotBeCopied(t *testing.T) {
 			copying := selecting(t, "a")
 			copying.copyContent = test.copied
 
-			if err := copying.run(t.Context(), p.from, p.to); !errors.Is(err, test.cause) || copying.at != "a/file" || copying.total.Files != 0 {
-				t.Errorf("error = %v at %q with %+v, want %v", err, copying.at, copying.total, test.cause)
+			assertFails(t, copying.run(t.Context(), p.from, p.to), test.side, "a/file", test.cause)
+
+			if copying.total.Files != 0 {
+				t.Errorf("%d files were counted, want none", copying.total.Files)
 			}
 		})
+	}
+}
+
+// Of what changes while it is copied, the copy holds a mixture.
+func TestChangedDuringCopy(t *testing.T) {
+	t.Parallel()
+
+	for name, test := range map[string]struct {
+		point, at string
+		change    func(p places) error
+		want      string
+		cause     error
+	}{
+		"added to a folder":     {"entry copied", "a/deep/file", func(p places) error { return os.Mkdir(p.from+"/a/late", 0o700) }, "a", errChanged},
+		"added to a parent":     {"entry copied", "a/deep/file", func(p places) error { return os.Mkdir(p.from+"/late", 0o700) }, "", errChanged},
+		"added to a listed one": {"entry copied", "a/deep/file", func(p places) error { return os.Mkdir(p.from+"/a/deep/late", 0o700) }, "a/deep", errChanged},
+		"gone after the list":   {"folder listed", "a/deep", func(p places) error { return os.Remove(p.from + "/a/deep/file") }, "a/deep/file", fs.ErrNotExist},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			p := prepared(t)
+			write(t, p.from+"/a/deep/file")
+			must(t, os.Chtimes(p.from+"/a/deep", past, past), os.Chtimes(p.from+"/a", past, past), os.Chtimes(p.from, past, past))
+
+			copying := selecting(t, "**")
+			copying.when(test.point, test.at, func() { must(t, test.change(p)) })
+			copying.readNames = func(folder *os.File) ([]string, error) {
+				names, err := folder.Readdirnames(-1)
+				copying.reached("folder listed")
+
+				return names, err
+			}
+
+			assertFails(t, copying.run(t.Context(), p.from, p.to), "reading", test.want, test.cause)
+		})
+	}
+}
+
+func TestFileChangedDuringCopy(t *testing.T) {
+	t.Parallel()
+
+	const old = "old content"
+
+	for name, test := range map[string]struct {
+		content string
+		// before says whether the change comes before the rest is read, and kept
+		// whether the file then gets its old time back.
+		before, kept bool
+	}{
+		"rewritten":         {"new content", true, false},
+		"rewritten at last": {"new content", false, false},
+		"shrinks":           {"new", true, true},
+		"grows":             {"new content, and more", true, true},
+		"grows at last":     {"new content, and more", false, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			p := prepared(t)
+			path := p.from + "/a/file"
+			write(t, path)
+			must(t, os.WriteFile(path, []byte(old), 0o600), os.Chtimes(path, past, past))
+
+			change := func() {
+				must(t, os.WriteFile(path, []byte(test.content), 0o600))
+
+				if test.kept {
+					must(t, os.Chtimes(path, past, past))
+				}
+			}
+
+			copying := selecting(t, "a")
+			copying.copyContent = func(to, from *os.File) (int64, error) {
+				size, err := io.CopyN(to, from, 2)
+
+				if test.before {
+					change()
+				}
+
+				rest, restErr := copyContent(to, from)
+
+				if !test.before {
+					change()
+				}
+
+				return size + rest, errors.Join(err, restErr)
+			}
+
+			assertFails(t, copying.run(t.Context(), p.from, p.to), "reading", "a/file", errChanged)
+		})
+	}
+}
+
+// A program puts a hard link to another file where womm has just made one.
+func TestCopiedFileLosesItsName(t *testing.T) {
+	t.Parallel()
+
+	p := prepared(t)
+	write(t, p.from+"/a/file")
+
+	copying := selecting(t, "a")
+	copying.copyContent = func(to, from *os.File) (int64, error) {
+		must(t, os.Remove(p.to+"/a/file"), os.Link(p.outside+"/canary", p.to+"/a/file"))
+
+		return copyContent(to, from)
+	}
+
+	before := tree(t, p.outside)
+
+	assertFails(t, copying.run(t.Context(), p.from, p.to), "writing", "a/file", errChanged)
+	assertSame(t, "outside", tree(t, p.outside), before)
+}
+
+func TestSystemRefuses(t *testing.T) {
+	t.Parallel()
+
+	for name, test := range map[string]struct {
+		refuse     func(t *transfer, refused func(*os.File) error)
+		side, path string
+		isFolder   bool
+	}{
+		"time of a file": {func(t *transfer, refused func(*os.File) error) {
+			t.setTime = func(handle *os.File, _ time.Time) error { return refused(handle) }
+		}, "writing", "a/file", false},
+		"mode of a file": {func(t *transfer, refused func(*os.File) error) {
+			t.setMode = func(handle *os.File, _ fs.FileMode) error { return refused(handle) }
+		}, "writing", "a/file", false},
+		"time of a folder": {func(t *transfer, refused func(*os.File) error) {
+			t.setTime = func(handle *os.File, _ time.Time) error { return refused(handle) }
+		}, "writing", "a", true},
+		"mode of a folder": {func(t *transfer, refused func(*os.File) error) {
+			t.setMode = func(handle *os.File, _ fs.FileMode) error { return refused(handle) }
+		}, "writing", "a", true},
+		"list of a folder": {func(t *transfer, refused func(*os.File) error) {
+			t.readNames = func(folder *os.File) ([]string, error) {
+				if t.at == "" {
+					return []string{"a"}, nil
+				}
+
+				return nil, refused(folder)
+			}
+		}, "reading", "a", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			p := prepared(t)
+			write(t, p.from+"/a/file")
+
+			copying := selecting(t, "a")
+			test.refuse(copying, func(handle *os.File) error {
+				info, err := handle.Stat()
+				must(t, err)
+
+				if info.IsDir() == test.isFolder {
+					return &fs.PathError{Op: "refuse", Path: "somewhere", Err: syscall.EIO}
+				}
+
+				return nil
+			})
+
+			assertFails(t, copying.run(t.Context(), p.from, p.to), test.side, test.path, syscall.EIO)
+		})
+	}
+}
+
+func TestSpecialBitsAreDropped(t *testing.T) {
+	t.Parallel()
+
+	p := prepared(t)
+	write(t, p.from+"/a/file")
+	must(t, chmod(p.from+"/a/file", 0o755|fs.ModeSetuid), chmod(p.from+"/a", 0o750|fs.ModeSticky))
+	must(t, selecting(t, "a").run(t.Context(), p.from, p.to))
+
+	file, err := os.Stat(p.to + "/a/file")
+	must(t, err)
+
+	folder, err := os.Stat(p.to + "/a")
+	must(t, err)
+
+	if file.Mode() != 0o755 || folder.Mode() != fs.ModeDir|0o750 {
+		t.Errorf("modes are %v and %v, want only the permission bits", file.Mode(), folder.Mode())
+	}
+}
+
+// The other tests wait while this one runs, so all that it counts is its own.
+func TestFilesAreClosed(t *testing.T) { //nolint:paralleltest // See above.
+	p := prepared(t)
+	for i := range 50 {
+		write(t, fmt.Sprintf("%s/a/%d/file", p.from, i))
+		must(t, os.MkdirAll(fmt.Sprintf("%s/b/%d", p.from, i), 0o700))
+	}
+
+	// The garbage collector would close what was forgotten.
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+
+	open := func() int {
+		entries, err := os.ReadDir("/dev/fd")
+		must(t, err)
+
+		return len(entries)
+	}
+
+	before := open()
+
+	must(t, selecting(t, "a", "b/*/none*").run(t.Context(), p.from, p.to))
+
+	swapped := selecting(t, "a")
+	swapped.when("folder looked at", "a/1", func() {
+		must(t, os.Rename(p.from+"/a/1", p.from+"/moved"), os.Rename(p.from+"/a/2", p.from+"/a/1"))
+	})
+	must(t, os.Mkdir(p.to+" again", 0o700))
+	assertFails(t, swapped.run(t.Context(), p.from, p.to+" again"), "reading", "a/1", errChanged)
+
+	if after := open(); after != before {
+		t.Errorf("%d files are open after the copy, and %d were before", after, before)
+	}
+}
+
+func TestLongPathsMakeShortErrors(t *testing.T) {
+	t.Parallel()
+
+	p := prepared(t)
+	long := strings.Repeat("é", 100)
+
+	top, err := os.OpenRoot(p.from)
+	must(t, err)
+
+	// Too long for one path, so each folder is made from the one above.
+	for range 30 {
+		must(t, top.Mkdir(long, 0o700))
+
+		next, openErr := top.OpenRoot(long)
+		must(t, openErr, top.Close())
+
+		top = next
+	}
+
+	must(t, top.WriteFile("file", nil, 0o600), top.Close())
+
+	copying := newTransfer(nil)
+	copying.copyContent = func(to, _ *os.File) (int64, error) {
+		return 0, &fs.PathError{Op: "write", Path: to.Name(), Err: syscall.ENOSPC}
+	}
+
+	err = copying.run(t.Context(), p.from, p.to)
+	if !errors.Is(err, syscall.ENOSPC) || len(err.Error()) > 1000 || !strings.HasSuffix(err.Error(), `/file": no space left on device`) {
+		t.Errorf("error = %v, want a short one that names the file", err)
 	}
 }
 
@@ -485,6 +782,10 @@ func TestDeepestCopy(t *testing.T) {
 	must(t, syscall.Getrlimit(syscall.RLIMIT_NOFILE, &limit))
 
 	if limit.Cur < openFiles {
+		if os.Getenv("CI") != "" {
+			t.Fatalf("this needs %d open files, and CI allows %d, so nothing would show that the deepest copy works", openFiles, limit.Cur)
+		}
+
 		t.Skipf("this needs %d open files, and the limit here is %d", openFiles, limit.Cur)
 	}
 
@@ -548,12 +849,22 @@ func TestClosedFolder(t *testing.T) {
 			// A match could be in there, so leaving the folder out could make a cache
 			// that lacks something.
 			copying := selecting(t, "**/node_modules")
-			if err := copying.run(t.Context(), p.from, p.to); !errors.Is(err, fs.ErrPermission) || !strings.HasPrefix(copying.at, "data") {
-				t.Errorf("error = %v at %q, want one at the closed folder", err, copying.at)
+			assertFails(t, copying.run(t.Context(), p.from, p.to), "reading", "data", fs.ErrPermission)
+
+			for i, entries := range [][]string{{"node_modules"}, {"**/node_modules", "!data"}, {"**", "!data/**"}} {
+				again := fmt.Sprintf("%s %d", p.to, i)
+				must(t, os.Mkdir(again, 0o700), selecting(t, entries...).run(t.Context(), p.from, again))
+				assertSame(t, "the copy", names(t, again), []string{"node_modules/", "node_modules/file"})
 			}
 
-			must(t, os.Mkdir(p.to+" again", 0o700), selecting(t, "node_modules").run(t.Context(), p.from, p.to+" again"))
-			assertSame(t, "the copy", names(t, p.to+" again"), []string{"node_modules/", "node_modules/file"})
+			// The other side. The folder is there already, so nothing opens it up.
+			closed := p.to + " closed"
+			must(t, os.MkdirAll(closed+"/node_modules", 0o700), chmod(closed+"/node_modules", 0o500))
+			assertFails(t, selecting(t, "node_modules").run(t.Context(), p.from, closed), "writing", "node_modules/file", fs.ErrPermission)
+
+			write(t, p.from+"/node_modules/deep/file")
+			must(t, os.Remove(p.from+"/node_modules/file"))
+			assertFails(t, selecting(t, "node_modules").run(t.Context(), p.from, closed), "writing", "node_modules/deep", fs.ErrPermission)
 		})
 	}
 }

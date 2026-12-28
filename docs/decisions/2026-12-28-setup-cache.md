@@ -12,19 +12,23 @@ Everything was tried on Linux. The tests also run on macOS in CI, and what only 
 - **The tree is walked once.** `**/node_modules` finds every folder of that name at any depth, and one inside another is saved once, as part of the outer one.
 - **The last entry that matches decides,** as in `files`. `['node_modules', '!node_modules/.cache']` leaves out that folder, and a later entry can include something in it again.
 - **A folder on the way to a selected one,** such as `packages/a` for `packages/a/node_modules`, is saved with its mode and time but without its other content.
-- **A folder in which no entry can match is not opened.** An entry can only match at or below its plain start, which is its path up to the first segment with a `*`, `?`, `[` or `\`. So `node_modules` never looks into a closed `data` folder that a database left. An entry such as `**/node_modules` could match anywhere, so there a folder that cannot be read is an error. Leaving it out could make a cache that lacks something.
+- **A folder in which no entry can match is not opened.** An entry can only match at or below its plain start, which is its path up to the first segment with a `*`, `?`, `[` or `\`. So `node_modules` never looks into a closed `data` folder that a database left. An entry such as `**/node_modules` could match anywhere, so there a folder that cannot be read is an error: leaving it out could make a cache that lacks something. Such a folder can be excluded, because a folder that a `!` entry removes whole is not opened either, unless a later entry could match in it.
+- **Looking for a match has a cost.** Each folder that is opened is also made in the cache, and removed again when nothing in it was copied. Walking 5,501 folders with 50,000 files for an entry that matched nothing took 0.7 to 0.8 seconds, about half the time of copying them all.
 
 ## What is never saved
 
 - **The `.git` at the top of the clean copy,** whatever the entries say. One further down, as in a dependency installed from git, belongs to what setup made and is saved.
 - **The project's own files.** The caller passes the path of every tracked file and link and of every `copy` file, and none of them is saved. `copy` files often hold secrets, and are in the copy anyway. The paths that an entry selects and that are left out in this way are listed, because the cache is only complete together with them.
+- **A folder with nothing in it but the project's own files,** at every depth. A folder that setup left empty is saved, unless one of the project's files belongs beneath it.
 
 ## When there must be no cache
 
 A cache that lacks something would later skip a setup that is needed. So nothing may be kept, and the user is told why, in two cases:
 
-- **An including entry matches nothing.** It may be misspelt. Where setup makes a folder on some machines only, the entry for it means that setup runs every time on the others. That costs time and never a wrong result.
-- **No file or link is selected at all,** as with `['a', '!a']`, or with an entry whose files are all tracked.
+- **An including entry matches nothing that can be saved.** That is so when nothing matches, and when all that matches is the project's own or a named pipe, a socket or a device. The entry may be misspelt. Where setup makes a folder on some machines only, the entry for it means that setup runs every time on the others. That costs time and never a wrong result. An entry whose matches are all excluded is not at fault, as in `files`. One that could only match inside a folder that is excluded whole counts as matching nothing, because womm does not look there.
+- **No file or link is copied at all,** as with `['a', '!a']`, or when setup made only empty folders.
+
+The reason names the entry, and for something that cannot be saved also one path.
 
 An empty list means that the project wants no cache. The caller does not copy anything then.
 
@@ -36,12 +40,14 @@ An empty list means that the project wants no cache. The caller does not copy an
 
 ## Writing
 
-- **Nothing that is there is replaced.** A file is made exclusively, so a file or a link that has its name already is an error. A folder that is there is filled and keeps its mode and time.
-- **No path goes through a link.** Each folder is opened from the one above it and compared with what womm had looked at, on the side that is read and on the side that is written. A program that swaps a folder for a link at that moment causes an error and no write elsewhere.
+- **Nothing that is there is replaced.** A file is made exclusively, so a file or a link that has its name already is an error. A folder that is there is filled, and gets neither the mode nor the time of the one in the cache. Its time becomes that of the last thing written in it. In a clean copy such a folder belongs to the snapshot, and git gives folders no times either.
+- **No path goes through a link.** Each folder is opened from the one above it and compared with what womm had looked at, on the side that is read and on the side that is written. A program that swaps a folder for a link at that moment causes an error and no write elsewhere. Modes and times are set through what womm has open and not by name, since a name can lead to a hard link to another file by then. For the time of a file, that is `/proc/self/fd` on Linux and `/.vol/<device>/<inode number>` on macOS. Where neither works, the copy fails. In the end, each name must still lead to what was written.
 - **Until it is complete, a folder has mode 0700 and a file 0600.** The final mode is set last, because it may be read-only.
-- **A file that changes its length while it is copied** is an error. A change that keeps the length is not noticed, so nothing should be running in the copy.
-- **A context** is checked before each entry. After an error or a stop, what was copied stays, and the caller deals with it.
+- **What changes while it is copied is an error,** because processes can outlive setup, such as a build daemon that writes in `node_modules/.cache`. The copy could hold half of an old file and half of a new one, or lack what was added late, and every later run would use it. So womm compares the size and time of each file before and after it is copied, and the time of each folder before and after everything in it.
+  - **Not noticed:** a change within one step of the file system's clock, a file that is rewritten with the same length and gets its old time back, and a file that is rewritten in place after it was copied. Nothing should be running in the copy.
+- **A context** is checked before each entry, so a very large file is finished before womm stops. After an error or a stop, what was copied stays, and the caller deals with it.
 - **At most 1,000 folders inside each other** are copied, because each level needs two open files. Beyond that there is an error.
+- **An error names the path and the side:** reading or writing. The clean copy and the cache are different places, so the advice differs. A long path is shortened in it, because a deep tree can have paths of 200 kB. A caller must shorten the other paths that it prints. With such paths a copy also needs some hundred megabytes of memory, which was not changed.
 
 ## What is preserved
 
@@ -52,16 +58,30 @@ An empty list means that the project wants no cache. The caller does not copy an
 
 One function, `copyContent`, copies what a file holds. Cloning (`FICLONE` on Linux, `clonefile` on macOS) is a later pull request that changes only this place, and decides then between `golang.org/x/sys` and raw system calls. `clonefile` makes the new file itself, so it needs the folder and the name and not an open file.
 
-- **What a full copy costs:** 50,000 files in 5,000 folders with 3,000 links, 279 MB in all, took 1.6 to 1.7 seconds and 11 MB of memory on Linux with ext4, on a machine with little else to do. `cp -a` took 1.4 seconds. Earlier, while the machine was very busy, similar copies took 3 to 7 seconds. Memory grows with the largest folder and with the lists of paths, not with the number of files copied.
+- **What a full copy costs:** 50,000 files in 5,000 folders with 3,000 links, 279 MB in all, took 1.4 to 1.9 seconds and 11 MB of memory on Linux with ext4. `cp -a` took 1.4 seconds. While the machine was very busy, an earlier version took 3 to 7 seconds. Memory grows with the largest folder and with the lists of paths, not with the number of files copied.
 - **Not verified:** Go's `io.Copy` uses `copy_file_range` on Linux, and the kernel may share the blocks on file systems that can, such as Btrfs and XFS. Linux may then need no more work. Only ext4 was tried, which cannot.
 
 ## What only macOS shows
 
-The `test (macos-26-intel)` job is the only evidence that modes, times and links are kept on APFS, that a swapped file or folder is noticed there, and that 1,000 levels fit within the limit of open files. Names that are not UTF-8 are tested on Linux only, because APFS refuses them. Where a file system ignores letter case, two names in one folder that differ only in case cannot both exist, so there is nothing to decide.
+The `test (macos-26-intel)` job is the only evidence that modes, times and links are kept on APFS, that a swapped file or folder is noticed there, that `/.vol` leads to an open file so that its time can be set, and that 1,000 levels fit within the limit of open files. The test of those levels fails in CI where the limit is too low, and is skipped elsewhere. Names that are not UTF-8 are tested on Linux only, because APFS refuses them.
 
 Permission bits do not stop root, so the tests of folders that may not be read run only as an ordinary user, as in both CI jobs.
 
+## What a restore owes
+
+A restored copy must hold nothing that a fresh copy after `setup.run` could not hold. While a cache is saved, womm knows which paths belong to the snapshot, so the rule is settled then:
+
+- **A folder with one of the project's files beneath it belongs to the snapshot.** Those that were copied are listed, whether an entry selects them or they are only on the way. Each must be in the copy already, as a real folder. Otherwise there is no cache, and the reason names the folder. A restore never makes one. Without this, `packages/a` would come back after that package was removed, and a check that lists folders could pass because of it.
+- **Every other folder was made by setup,** and a restore may make it. That includes a folder that is only on the way, such as `dist` for the entry `dist/*.js`.
+- **The project's files that an entry selects and that were left out** must all be among the project's files again. Otherwise the cache lacks them.
+- **Setup may have put a folder where the project has a file or a link.** The cache then holds that folder. In a fresh copy the restore finds the file or link in its place, and there is no cache.
+- **Anything else that is in the way** also means that there is no cache.
+
+All of this must be looked at before anything is written.
+
 ## For the pull requests that follow
 
-- **Restoring** must not bring back a folder on the way that the snapshot no longer has, such as `packages/a` after that package was removed.
-- **The errors here are only causes.** The caller adds the path, what it means for the run and what to do.
+- **The errors here are only causes.** The caller adds what they mean for the run and what to do. An error while a cache is saved means that none is saved.
+- **The copy must be the only one that writes to its target,** and the target of a save must be new and empty.
+- **Something mounted in the clean copy** is not looked for here, and would be copied like any folder. Saving has to look for it first and save nothing, as removing a clean copy does.
+- **Names on a disk that ignores capitals:** when a snapshot has `Vendor/a` and `vendor/b`, the disk shows one folder, for example `Vendor` with both files. `internal/cleancopy` refuses two files that become one, but not two folders. womm then finds `Vendor/b`, which is not among the paths of the snapshot, and would save a tracked file. A restore finds it in the way, so nothing is overwritten, but the cache is never used. Before a save, the caller should therefore pass each path as the disk spells it, or save nothing when a tracked file is found under another spelling. This was not tried.

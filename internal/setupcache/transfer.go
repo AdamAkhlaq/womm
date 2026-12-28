@@ -3,10 +3,12 @@ package setupcache
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -18,11 +20,6 @@ const (
 	fileMode   = 0o600
 	// maxDepth bounds the open files that a copy needs, two for each level.
 	maxDepth = 1000
-)
-
-var (
-	errChanged = errors.New("another program changed it at that moment")
-	errTooDeep = errors.New("there are too many folders inside each other")
 )
 
 // total is what a tree holds.
@@ -44,7 +41,8 @@ func (t *total) add(info fs.FileInfo) {
 }
 
 // transfer copies a tree from one open folder into another. It follows no link in
-// either, and never replaces what is there.
+// either, and never replaces what is there. Its errors are failures, or the cause
+// when the context ends.
 type transfer struct {
 	// choice is nil when everything is copied.
 	choice *choice
@@ -52,20 +50,26 @@ type transfer struct {
 	total total
 	// skipped lists the named pipes, sockets and devices that were selected.
 	skipped []string
-	// at is the path that is being worked on. After an error, it is the culprit.
+	// at is the path that is being worked on.
 	at string
 
 	// The rest is replaced in tests.
 
 	copyContent func(to, from *os.File) (int64, error)
-	maxDepth    int
+	readNames   func(folder *os.File) ([]string, error)
+	setTime     func(handle *os.File, changed time.Time) error
+	setMode     func(handle *os.File, mode fs.FileMode) error
 	// reached is called at each point where a test may stop womm, or do what
 	// another program could do at that moment.
 	reached func(point string)
 }
 
 func newTransfer(choice *choice) *transfer {
-	return &transfer{choice: choice, copyContent: copyContent, maxDepth: maxDepth, reached: func(string) {}}
+	return &transfer{
+		choice: choice, copyContent: copyContent, setTime: setTime, setMode: (*os.File).Chmod,
+		readNames: func(folder *os.File) ([]string, error) { return folder.Readdirnames(-1) },
+		reached:   func(string) {},
+	}
 }
 
 // copyContent is the only place that copies what a file holds.
@@ -73,36 +77,67 @@ func copyContent(to, from *os.File) (int64, error) {
 	return io.Copy(to, from)
 }
 
+// tree copies what is selected. It stops between two entries when the context ends.
+// After an error, what was copied so far stays.
+func (t *transfer) tree(ctx context.Context, from, to *os.Root) error {
+	info, err := from.Stat(".")
+	if err != nil {
+		return t.reading(err)
+	}
+
+	_, err = t.folder(ctx, from, to, "", info)
+
+	return err
+}
+
 // folder copies what is selected in a folder, whose path is below, and says whether
-// that was anything. It stops between two entries when the context ends, and returns
-// the cause. After an error, what was copied so far stays.
-func (t *transfer) folder(ctx context.Context, from, to *os.Root, below string) (bool, error) {
-	if strings.Count(below, "/") >= t.maxDepth {
-		return false, errTooDeep
+// that was anything. info is what the folder was before it was opened.
+func (t *transfer) folder(ctx context.Context, from, to *os.Root, below string, info fs.FileInfo) (bool, error) {
+	if strings.Count(below, "/") >= maxDepth {
+		return false, t.reading(errTooDeep)
 	}
 
 	found := false
 
 	err := t.each(ctx, from, below, func(name string, info fs.FileInfo) error {
-		copied, err := t.entry(ctx, from, to, name, info)
-		if copied && err == nil {
+		// The repository of the clean copy itself, whatever the entries say.
+		if t.at == ".git" {
+			return nil
+		}
+
+		result, err := t.entry(ctx, from, to, name, info)
+		if err != nil {
+			return err
+		}
+
+		t.choice.account(t.at, info.IsDir(), result)
+
+		if result == copied {
 			found = true
 
 			t.total.add(info)
 			t.reached("entry copied")
 		}
 
-		return err
+		return nil
 	})
+	if err != nil {
+		return false, err
+	}
 
-	return found, err
+	// What was added or removed since the folder was listed is not in the copy.
+	if now, err := from.Stat("."); err != nil || !now.ModTime().Equal(info.ModTime()) {
+		return false, t.reading(errChanged)
+	}
+
+	return found, nil
 }
 
 // each calls visit for every entry of a folder, with its path in t.at.
 func (t *transfer) each(ctx context.Context, folder *os.Root, below string, visit func(name string, info fs.FileInfo) error) error {
-	names, err := list(folder)
+	names, err := t.list(folder)
 	if err != nil {
-		return err
+		return t.reading(err)
 	}
 
 	for _, name := range names {
@@ -113,11 +148,11 @@ func (t *transfer) each(ctx context.Context, folder *os.Root, below string, visi
 		t.at = path.Join(below, name)
 
 		info, err := folder.Lstat(name)
-		if err == nil {
-			err = visit(name, info)
+		if err != nil {
+			return t.reading(err)
 		}
 
-		if err != nil {
+		if err := visit(name, info); err != nil {
 			return err
 		}
 	}
@@ -127,72 +162,81 @@ func (t *transfer) each(ctx context.Context, folder *os.Root, below string, visi
 	return nil
 }
 
-func (t *transfer) entry(ctx context.Context, from, to *os.Root, name string, info fs.FileInfo) (bool, error) {
-	// The repository of the clean copy itself, whatever the entries say.
-	if t.at == ".git" {
-		return false, nil
+func (t *transfer) list(folder *os.Root) ([]string, error) {
+	handle, err := folder.Open(".")
+	if err != nil {
+		return nil, err
 	}
+	defer func() { _ = handle.Close() }()
 
-	selected := t.choice == nil || t.choice.selects(t.at, info.IsDir())
+	return t.readNames(handle)
+}
+
+func (t *transfer) entry(ctx context.Context, from, to *os.Root, name string, info fs.FileInfo) (outcome, error) {
+	verdict := t.choice.judge(t.at, info.IsDir())
 
 	switch {
-	case info.IsDir():
-		if !selected && !t.choice.reaches(t.at) {
-			return false, nil
-		}
-
-		return t.subfolder(ctx, from, to, name, info, selected)
-	case !selected:
-		return false, nil
+	case info.IsDir() && (verdict == copied || t.choice.reaches(t.at)):
+		return t.subfolder(ctx, from, to, name, info, verdict)
+	case verdict != copied:
+		return verdict, nil
 	case info.Mode().IsRegular():
-		return true, t.file(from, to, name, info)
+		return copied, t.file(from, to, name, info)
 	case info.Mode().Type() == fs.ModeSymlink:
 		target, err := from.Readlink(name)
-		if err == nil {
-			err = to.Symlink(target, name)
+		if err != nil {
+			return copied, t.reading(err)
 		}
 
-		return true, err
+		return copied, t.writing(to.Symlink(target, name))
 	default:
 		t.skipped = append(t.skipped, t.at)
 
-		return false, nil
+		return special, nil
 	}
 }
 
-// subfolder copies a folder. One that is there already keeps its mode and time, and
-// one that is only on the way to what is selected is made only when needed.
-func (t *transfer) subfolder(ctx context.Context, from, to *os.Root, name string, info fs.FileInfo, selected bool) (bool, error) {
+// subfolder copies a folder. One that is there already gets neither its mode nor its
+// time from this one. One that is only on the way to what is selected is made only
+// when something in it was copied.
+func (t *transfer) subfolder(ctx context.Context, from, to *os.Root, name string, info fs.FileInfo, verdict outcome) (outcome, error) {
 	source, err := t.open(from, name)
 	if err != nil {
-		return false, err
+		return verdict, t.reading(err)
 	}
 	defer func() { _ = source.Close() }()
 
 	makeErr := to.Mkdir(name, folderMode)
 	if makeErr != nil && !errors.Is(makeErr, fs.ErrExist) {
-		return false, makeErr
+		return verdict, t.writing(makeErr)
 	}
 
 	target, err := t.open(to, name)
 	if err != nil {
-		return false, err
+		return verdict, t.writing(err)
 	}
 	defer func() { _ = target.Close() }()
 
-	found, err := t.folder(ctx, source, target, t.at)
+	found, err := t.folder(ctx, source, target, t.at, info)
 
 	switch {
 	case err != nil:
-		return false, err
+		return verdict, err
+	case !found && verdict == notSelected:
+		return verdict, t.writing(to.Remove(name))
+	case !found && !t.choice.keeps(t.at):
+		return projectOwned, t.writing(to.Remove(name))
 	case makeErr != nil:
-		return found || selected, nil
-	case !found && !selected:
-		return false, to.Remove(name)
+		return copied, nil
 	}
 
-	// The mode comes last, because it may forbid the rest.
-	return true, errors.Join(target.Chtimes(".", time.Time{}, info.ModTime()), target.Chmod(".", info.Mode().Perm()))
+	handle, err := target.Open(".")
+	if err != nil {
+		return copied, t.writing(err)
+	}
+	defer func() { _ = handle.Close() }()
+
+	return copied, t.writing(t.settle(handle, to, name, info))
 }
 
 func (t *transfer) file(from, to *os.Root, name string, info fs.FileInfo) error {
@@ -201,35 +245,85 @@ func (t *transfer) file(from, to *os.Root, name string, info fs.FileInfo) error 
 	// If a named pipe has taken the place of the file, this does not wait for it.
 	source, err := from.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return err
+		return t.reading(err)
 	}
 	defer func() { _ = source.Close() }()
 
 	if opened, statErr := source.Stat(); statErr != nil || !os.SameFile(info, opened) {
-		return errChanged
+		return t.reading(errChanged)
 	}
 
 	// This fails for anything that has the name already, a link included.
 	target, err := to.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, fileMode)
 	if err != nil {
-		return err
+		return t.writing(err)
 	}
 
 	size, err := t.copyContent(target, source)
-	if err == nil && size != info.Size() {
-		err = errChanged
+
+	now, statErr := source.Stat()
+
+	switch {
+	case err != nil:
+		err = t.copying(err)
+	case statErr != nil || size != info.Size() || now.Size() != size || !now.ModTime().Equal(info.ModTime()):
+		err = t.reading(errChanged)
+	default:
+		err = t.writing(t.settle(target, to, name, info))
 	}
 
-	if err == nil {
-		err = target.Chmod(info.Mode().Perm())
+	if closeErr := target.Close(); err == nil {
+		err = t.writing(closeErr)
 	}
 
-	err = errors.Join(err, target.Close())
+	return err
+}
+
+// settle gives what was written its time and mode, and makes sure that it still has
+// its name. The mode comes last, because it may forbid the rest.
+func (t *transfer) settle(handle *os.File, parent *os.Root, name string, info fs.FileInfo) error {
+	if err := t.setTime(handle, info.ModTime()); err != nil {
+		return err
+	}
+
+	if err := t.setMode(handle, info.Mode().Perm()); err != nil {
+		return err
+	}
+
+	written, err := handle.Stat()
 	if err != nil {
 		return err
 	}
 
-	return to.Chtimes(name, time.Time{}, info.ModTime())
+	if named, err := parent.Lstat(name); err != nil || !os.SameFile(named, written) {
+		return errChanged
+	}
+
+	return nil
+}
+
+// setTime goes by the open handle and not by a name, which could lead to a hard link
+// to another file by now. Go has no such call, but both systems have a path that
+// leads to what is open.
+func setTime(handle *os.File, changed time.Time) error {
+	place := fmt.Sprintf("/proc/self/fd/%d", handle.Fd())
+
+	if runtime.GOOS == "darwin" {
+		info, err := handle.Stat()
+		if err != nil {
+			return err
+		}
+
+		// While it is open, no other file can get its number.
+		status := info.Sys().(*syscall.Stat_t) //nolint:errcheck,forcetypeassert // Always so on macOS.
+		place = fmt.Sprintf("/.vol/%d/%d", status.Dev, status.Ino)
+	}
+
+	if err := os.Chtimes(place, time.Time{}, changed); err != nil {
+		return fmt.Errorf("its time could not be set through %s: %w", place, reason(err))
+	}
+
+	return nil
 }
 
 // open opens a folder in another, and nothing else: not a link to one either, even
@@ -259,14 +353,4 @@ func (t *transfer) open(parent *os.Root, name string) (*os.Root, error) {
 	}
 
 	return folder, nil
-}
-
-func list(folder *os.Root) ([]string, error) {
-	handle, err := folder.Open(".")
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = handle.Close() }()
-
-	return handle.Readdirnames(-1)
 }
