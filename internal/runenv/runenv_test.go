@@ -1,6 +1,7 @@
 package runenv
 
 import (
+	"encoding/json"
 	"errors"
 	"io"
 	"maps"
@@ -122,7 +123,7 @@ func TestVariables(t *testing.T) {
 		"nothing else leaks": {
 			shell: []string{
 				"GH_TOKEN=x", "GITHUB_TOKEN=x", "WOMM_GITHUB_TOKEN=x", "WOMM=x", "WOMM_ROOT=x", "WOMM_RUN_ID=x",
-				"WOMM_COMMIT=x", "WOMM_PORT_APP=x", "WOMM_REPO=x", "GIT_DIR=x", "GIT_CONFIG_COUNT=x", "CI=x",
+				"WOMM_COMMIT=x", "WOMM_PORT_APP=x", "WOMM_REPO=x", "GIT_DIR=x", "GIT_AUTHOR_NAME=x", "GIT_CONFIG_COUNT=x", "CI=x",
 				"AWS_SECRET_ACCESS_KEY=x", "PWD=x", "BASH_ENV=x", "ENV=x", "path=x", "Home=x", "PATHS=x", "MY_PATH=x",
 				"LANGUAGE=x", " PATH=x", "PATH =x", "TMP=x",
 			},
@@ -130,6 +131,9 @@ func TestVariables(t *testing.T) {
 		"every LC_ variable and no near miss": {
 			shell: []string{"LC_ALL=a", "LC_CTYPE=b", "LC_SOMETHING_NEW=c", "LC_=d", "LCX=x", "LC=x", "lc_all=x", "XLC_ALL=x", "Lc_ALL=x"},
 			want:  []string{"LC_ALL=a", "LC_CTYPE=b", "LC_SOMETHING_NEW=c", "LC_=d"},
+		},
+		"an LC_ name that is not valid": {
+			shell: []string{"LC_X\nGH_TOKEN=x", "LC_A B=x", "LC_F%%=() { :; }", "LC_\xff=x", "LC_A-B=x", "LC_A.B=x"},
 		},
 		"unset is not empty": {
 			shell: []string{"EMPTY=", "UNTRACKED_EMPTY=", "HOME=", "NO_EQUALS"},
@@ -267,6 +271,48 @@ func TestPorts(t *testing.T) {
 	assertEntries(t, environment.Variables(), withOwn("WOMM_PORT_APP=1", "WOMM_PORT_DB_2=65535", "WOMM_PORT_GITHUB_TOKEN=3000"))
 }
 
+func TestRootIsPassedAsGiven(t *testing.T) {
+	t.Parallel()
+
+	const root = "/cache//womm/./other/../copy/"
+
+	environment, err := New(nil, config.Env{}, nil, Run{ID: testID, Root: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assertEntries(t, environment.Variables(), []string{"WOMM=1", "WOMM_ROOT=" + root, "WOMM_RUN_ID=" + testID})
+}
+
+// The fingerprint will rely on this split. A tracked variable among the
+// untracked ones would let a pass be reused after its value changed.
+func TestConfigGroupsAreKeptApart(t *testing.T) {
+	t.Parallel()
+
+	shell := []string{"TRACKED=1", "TRACKED_EMPTY=", "UNTRACKED=2", "UNTRACKED_EMPTY=", "CI=shell", "HOME=/h"}
+
+	environment, err := New(shell, config.Env{
+		Set:              map[string]string{"CI": "true", "NOTHING": ""},
+		Inherit:          []string{"TRACKED", "TRACKED_EMPTY", "TRACKED_MISSING"},
+		InheritUntracked: []string{"UNTRACKED", "UNTRACKED_EMPTY", "UNTRACKED_MISSING"},
+	}, nil, testRun())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if want := map[string]string{"CI": "true", "NOTHING": ""}; !maps.Equal(environment.set, want) {
+		t.Errorf("set is %q, want %q", environment.set, want)
+	}
+
+	if want := []inherited{{"TRACKED", "1", true}, {"TRACKED_EMPTY", "", true}, {"TRACKED_MISSING", "", false}}; !slices.Equal(environment.tracked, want) {
+		t.Errorf("tracked is %+v, want %+v", environment.tracked, want)
+	}
+
+	if want := []inherited{{"UNTRACKED", "2", true}, {"UNTRACKED_EMPTY", "", true}, {"UNTRACKED_MISSING", "", false}}; !slices.Equal(environment.untracked, want) {
+		t.Errorf("untracked is %+v, want %+v", environment.untracked, want)
+	}
+}
+
 func TestReservedAndInvalidNamesAreRefused(t *testing.T) {
 	t.Parallel()
 
@@ -298,24 +344,102 @@ func TestReservedAndInvalidNamesAreRefused(t *testing.T) {
 	}
 }
 
+func TestErrorDoesNotShowWhatFollowsAnEqualsSign(t *testing.T) {
+	t.Parallel()
+
+	_, err := New(nil, config.Env{Set: map[string]string{"API_KEY=hunter2=secret": "x"}}, nil, testRun())
+	assertRefused(t, err, `"API_KEY" in env, shown only up to its first "=", is not a valid variable name`)
+}
+
 // The config package keeps its own copy of the rules. If they drifted apart, a
 // config that womm accepts would stop the run with a fault.
 func TestConfigRefusesTheSameNames(t *testing.T) {
 	t.Parallel()
 
-	names := slices.Concat(minimalVariables, tokenVariables, []string{
-		"LC_ALL", "LC_", "WOMM", "WOMM_X", "1A", "A-B", "A=B", "É",
-		"CI", "GIT_DIR", "LCX", "lc_all", "path", "gh_token", "WOMMX", "_", "A1", "PWD",
+	names := slices.Concat(minimalVariables, tokenVariables, withEachCharacter("A", "B"), []string{
+		"LC_ALL", "LC_", "WOMM", "WOMM_X", "É", "AÉ", "GIT_AUTHOR_NAME", "LC", "LCX", "lc_all", "path", "gh_token",
+		"WOMMX", "CI", "COLORTERM", "DISPLAY", "EDITOR", "LANGUAGE", "LOGNAME", "OLDPWD", "PWD", "SHLVL",
+		"SSH_AUTH_SOCK", "TEMP", "TMP", "TZ", "XDG_CACHE_HOME",
 	})
 
 	for _, name := range names {
-		_, parseErr := config.Parse([]byte("version: 1\nenv:\n  inherit: ['"+name+"']\nchecks: [{name: a, run: b}]\n"), "v1.0.0")
-
-		_, err := New(nil, config.Env{Inherit: []string{name}}, nil, testRun())
-		if (parseErr == nil) != (err == nil) {
-			t.Errorf("%q: config says %v, runenv says %v", name, parseErr, err)
-		}
+		one := []string{name}
+		assertConfigAgrees(t, one, nil, nil, nil)
+		assertConfigAgrees(t, nil, one, nil, nil)
+		assertConfigAgrees(t, nil, nil, one, nil)
 	}
+
+	one, two := []string{"A"}, []string{"A", "A"}
+	assertConfigAgrees(t, one, []string{"B"}, []string{"C"}, nil)
+	assertConfigAgrees(t, one, one, nil, nil)
+	assertConfigAgrees(t, one, nil, one, nil)
+	assertConfigAgrees(t, nil, one, one, nil)
+	assertConfigAgrees(t, nil, two, nil, nil)
+	assertConfigAgrees(t, nil, nil, two, nil)
+}
+
+func TestConfigRefusesTheSamePorts(t *testing.T) {
+	t.Parallel()
+
+	for _, name := range append(withEachCharacter("a", "b"), "app", "a_", "_a", "1a", "A", "aé") {
+		assertConfigAgrees(t, nil, nil, nil, []string{name})
+	}
+
+	assertConfigAgrees(t, nil, nil, nil, []string{"app", "db"})
+	assertConfigAgrees(t, nil, nil, nil, []string{"app", "app"})
+}
+
+// withEachCharacter returns names that hold each printable ASCII character at
+// the start, in the middle and at the end.
+func withEachCharacter(first, last string) []string {
+	var names []string
+	for char := ' '; char <= '~'; char++ {
+		names = append(names, string(char)+last, first+string(char)+last, first+string(char))
+	}
+
+	return names
+}
+
+func assertConfigAgrees(t *testing.T, set, inherit, untracked, ports []string) {
+	t.Helper()
+
+	// JSON is also YAML. An empty list is left out.
+	file, err := json.Marshal(map[string]any{
+		"version": 1,
+		"checks":  []any{map[string]string{"name": "a", "run": "b"}},
+		"env": struct {
+			Set              map[string]string `json:"set,omitempty"`
+			Inherit          []string          `json:"inherit,omitempty"`
+			InheritUntracked []string          `json:"inherit_untracked,omitempty"`
+		}{asSet(set), inherit, untracked},
+		"ports": append([]string{}, ports...),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	run := testRun()
+	run.Ports = map[string]int{}
+
+	for i, port := range ports {
+		run.Ports[port] = i + 1
+	}
+
+	_, configErr := config.Parse(file, "v1.0.0")
+
+	_, ownErr := New(nil, config.Env{Set: asSet(set), Inherit: inherit, InheritUntracked: untracked}, ports, run)
+	if (configErr == nil) != (ownErr == nil) {
+		t.Errorf("%s: config says %v, runenv says %v", file, configErr, ownErr)
+	}
+}
+
+func asSet(names []string) map[string]string {
+	values := map[string]string{}
+	for _, name := range names {
+		values[name] = "x"
+	}
+
+	return values
 }
 
 func TestRepeatedNamesAreRefused(t *testing.T) {

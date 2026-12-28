@@ -47,8 +47,8 @@ type Run struct {
 	Ports map[string]int
 }
 
-// Environment is what the commands of one run receive. It never changes, so
-// commands that run at the same time can share it.
+// Environment is what the commands of one run receive. Only New makes a usable
+// one. It never changes, so commands that run at the same time can share it.
 type Environment struct {
 	// always holds the minimal variables and womm's own.
 	always map[string]string
@@ -172,7 +172,7 @@ func checkNames(env config.Env) error {
 	for _, name := range slices.Concat(slices.Sorted(maps.Keys(env.Set)), env.Inherit, env.InheritUntracked) {
 		switch {
 		case !variablePattern.MatchString(name):
-			return refuse("%q in env is not a valid variable name", name)
+			return refuseInvalid(name)
 		case slices.Contains(tokenVariables, name):
 			return refuse("env names %s, and womm never passes a GitHub token to commands", name)
 		case name == ownVariable || strings.HasPrefix(name, ownPrefix):
@@ -189,8 +189,20 @@ func checkNames(env config.Env) error {
 	return nil
 }
 
+// refuseInvalid leaves out whatever follows a "=", which may be a value.
+func refuseInvalid(name string) error {
+	if before, _, found := strings.Cut(name, "="); found {
+		return refuse(`%q in env, shown only up to its first "=", is not a valid variable name`, before)
+	}
+
+	return refuse("%q in env is not a valid variable name", name)
+}
+
+// isMinimal takes only valid names that start with LC_, because dash drops the
+// others and bash passes them on.
 func isMinimal(name string) bool {
-	return slices.Contains(minimalVariables, name) || strings.HasPrefix(name, localePrefix)
+	return slices.Contains(minimalVariables, name) ||
+		strings.HasPrefix(name, localePrefix) && variablePattern.MatchString(name)
 }
 
 func ownVariables(ports []string, run Run) (map[string]string, error) {
