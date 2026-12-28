@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"strings"
 	"syscall"
 )
 
@@ -14,9 +15,11 @@ type HeldError struct {
 }
 
 // Error names no process, because the operating system does not say which one
-// holds the lock.
+// holds the lock. It gives a command that lists those with the file open.
 func (e *HeldError) Error() string {
-	return fmt.Sprintf("the lock file %s is in use, most likely by another womm run. Wait for that run to finish, or stop it, and try again", e.Path)
+	quoted := "'" + strings.ReplaceAll(e.Path, "'", `'\''`) + "'"
+
+	return fmt.Sprintf("the lock file %s is in use, most likely by another womm run. Wait for that run to finish, or stop it, and try again. To see which process has the file open, run: lsof %s", e.Path, quoted)
 }
 
 func adviceOnOpening(err error) string {

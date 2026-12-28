@@ -182,6 +182,17 @@ func TestLockOutlivesTheLastReferenceToIt(t *testing.T) {
 	assertHeld(t, path)
 }
 
+func TestHeldErrorSaysWhatToDo(t *testing.T) {
+	t.Parallel()
+
+	err := &HeldError{Path: "/it's here/folder.lock"}
+
+	const want = `the lock file /it's here/folder.lock is in use, most likely by another womm run. Wait for that run to finish, or stop it, and try again. To see which process has the file open, run: lsof '/it'\''s here/folder.lock'`
+	if err.Error() != want {
+		t.Errorf("got  %s\nwant %s", err, want)
+	}
+}
+
 func TestLocksOnDifferentPathsAreIndependent(t *testing.T) {
 	t.Parallel()
 
