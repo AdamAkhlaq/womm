@@ -505,16 +505,18 @@ func TestInvalidInput(t *testing.T) {
 func TestNoRunFunction(t *testing.T) {
 	t.Parallel()
 
-	outcomes, err := Run(t.Context(), []Task{task("a")}, Options{Limit: 1, OnStart: func(name string) {
-		t.Errorf("%s started", name)
-	}}, nil)
+	for _, tasks := range [][]Task{{task("a")}, nil} {
+		outcomes, err := Run(t.Context(), tasks, Options{Limit: 1, OnStart: func(name string) {
+			t.Errorf("%s started", name)
+		}}, nil)
 
-	if invalidInput, ok := errors.AsType[*InputError](err); !ok || invalidInput.Problem != "there is no function to run them" {
-		t.Errorf("the error is %v, want an InputError about the function", err)
-	}
+		if invalidInput, ok := errors.AsType[*InputError](err); !ok || invalidInput.Problem != "there is no function to run them" {
+			t.Errorf("with %d tasks, the error is %v, want an InputError about the function", len(tasks), err)
+		}
 
-	if outcomes != nil {
-		t.Errorf("outcomes are %v, want none", outcomes)
+		if outcomes != nil {
+			t.Errorf("with %d tasks, outcomes are %v, want none", len(tasks), outcomes)
+		}
 	}
 }
 

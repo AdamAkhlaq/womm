@@ -88,10 +88,11 @@ type ending struct {
 // Passed although the run was halted.
 //
 // Being halted or cancelled is not an error. When the tasks or the limit are
-// invalid, or run is nil, nothing runs and the error is an *InputError. When run panics, the
-// task is Failed, the run is halted, and the first panic is returned as a
-// *PanicError together with the outcomes. A panic in OnStart is not recovered,
-// but the running tasks are cancelled and waited for before it goes on.
+// invalid, or run is nil, nothing runs and the error is an *InputError. When run
+// panics, the task is Failed, the run is halted, and the first panic is returned
+// as a *PanicError together with the outcomes. A panic in OnStart is not
+// recovered, but the running tasks are cancelled and waited for before it goes
+// on.
 func Run(ctx context.Context, tasks []Task, options Options, run func(ctx context.Context, name string) Verdict) ([]Outcome, error) {
 	if options.Limit < 1 {
 		return nil, invalid("the limit is %d and must be at least 1", options.Limit)

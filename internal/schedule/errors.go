@@ -10,8 +10,7 @@ const reportBug = "This is a bug in womm: please report it at https://github.com
 var errGoexit = errors.New("it ended its goroutine without returning")
 
 // InputError is returned when the tasks, the limit or the function given to Run
-// are invalid.
-// Nothing has run. A valid womm.yml cannot cause it.
+// are invalid. Nothing has run. A valid womm.yml cannot cause it.
 type InputError struct {
 	Problem string
 }
