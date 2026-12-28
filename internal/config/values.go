@@ -296,6 +296,7 @@ func (p *parser) env(label string, node *yaml.Node) Env {
 
 func (p *parser) isVariable(node *yaml.Node) bool {
 	name := node.Value
+	harm, isHarmful := harmfulVariables[name]
 
 	switch {
 	case !variablePattern.MatchString(name):
@@ -308,6 +309,8 @@ func (p *parser) isVariable(node *yaml.Node) bool {
 		p.report(node, "%s may not be named here, because womm never passes a GitHub token to commands. Remove it", quote(name))
 	case isOwnVariable(name):
 		p.report(node, `%s may not be named here, because womm keeps WOMM and names that start with "WOMM_" for itself. Remove it, or use another name`, quote(name))
+	case isHarmful:
+		p.report(node, "%s may not be named here, because %s. %s", quote(name), harm.effect, harm.advice)
 	default:
 		p.report(node, "%s may not be named here, because womm always passes it from your shell. Remove it. To change it for one command, set it in that command", quote(name))
 	}
@@ -321,6 +324,8 @@ func isOwnVariable(name string) bool {
 
 // isFreeVariable reports whether a project may name the variable in env.
 func isFreeVariable(name string) bool {
-	return variablePattern.MatchString(name) && !isOwnVariable(name) && !strings.HasPrefix(name, "LC_") &&
+	_, isHarmful := harmfulVariables[name]
+
+	return !isHarmful && variablePattern.MatchString(name) && !isOwnVariable(name) && !strings.HasPrefix(name, "LC_") &&
 		!slices.Contains(tokenVariables, name) && !slices.Contains(minimalVariables, name)
 }
