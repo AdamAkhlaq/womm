@@ -56,7 +56,7 @@ The second condition falls away for a check that carries on although its server 
 
 **Who that program would be:** hardly one that picked the number by chance. The likely ones were given it: another check of the same run that lacks a `needs`, a container that an earlier check left behind, or a command that outlived a killed run. Those are also the ones whose answers a check would most likely accept.
 
-**Which pairs can exist** when the first server is listening. The table shows where the second one could bind, with and without `SO_REUSEADDR` (probed once). "With the option" means that it was refused without it:
+**Which pairs can exist** over TCP, when the first server is listening. UDP follows below. The table shows where the second one could bind, with and without `SO_REUSEADDR` (probed once). "With the option" means that it was refused without it:
 
 | First server | Second server on Linux | Second server on macOS |
 |---|---|---|
@@ -70,10 +70,16 @@ The second condition falls away for a check that carries on although its server 
 - **Who answers:** in the pairs that were tried without `SO_REUSEPORT`, always the server whose own address is closest to the one that was asked for. With another program on `127.0.0.1` and the check's server on every address, that program answered all 40 requests to `127.0.0.1` on macOS. With the other program on every IPv4 address and the check's server on IPv6 only, both systems sent `127.0.0.1` to the program and `::1` to the check's server (probed once).
 - **With `SO_REUSEPORT` on both servers,** they can even share the same address, on both systems. For two servers on `127.0.0.1`, Linux divided 40 requests 19 to 21, and macOS sent all of them to the one that started last. For two on every IPv4 address, Linux divided them equally and macOS sent all to the one that started first. With the other program on `127.0.0.1` and the check's server on every IPv4 address, the program answered all 40 on both. All of this was probed once, with both servers run by one user. A quick trial on another Linux machine refused the second server when it belonged to another user.
 
+**Over UDP** nothing listens, so a bound socket is all there is (probed once):
+
+- **On macOS,** the same pairs can exist as in the table.
+- **On Linux,** they are also the same unless both sockets set `SO_REUSEADDR`. If both do, every pair can exist, even two sockets on the same address. In a quick trial on another Linux machine, with 40 datagrams sent to `127.0.0.1`, the socket on `127.0.0.1` got all of them when the other was on every address. When both had the same address, the one that was bound last got all of them.
+- **For a check that uses UDP,** `SO_REUSEADDR` on Linux is therefore as risky as `SO_REUSEPORT`: its server can start on a port that another program uses, on the very same address, and either of the two may get the datagrams. Such a server should set neither option. The bind then fails if another socket holds the same address.
+
 ## For the pull requests that follow
 
-- **The documentation should advise** that a check makes its server listen on one explicit address, normally `127.0.0.1`, and sends its requests to that same address and not to `localhost`, which can mean either family. In every pair that was tried without `SO_REUSEPORT`, a server on `127.0.0.1` then either failed to start or answered the requests itself. The advice does not help against `SO_REUSEPORT`. The check must also fail if its server does not start.
-- **A missing `needs`** between two checks that use one port may not show up as "address in use" on macOS, if their servers listen on different kinds of address.
+- **The documentation should advise** that a check makes its server listen on one explicit address, normally `127.0.0.1`, and sends its requests to that same address and not to `localhost`, which can mean either family. In every pair that was tried without `SO_REUSEPORT`, a server on `127.0.0.1` then either failed to start or answered the requests itself. The advice does not help against `SO_REUSEPORT`, nor over UDP on Linux when both servers set `SO_REUSEADDR`. The check must also fail if its server does not start.
+- **A missing `needs`** between two checks that use one port may not show up as "address in use". On both systems that is so when one server uses only IPv4 and the other only IPv6, for example `127.0.0.1` and `::1`. On macOS it is so for the other pairs in the table as well.
 - **Two checks that use one port in turn:** the first can leave it in `TIME_WAIT`, and the second can then bind it only with `SO_REUSEADDR`, which most servers set.
 - **Exit codes:** the engine maps every error from `Reserve` to 4. A failure of `Release` is a warning, as for the folder's lock.
 - **After a hard kill** the ports are free to reserve, but commands of the dead run may still be running. A port that one of them has bound is skipped. One that it is about to bind is not noticed.

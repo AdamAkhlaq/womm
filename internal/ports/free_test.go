@@ -211,7 +211,9 @@ func TestPortBoundOnAnotherAddressIsNotHandedOut(t *testing.T) {
 
 	for _, address := range otherAddresses(t) {
 		fd, port, err := bindTo(address)
-		if errors.Is(err, syscall.EADDRNOTAVAIL) || errors.Is(err, syscall.EAFNOSUPPORT) {
+		// An interface can go at any moment. Linux then says ENODEV or
+		// EADDRNOTAVAIL, and macOS EADDRNOTAVAIL.
+		if errors.Is(err, syscall.EADDRNOTAVAIL) || errors.Is(err, syscall.ENODEV) || errors.Is(err, syscall.EAFNOSUPPORT) {
 			t.Logf("%s is left out, because it cannot be bound: %v", address, err)
 
 			continue
