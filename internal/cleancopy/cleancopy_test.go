@@ -867,6 +867,10 @@ func TestCannotMake(t *testing.T) {
 	}
 
 	assertSays(t, err, strconv.Quote(folder.path), "Make sure that you may write there and that the disk is not full")
+
+	if strings.Contains(err.Error(), "mkdirat") {
+		t.Errorf("error = %v, want the path once", err)
+	}
 }
 
 // openFiles counts what the test's process has open.

@@ -21,6 +21,14 @@ var (
 	// womm removes.
 	ErrTooDeep = errors.New("womm's clean copy holds too many folders inside each other for womm to remove them. Make sure that nothing is mounted in the copy, remove it with `rm -rf` and try again. Then correct the check that makes them")
 
+	// ErrCheckout means that git could not write the files of the snapshot.
+	ErrCheckout = errors.New("womm could not check out the files to test. Make sure that the disk is not full. If git names a filter, make sure that its program is installed, and that its command holds no path relative to the project, because the filter runs in womm's clean copy")
+	// ErrIncomplete means that the checkout left out a file, whatever git said.
+	ErrIncomplete = errors.New("this file of the commit is not in womm's clean copy, although git reported no problem. Try again. If it happens again, check the project with `git fsck`, and look for a path in the commit that differs from this one only in capitals or accents")
+	// ErrClash means that the file system takes two paths of the snapshot for
+	// one.
+	ErrClash = errors.New("the disk that holds womm's clean copy cannot keep these two files apart, most likely because their names differ only in capitals or accents. Checks would run with one of them missing. Rename one, commit that and try again")
+
 	errReplaced = errors.New("another program replaced it at that moment")
 )
 
@@ -58,5 +66,5 @@ func (c *Copy) cannotMake(err error) error {
 		return fmt.Errorf("another program made %q while womm was making its clean copy there. It is most likely left from an earlier run. Stop it and try again", c.path)
 	}
 
-	return fmt.Errorf("womm could not make its clean copy at %q: %w. Make sure that you may write there and that the disk is not full, then try again", c.path, reason(err))
+	return fmt.Errorf("womm could not make its clean copy at %q: %w. Make sure that you may write there and that the disk is not full, then try again", c.path, err)
 }
