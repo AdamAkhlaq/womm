@@ -22,6 +22,9 @@ var (
 	ErrOutsideWorkTree = errors.New("the repository here keeps its files in another folder, which its core.worktree setting names. Run womm from that repository's files, or correct the setting")
 	// ErrNoCommits means that the current branch has no commit yet.
 	ErrNoCommits = errors.New("the current branch has no commits yet. Commit your work and try again")
+	// errUnreadableHead means that git found HEAD, or the branch it names, and
+	// could not make sense of it.
+	errUnreadableHead = errors.New("git could not read what HEAD points at. Run `git fsck` to find what is damaged, correct it and try again")
 	// ErrFileNotInCommit means that a commit holds nothing at the path.
 	ErrFileNotInCommit = errors.New("the file is not in the commit. Add it, commit it and try again")
 	// ErrUncleanPath means that a path is not written the way git stores paths.
