@@ -59,12 +59,16 @@ type Options struct {
 	// before run is called for it. The calls come one at a time, in the order in
 	// which tasks start, from the goroutine that called Run. Calls to run overlap,
 	// so they cannot show that order. Nothing else starts until OnStart returns.
+	// When the run is halted or cancelled just then, run is not called for the
+	// task after all, and the task ends as NotStarted.
 	OnStart func(name string)
 }
 
 // ending is what the goroutine of a task reports when the task is over.
 type ending struct {
-	index   int
+	index int
+	// skipped is set when run was not called.
+	skipped bool
 	verdict Verdict
 	crash   *PanicError
 }
@@ -76,21 +80,25 @@ type ending struct {
 // It calls run at most once for each task, on a goroutine of its own. When a
 // verdict asks to halt, or ctx is cancelled, the context given to run is
 // cancelled and no further task starts. That context is checked before each
-// start, and a verdict that asks to halt cancels it before anything else is done
-// with the verdict. A task whose start came before that instant still reaches
-// run, perhaps a moment later and with a context that is already cancelled, so
-// run must check its context before it does anything. Run then waits for the
-// running tasks and reports their verdicts as they are, so a task can be Passed
-// although the run was halted.
+// start and again immediately before run is called, and a verdict that asks to
+// halt cancels it before anything else is done with the verdict. Only a
+// cancellation between that last check and the first instruction of run goes
+// unseen, so run must pass its context to whatever it starts. Run then waits for
+// the running tasks and reports their verdicts as they are, so a task can be
+// Passed although the run was halted.
 //
 // Being halted or cancelled is not an error. When the tasks or the limit are
-// invalid, nothing runs and the error is an *InputError. When run panics, the
+// invalid, or run is nil, nothing runs and the error is an *InputError. When run panics, the
 // task is Failed, the run is halted, and the first panic is returned as a
 // *PanicError together with the outcomes. A panic in OnStart is not recovered,
 // but the running tasks are cancelled and waited for before it goes on.
 func Run(ctx context.Context, tasks []Task, options Options, run func(ctx context.Context, name string) Verdict) ([]Outcome, error) {
 	if options.Limit < 1 {
 		return nil, invalid("the limit is %d and must be at least 1", options.Limit)
+	}
+
+	if run == nil {
+		return nil, invalid("there is no function to run them")
 	}
 
 	graph, err := newGraph(tasks)
@@ -142,6 +150,10 @@ func Run(ctx context.Context, tasks []Task, options Options, run func(ctx contex
 		end := <-finished
 		running--
 
+		if end.skipped {
+			continue
+		}
+
 		if crash == nil {
 			crash = end.crash
 		}
@@ -173,7 +185,8 @@ func Run(ctx context.Context, tasks []Task, options Options, run func(ctx contex
 	return outcomes, nil
 }
 
-// execute calls run for one task and always sends one ending, whatever run does.
+// execute calls run for one task, unless the context is cancelled by then. It
+// always sends one ending, whatever run does.
 func execute(ctx context.Context, halt context.CancelFunc, index int, name string, run func(ctx context.Context, name string) Verdict, finished chan<- ending) {
 	// This stands if run neither returns nor panics, but ends the goroutine.
 	end := ending{index: index, crash: &PanicError{Task: name, Value: errGoexit}}
@@ -191,6 +204,13 @@ func execute(ctx context.Context, halt context.CancelFunc, index int, name strin
 
 		finished <- end
 	}()
+
+	// Starting this goroutine takes time, and so does OnStart.
+	if ctx.Err() != nil {
+		end.skipped, end.crash = true, nil
+
+		return
+	}
 
 	end.verdict = run(ctx, name)
 	end.crash = nil

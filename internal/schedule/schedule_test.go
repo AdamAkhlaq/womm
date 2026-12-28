@@ -211,6 +211,7 @@ func TestHalt(t *testing.T) {
 			{"needs c", Blocked, "c"},
 			{"free", NotStarted, ""},
 			{"last", NotStarted, ""},
+			{"mixed", Blocked, "c"},
 		}},
 		{"passed", passHalt, []Outcome{
 			{"a", Passed, ""},
@@ -221,6 +222,7 @@ func TestHalt(t *testing.T) {
 			{"needs c", Blocked, "c"},
 			{"free", NotStarted, ""},
 			{"last", NotStarted, ""},
+			{"mixed", Blocked, "c"},
 		}},
 	}
 
@@ -229,7 +231,7 @@ func TestHalt(t *testing.T) {
 			t.Parallel()
 
 			synctest.Test(t, func(t *testing.T) {
-				s := begin(t, 3, task("a"), task("b"), task("c"), task("needs a", "a"), task("needs b", "b"), task("needs c", "c"), task("free"), task("last", "free"))
+				s := begin(t, 3, task("a"), task("b"), task("c"), task("needs a", "a"), task("needs b", "b"), task("needs c", "c"), task("free"), task("last", "free"), task("mixed", "free", "c"))
 
 				s.expectStarts("a", "b", "c")
 				s.expectCancelled(false, "b", "c")
@@ -246,9 +248,9 @@ func TestHalt(t *testing.T) {
 	}
 }
 
-// The scheduler is held in the middle of starting c. Meanwhile a task passes and
-// waits to be received, then another halts, or the caller cancels. When the
-// scheduler goes on it receives the pass first, which frees a place for d and
+// The scheduler is held in OnStart for c. Meanwhile a task passes and waits to be
+// received, then another halts, or the caller cancels. When the scheduler goes on
+// c must not reach run. The pass is received first, which frees a place for d and
 // makes "needs a" ready. Neither may start, although the halt was not received.
 func TestStopDuringAStart(t *testing.T) {
 	t.Parallel()
@@ -275,12 +277,30 @@ func TestStopDuringAStart(t *testing.T) {
 
 				close(s.hold["c"])
 				s.expectStarts()
-				s.expectCancelled(true, "c")
-				s.expectWaiting()
-				s.end("c", pass)
-				s.expectOutcomes(Outcome{"a", Passed, ""}, Outcome{"b", Failed, ""}, Outcome{"c", Passed, ""}, Outcome{"needs a", NotStarted, ""}, Outcome{"d", NotStarted, ""})
+				s.expectOutcomes(Outcome{"a", Passed, ""}, Outcome{"b", Failed, ""}, Outcome{"c", NotStarted, ""}, Outcome{"needs a", NotStarted, ""}, Outcome{"d", NotStarted, ""})
 			})
 		})
+	}
+}
+
+// The goroutine of a task may get its turn long after the start, which no test
+// can bring about through Run at will.
+func TestCancelledBeforeTheGoroutineRuns(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	finished := make(chan ending, 1)
+
+	execute(ctx, cancel, 3, "a", func(_ context.Context, name string) Verdict {
+		t.Errorf("%s ran", name)
+
+		return pass
+	}, finished)
+
+	if end := <-finished; end != (ending{index: 3, skipped: true}) {
+		t.Errorf("the ending is %+v, want task 3 skipped", end)
 	}
 }
 
@@ -354,13 +374,17 @@ func haltOnce(t *testing.T, tasks []Task, halting string, limit int, outside boo
 	}
 
 	for i, outcome := range outcomes {
-		want, wantCalls := NotStarted, 0
-		if started[outcome.Name] {
-			want, wantCalls = Passed, 1
+		want := NotStarted
+		if calls[i] > 0 {
+			want = Passed
 		}
 
-		if outcome.State != want || calls[i] != wantCalls {
-			t.Errorf("%v was run %d times, want %q and %d", outcome, calls[i], want, wantCalls)
+		if outcome.State != want || calls[i] > 1 {
+			t.Errorf("%v was run %d times", outcome, calls[i])
+		}
+
+		if calls[i] > 0 && !started[outcome.Name] {
+			t.Errorf("%s was run without OnStart", outcome.Name)
 		}
 	}
 }
@@ -478,6 +502,22 @@ func TestInvalidInput(t *testing.T) {
 	}
 }
 
+func TestNoRunFunction(t *testing.T) {
+	t.Parallel()
+
+	outcomes, err := Run(t.Context(), []Task{task("a")}, Options{Limit: 1, OnStart: func(name string) {
+		t.Errorf("%s started", name)
+	}}, nil)
+
+	if invalidInput, ok := errors.AsType[*InputError](err); !ok || invalidInput.Problem != "there is no function to run them" {
+		t.Errorf("the error is %v, want an InputError about the function", err)
+	}
+
+	if outcomes != nil {
+		t.Errorf("outcomes are %v, want none", outcomes)
+	}
+}
+
 func TestNeedListedTwice(t *testing.T) {
 	t.Parallel()
 
@@ -495,7 +535,11 @@ func TestNeedListedTwice(t *testing.T) {
 func TestNoTasks(t *testing.T) {
 	t.Parallel()
 
-	outcomes, err := Run(t.Context(), nil, Options{Limit: 1}, nil)
+	outcomes, err := Run(t.Context(), nil, Options{Limit: 1}, func(_ context.Context, name string) Verdict {
+		t.Errorf("%q ran", name)
+
+		return pass
+	})
 	if err != nil || len(outcomes) != 0 {
 		t.Errorf("got %v and the error %v, want neither", outcomes, err)
 	}
@@ -559,6 +603,7 @@ func TestPanicInOnStart(t *testing.T) {
 	t.Parallel()
 
 	synctest.Test(t, func(t *testing.T) {
+		running := make(chan struct{})
 		stopped := false
 
 		defer func() {
@@ -573,11 +618,13 @@ func TestPanicInOnStart(t *testing.T) {
 
 		onStart := func(name string) {
 			if name == "b" {
+				<-running
 				panic("boom")
 			}
 		}
 
 		outcomes, err := Run(t.Context(), []Task{task("a"), task("b")}, Options{Limit: 2, OnStart: onStart}, func(ctx context.Context, _ string) Verdict {
+			close(running)
 			<-ctx.Done()
 
 			stopped = true
