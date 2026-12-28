@@ -101,11 +101,11 @@ func TestQuoteHidesWorkflowCommands(t *testing.T) {
 	t.Parallel()
 
 	for _, title := range []string{
-		"feat: x ##[add-mask]the",
-		"feat: x ####[add-mask]the",
-		"##[add-mask]the: x",
-		"::add-mask::the",
-		"feat: x\n::add-mask::the",
+		"feat: x ##[debug]the",
+		"feat: x ####[debug]the",
+		"##[debug]the: x",
+		"::debug::the",
+		"feat: x\n::debug::the",
 	} {
 		t.Run(title, func(t *testing.T) {
 			t.Parallel()

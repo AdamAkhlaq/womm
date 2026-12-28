@@ -32,6 +32,14 @@ var (
 	eventTitle = regexp.MustCompile(`(?i)pull_request\s*(\.\s*title|\[\s*['"]title)|github_event_path|github\s*\.\s*event_path`)
 )
 
+// jobNames is all that is read of a workflow other than ci.yml, so that such a
+// workflow may use any form GitHub accepts for the rest.
+type jobNames struct {
+	Jobs map[string]struct {
+		Name string `yaml:"name"`
+	} `yaml:"jobs"`
+}
+
 type workflow struct {
 	On          any               `yaml:"on"`
 	Concurrency concurrency       `yaml:"concurrency"`
@@ -43,6 +51,20 @@ type workflow struct {
 type concurrency struct {
 	Group            string `yaml:"group"`
 	CancelInProgress string `yaml:"cancel-in-progress"`
+}
+
+// UnmarshalYAML accepts the short form, a group alone, so that checkRuns can say
+// what to write in its place.
+func (c *concurrency) UnmarshalYAML(node *yaml.Node) error {
+	if node.Kind == yaml.ScalarNode {
+		*c = concurrency{Group: node.Value}
+
+		return nil
+	}
+
+	type plain concurrency
+
+	return node.Decode((*plain)(c))
 }
 
 type defaults struct {
@@ -64,6 +86,18 @@ type job struct {
 
 type strategy struct {
 	ContinueOnError yaml.Node `yaml:"continue-on-error"`
+}
+
+// UnmarshalYAML accepts an expression in place of the whole strategy. GitHub
+// has no continue-on-error there, so the expression cannot hide a failure.
+func (s *strategy) UnmarshalYAML(node *yaml.Node) error {
+	if node.Kind == yaml.ScalarNode {
+		return nil
+	}
+
+	type plain strategy
+
+	return node.Decode((*plain)(s))
 }
 
 type step struct {
@@ -111,7 +145,7 @@ func TestRequiredScript(t *testing.T) {
 
 	gate := parse(t, readWorkflows(t)[gateFile]).Jobs[gateJob]
 	if len(gate.Steps) != 1 {
-		t.Fatalf("the %s job has %d steps, want 1", gateJob, len(gate.Steps))
+		t.Fatalf("the %s job has %d steps, want 1, the script this test runs: put any other work in a job that it needs", gateJob, len(gate.Steps))
 	}
 
 	script := gate.Steps[0].Run
@@ -155,11 +189,11 @@ func TestTitleScript(t *testing.T) {
 	}
 
 	if len(scripts) != 1 {
-		t.Fatalf("the %s job has %d steps with a script, want 1", titleJob, len(scripts))
+		t.Fatalf("the %s job has %d steps with a script, want 1, the one this test runs: put the title check in one step and any other work in a job of its own that %s needs", titleJob, len(scripts), gateJob)
 	}
 
 	const (
-		title   = "feat: x ##[add-mask]the"
+		title   = "feat: x ##[debug]the"
 		readsIt = `gh() { [ "$*" = "api repos/o/r/pulls/7 --jq .title" ] && printf '%s\n' "$TITLE"; }` + "\n"
 		fails   = "gh() { echo '{}'; return 1; }\n"
 		accepts = `go() { [ "$*" = "run ./internal/tools/prtitle" ] && [ "$PR_TITLE" = "$TITLE" ]; }` + "\n"
@@ -246,6 +280,9 @@ jobs:
 		{"job shown as required by an expression", "    name: test (${{ matrix.os }})\n", "    name: ${{ 'required' }}\n", "give it another name"},
 		{"job shown as required by a matrix", "    name: test (${{ matrix.os }})\n", "    name: ${{ matrix.n }}\n    strategy:\n      matrix:\n        n: [required]\n", "give it another name"},
 		{"job shown as required in part by an expression", "    name: test (${{ matrix.os }})\n", "    name: re${{ matrix.n }}red\n", "give it another name"},
+		{"job shown as required in capitals", "    name: test (${{ matrix.os }})\n", "    name: REQUIRED\n", "give it another name"},
+		{"job key in another case", "  title:\n", "  Required: {}\n  title:\n", "give it another name"},
+		{"job shown in part as required in capitals", "    name: test (${{ matrix.os }})\n", "    name: Re${{ matrix.n }}\n", "give it another name"},
 		{"job shown as required and a space", "    name: test (${{ matrix.os }})\n", "    name: 'required '\n", "give it another name"},
 		{"empty continue-on-error on a job", "  test:\n", "  test:\n    continue-on-error:\n", "the test job sets continue-on-error"},
 		{"null continue-on-error on a step", "        run: run-tests\n", "        run: run-tests\n        continue-on-error: ~\n", "of the test job sets continue-on-error"},
@@ -270,6 +307,7 @@ jobs:
 		{"not run on main", "  push:\n    branches: [main]\n", "", "on is"},
 		{"run on every push", "    branches: [main]\n", "", "on is"},
 		{"another event", "  push:\n", "  workflow_dispatch:\n  push:\n", "on is"},
+		{"short concurrency", "concurrency:\n  group: ci-${{ github.event.pull_request.number || github.sha }}\n  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n", "concurrency: ci\n", `has the group "ci" and cancel-in-progress "": write it as`},
 		{"no concurrency", "cancel-in-progress: ${{ github.event_name == 'pull_request' }}", "cancel-in-progress: false", "concurrency"},
 		{"title from the event", "check-title", "PR_TITLE='${{ github.event.pull_request.title }}' check-title", "read the title from the GitHub API"},
 		{"not a workflow", "jobs:\n", "jobs: none\nother:\n", "cannot be read"},
@@ -291,7 +329,7 @@ jobs:
 		})
 	}
 
-	for _, other := range []string{"required: {}", "other: {name: \"${{ 'required' }}\"}", "other: {name: 'required '}"} {
+	for _, other := range []string{"required: {}", "other: {name: \"${{ 'required' }}\"}", "other: {name: 'required '}", "Required: {}", "other: {name: REQUIRED}"} {
 		t.Run("another workflow with "+other, func(t *testing.T) {
 			t.Parallel()
 
@@ -304,6 +342,29 @@ jobs:
 			}
 		})
 	}
+
+	for name, other := range map[string]string{
+		"short concurrency":           "on: push\nconcurrency: release\njobs:\n  build: {}\n",
+		"short concurrency on a job":  "on: push\njobs:\n  build:\n    concurrency: release\n",
+		"strategy from an expression": "on: push\njobs:\n  build:\n    strategy: ${{ fromJSON(needs.plan.outputs.strategy) }}\n",
+	} {
+		t.Run("another workflow with "+name, func(t *testing.T) {
+			t.Parallel()
+
+			if problems := checkWorkflows(map[string][]byte{gateFile: []byte(sound), "other.yml": []byte(other)}); len(problems) > 0 {
+				t.Errorf("a valid workflow was rejected: %q", problems)
+			}
+		})
+	}
+
+	t.Run("strategy from an expression", func(t *testing.T) {
+		t.Parallel()
+
+		valid := strings.Replace(sound, "  test:\n", "  test:\n    strategy: ${{ fromJSON(needs.title.outputs.strategy) }}\n", 1)
+		if problems := checkWorkflows(map[string][]byte{gateFile: []byte(valid)}); len(problems) > 0 {
+			t.Errorf("a valid workflow was rejected: %q", problems)
+		}
+	})
 }
 
 // checkWorkflows takes the content of each workflow by file name.
@@ -311,9 +372,9 @@ func checkWorkflows(files map[string][]byte) []string {
 	var problems []string
 
 	for _, file := range slices.Sorted(maps.Keys(files)) {
-		flow, err := readWorkflow(files[file])
-		if err != nil {
-			problems = append(problems, fmt.Sprintf("%s cannot be read as a workflow, correct it: %v", file, err))
+		var flow jobNames
+		if err := readDocument(files[file], &flow); err != nil {
+			problems = append(problems, unreadable(file, err))
 
 			continue
 		}
@@ -325,25 +386,31 @@ func checkWorkflows(files map[string][]byte) []string {
 					file, name, gateJob))
 			}
 		}
-
-		if file == gateFile {
-			problems = append(problems, checkGate(flow)...)
-
-			if eventTitle.Match(files[file]) {
-				problems = append(problems, gateFile+" reads the pull request title from the event, which is out of date when an old run is re-run: read the title from the GitHub API")
-			}
-		}
 	}
 
-	if _, ok := files[gateFile]; !ok {
-		problems = append(problems, gateFile+" is missing: restore it, because its required job is what the ruleset on main requires")
+	content, ok := files[gateFile]
+	if !ok {
+		return append(problems, gateFile+" is missing: restore it, because its required job is what the ruleset on main requires")
 	}
 
-	return problems
+	return append(problems, checkGate(content)...)
 }
 
-func checkGate(flow *workflow) []string {
-	problems := checkRuns(flow)
+func unreadable(file string, err error) string {
+	return fmt.Sprintf("%s cannot be read as a workflow, correct it: %v", file, err)
+}
+
+func checkGate(content []byte) []string {
+	var flow workflow
+	if err := readDocument(content, &flow); err != nil {
+		return []string{unreadable(gateFile, err)}
+	}
+
+	problems := checkRuns(&flow)
+
+	if eventTitle.Match(content) {
+		problems = append(problems, gateFile+" reads the pull request title from the event, which is out of date when an old run is re-run: read the title from the GitHub API")
+	}
 
 	gate, ok := flow.Jobs[gateJob]
 	if !ok {
@@ -388,8 +455,8 @@ func checkRuns(flow *workflow) []string {
 	}
 	if flow.Concurrency != wantConcurrency {
 		problems = append(problems, fmt.Sprintf(
-			"%s: concurrency is %+v, want %+v: restore it, so that a run started by a title edit cancels the run that read the old title",
-			gateFile, flow.Concurrency, wantConcurrency))
+			"%s: concurrency has the group %q and cancel-in-progress %q: write it as a group of %q and a cancel-in-progress of %q, so that a run started by a title edit cancels the run that read the old title",
+			gateFile, flow.Concurrency.Group, flow.Concurrency.CancelInProgress, wantConcurrency.Group, wantConcurrency.CancelInProgress))
 	}
 
 	if flow.Defaults.Run.Shell != "bash" {
@@ -463,9 +530,10 @@ func checkSettings(where string, continueOnError *yaml.Node, shell string, env m
 	return problems
 }
 
-// mayShowAsGate treats an expression in a job's name as any text at all.
+// mayShowAsGate treats an expression in a job's name as any text at all, and
+// ignores case so that nothing rests on how GitHub compares names.
 func mayShowAsGate(key, name string) bool {
-	shown := strings.TrimSpace(shownName(key, name))
+	shown := strings.ToLower(strings.TrimSpace(shownName(key, name)))
 
 	span := expression.FindStringIndex(shown)
 	if span == nil {
@@ -509,7 +577,7 @@ func runScript(t *testing.T, script string, env ...string) (passed bool, output 
 	cmd.Env = append(os.Environ(), env...)
 
 	combined, err := cmd.CombinedOutput()
-	t.Logf("output: %s", combined)
+	t.Logf("output: %q", combined)
 
 	if _, failed := errors.AsType[*exec.ExitError](err); err != nil && !failed {
 		t.Fatalf("run the script: %v", err)
@@ -518,35 +586,34 @@ func runScript(t *testing.T, script string, env ...string) (passed bool, output 
 	return err == nil, string(combined)
 }
 
-// readWorkflow refuses a second document, which nothing here would check.
-func readWorkflow(content []byte) (*workflow, error) {
+// readDocument refuses a second document, which nothing here would check.
+func readDocument(content []byte, into any) error {
 	loader, err := yaml.NewLoader(bytes.NewReader(content))
 	if err != nil {
-		return nil, err
+		return err
 	}
 
-	var flow workflow
-	if err := loader.Load(&flow); err != nil {
-		return nil, err
+	if err := loader.Load(into); err != nil {
+		return err
 	}
 
 	var second yaml.Node
 	if err := loader.Load(&second); !errors.Is(err, io.EOF) {
-		return nil, errors.New("it holds more than one YAML document")
+		return errors.New("it holds more than one YAML document")
 	}
 
-	return &flow, nil
+	return nil
 }
 
 func parse(t *testing.T, content []byte) *workflow {
 	t.Helper()
 
-	flow, err := readWorkflow(content)
-	if err != nil {
-		t.Fatalf("read %s: %v", gateFile, err)
+	var flow workflow
+	if err := readDocument(content, &flow); err != nil {
+		t.Fatal(unreadable(gateFile, err))
 	}
 
-	return flow
+	return &flow
 }
 
 func readWorkflows(t *testing.T) map[string][]byte {
