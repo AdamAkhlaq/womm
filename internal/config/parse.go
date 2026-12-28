@@ -125,7 +125,7 @@ func (p *parser) config(root *yaml.Node) *Config {
 
 func (p *parser) setup(label string, node *yaml.Node) Setup {
 	setup := Setup{Timeout: defaultTimeout}
-	patterns := listOf(p, p.pathPattern)
+	patterns := p.patterns(p.pathPattern)
 
 	var files, cache *yaml.Node
 
@@ -189,11 +189,15 @@ func listOf[T any](p *parser, read func(string, *yaml.Node) T) func(string, *yam
 
 		items := make([]T, len(node.Content))
 		for i, item := range node.Content {
-			items[i] = read("an item in "+label, item)
+			items[i] = read(itemIn(label), item)
 		}
 
 		return items
 	}
+}
+
+func itemIn(label string) string {
+	return "an item in " + label
 }
 
 func (p *parser) report(node *yaml.Node, format string, args ...any) {

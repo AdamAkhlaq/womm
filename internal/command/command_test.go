@@ -315,18 +315,31 @@ func TestStopping(t *testing.T) {
 func TestExitCodeZeroWhileBeingStoppedIsNotAPass(t *testing.T) {
 	t.Parallel()
 
-	ready := newPipe(t)
-	c := newCommand(t, "exec "+standInCommand(t, "finish-when-asked", ready.path))
-	c.Grace = patient
-	cancel, results := background(t, newRunner(), &c)
-	ready.next(t)
-	cancel()
-
-	if result := <-results; result.Outcome != Cancelled || result.Passed() {
-		t.Errorf("result = %+v, want cancelled", result)
+	tests := []struct {
+		name    string
+		stopNow chan struct{}
+	}{
+		{"never to be stopped at once", nil},
+		{"not told to stop at once", make(chan struct{})},
 	}
-	if log := readLog(t, &c); log != "tidied up\n" {
-		t.Errorf("log = %q, want the command to have ended by itself", log)
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			ready := newPipe(t)
+			c := newCommand(t, "exec "+standInCommand(t, "finish-when-asked", ready.path))
+			c.Grace = patient
+			c.StopNow = test.stopNow
+			cancel, results := background(t, newRunner(), &c)
+			ready.next(t)
+			cancel()
+
+			if result := <-results; result.Outcome != Cancelled || result.Passed() {
+				t.Errorf("result = %+v, want cancelled", result)
+			}
+			if log := readLog(t, &c); log != "tidied up\n" {
+				t.Errorf("log = %q, want the command to have ended by itself", log)
+			}
+		})
 	}
 }
 
@@ -336,13 +349,15 @@ func TestExitCodeZeroSeenTooLateIsNotAPass(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name            string
-		cancels, sleeps bool
-		want            Outcome
+		name                   string
+		cancels, stops, sleeps bool
+		want                   Outcome
 	}{
-		{"timed out", false, true, TimedOut},
-		{"cancelled", true, false, Cancelled},
-		{"both", true, true, Cancelled},
+		{"timed out", false, false, true, TimedOut},
+		{"cancelled", true, false, false, Cancelled},
+		{"cancelled and timed out", true, false, true, Cancelled},
+		{"stopped at once", false, true, false, Cancelled},
+		{"stopped at once and timed out", false, true, true, Cancelled},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -350,8 +365,10 @@ func TestExitCodeZeroSeenTooLateIsNotAPass(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 
+			stopNow := make(chan struct{})
 			c := newCommand(t, "true")
 			c.Timeout = time.Hour
+			c.StopNow = stopNow
 			clock := &jumpingClock{}
 			r := newRunner()
 			r.clockCheck = time.Hour
@@ -360,6 +377,9 @@ func TestExitCodeZeroSeenTooLateIsNotAPass(t *testing.T) {
 				reads++
 				if reads > 1 && test.cancels {
 					cancel()
+				}
+				if reads == 2 && test.stops {
+					close(stopNow)
 				}
 				if reads > 1 && test.sleeps {
 					clock.jump(time.Hour)
@@ -405,11 +425,30 @@ func TestWallClockSetBackDoesNotExtendATimeout(t *testing.T) {
 func TestCancelledBeforeItStarts(t *testing.T) {
 	t.Parallel()
 
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	c := newCommand(t, "echo ran")
-	if result := Run(ctx, c); result.Outcome != Cancelled || result.Passed() {
-		t.Errorf("Run() = %+v, want cancelled", result)
+	ended, end := context.WithCancel(t.Context())
+	end()
+	tests := []struct {
+		name    string
+		ctx     context.Context //nolint:containedctx // each case has one of its own
+		stopNow <-chan struct{}
+	}{
+		{"by its context", ended, nil},
+		{"at once", t.Context(), ended.Done()},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			c := newCommand(t, "echo ran")
+			c.StopNow = test.stopNow
+			expectNotRun(t, Run(test.ctx, c), &c)
+		})
+	}
+}
+
+func expectNotRun(t *testing.T, result Result, c *Command) {
+	t.Helper()
+	if result != (Result{Outcome: Cancelled, ExitCode: -1}) {
+		t.Errorf("result = %+v, want cancelled", result)
 	}
 	if _, err := os.Stat(c.LogPath); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("the command ran: %v", err)
@@ -608,13 +647,13 @@ func TestGroupOfZombiesIsNotSeenEmpty(t *testing.T) {
 	}
 	group := newRunner().group
 	group.limit = 50 * time.Millisecond
-	if err := group.stop(process.Pid, time.Millisecond); err == nil || !strings.Contains(err.Error(), "--init") {
+	if err := group.stop(process.Pid, time.Millisecond, nil); err == nil || !strings.Contains(err.Error(), "--init") {
 		t.Errorf("stop() = %v, want an error that explains --init", err)
 	}
 	if _, err := process.Wait(); err != nil {
 		t.Fatal(err)
 	}
-	if err := group.stop(process.Pid, time.Millisecond); err != nil {
+	if err := group.stop(process.Pid, time.Millisecond, nil); err != nil {
 		t.Errorf("stop() = %v, want none for an empty group", err)
 	}
 }
