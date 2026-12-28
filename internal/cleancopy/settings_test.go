@@ -127,9 +127,13 @@ func convertible(t *testing.T) (repo *gittest.Repo, commit string) {
 
 	repo = sample(t)
 
+	// One command makes them all, since starting git is slow on some systems.
+	var stream strings.Builder
+
+	fmt.Fprintf(&stream, "commit refs/heads/convertible\ncommitter A <a@example.invalid> 1 +0000\ndata 0\nfrom %s\n", repo.Git("rev-parse", "HEAD"))
+
 	add := func(name, mode, content string) {
-		hash := repo.GitInput([]byte(content), "hash-object", "-w", "--stdin")
-		repo.Git("update-index", "--add", "--cacheinfo", mode+","+hash+","+name)
+		fmt.Fprintf(&stream, "M %s inline %s\ndata %d\n%s\n", mode, name, len(content), content)
 	}
 
 	add(".gitattributes", "100644", committedAttributes)
@@ -143,7 +147,9 @@ func convertible(t *testing.T) (repo *gittest.Repo, commit string) {
 	add("zero.auto", "100644", "one\n\x00two\n")
 	add("rules", "100644", "*.extra text eol=crlf\n")
 
-	commit = repo.Git("commit-tree", "-m", "convertible", "-p", "HEAD", repo.Git("write-tree"))
+	repo.GitInput([]byte(stream.String()), "fast-import", "--quiet")
+
+	commit = repo.Git("rev-parse", "convertible")
 
 	return repo, commit
 }
@@ -387,6 +393,7 @@ func TestSettingsOfTheBranch(t *testing.T) {
 			repo, commit := convertible(t)
 			repo.Git("symbolic-ref", "HEAD", "refs/heads/special")
 			repo.Git("update-ref", "HEAD", commit)
+			repo.Git("read-tree", commit)
 
 			path := filepath.Join(gittest.TempDir(t), "included")
 			write(t, path, "[core]\n\tautocrlf = true\n")
@@ -458,15 +465,21 @@ func TestOtherSettingsStayBehind(t *testing.T) {
 				value = repo.Dir()
 			}
 
+			// Git writes some of these itself, from what it finds out about the disk,
+			// and will do so in the copy too.
+			setting := strings.ToLower(name) + "="
+			if strings.Contains(repo.Git("config", "--local", "--list"), setting+value) {
+				value = "false"
+			}
+
 			repo.Git("config", name, value)
 			write(t, filepath.Join(repo.Dir(), ".git", "info", "sparse-checkout"), "/a\n")
 
 			made := created(t, sourceOf(t, repo), head)
 			assertHolds(t, made.Path(), ".git", "a", "link", "run.sh", "src")
 
-			// Git writes some of these itself, from what it finds out about the disk.
 			listed := inCopy(t, made).Git("config", "--local", "--list")
-			if strings.Contains(listed, strings.ToLower(name)+"="+value) {
+			if strings.Contains(listed, setting+value) {
 				t.Errorf("the copy has the setting: %s", listed)
 			}
 		})
