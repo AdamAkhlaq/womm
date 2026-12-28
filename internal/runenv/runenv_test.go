@@ -3,11 +3,17 @@ package runenv
 import (
 	"encoding/json"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"maps"
 	"os"
+	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -320,6 +326,13 @@ func TestReservedAndInvalidNamesAreRefused(t *testing.T) {
 		"never passes a GitHub token":  {"GH_TOKEN", "GITHUB_TOKEN", "WOMM_GITHUB_TOKEN"},
 		"only womm may set":            {"WOMM", "WOMM_ROOT", "WOMM_COMMIT", "WOMM_NEW"},
 		"always passes from the shell": {"PATH", "HOME", "USER", "SHELL", "TERM", "TMPDIR", "LANG", "LC_ALL", "LC_"},
+		"which can make a check test something other than the clean copy, or not run at all": {
+			"GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_CONFIG", "GIT_DEFAULT_OBJECT_STORAGE_FORMAT",
+			"GIT_DEFAULT_REF_FORMAT", "GIT_DEFAULT_REF_STORAGE_FORMAT", "GIT_DIR", "GIT_GRAFT_FILE",
+			"GIT_IMPLICIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_NAMESPACE", "GIT_OBJECT_DIRECTORY", "GIT_OBJECT_STORAGE_FORMAT",
+			"GIT_PREFIX", "GIT_REFERENCE_BACKEND", "GIT_REF_STORAGE_FORMAT", "GIT_REPLACE_REF_BASE", "GIT_SHALLOW_FILE",
+			"GIT_WORK_TREE", "BASHOPTS", "BASH_COMPAT", "BASH_ENV", "CDPATH", "OLDPWD", "SHELLOPTS", "TMOUT", "ZDOTDIR",
+		},
 		// Joined to a value, the last of these would set GH_TOKEN.
 		"is not a valid variable name": {"", "1A", "A-B", "A\n", "GH_TOKEN=x"},
 	} {
@@ -352,11 +365,13 @@ func TestErrorDoesNotShowWhatFollowsAnEqualsSign(t *testing.T) {
 }
 
 // The config package keeps its own copy of the rules. If they drifted apart, a
-// config that womm accepts would stop the run with a fault.
+// config that womm accepts would stop the run with a fault. Trying every name
+// written in either package means that one added to only one of them fails here,
+// within the limits that namesInSource describes.
 func TestConfigRefusesTheSameNames(t *testing.T) {
 	t.Parallel()
 
-	names := slices.Concat(minimalVariables, tokenVariables, withEachCharacter("A", "B"), []string{
+	names := slices.Concat(namesInSource(t, "."), namesInSource(t, "../config"), withEachCharacter("A", "B"), []string{
 		"LC_ALL", "LC_", "WOMM", "WOMM_X", "É", "AÉ", "GIT_AUTHOR_NAME", "LC", "LCX", "lc_all", "path", "gh_token",
 		"WOMMX", "CI", "COLORTERM", "DISPLAY", "EDITOR", "LANGUAGE", "LOGNAME", "OLDPWD", "PWD", "SHLVL",
 		"SSH_AUTH_SOCK", "TEMP", "TMP", "TZ", "XDG_CACHE_HOME",
@@ -376,6 +391,55 @@ func TestConfigRefusesTheSameNames(t *testing.T) {
 	assertConfigAgrees(t, nil, one, one, nil)
 	assertConfigAgrees(t, nil, two, nil, nil)
 	assertConfigAgrees(t, nil, nil, two, nil)
+}
+
+// namesInSource returns every word that could be the name of a variable in the
+// strings of a package's code, tests left out. It finds a name in a list, in a
+// longer text and in a pattern that spells it out. It does not see one that is
+// put together from parts, such as "GIT_" + "DIR", or one that only a pattern
+// such as "GIT_.*" matches.
+func namesInSource(t *testing.T, dir string) []string {
+	t.Helper()
+
+	files, err := filepath.Glob(filepath.Join(dir, "*.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	words := regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*`)
+
+	var names []string
+
+	for _, path := range files {
+		if strings.HasSuffix(path, "_test.go") {
+			continue
+		}
+
+		file, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ast.Inspect(file, func(node ast.Node) bool {
+			if literal, ok := node.(*ast.BasicLit); ok && literal.Kind == token.STRING {
+				if text, err := strconv.Unquote(literal.Value); err != nil {
+					t.Error(err)
+				} else {
+					names = append(names, words.FindAllString(text, -1)...)
+				}
+			}
+
+			return true
+		})
+	}
+
+	for _, name := range slices.Concat(minimalVariables, tokenVariables, harmfulVariables) {
+		if !slices.Contains(names, name) {
+			t.Errorf("%s is not in the code in %s, so this search is broken or the name is missing there", name, dir)
+		}
+	}
+
+	return names
 }
 
 func TestConfigRefusesTheSamePorts(t *testing.T) {
