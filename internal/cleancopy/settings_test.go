@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -526,6 +527,76 @@ func TestValueThatOldGitLoses(t *testing.T) {
 	assertGit(t, inCopy(t, made), "cat\r\x00", "config", "--null", "filter.a.clean")
 }
 
+// pipe makes a named pipe that lets go of whoever opens it to read, as an empty
+// file would, so that wrong code fails its test and does not hang. It says
+// whether anybody has opened it.
+func pipe(t *testing.T, path string) (opened *atomic.Bool) {
+	t.Helper()
+	must(t, syscall.Mkfifo(path, 0o600))
+
+	// Links to the pipe keep working if the code under test removes one.
+	own := filepath.Join(gittest.TempDir(t), "pipe")
+	must(t, os.Link(path, own))
+
+	var over atomic.Bool
+
+	opened = new(atomic.Bool)
+
+	ended := make(chan struct{})
+
+	go func() {
+		defer close(ended)
+
+		for !over.Load() {
+			// This waits until somebody reads.
+			writer, err := os.OpenFile(own, os.O_WRONLY, 0) //nolint:gosec // The test made it.
+			if err != nil {
+				return
+			}
+
+			// The reader waits for the end, so it cannot be ahead of this.
+			if !over.Load() {
+				opened.Store(true)
+			}
+
+			_ = writer.Close()
+		}
+	}()
+
+	t.Cleanup(func() {
+		over.Store(true)
+
+		reader, err := os.OpenFile(own, os.O_RDONLY|syscall.O_NONBLOCK, 0) //nolint:gosec // The test made it.
+		if err != nil {
+			t.Error(err)
+
+			return
+		}
+
+		<-ended
+
+		_ = reader.Close()
+	})
+
+	return opened
+}
+
+func TestOpeningDoesNotWait(t *testing.T) {
+	t.Parallel()
+
+	var flags int
+
+	_, _ = openAttributes(func(_ string, flag int, _ fs.FileMode) (*os.File, error) {
+		flags = flag
+
+		return nil, fs.ErrNotExist
+	}, "")
+
+	if flags != os.O_RDONLY|syscall.O_NONBLOCK {
+		t.Errorf("flags = %#x, want reading only, without waiting", flags)
+	}
+}
+
 func TestSettingsThatCannotBeCarried(t *testing.T) {
 	t.Parallel()
 
@@ -545,12 +616,13 @@ func TestSettingsThatCannotBeCarried(t *testing.T) {
 			t.Helper()
 
 			path := filepath.Join(t.TempDir(), "pipe")
-			must(t, syscall.Mkfifo(path, 0o600))
+			pipe(t, path)
 			repo.Git("config", "core.attributesFile", path)
 		}, "pipe"},
 		"info/attributes is a pipe": {func(t *testing.T, repo *gittest.Repo) {
 			t.Helper()
-			must(t, os.MkdirAll(repo.Dir()+"/.git/info", 0o700), syscall.Mkfifo(repo.Dir()+"/.git/info/attributes", 0o600))
+			must(t, os.MkdirAll(repo.Dir()+"/.git/info", 0o700))
+			pipe(t, repo.Dir()+"/.git/info/attributes")
 		}, "info/attributes"},
 		"attributes file is not in the commit": {inProject("untracked"), `"untracked"`},
 		"attributes file is in the git folder": {inProject(".git/attributes"), `".git/attributes"`},
@@ -659,6 +731,45 @@ func TestUnusableFilterThatNothingUses(t *testing.T) {
 	repo.Git("config", "filter.missing.required", "true")
 
 	_ = created(t, sourceOf(t, repo), head)
+}
+
+// A failure here must not look like a project without settings.
+func TestSettingsCannotBeRead(t *testing.T) {
+	t.Parallel()
+
+	repo := sample(t)
+	source := sourceOf(t, repo)
+	write(t, repo.Dir()+"/.git/config", "[")
+
+	carried, err := source.conversion(t.Context(), nil)
+	if _, ok := errors.AsType[*git.CommandError](err); !ok {
+		t.Errorf("conversion = %v, %v, want git's error", carried, err)
+	}
+
+	_, err = openAttributes(func(string, int, fs.FileMode) (*os.File, error) { return nil, syscall.EACCES }, "attributes")
+	if !errors.Is(err, syscall.EACCES) {
+		t.Errorf("error = %v, want the system's", err)
+	}
+}
+
+func TestCopyWithoutSettingIsNotUsed(t *testing.T) {
+	t.Parallel()
+
+	repo := sample(t)
+	source := sourceOf(t, repo)
+
+	folder, err := Claim(t.Context(), source.Storage)
+	must(t, err)
+
+	// Git refuses such a name.
+	carried := &conversion{values: map[string]string{"filter.a\nb.clean": "cat"}}
+
+	err = source.fill(t.Context(), repo.Git("rev-parse", "HEAD"), nil, carried, folder)
+	if _, ok := errors.AsType[*git.CommandError](err); !ok {
+		t.Errorf("error = %v, want git's", err)
+	}
+
+	must(t, folder.Remove(t.Context()))
 }
 
 func TestSettingCannotBeWritten(t *testing.T) {

@@ -69,7 +69,7 @@ A check that makes commits needs a name and an address for git from the develope
   - What stays open is a wrong object for a file that is converted on checkout, since nothing says what the converted bytes should be. Hashing what `git cat-file` gives for just those files would narrow that to an object that changes in between.
 - **Objects can still vanish during a run,** if the project is pruned. Files that are checked out stay as they are.
 - **The `copy` files** should be listed in the copy's own `.git/info/exclude`. One that only the project's `info/exclude` or a global excludes file ignores would otherwise show in `git status` there, and a check's `git clean -fd` would remove it. That file does not exist in a new copy, since the template is empty. Its folder does if the project has an `info/attributes`.
-- **`alternatesLine`** is written out both here and in `internal/snapshot`, until that package exports it.
+- **`alternatesLine`** is written out both here and in `internal/snapshot`, until that package exports it. The pull request that does so removes the one here.
 
 ## What only macOS shows
 

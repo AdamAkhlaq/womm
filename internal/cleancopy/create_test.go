@@ -559,33 +559,34 @@ func TestCheckoutThatIsNotLikeTheCommit(t *testing.T) {
 		want   error
 		names  string
 	}{
-		"file gone":              {"rm a", ErrIncomplete, `"a"`},
-		"folder gone":            {"rm -r src", ErrIncomplete, `"src"`},
-		"file is a link":         {"rm run.sh; ln -s a run.sh", ErrAltered, `"run.sh"`},
-		"link is a file":         {"rm link; echo >link", ErrAltered, `"link"`},
-		"program is a file":      {"chmod a-x run.sh", ErrAltered, `"run.sh"`},
-		"file is a program":      {"chmod u+x a", ErrAltered, `"a"`},
-		"folder is a link":       {"mv src moved; ln -s moved src", ErrAltered, `"src"`},
-		"deep folder is a link":  {"mv src/deep moved; ln -s ../moved src/deep", ErrAltered, `"src/deep"`},
-		"folder leads outside":   {`rm -r src; ln -s "$OUTSIDE" src`, ErrAltered, `"src"`},
-		"git folder is a link":   {"mv .git moved; ln -s moved .git", ErrAltered, `".git"`},
-		"HEAD moved":             {"git update-ref --no-deref HEAD HEAD~1", ErrAltered, "HEAD"},
-		"HEAD is on a branch":    {"git update-ref refs/heads/new HEAD; git symbolic-ref HEAD refs/heads/new", ErrAltered, "HEAD"},
-		"mode ability is off":    {"git config core.fileMode false", ErrAltered, `".git/config"`},
-		"link ability is off":    {"git config core.symlinks false", ErrAltered, `".git/config"`},
-		"files lie elsewhere":    {`git config core.worktree "$OUTSIDE"`, ErrAltered, `".git/config"`},
-		"objects are a link":     {"mv .git/objects moved; ln -s ../moved .git/objects", ErrAltered, `".git/objects"`},
-		"packs are a link":       {"mv .git/objects/pack moved; ln -s ../../moved .git/objects/pack", ErrAltered, `".git/objects/pack"`},
-		"object lists a link":    {"mv .git/objects/info moved; ln -s ../../moved .git/objects/info", ErrAltered, `".git/objects/info"`},
-		"branches are a link":    {"mv .git/refs/heads moved; ln -s ../../moved .git/refs/heads", ErrAltered, `".git/refs/heads"`},
-		"tags are a link":        {"mv .git/refs/tags moved; ln -s ../../moved .git/refs/tags", ErrAltered, `".git/refs/tags"`},
-		"history is cut":         {"git rev-parse HEAD >.git/shallow", ErrAltered, `".git/shallow"`},
-		"other borrowed objects": {`echo "$OUTSIDE" >>.git/objects/info/alternates`, ErrAltered, `".git/objects/info/alternates"`},
-		"attributes appear":      {"mkdir .git/info; : >.git/info/attributes", ErrAltered, `".git/info/attributes"`},
-		"common folder appears":  {"echo . >.git/commondir", ErrAltered, `".git/commondir"`},
-		"pipe for a file":        {"rm .git/objects/info/alternates; mkfifo .git/objects/info/alternates", ErrAltered, `".git/objects/info/alternates"`},
-		"configuration is wrong": {"echo '[' >>.git/config", ErrAltered, `".git/config"`},
-		"object lost since then": {`rm a "$OBJECT"`, snapshot.ErrIncompleteCommit, "object"},
+		"file gone":               {"rm a", ErrIncomplete, `"a"`},
+		"folder gone":             {"rm -r src", ErrIncomplete, `"src"`},
+		"file is a link":          {"rm run.sh; ln -s a run.sh", ErrAltered, `"run.sh"`},
+		"link is a file":          {"rm link; echo >link", ErrAltered, `"link"`},
+		"program is a file":       {"chmod a-x run.sh", ErrAltered, `"run.sh"`},
+		"file is a program":       {"chmod u+x a", ErrAltered, `"a"`},
+		"folder is a link":        {"mv src moved; ln -s moved src", ErrAltered, `"src"`},
+		"deep folder is a link":   {"mv src/deep moved; ln -s ../moved src/deep", ErrAltered, `"src/deep"`},
+		"folder leads outside":    {`rm -r src; ln -s "$OUTSIDE" src`, ErrAltered, `"src"`},
+		"git folder is a link":    {"mv .git moved; ln -s moved .git", ErrAltered, `".git"`},
+		"HEAD moved":              {"git update-ref --no-deref HEAD HEAD~1", ErrAltered, "HEAD"},
+		"HEAD is on a branch":     {"git update-ref refs/heads/new HEAD; git symbolic-ref HEAD refs/heads/new", ErrAltered, "HEAD"},
+		"mode ability is off":     {"git config core.fileMode false", ErrAltered, `".git/config"`},
+		"link ability is off":     {"git config core.symlinks false", ErrAltered, `".git/config"`},
+		"files lie elsewhere":     {`git config core.worktree "$OUTSIDE"`, ErrAltered, `".git/config"`},
+		"objects are a link":      {"mv .git/objects moved; ln -s ../moved .git/objects", ErrAltered, `".git/objects"`},
+		"packs are a link":        {"mv .git/objects/pack moved; ln -s ../../moved .git/objects/pack", ErrAltered, `".git/objects/pack"`},
+		"object lists a link":     {"mv .git/objects/info moved; ln -s ../../moved .git/objects/info", ErrAltered, `".git/objects/info"`},
+		"branches are a link":     {"mv .git/refs/heads moved; ln -s ../../moved .git/refs/heads", ErrAltered, `".git/refs/heads"`},
+		"tags are a link":         {"mv .git/refs/tags moved; ln -s ../../moved .git/refs/tags", ErrAltered, `".git/refs/tags"`},
+		"history is cut":          {"git rev-parse HEAD >.git/shallow", ErrAltered, `".git/shallow"`},
+		"other borrowed objects":  {`echo "$OUTSIDE" >>.git/objects/info/alternates`, ErrAltered, `".git/objects/info/alternates"`},
+		"attributes appear":       {"mkdir .git/info; : >.git/info/attributes", ErrAltered, `".git/info/attributes"`},
+		"common folder appears":   {"echo . >.git/commondir", ErrAltered, `".git/commondir"`},
+		"pipe for a file":         {`ln -f "$PIPE" .git/objects/info/alternates`, ErrAltered, `".git/objects/info/alternates"`},
+		"configuration is a link": {"cp .git/config moved; ln -sf ../moved .git/config", ErrAltered, `".git/config"`},
+		"configuration is wrong":  {"echo '[' >>.git/config", ErrAltered, `".git/config"`},
+		"object lost since then":  {`rm a "$OBJECT"`, snapshot.ErrIncompleteCommit, "object"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -598,9 +599,12 @@ func TestCheckoutThatIsNotLikeTheCommit(t *testing.T) {
 			outside := gittest.TempDir(t)
 			write(t, filepath.Join(outside, "deep", "b"), "two\n")
 
+			fifo := filepath.Join(t.TempDir(), "pipe")
+			opened := pipe(t, fifo)
+
 			hash := repo.Git("rev-parse", "HEAD:a")
 			object := filepath.Join(repo.Dir(), ".git", "objects", hash[:2], hash[2:])
-			filter := strings.NewReplacer("$OUTSIDE", outside, "$OBJECT", object).Replace(test.filter)
+			filter := strings.NewReplacer("$OUTSIDE", outside, "$PIPE", fifo, "$OBJECT", object).Replace(test.filter)
 			repo.Git("config", "--global", "filter.changing.smudge", "{ "+filter+"; } >&2; cat")
 
 			source := sourceOf(t, repo)
@@ -608,6 +612,10 @@ func TestCheckoutThatIsNotLikeTheCommit(t *testing.T) {
 			gittest.AssertUnchanged(t, outside, func() {
 				assertSays(t, refused(t, source, exact(t, source, head), test.want), test.names)
 			})
+
+			if opened.Load() {
+				t.Error("something read the pipe, and would wait for ever without this test")
+			}
 		})
 	}
 }

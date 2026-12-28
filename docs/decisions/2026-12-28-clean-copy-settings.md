@@ -35,7 +35,7 @@ The measure is a linked worktree. The files of the copy have the same bytes and 
 - **What a filter sees:** its current folder is the top folder of the copy, `GIT_DIR` is the copy's `.git`, and `GIT_WORK_TREE` is `.`. So `./tools/smudge.sh` is the commit's file, if git has written it by then. `git rev-parse --git-dir` gives the copy's `.git`, which holds nothing that a tool keeps in the project's.
 - **A filter that needs a file from the project's `.git`,** such as a key, has to name it by an absolute path in its command. womm knows no tool by name.
 - **A required filter that cannot run stops the checkout** with `ErrCheckout` and git's own words, which name the filter and the file. One that has no command at all does not stop git, which leaves the stored bytes and reports success. womm looks for that case itself and gives `ErrFilter`, but only if a file of the commit uses the filter.
-- **A filter that is not required and fails** gives the same as in the project: the stored bytes, and success. What git printed about it is lost for now, because `internal/git` returns it only when git fails.
+- **A filter that is not required and fails** gives the same as in the project: the stored bytes, and success. **What is still owed is a warning.** git says what went wrong, but `internal/git` passes on what git printed only when git fails. Once it can do so for a command that succeeded, `Create` returns that, bounded, so that the engine can show it. Until then nobody is told that the filter failed, as the files are the same as in the developer's own checkout.
 - **A filter that is named in `.gitattributes` and defined nowhere** is no filter for git, and so not for womm.
 
 ## What a filter cannot turn off

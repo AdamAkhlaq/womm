@@ -50,7 +50,7 @@ func (s *Source) conversion(ctx context.Context, entries []git.TreeEntry) (*conv
 	// Git reads this in the common directory, for a linked worktree too.
 	path := filepath.Join(s.Project.CommonDir, "info", "attributes")
 
-	file, err := openAttributes(path)
+	file, err := openAttributes(os.OpenFile, path)
 	if err != nil || file == nil {
 		return &conversion{values: values}, err
 	}
@@ -108,7 +108,7 @@ func (s *Source) checkAttributesFile(ctx context.Context, entries []git.TreeEntr
 	inCommit := slices.ContainsFunc(entries, func(entry git.TreeEntry) bool { return entry.Path == filepath.Clean(path) })
 
 	if filepath.IsAbs(path) {
-		file, openErr := openAttributes(path)
+		file, openErr := openAttributes(os.OpenFile, path)
 		if file != nil {
 			_ = file.Close()
 		}
@@ -125,9 +125,9 @@ func (s *Source) checkAttributesFile(ctx context.Context, entries []git.TreeEntr
 
 // openAttributes opens a file that git reads attributes from. It returns nothing
 // where git finds none: git passes over a file that is missing, and a folder.
-func openAttributes(path string) (*os.File, error) {
+func openAttributes(open func(string, int, fs.FileMode) (*os.File, error), path string) (*os.File, error) {
 	// Without this flag a named pipe would make womm wait.
-	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0) //nolint:gosec // Git reads the same file.
+	file, err := open(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 		return nil, nil //nolint:nilnil // The comment above says what this means.
 	}
