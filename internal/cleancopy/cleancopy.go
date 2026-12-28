@@ -31,6 +31,7 @@ type Copy struct {
 	// macOS, which has none.
 	mounts   string
 	device   func(fs.FileInfo) any
+	chmod    func(path string, mode fs.FileMode) error
 	maxDepth int
 	// reached is called at each point where a test may stop womm, or do what
 	// another program could do at that moment.
@@ -60,7 +61,7 @@ func Claim(ctx context.Context, place *storage.Storage) (*Copy, error) {
 }
 
 func newCopy(path string) *Copy {
-	folder := &Copy{path: path, device: device, maxDepth: maxDepth, reached: func(string) {}}
+	folder := &Copy{path: path, device: device, chmod: os.Chmod, maxDepth: maxDepth, reached: func(string) {}}
 	if runtime.GOOS == "linux" {
 		folder.mounts = "/proc/self/mountinfo"
 	}
@@ -107,6 +108,10 @@ func (c *Copy) claim(ctx context.Context) error {
 
 	if err := c.removeFrom(ctx, parent); err != nil {
 		return err
+	}
+
+	if ctx.Err() != nil {
+		return fmt.Errorf("womm stopped before it made its clean copy at %q: %w. The next run in the same working folder makes it", c.path, context.Cause(ctx))
 	}
 
 	if err := parent.Mkdir(filepath.Base(c.path), folderMode); err != nil {

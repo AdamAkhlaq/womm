@@ -169,7 +169,17 @@ func TestClaimFails(t *testing.T) {
 		t.Errorf("Claim = %v, %v, want no copy and the context's error", got, err)
 	}
 
-	must(t, os.Remove(folder.path), os.Remove(filepath.Dir(folder.path)))
+	must(t, os.Remove(folder.path))
+
+	got, err = Claim(stopped, place)
+	if got != nil || !errors.Is(err, context.Canceled) {
+		t.Errorf("Claim = %v, %v with nothing to remove, want no copy and the context's error", got, err)
+	}
+
+	assertSays(t, err, strconv.Quote(folder.path), "The next run")
+	assertHolds(t, filepath.Dir(folder.path))
+
+	must(t, os.Remove(filepath.Dir(folder.path)))
 	write(t, filepath.Dir(folder.path), "")
 
 	got, err = Claim(t.Context(), place)
@@ -308,7 +318,7 @@ func TestFolderReplacedDuringRemoval(t *testing.T) {
 		"pipe":         func(_, path string) error { return syscall.Mkfifo(path, 0o600) },
 		"folder":       func(_, path string) error { return os.Rename(filepath.Join(filepath.Dir(path), "other"), path) },
 	} {
-		for point, mode := range map[string]fs.FileMode{"folder looked at": 0o700, "folder is closed": 0, "folder unlocked": 0} {
+		for point, mode := range map[string]fs.FileMode{"folder looked at": 0o700, "folder is closed": 0, "folder compared": 0, "folder unlocked": 0} {
 			t.Run(name+", "+point, func(t *testing.T) {
 				t.Parallel()
 
@@ -481,7 +491,7 @@ func TestStoppedBetweenEntries(t *testing.T) {
 		t.Errorf("error = %v, want the cause", err)
 	}
 
-	assertSays(t, err, strconv.Quote(folder.path))
+	assertSays(t, err, strconv.Quote(folder.path), "The next run in the same working folder removes the rest")
 
 	if left, err := os.ReadDir(folder.path); err != nil || len(left) != 2 {
 		t.Errorf("%v is left (%v), want two of three files", left, err)
@@ -517,6 +527,8 @@ func TestTooDeep(t *testing.T) {
 		t.Errorf("error = %v, want a short ErrTooDeep", err)
 	}
 
+	assertSays(t, err, strconv.Quote(folder.path)+": ", "nothing is mounted", "`rm -rf`", `One of them is "`)
+
 	folder.maxDepth = maxDepth
 	must(t, folder.claim(t.Context()))
 	assertFresh(t, folder)
@@ -525,12 +537,22 @@ func TestTooDeep(t *testing.T) {
 func TestDeepestCopy(t *testing.T) {
 	t.Parallel()
 
+	// The numbers are written out to notice a change of the limit.
+	const levels, openFiles = 1024, 1024 + 256
+
+	var limit syscall.Rlimit
+	must(t, syscall.Getrlimit(syscall.RLIMIT_NOFILE, &limit))
+
+	if limit.Cur < openFiles {
+		t.Skipf("this needs %d open files, and the limit here is %d", openFiles, limit.Cur)
+	}
+
 	folder := claimed(t)
 	top, err := os.OpenRoot(folder.path)
 	must(t, err)
 
 	// Too long for one path, so each folder is made from the one above.
-	for range maxDepth - 1 {
+	for range levels {
 		must(t, top.Mkdir("folder", 0o700))
 
 		next, err := top.OpenRoot("folder")
@@ -539,8 +561,66 @@ func TestDeepestCopy(t *testing.T) {
 		top = next
 	}
 
-	must(t, top.Close(), folder.Remove(t.Context()))
+	must(t, top.Close())
+
+	if err := folder.Remove(t.Context()); !errors.Is(err, ErrTooDeep) {
+		t.Errorf("error = %v for one folder more than %d, want ErrTooDeep", err, levels)
+	}
+
+	inner := folder.path + ".inner"
+	must(t, os.Rename(filepath.Join(folder.path, "folder"), inner), os.Remove(folder.path), os.Rename(inner, folder.path))
+	must(t, folder.Remove(t.Context()))
 	assertHolds(t, filepath.Dir(folder.path))
+}
+
+func TestPermissionsStayWhenTheyAreNoObstacle(t *testing.T) {
+	t.Parallel()
+
+	folder := claimed(t)
+	must(t, chmod(folder.path, 0o500))
+
+	// It still shows the folder after the removal.
+	handle, err := os.Open(folder.path)
+	must(t, err)
+
+	defer func() { must(t, handle.Close()) }()
+
+	must(t, folder.Remove(t.Context()))
+
+	info, err := handle.Stat()
+	must(t, err)
+
+	if info.Mode().Perm() != 0o500 {
+		t.Errorf("the mode of an empty folder became %v before its removal", info.Mode())
+	}
+}
+
+// On macOS this happens where a disk has no /.vol.
+func TestPermissionsCannotBeChanged(t *testing.T) {
+	t.Parallel()
+
+	if ignoresPermissions(t) {
+		t.Skip("this user can open every folder")
+	}
+
+	folder := claimed(t)
+	write(t, filepath.Join(folder.path, "file"), "")
+	must(t, chmod(folder.path, 0))
+
+	folder.chmod = func(path string, _ fs.FileMode) error {
+		return &fs.PathError{Op: "chmod", Path: path, Err: syscall.ENOENT}
+	}
+
+	err := folder.Remove(t.Context())
+	if !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("error = %v, want one caused by the missing path", err)
+	}
+
+	assertSays(t, err, strconv.Quote(folder.path), "its permissions could not be changed through /")
+
+	folder.chmod = os.Chmod
+	must(t, folder.claim(t.Context()))
+	assertFresh(t, folder)
 }
 
 func TestMountedFolderIsKept(t *testing.T) {
@@ -572,7 +652,7 @@ func TestMountedFolderIsKept(t *testing.T) {
 						t.Errorf("error = %v, want ErrMounted", err)
 					}
 
-					assertSays(t, err, strconv.Quote(shorten(mounted)))
+					assertSays(t, err, strconv.Quote(mounted))
 				}
 			})
 
@@ -604,6 +684,11 @@ func TestOtherMountsDoNotMatter(t *testing.T) {
 
 	folder := claimed(t)
 	listMount(t, folder, filepath.Dir(folder.path))
+	must(t, folder.Remove(t.Context()))
+
+	// The longest line, with its line break, is 1 MiB.
+	must(t, folder.claim(t.Context()))
+	write(t, folder.mounts, strings.Repeat("x", 1<<20-1)+"\n")
 	must(t, folder.Remove(t.Context()))
 }
 
@@ -731,6 +816,19 @@ func TestErrorsNameCauseAndAdvice(t *testing.T) {
 	}
 }
 
+func TestTooManyOpenFiles(t *testing.T) {
+	t.Parallel()
+
+	folder := newCopy("/copies/project")
+	err := folder.cannotRemove("/copies/project/deep", &fs.PathError{Op: "openat", Path: "deep", Err: syscall.EMFILE})
+
+	if !errors.Is(err, syscall.EMFILE) || strings.Contains(err.Error(), "program") {
+		t.Errorf("error = %v, want one caused by the limit, and not to blame a program", err)
+	}
+
+	assertSays(t, err, `"/copies/project/deep"`, "ulimit -Hn", `nothing is mounted in "/copies/project"`)
+}
+
 func TestShorten(t *testing.T) {
 	t.Parallel()
 
@@ -797,7 +895,7 @@ func TestNothingStaysOpen(t *testing.T) { //nolint:paralleltest // Other tests o
 		must(t, folder.claim(t.Context()))
 
 		// The ways out after another program has interfered.
-		for _, point := range []string{"parent looked at", "folder looked at", "folder is closed", "folder unlocked"} {
+		for _, point := range []string{"parent looked at", "folder looked at", "folder is closed", "folder compared", "folder unlocked"} {
 			path := folder.path
 			if point == "parent looked at" {
 				path = filepath.Dir(path)

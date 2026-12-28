@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"strings"
+	"syscall"
 )
 
 var (
@@ -18,7 +19,7 @@ var (
 	ErrUnknownMounts = errors.New("womm could not read the system's list of what is mounted, so it left its clean copy alone: removing it could delete what is mounted there. Make /proc available as usual and try again. Before you remove the copy by hand, make sure that nothing is mounted in it")
 	// ErrTooDeep means that the copy holds more folders inside each other than
 	// womm removes.
-	ErrTooDeep = errors.New("womm's clean copy holds too many folders inside each other here for womm to remove them. Make sure that nothing is mounted in the copy, remove it with `rm -rf` and try again. Then correct the check that makes them")
+	ErrTooDeep = errors.New("womm's clean copy holds too many folders inside each other for womm to remove them. Make sure that nothing is mounted in the copy, remove it with `rm -rf` and try again. Then correct the check that makes them")
 
 	errReplaced = errors.New("another program replaced it at that moment")
 )
@@ -45,6 +46,10 @@ func reason(err error) error {
 }
 
 func (c *Copy) cannotRemove(path string, err error) error {
+	if errors.Is(err, syscall.EMFILE) {
+		return fmt.Errorf("womm could not remove %q, which belongs to its clean copy: %w. It needs one open file for each folder above that one. Raise the hard limit on open files, which `ulimit -Hn` shows, to 2048 or more and try again. If you cannot, make sure that nothing is mounted in %q, and remove that folder by hand with `rm -rf`", shorten(path), reason(err), c.path)
+	}
+
 	return fmt.Errorf("womm could not remove %q, which belongs to its clean copy: %w. Make sure that no program is still using the copy, and try again. If that does not help, make sure that nothing is mounted in %q, and remove that folder by hand, with sudo if a container or another user made files in it", shorten(path), reason(err), c.path)
 }
 

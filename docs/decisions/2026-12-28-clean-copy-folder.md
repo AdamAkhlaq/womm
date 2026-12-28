@@ -13,7 +13,7 @@ Everything was tried on Linux. The tests also run on macOS in CI, and what only 
 **Do not keep anything of your own in womm's cache folder.** Whatever is in the place of a copy is deleted without a question when the next run starts in that working folder.
 
 - `internal/storage` makes sure that womm's folder is a real folder, belongs to the user, is closed to others and is outside the project. It also resolves the links above it.
-- `copies` is the only folder between that one and the copy. `internal/cleancopy` stops with `ErrLinkedFolder` if it is a link or no folder.
+- `copies` is the only folder between that one and the copy. `internal/cleancopy` stops with `ErrLinkedFolder` if it is a link or no folder. So `copies` alone cannot be linked to another disk. Linking the whole cache folder there still works, and on Linux so does `XDG_CACHE_HOME`.
 - At the copy's own path, a folder is emptied and removed. Of a link, a file, a named pipe or anything else, only the name is deleted. None of them is opened.
 
 There is no marker that says which folder womm made. An inode number does not identify one: ext4 gives the number of a removed folder to the next one at once. A marker would also have refused what a surviving process leaves.
@@ -29,7 +29,7 @@ A kill at any point leaves part of a copy, an empty folder or nothing. The next 
   - On Linux, the mode is changed through a handle to the folder, after comparing it. In 20,000 removals, while another process kept swapping a closed folder with a hard link, the linked file's mode never changed. Changing it by name went wrong in 7,007 of 20,000.
   - macOS has no handle for a folder that may not be read. There, womm uses the path `/.vol/<device>/<inode number>`, which leads to that folder whatever has taken its name. One race remains: the folder would have to be deleted, and its number given to another file of the user's, between two steps of the removal. APFS counts its numbers upwards, so this should not happen, but it was not tried.
 - **A context** is checked before each entry. What an interrupted removal leaves, the next `Claim` clears.
-- **At most 1,024 folders inside each other** are removed, the copy included. Beyond that womm stops with `ErrTooDeep`. It holds one open file for each level, because going back up by `..` could lead out of the copy if a program moves a folder.
+- **At most 1,024 folders inside each other** are removed, the copy included. Beyond that womm stops with `ErrTooDeep`. It holds one open file for each level, because going back up by `..` could lead out of the copy if a program moves a folder. Where the hard limit on open files is lower than that, a copy may fail below 1,024 levels, and the error says which limit to raise.
 - **What cannot be removed** gives an error that names the path. Files that a container made as another user are the likely case. Each later run stops in the same way until they are gone.
 
 ## Something mounted in the copy

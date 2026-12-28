@@ -57,7 +57,7 @@ func (r *removal) path() string {
 // removeEntry deletes one entry of a folder, whatever it is.
 func (r *removal) removeEntry(ctx context.Context, parent *os.Root, name string) error {
 	if ctx.Err() != nil {
-		return fmt.Errorf("womm stopped before it had removed all of its clean copy at %q: %w", r.Copy.path, context.Cause(ctx))
+		return fmt.Errorf("womm stopped before it had removed all of its clean copy at %q: %w. The next run in the same working folder removes the rest", r.Copy.path, context.Cause(ctx))
 	}
 
 	info, err := parent.Lstat(name)
@@ -82,18 +82,20 @@ func (r *removal) removeEntry(ctx context.Context, parent *os.Root, name string)
 // empty deletes everything in a folder.
 func (r *removal) empty(ctx context.Context, parent *os.Root, name string, info fs.FileInfo) error {
 	if r.device(info) != r.onDevice {
-		return fmt.Errorf("%q: %w", shorten(r.path()), ErrMounted)
+		return fmt.Errorf("%q: %w", r.path(), ErrMounted)
 	}
 
 	if len(r.names) >= r.maxDepth {
-		return fmt.Errorf("%q: %w", shorten(r.path()), ErrTooDeep)
+		return fmt.Errorf("%q: %w. One of them is %q", r.Copy.path, ErrTooDeep, shorten(r.path()))
 	}
 
 	r.reached("folder looked at")
 
 	folder, err := r.open(parent, name, info)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil
+		if _, goneErr := parent.Lstat(name); errors.Is(goneErr, fs.ErrNotExist) {
+			return nil
+		}
 	}
 
 	if err != nil {
@@ -127,7 +129,7 @@ func (r *removal) open(parent *os.Root, name string, info fs.FileInfo) (*os.Root
 	if errors.Is(err, fs.ErrPermission) {
 		r.reached("folder is closed")
 
-		if unlockErr := unlock(parent, name, info); unlockErr != nil {
+		if unlockErr := r.unlock(parent, name, info); unlockErr != nil {
 			return nil, unlockErr
 		}
 
@@ -152,12 +154,12 @@ func (r *removal) open(parent *os.Root, name string, info fs.FileInfo) (*os.Root
 // unlock lets the owner open a folder that could not be opened. It must not go by
 // the folder's name: that may lead to a hard link to a file of the project's by
 // now, whose mode would change with it.
-func unlock(parent *os.Root, name string, info fs.FileInfo) error {
+func (c *Copy) unlock(parent *os.Root, name string, info fs.FileInfo) error {
 	if runtime.GOOS == "darwin" {
 		// This path leads to whatever has the inode number, wherever it is.
 		status := system(info)
 
-		return os.Chmod(fmt.Sprintf("/.vol/%d/%d", status.Dev, status.Ino), folderMode) //nolint:gosec // The owner needs to open a folder.
+		return c.unlockAt(fmt.Sprintf("/.vol/%d/%d", status.Dev, status.Ino))
 	}
 
 	handle, err := parent.OpenFile(name, openPath|syscall.O_DIRECTORY, 0)
@@ -171,7 +173,17 @@ func unlock(parent *os.Root, name string, info fs.FileInfo) error {
 	}
 
 	// A handle of this kind takes no chmod itself.
-	return os.Chmod(fmt.Sprintf("/proc/self/fd/%d", handle.Fd()), folderMode) //nolint:gosec // The owner needs to open a folder.
+	return c.unlockAt(fmt.Sprintf("/proc/self/fd/%d", handle.Fd()))
+}
+
+func (c *Copy) unlockAt(path string) error {
+	c.reached("folder compared")
+
+	if err := c.chmod(path, folderMode); err != nil {
+		return fmt.Errorf("its permissions could not be changed through %s: %w", path, reason(err))
+	}
+
+	return nil
 }
 
 // list returns the names in an open folder, and makes sure that the owner may
@@ -224,7 +236,7 @@ func (c *Copy) checkMounts() error {
 		// The kernel writes these characters in octal, and no others.
 		point := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`).Replace(fields[mountPoint])
 		if point == c.path || strings.HasPrefix(point, c.path+"/") {
-			return fmt.Errorf("%q: %w", shorten(point), ErrMounted)
+			return fmt.Errorf("%q: %w", point, ErrMounted)
 		}
 	}
 
