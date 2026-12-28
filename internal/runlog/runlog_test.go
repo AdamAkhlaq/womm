@@ -2,6 +2,7 @@ package runlog
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -127,6 +128,7 @@ func strays(t *testing.T, folder string) []string {
 		"0000000000900-raaaaaaaaaaaa",
 		"1000000000000000000-raaaaaaaaaaaa",
 		"-00000000900-raaaaaaaaaaaa",
+		"000000000900-saaaaaaaaaaaa",
 	} {
 		path := filepath.Join(folder, name)
 		mkdir(t, path)
@@ -336,7 +338,7 @@ func TestHighNumbers(t *testing.T) {
 	mkdir(t, highest)
 
 	_, err := Start(folder, "rbbbbbbbbbbbb")
-	assertAdvice(t, err, "move it away")
+	assertAdvice(t, err, "Move it away")
 	assertAdvice(t, err, highest)
 
 	if err := os.Remove(highest); err != nil {
@@ -359,7 +361,10 @@ func TestStartRefuses(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "missing")
 
 	for name, test := range map[string]struct{ folder, id, advice string }{
+		"no folder":            {"", id, "report it"},
 		"relative folder":      {"logs", id, "report it"},
+		"folder with dots":     {folder + "/x/..", id, "report it"},
+		"folder with a slash":  {folder + "/", id, "report it"},
 		"missing folder":       {missing, id, "Make sure that"},
 		"file":                 {file, id, "Make sure that"},
 		"empty id":             {folder, "", "report it"},
@@ -377,6 +382,13 @@ func TestStartRefuses(t *testing.T) {
 
 			assertAdvice(t, err, test.advice)
 		})
+	}
+
+	_, err := Start(missing, id)
+	assertAdvice(t, err, fmt.Sprintf("Make sure that %q is a folder", missing))
+
+	if !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("%v does not wrap its cause", err)
 	}
 
 	t.Cleanup(func() {
@@ -398,9 +410,19 @@ func TestRunsCannotRead(t *testing.T) {
 
 	_, err := Runs(file)
 	assertAdvice(t, err, "Make sure that")
+	assertAdvice(t, err, fmt.Sprintf("the logs in %q", file))
 
-	if none := new(NoRunError); errors.As(err, &none) {
-		t.Errorf("%v says that there was no run", err)
+	if !errors.Is(err, syscall.ENOTDIR) {
+		t.Errorf("%v does not wrap its cause", err)
+	}
+
+	for _, folder := range []string{"", ".", "logs", t.TempDir() + "/", t.TempDir() + "/x/../logs"} {
+		runs, err := Runs(folder)
+		if runs != nil {
+			t.Errorf("%q has the runs %v", folder, runs)
+		}
+
+		assertAdvice(t, err, "report it")
 	}
 
 	assertAdvice(t, Run{number: 1, path: filepath.Join(file, "run")}.Prune(1), "Make sure that")
@@ -491,6 +513,8 @@ func TestLogPathRefuses(t *testing.T) {
 		Check(`a\b`),
 		Check("Unit"),
 		Check("a.b"),
+		Check("a_b"),
+		Check("a b"),
 		Check("unit\n"),
 		Check("a\x00b"),
 		Check("é"),
@@ -567,6 +591,33 @@ func TestPrune(t *testing.T) {
 	}
 }
 
+func TestPruneLeavesNewerRuns(t *testing.T) {
+	t.Parallel()
+
+	folder := t.TempDir()
+	oldest, older, current := start(t, folder), start(t, folder), start(t, folder)
+
+	// As from a caller that has the wrong run.
+	if err := older.Prune(0); err != nil {
+		t.Error(err)
+	}
+
+	assertRuns(t, folder, current, older)
+
+	if _, err := os.Lstat(oldest.path); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("%q is still there (stat gave %v)", oldest.path, err)
+	}
+
+	forged := Run{ID: "raaaaaaaaaaaa", number: 900, path: filepath.Join(folder, "000000000900-raaaaaaaaaaaa")}
+	mkdir(t, forged.path)
+
+	if err := current.Prune(1); err != nil {
+		t.Error(err)
+	}
+
+	assertRuns(t, folder, forged, current)
+}
+
 func TestPruneDoesNotFollowLinks(t *testing.T) {
 	t.Parallel()
 
@@ -617,24 +668,28 @@ func TestPruneCarriesOnAfterAFailure(t *testing.T) {
 	t.Parallel()
 
 	folder := t.TempDir()
-	first, second, third, last := start(t, folder), start(t, folder), start(t, folder), start(t, folder)
-	broken := errors.New("broken")
+	first, second, third, fourth := start(t, folder), start(t, folder), start(t, folder), start(t, folder)
+	last := start(t, folder)
+	broken := map[string]error{second.path: errors.New("broken"), fourth.path: errors.New("stuck")}
 
 	err := last.prune(1, func(path string) error {
-		if path == second.path {
-			return broken
+		if failure := broken[path]; failure != nil {
+			return failure
 		}
 
 		return os.RemoveAll(path)
 	})
 
-	if !errors.Is(err, broken) {
-		t.Errorf("got %v, want %v", err, broken)
+	for path, failure := range broken {
+		if !errors.Is(err, failure) {
+			t.Errorf("got %v, want it to include %v", err, failure)
+		}
+
+		assertAdvice(t, err, path)
 	}
 
 	assertAdvice(t, err, "by hand")
-	assertAdvice(t, err, second.path)
-	assertRuns(t, folder, last, second)
+	assertRuns(t, folder, last, fourth, second)
 
 	for _, run := range []Run{first, third} {
 		if _, err := os.Lstat(run.path); !errors.Is(err, fs.ErrNotExist) {

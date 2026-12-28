@@ -37,15 +37,16 @@ type Run struct {
 }
 
 // Start makes the folder for the logs of a new run, which becomes the most recent
-// one. It takes the absolute path of the logs folder, which must exist, and the
-// new run's id.
+// one. It takes the logs folder, which must exist, and the new run's id. The folder
+// is given as a clean absolute path, must be private to the user, and is trusted
+// as it is.
 //
 // The caller holds the lock of the working folder. Without it, two runs that
 // start at once still get a folder each, but they may get the same number, and
 // their ids then decide which counts as the more recent.
 func Start(folder, id string) (Run, error) {
-	if !filepath.IsAbs(folder) {
-		return Run{}, fault("the logs folder %q is not an absolute path", folder)
+	if err := checkFolder(folder); err != nil {
+		return Run{}, err
 	}
 
 	runs, err := list(folder)
@@ -57,7 +58,7 @@ func Start(folder, id string) (Run, error) {
 
 	if len(runs) > 0 {
 		if runs[0].number == lastNumber {
-			return Run{}, fmt.Errorf("the folder %q has the highest number that a run can have, so no run can follow it. womm did not make it, so move it away and try again", runs[0].path)
+			return Run{}, fmt.Errorf("the folder %q has the highest number that a run can have, so no run can follow it. Move it away, with any other folder there that has a number nearly as high, and try again", runs[0].path)
 		}
 
 		number = runs[0].number + 1
@@ -78,14 +79,28 @@ func Start(folder, id string) (Run, error) {
 
 // Runs returns the runs whose logs are still kept, the most recent first. That
 // one may still be running, and may have no logs yet. The error is a *NoRunError
-// if there are none. No lock is needed.
+// if there are none. It takes the same path as Start, and needs no lock.
 func Runs(folder string) ([]Run, error) {
+	if err := checkFolder(folder); err != nil {
+		return nil, err
+	}
+
 	runs, err := list(folder)
 	if err == nil && len(runs) == 0 {
 		err = &NoRunError{Folder: folder}
 	}
 
 	return runs, err
+}
+
+// checkFolder refuses a path that is not clean, because joining a name to it
+// would drop a ".." together with a link before it, and lead somewhere else.
+func checkFolder(folder string) error {
+	if !filepath.IsAbs(folder) || folder != filepath.Clean(folder) {
+		return fault("the logs folder %q is not an absolute path in its shortest form", folder)
+	}
+
+	return nil
 }
 
 func list(folder string) ([]Run, error) {
