@@ -60,11 +60,10 @@ func open(ctx context.Context, g *git.Git, s *storage.Storage, project *git.Repo
 	}
 
 	format := strings.TrimSpace(string(output))
-	borrowed := filepath.Join(project.CommonDir, "objects")
 
-	if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
-		if err := create(ctx, g, path, format, beforeRename); err != nil {
-			return nil, fmt.Errorf("womm could not make its storage for snapshots at %q: %w", path, err)
+	if _, missing := os.Lstat(path); errors.Is(missing, fs.ErrNotExist) {
+		if createErr := create(ctx, g, path, format, beforeRename); createErr != nil {
+			return nil, fmt.Errorf("womm could not make its storage for snapshots at %q: %w", path, createErr)
 		}
 	}
 
@@ -73,12 +72,25 @@ func open(ctx context.Context, g *git.Git, s *storage.Storage, project *git.Repo
 		store.hashLength = sha256Length
 	}
 
+	// This comes before git runs in the store, because git would wait for ever on
+	// a named pipe here.
+	alternates := filepath.Join(path, "objects", "info", "alternates")
+
+	current, err := readRegular(alternates)
+	if err != nil {
+		return nil, unusable(path, "has something other than a file at objects/info/alternates")
+	}
+
 	if err := store.inspect(ctx, format); err != nil {
 		return nil, err
 	}
 
-	if err := borrow(s, path, borrowed); err != nil {
-		return nil, err
+	// Git reads the project's objects through this file, and follows the project's
+	// own alternates from there.
+	if want := alternatesLine(filepath.Join(project.CommonDir, "objects")); current != want {
+		if err := s.WriteFile(alternates, []byte(want)); err != nil {
+			return nil, err
+		}
 	}
 
 	return store, nil
@@ -165,36 +177,29 @@ func unusable(path, reason string) error {
 	return fmt.Errorf("%q %s: %w", path, reason, ErrUnusableStore)
 }
 
-// borrow makes the store read the project's objects, and those that the project
-// itself borrows, which git follows from there.
-func borrow(s *storage.Storage, path, borrowed string) error {
-	alternates := filepath.Join(path, "objects", "info", "alternates")
-	want := alternatesLine(borrowed)
-
-	if holds(alternates, want) {
-		return nil
-	}
-
-	return s.WriteFile(alternates, []byte(want))
-}
-
-// holds says whether a regular file has exactly this content. Opening a named
-// pipe in the ordinary way would wait for ever, and so would reading one.
-func holds(path, want string) bool {
+// readRegular returns the content of a file, or nothing if it cannot be opened.
+// It returns an error if there is something other than a regular file. It opens
+// the path once and without waiting, and asks what it has opened, so it never
+// waits on a named pipe.
+func readRegular(path string) (string, error) {
 	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0) //nolint:gosec // The file is in womm's own folder.
 	if err != nil {
-		return false
+		return "", nil // The file is then written anew.
 	}
 	defer func() { _ = file.Close() }()
 
 	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		return false
+	if err != nil {
+		return "", err
 	}
 
-	got, err := io.ReadAll(io.LimitReader(file, int64(len(want))+1))
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%q is not a regular file", path)
+	}
 
-	return err == nil && string(got) == want
+	content, err := io.ReadAll(file)
+
+	return string(content), err
 }
 
 // alternatesLine writes an absolute path as git reads it from an alternates

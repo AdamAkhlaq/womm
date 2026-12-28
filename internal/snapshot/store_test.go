@@ -157,19 +157,6 @@ func TestOpenRepairsAlternates(t *testing.T) {
 		"missing":        func() { remove(t, alternates) },
 		"without folder": func() { remove(t, info) },
 		"empty":          func() { write(t, alternates, "") },
-		// Opening the first would wait for a writer, and reading the second for what
-		// its writer sends.
-		"a named pipe": func() { pipe(t, alternates) },
-		"a named pipe with a writer": func() {
-			pipe(t, alternates)
-
-			writer, err := os.OpenFile(alternates, os.O_RDWR, 0) //nolint:gosec // The path is in the test's own folder.
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			t.Cleanup(func() { _ = writer.Close() })
-		},
 		"longer": func() {
 			write(t, alternates, want+"/missing\n")
 		},
@@ -193,12 +180,42 @@ func TestOpenRepairsAlternates(t *testing.T) {
 	}
 }
 
-func pipe(t *testing.T, path string) {
+func makePipe(t *testing.T, path string) {
 	t.Helper()
-	remove(t, path)
 
 	if err := syscall.Mkfifo(path, 0o600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// openPipe makes a named pipe and holds it open for writing.
+func openPipe(t *testing.T, path string) {
+	t.Helper()
+	makePipe(t, path)
+
+	writer, err := os.OpenFile(path, os.O_RDWR, 0) //nolint:gosec // The path is in the test's own folder.
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = writer.Close() })
+}
+
+// Opening the first pipe in the ordinary way would wait for a writer, and
+// reading the second for what its writer sends.
+func TestReadRegularNeverWaits(t *testing.T) {
+	t.Parallel()
+
+	folder := t.TempDir()
+	quiet, open := filepath.Join(folder, "quiet"), filepath.Join(folder, "open")
+
+	makePipe(t, quiet)
+	openPipe(t, open)
+
+	for _, path := range []string{quiet, open, folder} {
+		if got, err := readRegular(path); err == nil {
+			t.Errorf("%s: got %q, want an error", path, got)
+		}
 	}
 }
 
@@ -248,6 +265,21 @@ func TestOpenRefusesWhatIsNotItsStore(t *testing.T) {
 			t.Helper()
 
 			if err := os.Rename(filepath.Join(gittest.New(t).Dir(), ".git"), path); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		"a named pipe for alternates": {"has something other than a file at", func(t *testing.T, _ *gittest.Repo, path string) {
+			t.Helper()
+			gittest.NewIn(t, path, "--bare")
+
+			// With a writer, a git that opens the pipe ends when this process does.
+			openPipe(t, filepath.Join(path, "objects", "info", "alternates"))
+		}},
+		"a folder for alternates": {"has something other than a file at", func(t *testing.T, _ *gittest.Repo, path string) {
+			t.Helper()
+			gittest.NewIn(t, path, "--bare")
+
+			if err := os.Mkdir(filepath.Join(path, "objects", "info", "alternates"), 0o700); err != nil {
 				t.Fatal(err)
 			}
 		}},

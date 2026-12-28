@@ -9,7 +9,7 @@ These choices add to section 7 of the [build plan](../plan.md). None of them cha
 - **What it is:** one bare repository for each project, at the path that `internal/storage` gives, shared by all worktrees of the project. It holds only what womm makes or fetches. Everything else is read from the project through `objects/info/alternates`, which names the `objects` folder of the project's common git directory.
 - **A project that borrows objects itself,** as after `git clone --reference`, needs nothing more, because git follows the project's own alternates from there, relative ones included. Git follows at most six such steps. The store takes one of them and the clean copy will take another, so a project that is six steps from its objects works by itself but not through the store. womm then shows git's own reason and says how to give the project copies of its own.
 - **Reading never touches the project.** Opening the store, `Exact`, `Tree` and `ReadFile` leave every file and time in it as they were, which the tests check. Writing through the store can change times in the project: see "Writing can renew times in the project" below.
-- **Checked at every opening:** the alternates file is compared with what it should hold and written whole if it differs. womm therefore repairs a store whose alternates are missing, lead elsewhere or are not a regular file. It never waits on a named pipe there.
+- **Checked at every opening:** the alternates file is compared with what it should hold and written whole if it differs. womm therefore repairs a store whose alternates are missing or lead elsewhere.
 - **Paths:** a path is written as it is, and only one that holds a line break is put in quotes with escapes, which git understands. On macOS and Linux that covers every path, so none is refused.
 - **A project that moves** gets a new id and so a new store. The old one stays until it is removed. If another project takes the old place, it takes over the old store, whose borrowed objects are then the new project's.
 - **Object format:** the store has the format of its project, SHA-1 or SHA-256, and both are tested. If a project of the other format takes the place of the first, womm refuses the store.
@@ -22,7 +22,7 @@ These choices add to section 7 of the [build plan](../plan.md). None of them cha
 
 ## When womm refuses it
 
-womm refuses anything in the store's place that is not a real folder, that git cannot read as a repository, that is not bare, or that has the other object format. The folders `objects` and `objects/info` in it must be real too, because through a link womm would replace the alternates of the project or of another repository. Only `objects/info` may be missing, and womm makes it. It changes and deletes nothing then. The error names the place and says to remove it when no womm is running, which costs nothing but time. The error does not name `womm clean`, which does not exist yet.
+womm refuses anything in the store's place that is not a real folder, that git cannot read as a repository, that is not bare, or that has the other object format. The folders `objects` and `objects/info` in it must be real too, because through a link womm would replace the alternates of the project or of another repository. Only `objects/info` may be missing, and womm makes it. A named pipe or a folder in place of the alternates file is refused before git runs in the store: git 2.56.1 opens that file even for `rev-parse`, and would wait on the pipe for ever. womm changes and deletes nothing then. The error names the place and says to remove it when no womm is running, which costs nothing but time. The error does not name `womm clean`, which does not exist yet.
 
 Whether the store is bare is read from its own configuration file. `git rev-parse --is-bare-repository` also believes a `core.bare` in the environment, and would call a good store bad.
 
@@ -84,7 +84,7 @@ Nothing in womm does such a write yet. The pull requests that follow will, and t
 
 ## Versions of git
 
-Everything used is in git 2.38: `git init` with `--object-format`, `--initial-branch` and `--template`, `rev-parse --show-object-format`, `cat-file --batch-check` and `rev-list --missing=print`. Older versions ignore the settings that they do not know. The tests of this package passed with 2.38.0, 2.43.0, 2.54.0 and 2.55.0.
+Everything used is in git 2.38: `git init` with `--object-format`, `--initial-branch` and `--template`, `rev-parse --show-object-format`, `cat-file --batch-check` and `rev-list --missing=print`. Older versions ignore the settings that they do not know. The tests of this package passed with 2.38.0, 2.43.0, 2.54.0, 2.55.0 and 2.56.1.
 
 ## For the pull requests that follow
 
