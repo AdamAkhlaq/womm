@@ -599,6 +599,16 @@ func assertStopped(t *testing.T, repo *gittest.Repo, flag *string, command int) 
 	case err := <-result:
 		t.Logf("Resolve ended before command %d with: %v", command, err)
 
+		// On macOS a read from a named pipe holds a thread that closing the pipe
+		// does not free, so it has to be given something to read.
+		if _, err := started.WriteString("over\n"); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := <-waiting; err != nil {
+			t.Error(err)
+		}
+
 		return false
 	}
 
