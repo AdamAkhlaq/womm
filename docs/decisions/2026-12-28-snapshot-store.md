@@ -2,12 +2,12 @@
 
 28 December 2026
 
-These choices add to section 7 of the [build plan](../plan.md). None of them changes a decision in it. They describe `internal/snapshot`, which keeps what a run tests as a commit in womm's own git storage. So far it holds the store and the snapshot of an exact commit. The merge result and work in progress follow.
+These choices add to section 7 of the [build plan](../plan.md). None of them changes a decision in it, and one is an exception to principle 3, which the maintainer has made: see "Writing can renew times in the project". They describe `internal/snapshot`, which keeps what a run tests as a commit in womm's own git storage. So far it holds the store and the snapshot of an exact commit. The merge result and work in progress follow.
 
 ## The store
 
 - **What it is:** one bare repository for each project, at the path that `internal/storage` gives, shared by all worktrees of the project. It holds only what womm makes or fetches. Everything else is read from the project through `objects/info/alternates`, which names the `objects` folder of the project's common git directory.
-- **A project that borrows objects itself,** as after `git clone --reference`, needs nothing more, because git follows the project's own alternates from there, relative ones included. Git follows at most six such steps. The store takes one of them and the clean copy will take another, so a project that is six steps from its objects works by itself but not through the store. womm then shows git's own reason and says how to give the project copies of its own.
+- **A project that borrows objects itself,** as after `git clone --reference`, needs nothing more, because git follows the project's own alternates from there, relative ones included. Git follows at most six such steps. The store takes one of them and the clean copy will take another, so a project that is six steps from its objects works by itself but not through the store. womm then shows git's own words and says how to give the project copies of its own: `git repack -a`, and only after that the removal of its alternates file. It does not suggest `-d`, which would at once remove packed work that nothing refers to any more, such as a dropped stash.
 - **Reading never touches the project.** Opening the store, `Exact`, `Tree` and `ReadFile` leave every file and time in it as they were, which the tests check. Writing through the store can change times in the project: see "Writing can renew times in the project" below.
 - **Checked at every opening:** the alternates file is compared with what it should hold and written whole if it differs. womm therefore repairs a store whose alternates are missing or lead elsewhere.
 - **Paths:** a path is written as it is, and only one that holds a line break is put in quotes with escapes, which git understands. On macOS and Linux that covers every path, so none is refused.
@@ -24,7 +24,7 @@ These choices add to section 7 of the [build plan](../plan.md). None of them cha
 
 womm refuses anything in the store's place that is not a real folder, that git cannot read as a repository, that is not bare, or that has the other object format. The folders `objects` and `objects/info` in it must be real too, because through a link womm would replace the alternates of the project or of another repository. Only `objects/info` may be missing, and womm makes it. A named pipe or a folder in place of the alternates file is refused before git runs in the store: git 2.56.1 opens that file even for `rev-parse`, and would wait on the pipe for ever. womm changes and deletes nothing then. The error names the place and says to remove it when no womm is running, which costs nothing but time. The error does not name `womm clean`, which does not exist yet.
 
-Whether the store is bare is read from its own configuration file. `git rev-parse --is-bare-repository` also believes a `core.bare` in the environment, and would call a good store bad.
+Whether the store is bare comes from `git rev-parse --is-bare-repository`. With `core.bare=true` passed on the command, as below, git answers from the store's own file, whatever the environment says. That saves a separate command to read the file.
 
 A sound bare repository in that place is taken to be womm's, whoever made it, and its alternates are replaced. Only the user can reach the folder, and its name holds a hash, so nothing else belongs there.
 
@@ -36,7 +36,7 @@ These settings go on every command in the store, with `-c`. The store's own conf
 
 | Setting | Why |
 |---|---|
-| `core.bare=true` | A `core.bare=false` in the environment would make git take the store for a repository with a working tree |
+| `core.bare=true` | A `core.bare=false` in the environment would make git take the store for a repository with a working tree. The setting does not hide one that really has a working tree |
 | `core.hooksPath=/dev/null` | No hook from a folder that the developer has configured, nor from the store's own |
 | `hook.reference-transaction.enabled=false`, `hook.post-index-change.enabled=false` | Since 2.54 git also runs hooks that are written in configuration files, and `core.hooksPath` does not stop them. These two events are the ones that commands in a bare repository cause |
 | `maintenance.auto=false` | No clean-up or background process after a fetch |
@@ -52,7 +52,7 @@ These settings go on every command in the store, with `-c`. The store's own conf
 - **The check that everything is there** takes two commands. `git rev-list --objects --no-walk --quiet --missing=print` looks up every folder and file of the commit and prints what is missing. `git ls-tree -r` then reads every folder. Both are needed: where the file of a folder's object is empty, as after a power loss, `rev-list` leaves out all that the folder holds and still succeeds, with git 2.43, 2.54 and 2.55. `ls-tree` fails there, but does not look for the files.
 - **What the check does not see:** a file whose object is there but damaged, since no file is read. Submodules are skipped, since their commits are not in the project.
 - **What it costs:** for 100,000 files, 0.1 to 0.2 seconds for the first command and under 0.1 for the second. The first takes 1 to 2 seconds when all the files are missing.
-- **When git itself reports a problem,** such as a damaged object or alternates that it does not follow, the error shows git's own words and does not say that the commit is unknown or incomplete.
+- **What git prints is shown, not judged.** When an object is not there, the error says so and adds whatever git printed while it looked, which may be the reason, such as alternates that it does not follow, or an unrelated warning. Only an object that is there but cannot be read gives an error of its own.
 - **A partial clone** passes if it happens to hold every file of the commit, as it does for the commit that is checked out. Otherwise womm stops and suggests `git fetch --refetch --no-filter origin`, which was tested. A history with holes in it is not looked for.
 - **A shallow clone** is fine.
 - **What can mark a commit:** a snapshot whose `Kind` is `Exact`, and then only the commit in its `Commit`. Later kinds are new values of `Kind`, and none of them can mark anything. When a branch already contains its base, the merge result is the branch's own files, so the snapshot to take is the exact one. The zero value of `Kind` is no kind, so an empty `Snapshot` never passes for an exact one. The fields are exported for now. The milestone that marks commits will hide them, or accept only a value that `Exact` has just returned.
@@ -73,7 +73,11 @@ Nothing in womm does such a write yet. The pull requests that follow will, and t
 - **Merging:** when the branch already contains its base, take the exact snapshot and do not merge.
 - **Work in progress:** start from a copy of the project's index, so that files which have not changed are not hashed again.
 
-**This is open.** Principle 3 of the plan says that a run writes nothing into the project, including its `.git` folder. Whether a renewed time may happen at all is for the maintainer to decide, and nothing here decides it.
+**This is accepted.** Principle 3 of the plan says that a run writes nothing into the project, including its `.git` folder. The maintainer decided on 28 December 2026 that renewed times are an exception, and this note records it: womm may renew the modification times of the project's existing object files, and never changes their content. The pull requests that write through the store:
+
+- keep it rare, in the two ways above,
+- document it for users, and
+- in tests that compare the project before and after, ignore only the times of object files and packs, and still compare everything else.
 
 ## Refs, growth and pruning
 

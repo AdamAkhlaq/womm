@@ -31,7 +31,7 @@ type Snapshot struct {
 // Exact returns the snapshot of one commit of the project, named by its full
 // hash. It returns ErrNotFullHash, ErrUnknownCommit, ErrNotCommit,
 // ErrIncompleteCommit when the project lacks some of the commit's files, or
-// ErrUnreadable when git reports a problem with the project's objects.
+// ErrUnreadable when some of it is damaged.
 func (s *Store) Exact(ctx context.Context, commit string) (Snapshot, error) {
 	if err := s.checkHash(commit); err != nil {
 		return Snapshot{}, err
@@ -45,7 +45,7 @@ func (s *Store) Exact(ctx context.Context, commit string) (Snapshot, error) {
 	switch strings.TrimSpace(string(found)) {
 	case "commit":
 	case commit + " missing":
-		return Snapshot{}, s.explainMissing(ctx, commit, fmt.Errorf("%s: %w", commit, ErrUnknownCommit))
+		return Snapshot{}, s.explainMissing(ctx, commit, commit, fmt.Errorf("%s: %w", commit, ErrUnknownCommit))
 	default:
 		return Snapshot{}, fmt.Errorf("%s: %w", commit, ErrNotCommit)
 	}
@@ -54,12 +54,17 @@ func (s *Store) Exact(ctx context.Context, commit string) (Snapshot, error) {
 		return Snapshot{}, completeErr
 	}
 
-	tree, err := s.Run(ctx, &git.Command{Args: []string{"rev-parse", "--verify", commit + "^{tree}"}})
+	output, err := s.Run(ctx, &git.Command{Args: []string{"rev-parse", "--verify", commit + "^{tree}"}})
 	if err != nil {
 		return Snapshot{}, err
 	}
 
-	return Snapshot{Kind: Exact, Commit: commit, Tree: strings.TrimSpace(string(tree))}, nil
+	tree := strings.TrimSpace(string(output))
+	if !s.isFullHash(tree) {
+		return Snapshot{}, fmt.Errorf("git gave %.200q as the top folder of commit %s, which is not a full hash. Check that the git on PATH is an ordinary git, then try again", tree, commit)
+	}
+
+	return Snapshot{Kind: Exact, Commit: commit, Tree: tree}, nil
 }
 
 // checkComplete makes sure that every folder of a commit can be read and that
@@ -68,44 +73,54 @@ func (s *Store) checkComplete(ctx context.Context, commit string) error {
 	// This prints only the objects that are missing, each after a question mark.
 	missing, err := s.Run(ctx, &git.Command{Args: []string{"rev-list", "--objects", "--no-walk", "--quiet", "--missing=print", commit}})
 	if err != nil {
-		return unreadable(commit, err)
+		return unreadable("commit "+commit, err)
 	}
 
 	if first, _, found := strings.Cut(string(missing), "\n"); found {
-		return s.explainMissing(ctx, strings.TrimPrefix(first, "?"),
-			fmt.Errorf("commit %s lacks %d files or folders: %w", commit, strings.Count(string(missing), "\n"), ErrIncompleteCommit))
+		object := strings.TrimPrefix(first, "?")
+
+		return s.explainMissing(ctx, commit, object, fmt.Errorf("commit %s lacks %d files or folders, among them object %s: %w",
+			commit, strings.Count(string(missing), "\n"), object, ErrIncompleteCommit))
 	}
 
 	// Where the file of a folder's object is empty, rev-list leaves out all that
 	// the folder holds and still succeeds. This fails.
 	if _, err := s.Tree(ctx, commit); err != nil {
-		return unreadable(commit, err)
+		return unreadable("commit "+commit, err)
 	}
 
 	return nil
 }
 
-// explainMissing returns the given error for an object that git did not find,
-// or git's own reason if it has one: the object is there but damaged, or git
-// did not look in every place that the project borrows from.
-func (s *Store) explainMissing(ctx context.Context, object string, missing error) error {
-	// This looks no further than whether there is such an object, and is silent
-	// if there is none.
+// explainMissing returns the error for an object of a commit that git did not
+// find. That is the given error, with anything that git printed while it looked,
+// or ErrUnreadable if the object is there after all but damaged.
+func (s *Store) explainMissing(ctx context.Context, commit, object string, missing error) error {
+	// This asks only whether there is such an object, and exits with 1 if not.
 	_, err := s.Run(ctx, &git.Command{Args: []string{"cat-file", "-e", object}})
+
+	if failure, ok := errors.AsType[*git.CommandError](err); ok && failure.ExitCode == 1 {
+		if failure.Stderr == "" {
+			return missing
+		}
+
+		return fmt.Errorf("%w\nGit also printed: %s\n%s", missing, failure.Stderr, chainAdvice)
+	}
+
 	if err == nil {
 		_, err = s.Run(ctx, &git.Command{Args: []string{"cat-file", "-t", object}})
 	}
 
-	if failure, ok := errors.AsType[*git.CommandError](err); err == nil || (ok && failure.Stderr == "") {
+	if err == nil {
 		return missing
 	}
 
-	return unreadable(object, err)
+	return unreadable("commit "+commit+", object "+object, err)
 }
 
-func unreadable(object string, err error) error {
+func unreadable(what string, err error) error {
 	if failure, ok := errors.AsType[*git.CommandError](err); ok {
-		return fmt.Errorf("%s: git printed: %s\n%w", object, failure.Stderr, ErrUnreadable)
+		return fmt.Errorf("%s: git printed: %s\n%w", what, failure.Stderr, ErrUnreadable)
 	}
 
 	return err

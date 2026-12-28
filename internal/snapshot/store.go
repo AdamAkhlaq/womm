@@ -146,7 +146,8 @@ func (s *Store) inspect(ctx context.Context, format string) error {
 		}
 	}
 
-	found, err := s.Run(ctx, &git.Command{Args: []string{"rev-parse", "--show-object-format"}})
+	// Git answers the first from the store's own file, whatever the settings say.
+	facts, err := s.Run(ctx, &git.Command{Args: []string{"rev-parse", "--is-bare-repository", "--show-object-format"}})
 	if failure, ok := errors.AsType[*git.CommandError](err); ok {
 		return unusable(path, "is not a sound repository. Git printed: "+failure.Stderr)
 	}
@@ -155,19 +156,13 @@ func (s *Store) inspect(ctx context.Context, format string) error {
 		return err
 	}
 
-	if found := strings.TrimSpace(string(found)); found != format {
-		return unusable(path, fmt.Sprintf("holds %s objects, and the project holds %s", found, format))
-	}
+	bare, found, _ := strings.Cut(strings.TrimSpace(string(facts)), "\n")
 
-	// Only the file says what the store is. Everything else that git reads can
-	// be changed by womm's own settings and by the developer's.
-	bare, err := s.Run(ctx, &git.Command{Args: []string{"config", "--file", filepath.Join(path, "config"), "--type=bool", "core.bare"}})
-	if _, ok := errors.AsType[*git.CommandError](err); err != nil && !ok {
-		return err
-	}
-
-	if strings.TrimSpace(string(bare)) != "true" {
+	switch {
+	case bare != "true":
 		return unusable(path, "is not a bare repository")
+	case found != format:
+		return unusable(path, fmt.Sprintf("holds %s objects, and the project holds %s", found, format))
 	}
 
 	return nil
@@ -217,8 +212,9 @@ func alternatesLine(path string) string {
 //
 // A command that only reads never touches the project. One that writes an object
 // which the project already has makes git renew the modification time of the
-// project's own object file or pack. See the decision note on the snapshot store
-// before adding a command that writes.
+// project's own object file or pack, never its content. That is accepted, but
+// should stay rare. See the decision note on the snapshot store before adding a
+// command that writes.
 func (s *Store) Run(ctx context.Context, command *git.Command) ([]byte, error) {
 	return s.repository.Run(ctx, command)
 }
@@ -246,9 +242,13 @@ func (s *Store) ReadFile(ctx context.Context, commit, name string) ([]byte, erro
 // checkHash refuses the start of a longer hash too: 40 digits are a full hash
 // with SHA-1 and an abbreviation with SHA-256.
 func (s *Store) checkHash(commit string) error {
-	if len(commit) != s.hashLength || strings.Trim(commit, "0123456789abcdef") != "" {
+	if !s.isFullHash(commit) {
 		return fmt.Errorf("%q: %w", commit, ErrNotFullHash)
 	}
 
 	return nil
+}
+
+func (s *Store) isFullHash(text string) bool {
+	return len(text) == s.hashLength && strings.Trim(text, "0123456789abcdef") == ""
 }

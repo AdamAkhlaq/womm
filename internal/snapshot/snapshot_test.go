@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -227,8 +228,8 @@ func assertUnreadable(t *testing.T, store *Store, commit, reason string) {
 	t.Helper()
 
 	got, err := store.Exact(t.Context(), commit)
-	if !errors.Is(err, ErrUnreadable) || !strings.Contains(err.Error(), reason) || got != (Snapshot{}) {
-		t.Errorf("got %+v and %v, want ErrUnreadable with git's reason, which has %q in it", got, err, reason)
+	if !errors.Is(err, ErrUnreadable) || !strings.Contains(err.Error(), reason) || !strings.Contains(err.Error(), "commit "+commit) || got != (Snapshot{}) {
+		t.Errorf("got %+v and %v, want ErrUnreadable with the commit and git's reason, which has %q in it", got, err, reason)
 	}
 }
 
@@ -289,11 +290,104 @@ func TestExactAtEndOfLongChain(t *testing.T) {
 		}
 	}
 
-	run := prepared(t, repo, cacheDir)
-	assertUnreadable(t, run.opened(t), commit, "alternate")
+	// Work that only a pack holds and nothing refers to any more.
+	repo.Write("womm.yml", "stashed\n")
+	repo.Git("stash", "--quiet")
+	stash := repo.Git("rev-parse", "refs/stash")
+	repo.Git("repack", "-a", "-d", "-l", "--quiet")
+	repo.Git("stash", "drop", "--quiet")
 
-	// What the error says to do.
-	repo.Git("repack", "-a", "-d", "--quiet")
-	remove(t, filepath.Join(repo.Dir(), ".git", "objects", "info", "alternates"))
+	run := prepared(t, repo.AddWorktree("other"), cacheDir)
+
+	_, err := run.opened(t).Exact(t.Context(), commit)
+	if !errors.Is(err, ErrUnknownCommit) {
+		t.Fatalf("error = %v, want ErrUnknownCommit", err)
+	}
+
+	for _, want := range []string{"too deep", "`git repack -a` in", "`git rev-parse --git-path objects/info/alternates`"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %v, want it to contain %q", err, want)
+		}
+	}
+
+	// What the error says to do, in a linked worktree.
+	worktree := gittest.Open(t, run.folder)
+	worktree.Git("repack", "-a", "--quiet")
+	remove(t, worktree.Git("rev-parse", "--git-path", "objects/info/alternates"))
 	assertExact(t, run.opened(t), repo, commit)
+
+	if got := repo.Git("show", stash+":womm.yml"); got != "stashed" {
+		t.Errorf("the dropped stash holds %q", got)
+	}
+}
+
+// Git may print a warning that has nothing to do with the object it looks for.
+func TestExactKeepsItsAdviceDespiteWarnings(t *testing.T) {
+	t.Parallel()
+
+	for place, run := range hostile(t, [][2]string{{"core.fsync", "nonsense"}}) {
+		commit, store := head(t, run), run.opened(t)
+
+		entries, err := store.Tree(t.Context(), commit)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		lost := entries[0].Hash
+		remove(t, filepath.Join(run.project.CommonDir, "objects", lost[:2], lost[2:]))
+
+		unknown := strings.Repeat("1", len(commit))
+
+		for asked, want := range map[string]struct {
+			err   error
+			names string
+		}{
+			unknown: {ErrUnknownCommit, unknown},
+			commit:  {ErrIncompleteCommit, lost},
+		} {
+			_, err := store.Exact(t.Context(), asked)
+			if !errors.Is(err, want.err) || errors.Is(err, ErrUnreadable) {
+				t.Errorf("%s: error = %v, want %v", place, err, want.err)
+
+				continue
+			}
+
+			for _, part := range []string{asked, want.names, "core.fsync"} {
+				if !strings.Contains(err.Error(), part) {
+					t.Errorf("%s: error = %v, want it to contain %q", place, err, part)
+				}
+			}
+		}
+	}
+}
+
+func TestExactWhenGitMisbehaves(t *testing.T) {
+	t.Parallel()
+
+	installed, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for name, test := range map[string]struct {
+		command, answer, want string
+	}{
+		"looking up the commit fails": {"--batch-check", "exit 3", "exit code 3"},
+		"looking up the tree fails":   {"^{tree}", "exit 3", "exit code 3"},
+		"the tree is not a hash":      {"^{tree}", "echo nonsense; exit 0", "nonsense"},
+		"the tree is not there":       {"^{tree}", "exit 0", "not a full hash"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			fake := script(t, "git", "case \"$*\" in *'"+test.command+"'*) "+test.answer+" ;; esac\nexec '"+installed+"' \"$@\"\n")
+			repo, commit := committed(t)
+			store := prepared(t, repo, t.TempDir(), "PATH="+filepath.Dir(fake)).opened(t)
+
+			got, err := store.Exact(t.Context(), commit)
+			if err == nil || !strings.Contains(err.Error(), test.want) || errors.Is(err, ErrNotCommit) || got != (Snapshot{}) {
+				t.Errorf("got %+v and %v, want an error with %q in it", got, err, test.want)
+			}
+		})
+	}
 }
