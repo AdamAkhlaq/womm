@@ -1,12 +1,13 @@
 package snapshot
 
 import (
-	"cmp"
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -19,10 +20,10 @@ const (
 	fetchLimit = time.Minute
 
 	branchPrefix = "refs/heads/"
-	// newRefs holds what one run has just fetched, and baseRefs the last commit
-	// that any run fetched of each base.
-	newRefs  = "refs/womm/fetch/"
+	// baseRefs holds the last commit that any run fetched of each base.
 	baseRefs = "refs/womm/base/"
+	// tipRef is where a fetch puts its answer, in a repository of its own.
+	tipRef = "refs/womm/tip"
 )
 
 // Base is the tip of a base branch.
@@ -52,14 +53,9 @@ func (s *Store) FetchBase(ctx context.Context, name string) (Base, error) {
 		"origin did not send everything within %s. Run `git fetch origin` in the project, which has no such limit, and try again", s.fetchLimit))
 	defer cancel()
 
-	last := s.projectCommit(ctx, "refs/remotes/origin/"+name)
+	last := commitAt(ctx, s.project, "refs/remotes/origin/"+name)
 
-	var commit string
-
-	settings, err := s.originSettings(ctx)
-	if err == nil {
-		commit, err = s.fetch(limited, name, last, settings)
-	}
+	commit, err := s.fetch(limited, name, last)
 
 	switch {
 	case err == nil:
@@ -70,8 +66,6 @@ func (s *Store) FetchBase(ctx context.Context, name string) (Base, error) {
 		return Base{}, err
 	case limited.Err() != nil:
 		err = context.Cause(limited)
-	default:
-		err = explain(err, settings)
 	}
 
 	if last == "" {
@@ -99,10 +93,10 @@ func (s *Store) checkBranchName(ctx context.Context, name string) error {
 	return err
 }
 
-// projectCommit returns the commit that a name in the project leads to, or
-// nothing when there is no such name or git cannot read it.
-func (s *Store) projectCommit(ctx context.Context, name string) string {
-	output, err := s.project.Run(ctx, &git.Command{Args: []string{"rev-parse", "--verify", "--quiet", name + "^{commit}"}})
+// commitAt returns the commit that a name leads to, or nothing when there is no
+// such name or git cannot read it.
+func commitAt(ctx context.Context, repository *git.Repository, name string) string {
+	output, err := repository.Run(ctx, &git.Command{Args: []string{"rev-parse", "--verify", "--quiet", name + "^{commit}"}})
 	if err != nil {
 		return ""
 	}
@@ -112,30 +106,68 @@ func (s *Store) projectCommit(ctx context.Context, name string) string {
 
 // fetch brings the tip of a branch into the store and returns its commit. The
 // last one is what the project has of the branch, if anything.
-func (s *Store) fetch(ctx context.Context, name, last string, settings []setting) (string, error) {
+func (s *Store) fetch(ctx context.Context, name, last string) (string, error) {
 	if _, found, err := s.project.OriginURL(ctx); err != nil {
-		return "", err
+		return "", explain(err, nil)
 	} else if !found {
 		return "", errNoOrigin
 	}
 
-	s.removeBroken()
-
-	pruned, err := s.pruned(ctx)
+	way, err := s.wayToOrigin(ctx)
 	if err != nil {
-		return "", err
+		return "", explain(err, nil)
 	}
 
-	s.forget(ctx, pruned)
+	kept := fmt.Sprintf("%s%x", baseRefs, sha256.Sum256([]byte(name)))
+	stored := commitAt(ctx, s.repository, kept)
 
-	// Each run fetches to a name of its own, so two at once cannot get in each
-	// other's way, or read each other's answer.
-	fetched := newRefs + rand.Text()
+	tip, err := s.fetchTip(ctx, way, name, stored, last)
+	if err != nil {
+		if reason := s.askOrigin(ctx, way, name, err); reason != nil {
+			return "", reason
+		}
+
+		// The project can have pruned files that the stored commit needs. Git then
+		// tells origin that it has them. If that commit is not named, git asks for them.
+		tip, err = s.fetchTip(ctx, way, name, last)
+	}
+
+	switch {
+	case errors.Is(err, errIncompleteTip):
+		return "", err
+	case err != nil:
+		return "", fmt.Errorf("%w\nThis happened twice, and origin answers and has the branch. Run `git fetch origin` in the project. If that works and this stays, womm's own storage is damaged: when no womm is running, remove %q, and womm will make a new one", err, s.repository.GitDir)
+	}
+
+	s.keep(ctx, kept, tip)
+
+	return tip, nil
+}
+
+// fetchTip fetches a branch once. The known commits are offered to origin, with
+// HEAD, so that it does not send what they contain.
+//
+// The fetch runs in an empty repository of its own that writes its objects into
+// the store. Git lists every reference of the repository it fetches in and then
+// opens each, and fails if another run has changed one meanwhile, or if one
+// leads to a commit that the project has pruned.
+func (s *Store) fetchTip(ctx context.Context, way *wayToOrigin, name string, known ...string) (string, error) {
+	folder, err := os.MkdirTemp(filepath.Dir(s.repository.GitDir), "git.new-*")
+	if err != nil {
+		return "", fmt.Errorf("%w. Make sure that you may write there and that the disk is not full, then try again", err)
+	}
+
+	defer func() { _ = os.RemoveAll(folder) }()
+
+	repository, err := initialise(ctx, s.git, folder, s.format)
+	if err != nil {
+		return "", explain(err, nil)
+	}
 
 	args := []string{
-		"-c", "core.alternateRefsCommand=" + naming(last, s.projectCommit(ctx, "HEAD")),
-		"fetch", "--quiet", "--refmap=", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head",
-		"origin", branchPrefix + name + ":" + fetched,
+		"-c", "core.alternateRefsCommand=" + naming(append(known, commitAt(ctx, s.project, "HEAD"))),
+		"fetch", "--quiet", "--no-tags", "--no-recurse-submodules",
+		"origin", branchPrefix + name + ":" + tipRef,
 	}
 
 	// When there is no such branch, git also looks for the whole name in these
@@ -144,40 +176,35 @@ func (s *Store) fetch(ctx context.Context, name, last string, settings []setting
 		args = append(args, "^refs/"+place+"*")
 	}
 
-	_, err = s.atOrigin(ctx, settings, args...)
-
-	commit, resolveErr := s.Run(ctx, &git.Command{Args: []string{"rev-parse", "--verify", fetched + "^{commit}"}})
-	if err != nil || resolveErr != nil {
-		return "", s.explainFetch(ctx, name, settings, cmp.Or(err, errNothingFetched))
+	_, err = s.atOrigin(ctx, repository, way, args...)
+	if err != nil {
+		return "", err
 	}
 
-	tip := strings.TrimSpace(string(commit))
-
-	if err := s.checkComplete(ctx, tip); err != nil {
-		// What the store has makes git take the rest to be there too. Without any
-		// reference the next fetch asks for it.
-		all, _ := s.references(ctx, baseRefs)
-		s.forget(ctx, append(all, reference{name: fetched, commit: tip}))
-
-		if errors.Is(err, ErrIncompleteCommit) {
-			return "", errIncompleteTip
-		}
-
-		return "", fmt.Errorf("%w. %s", err, s.removalAdvice())
+	reference, err := repository.Run(ctx, &git.Command{Args: []string{"for-each-ref", "--format=%(objectname)", tipRef}})
+	if err != nil {
+		return "", explain(err, nil)
 	}
 
-	// If this fails, as when another run holds the lock, the objects are kept by
-	// the first name instead.
-	_, _ = s.Run(ctx, &git.Command{Args: []string{"update-ref", "--stdin"}, Stdin: fmt.Appendf(nil,
-		"update %s%x %s\ndelete %s\n", baseRefs, sha256.Sum256([]byte(name)), tip, fetched)})
+	tip := strings.TrimSpace(string(reference))
+	if tip == "" {
+		return "", errNothingFetched
+	}
+
+	if err := s.checkComplete(ctx, tip); errors.Is(err, ErrIncompleteCommit) {
+		return "", errIncompleteTip
+	} else if err != nil {
+		return "", err
+	}
 
 	return tip, nil
 }
 
-// explainFetch asks origin what it has, because git ends a fetch of a branch
-// that is not there with the same exit code as any other failure.
-func (s *Store) explainFetch(ctx context.Context, name string, settings []setting, err error) error {
-	output, askErr := s.atOrigin(ctx, settings, "ls-remote", "origin", branchPrefix+name)
+// askOrigin returns the reason not to try a failed fetch again, or nothing when
+// origin answers and has the branch. Git ends a fetch of a branch that is not
+// there with the same exit code as any other failure.
+func (s *Store) askOrigin(ctx context.Context, way *wayToOrigin, name string, err error) error {
+	output, askErr := s.atOrigin(ctx, s.repository, way, "ls-remote", "origin", branchPrefix+name)
 
 	switch {
 	case askErr != nil:
@@ -186,20 +213,31 @@ func (s *Store) explainFetch(ctx context.Context, name string, settings []settin
 		return fmt.Errorf("%q: %w", name, ErrNoSuchBranch)
 	case errors.Is(err, errNothingFetched):
 		return err
-	default:
-		return fmt.Errorf("%w\nOrigin answers and has the branch. %s", explain(err, settings), s.removalAdvice())
 	}
+
+	return nil
 }
 
-func (s *Store) removalAdvice() string {
-	return fmt.Sprintf("Run `git fetch origin` in the project. If that works and this stays, womm's own storage is damaged: when no womm is running, remove %q, and womm will make a new one", s.repository.GitDir)
+// keep makes a reference in the store lead to a commit. It may fail, as when
+// another run holds the lock. The commit is in the store all the same, and only
+// the next fetch gets larger.
+func (s *Store) keep(ctx context.Context, name, commit string) {
+	if _, err := s.Run(ctx, &git.Command{Args: []string{"update-ref", name, commit}}); err == nil {
+		return
+	}
+
+	// A power loss can leave an empty file, which git refuses to replace.
+	path := filepath.Join(s.repository.GitDir, name)
+	if content, err := readRegular(path); err == nil && !s.isFullHash(strings.TrimSpace(content)) {
+		_ = os.Remove(path)
+	}
 }
 
 // naming returns the command that tells git which of the project's commits it
 // has, so that it does not download them again. Left to itself, git would run
 // in the project to list every reference there.
-func naming(commits ...string) string {
-	known := strings.TrimSpace(strings.Join(commits, " "))
+func naming(commits []string) string {
+	known := strings.Join(slices.DeleteFunc(commits, func(commit string) bool { return commit == "" }), " ")
 	if known == "" {
 		return "true"
 	}

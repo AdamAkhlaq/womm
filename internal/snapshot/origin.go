@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -32,6 +33,13 @@ type setting struct {
 	name, value string
 }
 
+// wayToOrigin is how git reaches origin from the project.
+type wayToOrigin struct {
+	settings []setting
+	// hidden is what git may repeat of it and nobody should see.
+	hidden []secret
+}
+
 // isCarried leaves out the one setting that makes git itself write a file. It
 // can be set for a single address, so passing another value would not win.
 func isCarried(name string) bool {
@@ -43,10 +51,10 @@ func isCarried(name string) bool {
 		slices.ContainsFunc(carriedSections, func(section string) bool { return strings.HasPrefix(name, section) })
 }
 
-// originSettings returns the settings with which git reaches origin from the
-// project, in the order git reads them there, wherever they come from. Only in
-// the project does git know which conditional includes apply.
-func (s *Store) originSettings(ctx context.Context) ([]setting, error) {
+// wayToOrigin reads the settings with which git reaches origin from the project,
+// in the order git reads them there, wherever they come from. Only in the
+// project does git know which conditional includes apply.
+func (s *Store) wayToOrigin(ctx context.Context) (*wayToOrigin, error) {
 	output, err := s.project.Run(ctx, &git.Command{Args: []string{"config", "--null", "--list"}})
 	if err != nil {
 		return nil, err
@@ -66,26 +74,35 @@ func (s *Store) originSettings(ctx context.Context) ([]setting, error) {
 		}
 	}
 
-	return settings, nil
+	known := slices.Clone(settings)
+	for _, name := range secretVariables {
+		known = append(known, setting{name: name, value: s.project.Variable(name)})
+	}
+
+	return &wayToOrigin{settings: settings, hidden: secretsIn(known)}, nil
 }
 
-// atOrigin runs a git command that contacts origin, in the store but with the
-// given settings in place of the developer's. All of them are in the list, and
-// reading a file again would give some twice. Relative paths in the settings
-// start from the project.
-func (s *Store) atOrigin(ctx context.Context, settings []setting, args ...string) ([]byte, error) {
+// atOrigin runs a git command that contacts origin, in one of womm's own
+// repositories. New objects go to the store. The given settings take the place
+// of the developer's: all of those are among them, and reading a file again
+// would give some twice. Relative paths in them start from the project. An error
+// from git is in words that can be printed.
+func (s *Store) atOrigin(ctx context.Context, repository *git.Repository, way *wayToOrigin, args ...string) ([]byte, error) {
 	environment := []string{
+		"GIT_OBJECT_DIRECTORY=" + filepath.Join(s.repository.GitDir, "objects"),
 		"GIT_CONFIG_GLOBAL=" + os.DevNull,
 		"GIT_CONFIG_SYSTEM=" + os.DevNull,
 		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_CONFIG_PARAMETERS=",
-		fmt.Sprintf("GIT_CONFIG_COUNT=%d", len(settings)),
+		fmt.Sprintf("GIT_CONFIG_COUNT=%d", len(way.settings)),
 	}
 
-	for i, entry := range settings {
+	for i, entry := range way.settings {
 		environment = append(environment,
 			fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", i, entry.name), fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", i, entry.value))
 	}
 
-	return s.Run(ctx, &git.Command{Dir: s.project.Root, Env: environment, Network: true, Args: args})
+	output, err := repository.Run(ctx, &git.Command{Dir: s.project.Root, Env: environment, Network: true, Args: args})
+
+	return output, explain(err, way.hidden)
 }

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/AdamAkhlaq/womm/internal/git"
 )
@@ -28,25 +29,25 @@ type secret struct {
 	text, name string
 }
 
-// explain returns why a command failed, in words that can be printed. They hold
-// no control characters, and names in place of settings that can hold a secret.
-func explain(err error, settings []setting) error {
-	hidden := secretsIn(settings)
-
+// explain puts an error from git into words that can be printed. They hold no
+// control characters, and names in place of what must not be shown. Only git's
+// words are changed: what womm adds, such as a path to remove, has to stay.
+func explain(err error, hidden []secret) error {
 	failure, ok := errors.AsType[*git.CommandError](err)
 
 	switch {
 	case !ok:
-		return errors.New(hide(printable(err.Error()), hidden))
+		return err
 	case failure.Stderr == "":
-		return errors.New("git stopped without saying why. Run `git fetch origin` in the project to see whether it works there")
+		return errors.New("git stopped without saying why")
 	}
 
 	text := printable(failure.Stderr)
 
-	// The cut can have gone through a secret and left its end.
+	// The cut can have gone through a secret and left its end, and through a
+	// letter, which shows as a replacement character.
 	if rest, cut := strings.CutPrefix(text, cutMark); cut {
-		text = cutMark + hideEnd(rest, hidden)
+		text = cutMark + hideEnd(strings.TrimLeft(rest, string(utf8.RuneError)), hidden)
 	}
 
 	return errors.New("git printed: " + hide(text, hidden))
@@ -87,6 +88,14 @@ func hideEnd(text string, hidden []secret) string {
 	return text
 }
 
+// secretVariables can hold what the settings hold, and git repeats them alike.
+// Git gets no other program from the environment: internal/git sets the
+// variables that name one to ask for a password.
+var secretVariables = []string{
+	"GIT_PROXY_COMMAND", "GIT_SSH", "GIT_SSH_COMMAND",
+	"ALL_PROXY", "HTTPS_PROXY", "HTTP_PROXY", "all_proxy", "http_proxy", "https_proxy",
+}
+
 // secretsIn returns what to hide of the settings, the longest first. A program
 // can print part of a setting, so its lines and longer words are hidden too.
 func secretsIn(settings []setting) []secret {
@@ -98,7 +107,7 @@ func secretsIn(settings []setting) []secret {
 
 		// Between the two there can be an address with a password.
 		shown := "[" + section + "." + last + "]"
-		if section == "remote" {
+		if section == "remote" || section == last {
 			shown = "[" + entry.name + "]"
 		}
 
@@ -116,28 +125,38 @@ func secretsIn(settings []setting) []secret {
 				_, query, _ := strings.Cut(address, "?")
 				add(strings.TrimSuffix(strings.TrimSuffix(query, ".insteadof"), ".pushinsteadof"), shortestSecret)
 			}
-		case section == "credential", section == "core", last == "extraheader", last == "proxy", last == "uploadpack", last == "serveroption":
-			add(entry.value, shortestSecret)
-			// Git takes the mark away before it runs a helper.
-			add(strings.TrimPrefix(entry.value, "!"), shortestSecret)
+		case last == "extraheader":
+			addParts(entry.value, add)
 
-			for line := range strings.Lines(entry.value) {
-				add(line, shortestSecret)
+			_, value, _ := strings.Cut(entry.value, ":")
+			add(value, shortestSecret)
+			add(value[strings.LastIndex(value, " ")+1:], shortestSecret)
+		case section == "core", last == "helper", last == "uploadpack", slices.Contains(secretVariables[:3], last):
+			// The name of a program alone, such as cache or a path, is no secret, and
+			// without it the message says little. Only its arguments can be one.
+			if strings.ContainsFunc(strings.TrimSpace(entry.value), unicode.IsSpace) {
+				addParts(entry.value, add)
 			}
-
-			for _, word := range strings.FieldsFunc(entry.value, func(char rune) bool { return unicode.IsSpace(char) || strings.ContainsRune(`"';=`, char) }) {
-				add(word, shortestWord)
-			}
-
-			if last == "extraheader" {
-				_, value, _ := strings.Cut(entry.value, ":")
-				add(value, shortestSecret)
-				add(value[strings.LastIndex(value, " ")+1:], shortestSecret)
-			}
+		case section == "credential", last == "serveroption", strings.HasSuffix(strings.ToLower(last), "proxy"):
+			addParts(entry.value, add)
 		}
 	}
 
 	slices.SortStableFunc(hidden, func(a, b secret) int { return cmp.Compare(len(b.text), len(a.text)) })
 
 	return hidden
+}
+
+func addParts(value string, add func(text string, shortest int)) {
+	add(value, shortestSecret)
+	// Git takes the mark away before it runs a helper.
+	add(strings.TrimPrefix(value, "!"), shortestSecret)
+
+	for line := range strings.Lines(value) {
+		add(line, shortestSecret)
+	}
+
+	for _, word := range strings.FieldsFunc(value, func(char rune) bool { return unicode.IsSpace(char) || strings.ContainsRune(`"';=`, char) }) {
+		add(word, shortestWord)
+	}
 }

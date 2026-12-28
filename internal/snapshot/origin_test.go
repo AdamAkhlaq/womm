@@ -1,6 +1,7 @@
 package snapshot
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -291,13 +292,13 @@ func TestFetchBaseCarriesOnlyWhatReachesOrigin(t *testing.T) {
 
 	project.Git("config", "remote.origin.vcs", "")
 
-	settings, err := store.originSettings(t.Context())
+	way, err := store.wayToOrigin(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	got := map[string]string{}
-	for _, one := range settings {
+	for _, one := range way.settings {
 		got[one.name] = one.value
 	}
 
@@ -419,26 +420,55 @@ func TestFetchBaseKeepsNoCookies(t *testing.T) {
 func TestReasonShowsNoSecrets(t *testing.T) {
 	t.Parallel()
 
-	for name, configure := range map[string]func(project *gittest.Repo, address string){
-		"ssh command": func(project *gittest.Repo, _ string) {
-			project.Git("config", "core.sshCommand", "SSHPASS=hunter2secret no-such-program -p hunter2secret")
+	const leaking = "SSHPASS=hunter2secret no-such-program -p hunter2secret"
+
+	for name, configure := range map[string]func(project *gittest.Repo, address string) []string{
+		"ssh command in the environment": func(project *gittest.Repo, _ string) []string {
 			project.Git("config", "remote.origin.url", "ssh://host.invalid/project")
+
+			return []string{"GIT_SSH_COMMAND=" + leaking}
 		},
-		"helper that is not sound": func(project *gittest.Repo, _ string) {
+		"git proxy in the environment": func(project *gittest.Repo, _ string) []string {
+			project.Git("config", "remote.origin.url", "git://host.invalid/project")
+
+			return []string{"GIT_PROXY_COMMAND=" + leaking}
+		},
+		"ssh program in the environment": func(project *gittest.Repo, _ string) []string {
+			project.Git("config", "remote.origin.url", "ssh://host.invalid/project")
+
+			return []string{"GIT_SSH=/missing/hunter2secret with a space"}
+		},
+		"ssh command": func(project *gittest.Repo, _ string) []string {
+			project.Git("config", "core.sshCommand", leaking)
+			project.Git("config", "remote.origin.url", "ssh://host.invalid/project")
+
+			return nil
+		},
+		"helper that is not sound": func(project *gittest.Repo, _ string) []string {
 			project.Git("config", "credential.helper", "!f() { echo password=hunter2secret; (; f")
+
+			return nil
 		},
-		"long helper": func(project *gittest.Repo, _ string) {
+		"long helper": func(project *gittest.Repo, _ string) []string {
 			project.Git("config", "credential.helper", "!f() { echo "+strings.Repeat("hunter2secret", 100)+"; (; f")
+
+			return nil
 		},
-		"address": func(project *gittest.Repo, address string) {
+		"address": func(project *gittest.Repo, address string) []string {
 			project.Git("config", "remote.origin.url", strings.Replace(address, "http://", "http://me:hunter2secret@", 1)+"?token=hunter2secret")
+
+			return nil
 		},
-		"address that another stands for": func(project *gittest.Repo, address string) {
+		"address that another stands for": func(project *gittest.Repo, address string) []string {
 			project.Git("config", "url."+address+"?token=hunter2secret&project=.insteadOf", "test:")
 			project.Git("config", "remote.origin.url", "test:project")
+
+			return nil
 		},
-		"answer of the server": func(project *gittest.Repo, _ string) {
+		"answer of the server": func(project *gittest.Repo, _ string) []string {
 			project.Git("config", "http.extraHeader", "X-Test: Token hunter2secret")
+
+			return nil
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -464,9 +494,9 @@ func TestReasonShowsNoSecrets(t *testing.T) {
 			})
 
 			project.Git("config", "remote.origin.url", address)
-			configure(project, address)
+			environ := append(configure(project, address), noProxy)
 
-			reason := assertStale(t, prepared(t, project, t.TempDir(), noProxy).opened(t), last).Stale.Error()
+			reason := assertStale(t, prepared(t, project, t.TempDir(), environ...).opened(t), last).Stale.Error()
 			t.Log(reason)
 
 			if strings.Contains(reason, "secret") || strings.ContainsFunc(reason, func(char rune) bool { return char != '\n' && unicode.IsControl(char) }) {
@@ -492,6 +522,12 @@ func TestExplain(t *testing.T) {
 		{name: "url.https://host/?key=zebra.insteadof", value: "x:"},
 		{name: "remote.origin.uploadpack", value: "KEY=one pack"},
 		{name: "remote.origin.serveroption", value: "key=two"},
+		{name: "credential.helper", value: "osxkeychain"},
+		{name: "credential.helper", value: "/opt/tools/helper"},
+		{name: "core.gitproxy", value: "gateway"},
+		{name: "GIT_SSH_COMMAND", value: "SSHPASS=pass ssh -p tünnel99"},
+		{name: "HTTPS_PROXY", value: "you:word@proxy"},
+		{name: "GIT_SSH", value: ""},
 		{name: "http.proxy", value: "me:password@proxy"},
 		{name: "credential.usehttppath", value: "true"},
 		{name: "protocol.version", value: "2"},
@@ -499,23 +535,59 @@ func TestExplain(t *testing.T) {
 
 	for printed, want := range map[string]string{ //nolint:gosec // Not real.
 		"cannot run SSHPASS=hunter2\tssh -p swordfish: no": "git printed: cannot run [core.sshcommand]: no",
-		"bad port swordfish":                "git printed: bad port [core.sshcommand]",
-		"line 2: echo one two":              "git printed: line 2: [credential.helper]",
-		"got Authorization: Basic c2VjcmV0": "git printed: got [http.extraheader]",
-		"got Basic c2VjcmV0":                "git printed: got [http.extraheader]",
-		"got c2VjcmV0":                      "git printed: got [http.extraheader]",
-		"got abcde":                         "git printed: got [http.extraheader]",
-		"line 1: pw x y z":                  "git printed: line 1: [credential.helper]",
-		"proxy me:password@proxy":           "git printed: proxy [http.proxy]",
-		"...rdfish: not found":              "git printed: ...[core.sshcommand]: not found",
-		"https://host/?key=zebra/info":      "git printed: https://host/?[url.insteadof]/info",
-		"KEY=one pack: key=two":             "git printed: [remote.origin.uploadpack]: [remote.origin.serveroption]",
-		"true version 2":                    "git printed: true version 2",
-		"\x1b[31mred\x1b[0m\a\u009b":        "git printed: red",
-		"":                                  "git stopped without saying why. Run `git fetch origin` in the project to see whether it works there",
+		"bad port swordfish":                                 "git printed: bad port [core.sshcommand]",
+		"line 2: echo one two":                               "git printed: line 2: [credential.helper]",
+		"got Authorization: Basic c2VjcmV0":                  "git printed: got [http.extraheader]",
+		"got Basic c2VjcmV0":                                 "git printed: got [http.extraheader]",
+		"got c2VjcmV0":                                       "git printed: got [http.extraheader]",
+		"got abcde":                                          "git printed: got [http.extraheader]",
+		"line 1: pw x y z":                                   "git printed: line 1: [credential.helper]",
+		"proxy me:password@proxy":                            "git printed: proxy [http.proxy]",
+		"...rdfish: not found":                               "git printed: ...[core.sshcommand]: not found",
+		"https://host/?key=zebra/info":                       "git printed: https://host/?[url.insteadof]/info",
+		"KEY=one pack: key=two":                              "git printed: [remote.origin.uploadpack]: [remote.origin.serveroption]",
+		"/opt/tools/helper, osxkeychain, gateway: not found": "git printed: /opt/tools/helper, osxkeychain, gateway: not found",
+		"SSHPASS=pass ssh -p tünnel99: 1":                    "git printed: [GIT_SSH_COMMAND]: 1",
+		"proxy you:word@proxy":                               "git printed: proxy [HTTPS_PROXY]",
+		"...\ufffdnnel99: 1":                                 "git printed: ...[GIT_SSH_COMMAND]: 1",
+		"true version 2":                                     "git printed: true version 2",
+		"\x1b[31mred\x1b[0m\a\u009b":                         "git printed: red",
+		"":                                                   "git stopped without saying why",
 	} {
-		if got := explain(&git.CommandError{Args: []string{"fetch"}, Stderr: printed}, settings).Error(); got != want {
+		if got := explain(&git.CommandError{Args: []string{"fetch"}, Stderr: printed}, secretsIn(settings)).Error(); got != want {
 			t.Errorf("explain(%q) = %q, want %q", printed, got, want)
+		}
+	}
+}
+
+func TestFetchBaseReadsNoOtherConfiguration(t *testing.T) {
+	t.Parallel()
+
+	origin, project := cloned(t)
+	system := filepath.Join(t.TempDir(), "system")
+	write(t, system, "[http]\n\textraHeader = \"Authorization: "+wantedHeader+"\"\n")
+
+	record := filepath.Join(t.TempDir(), "record")
+	program := script(t, "git", "PATH='"+os.Getenv("PATH")+"'\nexport PATH\n"+
+		"case \"$*\" in *' fetch '*|*' ls-remote '*) env | grep '^GIT_CONFIG_[GSN]' >>'"+record+"';; esac\nexec git \"$@\"\n")
+
+	store := prepared(t, project, t.TempDir(), noProxy, "PATH="+filepath.Dir(program), "GIT_CONFIG_SYSTEM="+system, "GIT_CONFIG_NOSYSTEM=0").opened(t)
+
+	project.Git("config", "remote.origin.url", serve(t, origin))
+	assertFresh(t, store, "main", addFile(origin, "next"))
+
+	if _, err := store.FetchBase(t.Context(), "missing"); !errors.Is(err, ErrNoSuchBranch) {
+		t.Errorf("error = %v, want ErrNoSuchBranch", err)
+	}
+
+	recorded, err := os.ReadFile(record) //nolint:gosec // The test chose this path.
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, want := range []string{"GIT_CONFIG_GLOBAL=/dev/null\n", "GIT_CONFIG_SYSTEM=/dev/null\n", "GIT_CONFIG_NOSYSTEM=1\n"} {
+		if got := strings.Count(string(recorded), want); got != 3 {
+			t.Errorf("%d of 3 commands had %q", got, want)
 		}
 	}
 }

@@ -17,7 +17,7 @@ These choices add to section 7 of the [build plan](../plan.md). None of them cha
 
 ## Reaching origin as the project does
 
-The fetch, and the `ls-remote` that may follow it, run in the store with the project's top folder as the current folder, so a relative address or path in a setting means what it means in the project. womm lists the settings that are in force in the project with `git config --list`, takes those that decide how git reaches `origin`, and gives them to these two commands in the same order. The commands read no global or system file. They therefore see the same values, as many times and in the same order, as `git fetch origin` in the project, for every kind of `includeIf`. A test compares what a server receives from both.
+The fetch, and the `ls-remote` that may follow it, run in repositories of womm's own with the project's top folder as the current folder, so a relative address or path in a setting means what it means in the project. womm lists the settings that are in force in the project with `git config --list`, takes those that decide how git reaches `origin`, and gives them to these two commands in the same order. A setting without a value, such as `useHttpPath` alone under `[credential]`, is passed as `true`, which means the same. The commands read no global or system file. They therefore see the same values, as many times and in the same order, as `git fetch origin` in the project, for every kind of `includeIf`. A test compares what a server receives from both.
 
 Reading the global file in the store as well was tried first and is wrong: git decides there anew which conditional includes apply, so some settings arrived twice and others in another order.
 
@@ -28,7 +28,7 @@ Reading the global file in the store as well was tried first and is wrong: git d
 
 What is lost by not reading the files, and by leaving settings behind. The fetch then fails and womm falls back as above, with git's own words:
 
-- **`safe.directory`** does not reach the `git-upload-pack` that git starts for an `origin` on the same machine. If another user owns that repository, git refuses it although the developer has allowed it. After `git fetch origin` in the project the stale copy is up to date.
+- **`safe.directory`** does not reach the `git-upload-pack` that git starts for an `origin` on the same machine. If another user owns that repository, git 2.43.0 from Ubuntu refuses it, although the developer has allowed it and `git fetch` in the project works. Git's own advice in the reason, to set `safe.directory`, then does not help. This does, in the project: `git config remote.origin.uploadpack "git -c safe.directory='/path/to/origin.git' upload-pack"`, with the path to the repository's git folder, which for one with a working copy ends in `/.git`. Without it, the stale copy is up to date after `git fetch origin`. The versions 2.38.0 and 2.56.1, built from source, did not refuse such an `origin`.
 - **A credential helper that runs git** sees the carried settings, `credential.*` included, but neither the developer's aliases and other settings nor an answer to `git config --global`.
 - **`transfer.fsckObjects`** and its like do not apply to the store.
 - Not affected: the proxy variables, ssh's own configuration, and `core.askPass`, which is turned off in any case. Apple's git may still read a system file of its own, which names a credential helper. That was not tested.
@@ -47,27 +47,32 @@ The settings travel in the environment, in `GIT_CONFIG_COUNT` and its companions
 
 ## What the store keeps
 
-- **`refs/womm/base/<hash of the name>`** is the last tip fetched of each base, so later fetches are small and nothing prunes it. The hash is the SHA-256 of the branch's name. It keeps `release` and `release/1.0` from getting in each other's way, and `Main` and `main` apart where the file system ignores case. `--refmap=` keeps git from writing any other reference.
-- **Several runs at once:** each fetches to `refs/womm/fetch/<random>` and reads its answer there. Then one command moves the base's reference and removes its own. If that fails, for example because another run or a crash has left a lock, the first reference stays and keeps the commit. `FETCH_HEAD` is not used, because runs would overwrite each other's.
-- **Growth:** a killed run can leave its own reference behind, and a failed fetch can leave objects. `womm clean` will remove them with the store.
+- **`refs/womm/base/<hash of the name>`** is the last tip fetched of each base, so later fetches are small. The hash is the SHA-256 of the branch's name. It keeps `release` and `release/1.0` from getting in each other's way, and `Main` and `main` apart where the file system ignores case.
+- **Each fetch runs in an empty repository of its own,** a folder called `git.new-` and a random number next to the store, which is removed afterwards. Its objects go straight into the store through `GIT_OBJECT_DIRECTORY`, and its only reference tells womm the tip. Then one `git update-ref` moves the base's reference in the store.
+- **Why not fetch in the store:** after a fetch, git lists every reference of the repository and then opens each. An earlier form gave each run a temporary reference in the store. When one run removed its own between those two steps of another run, the other failed with "bad object", although `origin` was fine. Now no git that lists all references runs in the store: the check of a commit's files names the commit, and `update-ref` and `rev-parse` name one reference. The merge must keep to that, or bear that a reference changes. A lock around the fetch was the other choice. It would make runs wait for each other's network.
+- **If the base's reference cannot be moved,** for example because another run or a crash has left a lock, the commit is in the store all the same and nothing prunes it. Only the next fetch is larger. When two runs finish in the other order the reference goes back to the older commit, with the same effect.
+- **Growth:** a killed run can leave its small `git.new-` folder behind, and a failed fetch can leave objects. `womm clean` will remove them with the store.
 
 ## What the project prunes, and damage
 
 What the project already had is not copied into the store, and the project can prune it later. This can happen in an ordinary full clone.
 
-- **The tip itself is gone:** every later fetch, of any base, would fail with "bad object". Before each fetch womm removes every reference in the store whose commit is gone, but only if it still leads to that commit, since another run may have moved it.
-- **The tip is there and some of its files are not,** for example when a merge was fetched and the merged branch then pruned in the project. Git takes the commit to be complete. womm therefore checks each fetched commit as it does for an exact snapshot, which takes 0.1 to 0.2 seconds for 100,000 files. If something is missing, it removes its references to all bases, reports a stale base, and advises `git fetch origin` in the project. The next fetch then asks for what is missing.
-- **An empty or damaged reference file,** as a power loss can leave, makes every fetch fail. womm removes it before the fetch.
-- **What is not healed:** a damaged `packed-refs`, a damaged object or a lock file left by a crash. Only removing the store cures the first two, and the reason then says so. A lock on a base's reference does no harm.
+- **The tip itself is gone:** git cannot read the base's reference in the store, so womm does not name that commit. References to other bases play no part in the fetch.
+- **The tip is there and some of its files are not,** for example when a merge was fetched and the merged branch then pruned in the project. Git takes the commit to be complete. womm therefore checks each fetched commit as it does for an exact snapshot, which takes 0.1 to 0.2 seconds for 100,000 files. If `origin` has moved on first, git itself can fail, because it lacks what the new files are described against.
+- **A second attempt** follows in both cases, and after any other failure when `origin` answers and has the branch. It does not name the commit that the store remembers, so git asks for what is missing. Both attempts share the one minute.
+- **An empty or damaged reference file,** as a power loss can leave, counts as no reference. Git refuses to replace it, so womm removes it, and the fetch after that writes it anew.
+- **What is not healed:** a damaged object. Only removing the store cures it. The reason says so after two failed attempts, and asks the user to try `git fetch origin` in the project first. A lock file left by a crash does no harm.
 - **History is not checked,** only the files of the tip. A missing older commit shows when the merge looks for a common ancestor.
 
 ## What a reason shows
 
-A reason holds git's words, and git can repeat a setting: when a program is not found, for example, it prints the whole command. Before womm returns them:
+A reason holds git's words, and git can repeat a setting: when a program is not found, for example, it prints the whole command. The following is done to git's words only. What womm adds, such as the path of a damaged store, stays as it is.
 
 - **Values are replaced** by the setting's name in brackets, such as `[core.sshcommand]`. This covers `core.sshCommand`, `core.gitProxy`, `credential.*`, `http.extraHeader`, `http.proxy`, and `proxy`, `uploadpack` and `serverOption` of `remote.origin`, from whichever file they come. The whole value is replaced, each of its lines, each word of 8 characters or more, and for a header also what follows the colon and the last word. A part shorter than 4 characters, and `true` and `false`, are left.
+- **The environment** can hold the same. `GIT_SSH_COMMAND`, `GIT_SSH`, `GIT_PROXY_COMMAND` and the proxy variables, such as `HTTPS_PROXY`, are replaced in the same way. `GIT_ASKPASS` cannot reach git's words, because womm sets it to nothing.
+- **The name of a program alone is left,** as `credential.helper`, `core.sshCommand`, `core.gitProxy`, `uploadpack` or one of the first three variables: a value without a space, such as `cache`, `osxkeychain` or a path. It is no secret, and without it git's message says little. A value with arguments is replaced, because they can hold one.
 - **Addresses:** the user name and password are removed by `internal/git`. The part after a question mark in `remote.origin.url` and `url.*` is replaced as above.
-- **A text that was cut** can start in the middle of a value. That end is replaced too.
+- **A text that was cut** can start in the middle of a value, and of a letter. That end is replaced too.
 - **Escape sequences and control characters** are removed, except line breaks.
 
 Not covered: a password of fewer than 8 characters that a program prints apart from the rest of its setting, a value that a program or the server prints in another form, a secret in the path of an address, and secrets that a helper, ssh or a server has from elsewhere.

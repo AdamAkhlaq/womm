@@ -17,7 +17,7 @@ These choices add to section 7 of the [build plan](../plan.md). None of them cha
 ## Making it
 
 - **Under another name first:** the repository is made in a folder called `git.new-` and a random number, next to its final place, and then renamed. Nobody ever sees half a store. No lock is needed: when several runs make one at once, the first to rename wins and the others remove theirs and use it.
-- **A hard kill** can leave a `git.new-` folder of a few kilobytes. Nothing reads it.
+- **A hard kill** can leave a `git.new-` folder of a few kilobytes. Nothing reads it. A [fetch of the base](2026-12-28-base-fetch.md) makes and removes such a folder too.
 - **Git's defaults are not used,** since the developer's configuration can change them. The template is empty, so it brings no hooks. The first branch, the object format and the reference format are given. The reference format is always `files`, because git before 2.45 cannot read the newer one, and one machine may have several versions of git.
 
 ## When womm refuses it

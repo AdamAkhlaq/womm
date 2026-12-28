@@ -29,7 +29,7 @@ var (
 
 	errNoOrigin       = errors.New("the project has no remote called origin with an address. Add one with `git remote add origin` and the address")
 	errNothingFetched = errors.New("git fetched nothing and reported no error. That happens when origin is itself a shallow clone, in which case run `git fetch --unshallow` there")
-	errIncompleteTip  = errors.New("some files of the commit are missing, because the project no longer has what it had when womm last fetched. Run `git fetch origin` in the project and try again. If the project is a partial clone, made with --filter, run `git fetch --refetch --no-filter origin` in it instead")
+	errIncompleteTip  = errors.New("the project lacks some files of the commit, so origin did not send them. If the project is a partial clone, made with --filter, run `git fetch --refetch --no-filter origin` in it. If it is not, run `git fetch origin` in it. Then try again")
 )
 
 // chainAdvice goes with git's own words when it did not find an object, because
