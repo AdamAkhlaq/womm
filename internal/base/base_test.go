@@ -1,6 +1,7 @@
 package base
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -134,6 +135,7 @@ func TestResolveOnBranch(t *testing.T) {
 		{name: "on the base from the flag", flag: new("feature"), base: "feature", source: SourceFlag, reason: ReasonOnBase},
 		{name: "other capitals are another branch", flag: new("Feature"), base: "Feature", source: SourceFlag},
 		{name: "a longer name is another branch", flag: new("feature/a"), base: "feature/a", source: SourceFlag},
+		{name: "a branch in a folder named after another remote", flag: new("upstream/main"), base: "upstream/main", source: SourceFlag},
 		{name: "a branch that does not exist here", flag: new("headless-\u00e9@b"), base: "headless-\u00e9@b", source: SourceFlag},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -249,6 +251,10 @@ func TestResolveRefusesFlag(t *testing.T) {
 		{"refs/heads/release/1", `a base is named without "refs/heads/"`, `Did you mean "release/1"?`},
 		{"refs/remotes/origin/main", `a base is named without "refs/remotes/origin/"`, `Did you mean "main"?`},
 		{"origin/main", `a base is named without "origin/"`, `Did you mean "main"?`},
+		{"heads/main", `a base is named without "heads/"`, `Did you mean "main"?`},
+		{"remotes/origin/main", `a base is named without "remotes/origin/"`, `Did you mean "main"?`},
+		{"heads/", notAccepted, onlyName},
+		{"origin/heads/main", `a base is named without "origin/"`, onlyName},
 		{"origin/none", `a base is named without "origin/"`, onlyName},
 		{"refs/heads/-x", `a base is named without "refs/heads/"`, onlyName},
 		{"refs/heads/refs/heads/a", `a base is named without "refs/heads/"`, onlyName},
@@ -358,7 +364,7 @@ func TestResolveNoBase(t *testing.T) {
 				t.Errorf("error is %#v, want ErrNoBase", err)
 			}
 
-			for _, advice := range []string{`"base: main"`, "commit it", "--base none", "git remote set-head origin --auto"} {
+			for _, advice := range []string{`"base: main"`, "commit it", "--base none", "`git fetch origin` and then `git remote set-head origin --auto`"} {
 				if !strings.Contains(err.Error(), advice) {
 					t.Errorf("the message does not mention %s: %s", advice, err)
 				}
@@ -407,15 +413,80 @@ func TestResolveReportsGitFailure(t *testing.T) {
 	}
 }
 
-// The branch is switched, and its womm.yml with it, right after HEAD was read.
+// HEAD is moved, and womm.yml with it, just before each of the git commands that
+// Resolve runs, in turn. Whatever the moment, the decision must be one that was
+// right before the move or after it.
 func TestResolveReadsHeadOnce(t *testing.T) {
 	t.Parallel()
 
-	repo, commit := onFeature(t, setting("develop"))
-	repo.Checkout("other")
-	repo.Write(configFile, setting("elsewhere"))
-	repo.Commit("third")
-	repo.Git("checkout", "--quiet", "feature")
+	origin := gittest.New(t)
+	first := origin.Commit("first")
+
+	for branch, base := range map[string]string{"feature": "develop", "other": "elsewhere"} {
+		origin.Git("checkout", "--quiet", "-b", branch, first)
+		origin.Write(configFile, setting(base))
+		origin.Commit(branch)
+	}
+
+	detached := Decision{Head: git.Head{Commit: first}, Reason: ReasonDetached}
+	feature := Decision{Head: git.Head{Commit: origin.Git("rev-parse", "feature"), Branch: "feature"}, Base: "develop", Source: SourceFile}
+	other := Decision{Head: git.Head{Commit: origin.Git("rev-parse", "other"), Branch: "other"}, Base: "elsewhere", Source: SourceFile}
+
+	toDetached := []string{"update-ref", "--no-deref", "HEAD", first}
+	toFeature := []string{"symbolic-ref", "HEAD", "refs/heads/feature"}
+	toOther := []string{"symbolic-ref", "HEAD", "refs/heads/other"}
+
+	for _, move := range []struct {
+		name          string
+		start, during []string
+		before, after Decision
+	}{
+		{"from detached to a branch", toDetached, toFeature, detached, feature},
+		{"from a branch to detached", toFeature, toDetached, feature, detached},
+		{"from a branch to another", toFeature, toOther, feature, other},
+	} {
+		t.Run(move.name, func(t *testing.T) {
+			t.Parallel()
+
+			repo := origin.Clone()
+
+			for _, head := range []git.Head{feature.Head, other.Head} {
+				repo.Git("update-ref", "refs/heads/"+head.Branch, head.Commit)
+			}
+
+			const enough = 20
+			for command := 1; command <= enough; command++ {
+				repo.Git(move.start...)
+
+				got, err := Resolve(t.Context(), scripted(t, repo, command, `"$program" `+strings.Join(move.during, " ")+" || exit 99\n"), nil, running)
+				if err != nil {
+					t.Fatalf("moved before command %d: %v", command, err)
+				}
+
+				if *got != move.before && *got != move.after {
+					t.Errorf("moved before command %d: got %+v\nwant %+v\nor   %+v", command, *got, move.before, move.after)
+				}
+
+				// Resolve ran fewer commands than this, so every one has had its turn.
+				if repo.Git("rev-parse", "HEAD") == move.before.Head.Commit {
+					if command == 1 {
+						t.Error("HEAD was never moved, so this test shows nothing")
+					}
+
+					return
+				}
+			}
+
+			t.Errorf("Resolve ran %d commands or more", enough)
+		})
+	}
+}
+
+// scripted returns the repository with a git that runs a piece of shell script
+// when it is started for the given time from now, counted from 1. The script
+// finds the real git in $program.
+func scripted(t *testing.T, repo *gittest.Repo, start int, body string) *git.Repository {
+	t.Helper()
 
 	program, err := exec.LookPath("git")
 	if err != nil {
@@ -423,29 +494,193 @@ func TestResolveReadsHeadOnce(t *testing.T) {
 	}
 
 	folder := gittest.TempDir(t)
-	switched := filepath.Join(folder, "switched")
-	writeScript(t, filepath.Join(folder, "git"), `case " $* " in
-*" ls-tree "*)
-	'`+program+`' symbolic-ref HEAD refs/heads/other || exit 99
-	: > '`+switched+`' ;;
-esac
-exec '`+program+`' "$@"
-`)
+	count := filepath.Join(folder, "count")
+
+	// Finding the repository takes commands too, and they come before the file.
+	writeScript(t, filepath.Join(folder, "git"), fmt.Sprintf(`program='%s'
+if [ -e '%s' ]; then
+printf x >> '%s'
+if [ $(wc -c < '%s') -eq %d ]; then
+%sfi
+fi
+exec "$program" "$@"
+`, program, count, count, count, start, body))
 
 	repository := discoverWith(t, repo, append(repo.Environ(), "PATH="+folder+string(os.PathListSeparator)+os.Getenv("PATH")))
 
-	got, err := Resolve(t.Context(), repository, nil, running)
+	if err := os.WriteFile(count, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	return repository
+}
+
+// A failure of git says nothing about the name, so it neither refuses nor
+// accepts it.
+func TestResolveReportsFailedNameCheck(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		name, flag string
+		// command is the one that fails.
+		command int
+	}{
+		{"the name", "develop", 1},
+		{"the name to suggest", "origin/main", 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			repo, _ := onFeature(t, "")
+
+			decision, err := Resolve(t.Context(), scripted(t, repo, test.command, "exit 3\n"), &test.flag, running)
+			if failure, ok := errors.AsType[*git.CommandError](err); !ok || failure.ExitCode != 3 {
+				t.Errorf("got %+v, %v, want git's own error", decision, err)
+			}
+		})
+	}
+}
+
+// Whichever git command is running when the context ends, the error says so.
+func TestResolveStopped(t *testing.T) {
+	t.Parallel()
+
+	for name, flag := range map[string]*string{"no flag": nil, "flag": new("develop"), "mistaken flag": new("origin/main")} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			repo, _ := onFeature(t, restOfFile)
+
+			const enough = 20
+			for command := 1; command <= enough; command++ {
+				if reached := assertStopped(t, repo, flag, command); !reached {
+					if command < 3 {
+						t.Errorf("Resolve never ran command %d", command)
+					}
+
+					return
+				}
+			}
+
+			t.Errorf("Resolve ran %d commands or more", enough)
+		})
+	}
+}
+
+// assertStopped ends the context during one of the commands that Resolve runs,
+// counted from 1. It returns false when Resolve runs fewer.
+func assertStopped(t *testing.T, repo *gittest.Repo, flag *string, command int) (reached bool) {
+	t.Helper()
+
+	started, release := pipe(t), pipe(t)
+	repository := scripted(t, repo, command, fmt.Sprintf("echo started > '%s'\nexec cat '%s'\n", started.Name(), release.Name()))
+
+	reason := errors.New("the test stopped it")
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+
+	waiting, result := make(chan error, 1), make(chan error, 1)
+
+	go func() {
+		_, err := started.Read(make([]byte, 1))
+		waiting <- err
+	}()
+
+	go func() {
+		_, err := Resolve(ctx, repository, flag, running)
+		result <- err
+	}()
+
+	select {
+	case err := <-waiting:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case err := <-result:
+		t.Logf("Resolve ended before command %d with: %v", command, err)
+
+		return false
+	}
+
+	cancel(reason)
+
+	if err := <-result; !errors.Is(err, reason) {
+		t.Errorf("stopped during command %d: error is %v, want it to wrap the cause", command, err)
+	}
+
+	return true
+}
+
+// pipe makes a named pipe that is open at both ends, so that opening it never
+// waits.
+func pipe(t *testing.T) *os.File {
+	t.Helper()
+
+	path := filepath.Join(gittest.TempDir(t), "pipe")
+	if err := syscall.Mkfifo(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	file, err := os.OpenFile(path, os.O_RDWR, 0) //nolint:gosec // The test made this path.
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if _, err := os.Stat(switched); err != nil {
-		t.Fatalf("the branch was never switched, so this test shows nothing: %v", err)
+	t.Cleanup(func() { _ = file.Close() })
+
+	return file
+}
+
+// The branch is there, but its record is not one that git can read.
+func TestResolveReportsDamagedRecord(t *testing.T) {
+	t.Parallel()
+
+	repo, commit := onFeature(t, "")
+	repo.Write(".git/refs/remotes/origin/HEAD", "damaged\n")
+
+	err := refusal(t, repo, nil)
+
+	damaged, ok := errors.AsType[*RecordError](err)
+	if !ok {
+		t.Fatalf("error is %#v, want a RecordError", err)
 	}
 
-	want := Decision{Head: git.Head{Commit: commit, Branch: "feature"}, Base: "develop", Source: SourceFile}
-	if *got != want {
-		t.Errorf("got  %+v\nwant %+v", *got, want)
+	assertMessage(t, err, `womm could not read the default branch recorded for origin, and needs it because the last commit has no womm.yml that sets "base":`+
+		"\n"+damaged.Err.Error()+"\n"+`To go on without that record, set "base" in womm.yml and commit the file, or give the base with --base`)
+
+	assertDecision(t, repo, new("develop"), &Decision{
+		Head: git.Head{Commit: commit, Branch: "feature"}, Base: "develop", Source: SourceFlag,
+	})
+}
+
+func TestResolveLongName(t *testing.T) {
+	t.Parallel()
+
+	const problem = `, from --base, cannot be the base: it is too long for the name of a branch. Write only the branch's name, such as "main"`
+
+	repo, commit := onFeature(t, "")
+	longest := strings.Repeat("a/", maxName/2-1) + "bb"
+
+	assertDecision(t, repo, &longest, &Decision{
+		Head: git.Head{Commit: commit, Branch: "feature"}, Base: longest, Source: SourceFlag,
+	})
+
+	// The last is longer than any argument of a program may be.
+	for _, name := range []string{longest + "b", strings.Repeat("a/", 1<<20) + "b"} {
+		assertMessage(t, refusal(t, repo, &name), `"`+strings.Repeat("a/", 50)+`"...`+problem)
+	}
+}
+
+// However often a prefix is repeated, git is asked about two names at most.
+func TestResolveRepeatedPrefix(t *testing.T) {
+	t.Parallel()
+
+	repo, _ := onFeature(t, "")
+	flag := strings.Repeat("origin/", 20) + "main"
+
+	_, err := Resolve(t.Context(), scripted(t, repo, 3, "exit 3\n"), &flag, running)
+	if _, ok := errors.AsType[*NameError](err); !ok {
+		t.Errorf("error is %v, want a NameError", err)
 	}
 }
 

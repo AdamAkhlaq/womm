@@ -41,11 +41,12 @@ const (
 
 // Decision is what a run tests.
 type Decision struct {
-	// Head is HEAD as it was read, once. Use its commit and not the name HEAD,
-	// which may have moved since.
+	// Head is what git.Repository.Head gave, which was asked once. Use its commit
+	// and not the name HEAD, which may have moved since.
 	Head git.Head
 	// Base is the name of the base branch. It is empty when the base is none, and
-	// when Source is empty.
+	// when Source is empty. Quote it when printing it, because git accepts invisible
+	// characters and bytes that are not UTF-8.
 	Base string
 	// Source is where the base, or the choice of none, came from. It is empty when
 	// HEAD is detached and there was no flag, because womm then looks for no base.
@@ -67,9 +68,10 @@ func (d *Decision) Exact() bool {
 // no use for this.
 //
 // It returns a NameError for a base that is not a possible branch name, a
-// FileError when womm.yml is needed and cannot be used, ErrNoBase when a base is
-// needed and there is none, git.ErrNoCommits when there is nothing to test, and
-// otherwise git's own error.
+// FileError when womm.yml is needed and cannot be used, a RecordError when the
+// default branch recorded for origin is needed and cannot be read, ErrNoBase when
+// a base is needed and there is none, git.ErrNoCommits when there is nothing to
+// test, and otherwise the error from internal/git, such as when the context ends.
 func Resolve(ctx context.Context, repository *git.Repository, flag *string, running string) (*Decision, error) {
 	decision := &Decision{}
 
@@ -120,6 +122,10 @@ func (d *Decision) find(ctx context.Context, repository *git.Repository, running
 	}
 
 	branch, recorded, err := repository.DefaultBranch(ctx)
+	if failure, ok := errors.AsType[*git.CommandError](err); ok {
+		return &RecordError{Err: failure}
+	}
+
 	if err != nil {
 		return err
 	}
