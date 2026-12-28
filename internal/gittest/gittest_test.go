@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -65,6 +66,24 @@ func TestClone(t *testing.T) {
 
 	if got := repo.Clone("--bare").Git("rev-parse", "--is-bare-repository"); got != "true" {
 		t.Errorf("bare = %s", got)
+	}
+}
+
+func TestCommitLeavesNothingRunning(t *testing.T) {
+	t.Parallel()
+
+	trace := filepath.Join(t.TempDir(), "trace")
+	repo := New(t)
+	repo.environ = append(repo.environ, "GIT_TRACE="+trace)
+	repo.Commit("first")
+
+	commands, err := os.ReadFile(trace) //nolint:gosec // The path is in the test's own folder.
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !strings.Contains(string(commands), "git commit") || strings.Contains(string(commands), "maintenance") {
+		t.Errorf("want a commit and no maintenance, got the commands:\n%s", commands)
 	}
 }
 
