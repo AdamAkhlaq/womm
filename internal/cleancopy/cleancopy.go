@@ -1,6 +1,9 @@
-// Package cleancopy keeps the folder of the clean copy, in which every check
-// runs: it makes the folder, and removes it with whatever checks left in it. So
-// far the folder is empty. Checking the snapshot out into it follows.
+// Package cleancopy makes the clean copy, in which every check runs, and removes
+// it with whatever checks left in it. The copy is a git repository of its own that
+// borrows objects from the project and from womm's store.
+//
+// It does not yet apply the settings and attributes that only the project has,
+// so its files can differ from those of a checkout in the project.
 package cleancopy
 
 import (
@@ -115,7 +118,7 @@ func (c *Copy) claim(ctx context.Context) error {
 	}
 
 	if err := parent.Mkdir(filepath.Base(c.path), folderMode); err != nil {
-		return c.cannotMake(err)
+		return c.cannotMake(reason(err))
 	}
 
 	c.reached("folder made")
