@@ -147,26 +147,42 @@ type Head struct {
 	Branch string
 }
 
-// Head reads HEAD. It returns ErrNoCommits when the current branch has none.
+// Head reads HEAD once, whatever is checked out while this runs. When HEAD is
+// detached, the commit comes from that one reading. On a branch, the commit is
+// the branch's own, read just after. It returns ErrNoCommits when the branch has
+// none. It is not for a repository from Bare, for which git lists no HEAD.
+//
+// Git looks at the project's other worktrees too, and one on a disk that does not
+// answer holds this up until the context ends. Give it one that can be cancelled.
 func (r *Repository) Head(ctx context.Context) (Head, error) {
-	reference, err := r.symbolicRef(ctx, "HEAD")
+	// For each working tree it lists, git takes both facts from one reading of
+	// HEAD. `git rev-parse` and `git symbolic-ref` read it once for each fact, and
+	// a checkout in between gives a pair that never was.
+	list, err := r.run(ctx, "worktree", "list", "--porcelain", "-z")
 	if err != nil {
 		return Head{}, err
 	}
 
-	// Resolving the branch that was just read, and not HEAD again, keeps the two
-	// answers together when another branch is checked out in between.
-	target := reference
-	if target == "" {
-		target = "HEAD"
+	entry, err := r.ownEntry(ctx, string(list))
+	if err != nil {
+		return Head{}, err
 	}
 
-	output, err := r.run(ctx, "rev-parse", "--verify", target+"^{commit}")
-	if err != nil {
-		if _, missing := r.run(ctx, "rev-parse", "--verify", "--quiet", target); exitedWith(missing, 1) {
-			return Head{}, ErrNoCommits
-		}
+	object, reference := entry["HEAD"], entry["branch"]
+	_, detached := entry["detached"]
 
+	switch {
+	case !isFullHash(object):
+		return Head{}, unexpectedOutput("worktree list", list)
+	case reference == "" && !detached:
+		return Head{}, errUnreadableHead
+	case reference != "" && strings.Trim(object, "0") == "":
+		return Head{}, ErrNoCommits
+	}
+
+	// HEAD can lead to a tag. This also fails when the commit is missing.
+	output, err := r.run(ctx, "rev-parse", "--verify", object+"^{commit}")
+	if err != nil {
 		return Head{}, err
 	}
 
