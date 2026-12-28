@@ -121,7 +121,6 @@ func TestProbePairs(t *testing.T) {
 		stranger.Close()
 		check.Close()
 	}
-	t.Error("PROBE: fails on purpose, so that the log is shown")
 }
 
 func TestProbeFaults(t *testing.T) {
@@ -161,4 +160,6 @@ func TestProbeFaults(t *testing.T) {
 		}
 		t.Logf("FAULT %s:\n%s", name, strings.Join(kept, ""))
 	}
+
+	t.Error("PROBE: fails on purpose, so that the log is shown")
 }
