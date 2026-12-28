@@ -25,7 +25,8 @@ type Command struct {
 	Env []string
 	// LogPath is the absolute path of the file that receives standard output and
 	// standard error. It is created if needed, readable only by its owner, and
-	// appended to if it exists. Its folder must exist.
+	// appended to if it exists. Its folder must exist, and what is already at the
+	// path must be a regular file.
 	LogPath string
 	// Timeout is how long the command may run. Zero means no limit.
 	Timeout time.Duration
@@ -67,12 +68,12 @@ type Result struct {
 	Duration time.Duration
 	// Err says what went wrong and what to do. It is always set for NotStarted and
 	// Unknown. With any other outcome it means that a process of the command may
-	// still be running, because womm could not stop it.
+	// still be running, because womm did not see it go.
 	Err error
 }
 
 // Passed reports whether the command ended by itself with exit code 0, within its
-// timeout, and left nothing running that womm could not stop.
+// timeout, and that womm saw everything in its process group gone.
 func (r Result) Passed() bool {
 	return r.Outcome == Exited && r.ExitCode == 0 && r.Err == nil
 }
@@ -84,6 +85,9 @@ func failed(outcome Outcome, err error) Result {
 func (c *Command) check() error {
 	if strings.TrimSpace(c.Text) == "" {
 		return errors.New("there is no command to run, and an empty one would count as a success. Write the command to run")
+	}
+	if strings.ContainsRune(c.Text, 0) {
+		return errors.New("the command contains a NUL byte, which cannot be passed to a program. Remove it from the command")
 	}
 	if !filepath.IsAbs(c.Dir) {
 		return fmt.Errorf("the working folder %q is not an absolute path. Give its full path", c.Dir)
@@ -100,6 +104,12 @@ func (c *Command) check() error {
 		return fmt.Errorf("the working folder %s cannot be read. Check its permissions: %w", c.Dir, err)
 	case !info.IsDir():
 		return fmt.Errorf("the working folder %s is not a folder. Correct the path", c.Dir)
+	}
+
+	// Asked before the file is opened, because opening a named pipe waits for
+	// somebody to read from it. Any error here comes back when it is opened.
+	if info, err := os.Stat(c.LogPath); err == nil && !info.Mode().IsRegular() {
+		return fmt.Errorf("the log file %s exists and is not a regular file. Remove it, or give another path", c.LogPath)
 	}
 
 	return nil

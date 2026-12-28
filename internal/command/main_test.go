@@ -18,14 +18,88 @@ import (
 
 const standIn = "stand-in"
 
+// lifeline names the environment variable that holds the path of a named pipe.
+// Only the test binary keeps it open for writing, and nothing is ever written, so
+// a read from it ends when the test binary does, in whatever way that happens.
+// Every command that would otherwise run for ever waits on it, because each has a
+// session of its own and nothing else would end it.
+const lifeline = "LIFELINE"
+
+// forever is a shell command that ends only when it is stopped or the test binary
+// is gone. Opening a pipe only for reading waits for a writer, who may already be
+// gone, so the pipe is first opened for both.
+const forever = `{ exec 3<>"$LIFELINE" 4<"$LIFELINE" 3>&-; read -r _ <&4; }`
+
+// patient is a grace period for a command that is expected to end when asked. It
+// is far longer than that takes, and short enough for a broken test to wait for.
+const patient = 30 * time.Second
+
 // TestMain lets the test binary act as the commands that the tests run, when its
 // first argument is standIn.
 func TestMain(m *testing.M) {
 	if len(os.Args) > 2 && os.Args[1] == standIn {
+		if err := endWithTheTests(); err != nil {
+			fmt.Println(err)
+			os.Exit(1)
+		}
 		os.Exit(actAs(os.Args[2], os.Args[3:]))
 	}
 
-	os.Exit(m.Run())
+	code, err := runTests(m)
+	if err != nil {
+		fmt.Println(err)
+		code = 1
+	}
+	os.Exit(code)
+}
+
+func runTests(m *testing.M) (int, error) {
+	dir, err := os.MkdirTemp("", "womm-command-test")
+	if err != nil {
+		return 0, err
+	}
+	defer os.RemoveAll(dir) //nolint:errcheck // only a pipe is left if it fails
+
+	path := filepath.Join(dir, "lifeline")
+	err = syscall.Mkfifo(path, 0o600)
+	if err != nil {
+		return 0, err
+	}
+	writer, err := os.OpenFile(path, os.O_RDWR, 0) //nolint:gosec // the path was just made
+	if err != nil {
+		return 0, err
+	}
+	defer writer.Close() //nolint:errcheck // nothing is written to it
+	if err := os.Setenv(lifeline, path); err != nil {
+		return 0, err
+	}
+
+	return m.Run(), nil
+}
+
+// endWithTheTests ends a stand-in when the test binary is gone. A stand-in that
+// was given no lifeline must be one that ends by itself.
+func endWithTheTests() error {
+	path := os.Getenv(lifeline)
+	if path == "" {
+		return nil
+	}
+	both, err := os.OpenFile(path, os.O_RDWR, 0) //nolint:gosec // the tests chose the path
+	if err != nil {
+		return err
+	}
+	defer both.Close()           //nolint:errcheck // nothing is written to it
+	reader, err := os.Open(path) //nolint:gosec // the tests chose the path
+	if err != nil {
+		return err
+	}
+	go func() {
+		// Any answer means that the tests are gone.
+		_, _ = reader.Read(make([]byte, 1))
+		os.Exit(1)
+	}()
+
+	return nil
 }
 
 func actAs(name string, args []string) int {
@@ -41,6 +115,8 @@ func actAs(name string, args []string) int {
 		err = finishWhenAsked(args[0])
 	case "run-from-terminal":
 		err = runFromTerminal(args[0])
+	case "run-with-input":
+		err = runAndPrint(args[0], "cat; echo end of input")
 	case "run-many":
 		err = runMany(args[0])
 	default:
@@ -88,17 +164,22 @@ func runFromTerminal(dir string) error {
 	}
 	defer terminal.Close() //nolint:errcheck // nothing is written to it
 
+	return runAndPrint(dir, "if (: < /dev/tty) 2> /dev/null; then echo opened; else echo refused; fi")
+}
+
+func runAndPrint(dir, text string) error {
 	log := filepath.Join(dir, "log")
 	result := Run(context.Background(), Command{
-		Text:    "if (: < /dev/tty) 2> /dev/null; then echo opened; else echo refused; fi",
+		Text:    text,
 		Dir:     dir,
+		Env:     []string{"PATH=/usr/bin:/bin"},
 		LogPath: log,
 	})
 	output, err := os.ReadFile(log) //nolint:gosec // the test chose the path
 	if err != nil {
 		return err
 	}
-	fmt.Printf("passed=%t terminal=%s", result.Passed(), output)
+	fmt.Printf("passed=%t output=%s", result.Passed(), output)
 
 	return nil
 }
@@ -110,6 +191,7 @@ func runMany(dir string) error {
 		Run(context.Background(), Command{
 			Text:    text,
 			Dir:     dir,
+			Env:     []string{lifeline + "=" + os.Getenv(lifeline)},
 			LogPath: filepath.Join(dir, "log"),
 			Timeout: time.Hour,
 		})
@@ -120,8 +202,8 @@ func runMany(dir string) error {
 	for range 20 {
 		run("true")
 		run("exit 3")
-		run("sleep 1000 & true")
-		Run(context.Background(), Command{Text: "true", Dir: dir, LogPath: dir})
+		run(forever + " & true")
+		Run(context.Background(), Command{Text: "true", Dir: dir, LogPath: filepath.Join(dir, "missing", "log")})
 	}
 
 	if now := openFiles(); now != files {
@@ -166,8 +248,9 @@ func standInCommand(t *testing.T, name string, args ...string) string {
 	return strings.Join(words, " ")
 }
 
-// newCommand returns a command with an environment that holds only a PATH, and
-// the setting that stops the race detector from pausing before it exits.
+// newCommand returns a command with an environment that holds only a PATH, the
+// lifeline, and the setting that stops the race detector from pausing before it
+// exits.
 func newCommand(t *testing.T, text string) Command {
 	t.Helper()
 	dir := t.TempDir()
@@ -175,7 +258,7 @@ func newCommand(t *testing.T, text string) Command {
 	return Command{
 		Text:    text,
 		Dir:     dir,
-		Env:     []string{"PATH=/usr/bin:/bin", "GORACE=atexit_sleep_ms=0"},
+		Env:     []string{"PATH=/usr/bin:/bin", "GORACE=atexit_sleep_ms=0", lifeline + "=" + os.Getenv(lifeline)},
 		LogPath: filepath.Join(dir, "log"),
 	}
 }
@@ -190,7 +273,9 @@ func readLog(t *testing.T, c *Command) string {
 	return string(output)
 }
 
-// pipe is a named pipe through which a command tells the test how far it is.
+// pipe is a named pipe through which a command tells the test how far it is. The
+// command must open it with <> and not with >, which would wait for ever for a
+// test binary that is gone.
 type pipe struct {
 	path  string
 	lines chan string
@@ -242,12 +327,21 @@ func (p *pipe) next(t *testing.T) string {
 	}
 }
 
+// background runs a command while the test goes on. However the test ends, it
+// waits for the command to be stopped, so c.Grace must be short.
 func background(t *testing.T, r runner, c *Command) (stop context.CancelFunc, result <-chan Result) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	results := make(chan Result, 1)
-	go func() { results <- r.run(ctx, c) }()
-	t.Cleanup(cancel)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		results <- r.run(ctx, c)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
 
 	return cancel, results
 }

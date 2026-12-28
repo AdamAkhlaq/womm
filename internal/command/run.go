@@ -11,16 +11,19 @@ import (
 
 type runner struct {
 	shell string
-	// wall reads the clock on the wall.
-	wall func() time.Time
+	// wall reads the clock on the wall, in nanoseconds since 1970. It is not a
+	// time.Time, because that also carries Go's own clock, which stands still
+	// while the machine sleeps and would be the one compared.
+	wall func() int64
 	// clockCheck is the longest time between two looks at the wall clock.
 	clockCheck time.Duration
 	group      grouper
 }
 
 // Run runs a command and returns once it has ended and whatever it left in its
-// process group has gone or been killed. When ctx ends or the timeout passes, the
-// group is asked to end, and killed if it has not ended after the grace period.
+// process group has gone. When ctx ends or the timeout passes, the group is asked
+// to end, and killed if it has not ended after the grace period. Run gives up on a
+// group that is still not empty a few seconds later, and the result has an error.
 //
 // Run may be called from many goroutines at once.
 func Run(ctx context.Context, c Command) Result { //nolint:gocritic // a copy cannot change while the command runs
@@ -30,15 +33,18 @@ func Run(ctx context.Context, c Command) Result { //nolint:gocritic // a copy ca
 func newRunner() runner {
 	return runner{
 		shell:      "/bin/sh",
-		wall:       time.Now,
+		wall:       func() int64 { return time.Now().UnixNano() },
 		clockCheck: time.Second,
 		group:      grouper{kill: syscall.Kill, limit: 5 * time.Second},
 	}
 }
 
 type ending struct {
-	state *os.ProcessState
-	err   error
+	state interface {
+		Sys() any
+		String() string
+	}
+	err error
 }
 
 func (r runner) run(ctx context.Context, c *Command) Result {
@@ -143,10 +149,10 @@ func (r runner) start(c *Command) (*os.Process, error) {
 // back, so the larger of the two counts.
 func (r runner) stopwatch() func() time.Duration {
 	start := time.Now()
-	wallStart := r.wall().Round(0)
+	wallStart := r.wall()
 
 	return func() time.Duration {
-		return max(time.Since(start), r.wall().Round(0).Sub(wallStart))
+		return max(time.Since(start), time.Duration(r.wall()-wallStart))
 	}
 }
 

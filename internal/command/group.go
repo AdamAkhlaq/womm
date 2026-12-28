@@ -18,8 +18,8 @@ type grouper struct {
 }
 
 // stop asks a process group to end and kills it after the grace period. It
-// returns at once when the group is already empty. An error means that a process
-// may still be running.
+// returns at once when the group is already empty. An error means that the group
+// was never seen empty, so a process may still be running.
 func (g grouper) stop(id int, grace time.Duration) error {
 	if err := g.kill(-id, syscall.SIGTERM); errors.Is(err, syscall.ESRCH) {
 		return nil
@@ -33,11 +33,19 @@ func (g grouper) stop(id int, grace time.Duration) error {
 	// The signal is repeated because a process can start another one while the
 	// group is being killed.
 	err := g.untilGone(id, syscall.SIGKILL, g.limit)
-	if err == nil || errors.Is(err, syscall.ESRCH) {
+	if errors.Is(err, syscall.ESRCH) {
 		return nil
 	}
 
-	return fmt.Errorf(`could not stop process group %d, so something the command started may still be running, perhaps as another user. Find it with "ps -A -o pgid,pid,user,command" and stop it by hand: %w`, id, err)
+	// A process that has ended but was never waited for still counts as a member.
+	// Linux accepts signals for it and macOS answers EPERM, so neither answer
+	// tells it from one that is running.
+	problem := fmt.Errorf(`process group %d was not empty after womm tried to kill it, so something the command started may still be running, perhaps as another user. Find it with "ps -A -o pgid,pid,stat,user,command" and stop it by hand. If its state there is Z, it has ended and nothing has cleared it away. This happens in a container whose first process does not do so: start the container with one that does, such as with Docker's --init, or change the command so that it leaves no process behind`, id)
+	if err != nil {
+		return fmt.Errorf("%w: %w", problem, err)
+	}
+
+	return problem
 }
 
 // untilGone sends a signal to a group until the group is empty or the limit has

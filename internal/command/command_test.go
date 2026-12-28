@@ -138,7 +138,27 @@ func TestCommandHasNoTerminal(t *testing.T) {
 	if err != nil {
 		t.Fatalf("%v: %s", err, output)
 	}
-	if !strings.Contains(string(output), "passed=true terminal=refused") {
+	if !strings.Contains(string(output), "passed=true output=refused") {
+		t.Errorf("output = %q", output)
+	}
+}
+
+// The program that runs the tests may have given them an empty input, so the
+// command is started from a process whose input is not.
+func TestInputOfWommIsNotInherited(t *testing.T) {
+	t.Parallel()
+
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stand := exec.CommandContext(t.Context(), self, standIn, "run-with-input", t.TempDir()) //nolint:gosec // the test binary itself
+	stand.Stdin = strings.NewReader("meant for womm\n")
+	output, err := stand.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v: %s", err, output)
+	}
+	if string(output) != "passed=true output=end of input\n" {
 		t.Errorf("output = %q", output)
 	}
 }
@@ -198,9 +218,9 @@ func TestLeftoverIsStopped(t *testing.T) {
 		grace time.Duration
 		code  int
 	}{
-		{"one that ends when asked", "sleep 1000 & echo $! > %s", time.Hour, 0},
-		{"one that ignores the request", "trap '' TERM; sleep 1000 & echo $! > %s", 10 * time.Millisecond, 0},
-		{"after a failure", "sleep 1000 & echo $! > %s; exit 3", time.Hour, 3},
+		{"one that ends when asked", forever + " & echo $! 1<> %s", patient, 0},
+		{"one that ignores the request", "trap '' TERM; " + forever + " & echo $! 1<> %s", 10 * time.Millisecond, 0},
+		{"after a failure", forever + " & echo $! 1<> %s; exit 3", patient, 3},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -208,9 +228,19 @@ func TestLeftoverIsStopped(t *testing.T) {
 			started := newPipe(t)
 			c := newCommand(t, fmt.Sprintf(test.text, started.path))
 			c.Grace = test.grace
-			result := Run(t.Context(), c)
+			killed := false
+			r := newRunner()
+			r.group.kill = func(pid int, signal syscall.Signal) error {
+				killed = killed || signal == syscall.SIGKILL
+
+				return syscall.Kill(pid, signal)
+			}
+			result := r.run(t.Context(), &c)
 			if result.Outcome != Exited || result.ExitCode != test.code || result.Err != nil {
 				t.Errorf("Run() = %+v, want exit code %d", result, test.code)
+			}
+			if want := test.grace != patient; killed != want {
+				t.Errorf("killed = %t, want %t", killed, want)
 			}
 			expectGone(t, started.next(t))
 		})
@@ -232,8 +262,8 @@ func expectGone(t *testing.T, pid string) {
 // jumpingClock is a wall clock that can be moved, as sleep or its owner moves it.
 type jumpingClock struct{ ahead atomic.Int64 }
 
-func (c *jumpingClock) now() time.Time {
-	return time.Now().Add(time.Duration(c.ahead.Load()))
+func (c *jumpingClock) now() int64 {
+	return time.Now().UnixNano() + c.ahead.Load()
 }
 
 func (c *jumpingClock) jump(by time.Duration) { c.ahead.Add(int64(by)) }
@@ -241,8 +271,8 @@ func (c *jumpingClock) jump(by time.Duration) { c.ahead.Add(int64(by)) }
 func TestStopping(t *testing.T) {
 	t.Parallel()
 
-	const stubborn = "trap '' TERM; echo $$ > %[1]s; sleep 1000"
-	const stubbornChild = "sh -c 'trap \"\" TERM; echo $$ > %[1]s; exec sleep 1000' & wait"
+	const stubborn = "trap '' TERM; echo $$ 1<> %s; " + forever
+	const stubbornChild = "sh -c 'trap \"\" TERM; echo $$ 1<> %s; " + forever + "' & wait"
 
 	commands := []struct {
 		name string
@@ -287,7 +317,7 @@ func TestExitCodeZeroWhileBeingStoppedIsNotAPass(t *testing.T) {
 
 	ready := newPipe(t)
 	c := newCommand(t, "exec "+standInCommand(t, "finish-when-asked", ready.path))
-	c.Grace = time.Hour
+	c.Grace = patient
 	cancel, results := background(t, newRunner(), &c)
 	ready.next(t)
 	cancel()
@@ -305,33 +335,40 @@ func TestExitCodeZeroWhileBeingStoppedIsNotAPass(t *testing.T) {
 func TestExitCodeZeroSeenTooLateIsNotAPass(t *testing.T) {
 	t.Parallel()
 
-	for _, want := range []Outcome{TimedOut, Cancelled} {
-		t.Run(string(want), func(t *testing.T) {
+	tests := []struct {
+		name            string
+		cancels, sleeps bool
+		want            Outcome
+	}{
+		{"timed out", false, true, TimedOut},
+		{"cancelled", true, false, Cancelled},
+		{"both", true, true, Cancelled},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 
 			c := newCommand(t, "true")
+			c.Timeout = time.Hour
 			clock := &jumpingClock{}
 			r := newRunner()
 			r.clockCheck = time.Hour
 			reads := 0
-			r.wall = func() time.Time {
+			r.wall = func() int64 {
 				reads++
-				if reads > 1 && want == Cancelled {
+				if reads > 1 && test.cancels {
 					cancel()
 				}
-				if reads > 1 && want == TimedOut {
+				if reads > 1 && test.sleeps {
 					clock.jump(time.Hour)
 				}
 
 				return clock.now()
 			}
-			if want == TimedOut {
-				c.Timeout = time.Hour
-			}
-			if result := r.run(ctx, &c); result.Outcome != want || result.Passed() {
-				t.Errorf("result = %+v, want %s", result, want)
+			if result := r.run(ctx, &c); result.Outcome != test.want || result.Passed() {
+				t.Errorf("result = %+v, want %s", result, test.want)
 			}
 		})
 	}
@@ -340,7 +377,7 @@ func TestExitCodeZeroSeenTooLateIsNotAPass(t *testing.T) {
 func TestTimeoutOnTheRealClock(t *testing.T) {
 	t.Parallel()
 
-	c := newCommand(t, "sleep 1000")
+	c := newCommand(t, forever)
 	c.Timeout = 20 * time.Millisecond
 	result := Run(t.Context(), c)
 	if result.Outcome != TimedOut || result.Duration < c.Timeout || result.Err != nil {
@@ -351,11 +388,11 @@ func TestTimeoutOnTheRealClock(t *testing.T) {
 func TestWallClockSetBackDoesNotExtendATimeout(t *testing.T) {
 	t.Parallel()
 
-	c := newCommand(t, "sleep 1000")
+	c := newCommand(t, forever)
 	c.Timeout = 20 * time.Millisecond
 	clock := &jumpingClock{}
 	r := newRunner()
-	r.wall = func() time.Time {
+	r.wall = func() int64 {
 		defer clock.jump(-time.Hour)
 
 		return clock.now()
@@ -389,11 +426,13 @@ func TestCouldNotStart(t *testing.T) {
 		want   string
 	}{
 		{"no command", func(_ *runner, c *Command) { c.Text = " \n" }, "there is no command to run"},
+		{"NUL byte", func(_ *runner, c *Command) { c.Text = "true\x00" }, "the command contains a NUL byte"},
 		{"relative folder", func(_ *runner, c *Command) { c.Dir = "" }, `the working folder "" is not an absolute path`},
 		{"relative log", func(_ *runner, c *Command) { c.LogPath = "log" }, `the log file "log" is not an absolute path`},
 		{"missing folder", func(_ *runner, c *Command) { c.Dir = missing }, "the working folder " + missing + " does not exist"},
 		{"folder is a file", func(_ *runner, c *Command) { c.Dir = "/bin/sh" }, "the working folder /bin/sh is not a folder"},
-		{"log cannot be written", func(_ *runner, c *Command) { c.LogPath = c.Dir }, "could not open the log file"},
+		{"log cannot be written", func(_ *runner, c *Command) { c.LogPath = filepath.Join(missing, "log") }, "could not open the log file"},
+		{"log is a folder", func(_ *runner, c *Command) { c.LogPath = c.Dir }, "exists and is not a regular file"},
 		{"missing shell", func(r *runner, _ *Command) { r.shell = missing }, "could not start the shell " + missing},
 		{"command too long", func(_ *runner, c *Command) { c.Text = strings.Repeat("true\n", 1<<20) }, "too long for the system"},
 	}
@@ -414,8 +453,191 @@ func TestCouldNotStart(t *testing.T) {
 	}
 }
 
-// A process of another user cannot be created without that user's rights, so this
-// is the one test that replaces the system call.
+// Opening a pipe that nobody reads would wait for ever, before any timeout runs.
+func TestLogThatIsAPipeIsRefused(t *testing.T) {
+	t.Parallel()
+
+	c := newCommand(t, "true")
+	if err := syscall.Mkfifo(c.LogPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, results := background(t, newRunner(), &c)
+
+	var result Result
+	select {
+	case result = <-results:
+	case <-time.After(10 * time.Second):
+		t.Error("womm waits for a reader of the log")
+		reader, err := os.OpenFile(c.LogPath, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reader.Close() //nolint:errcheck // it only lets womm go on
+		result = <-results
+	}
+	if result.Outcome != NotStarted || result.Err == nil || !strings.Contains(result.Err.Error(), "is not a regular file") {
+		t.Errorf("result = %+v, want not started", result)
+	}
+}
+
+func TestDefaults(t *testing.T) {
+	t.Parallel()
+
+	if DefaultGrace != 5*time.Second {
+		t.Errorf("DefaultGrace = %v, and the plan says 5 seconds", DefaultGrace)
+	}
+	r := newRunner()
+	if r.shell != "/bin/sh" || r.clockCheck != time.Second || r.group.limit != 5*time.Second {
+		t.Errorf("shell = %s, clockCheck = %v, limit = %v", r.shell, r.clockCheck, r.group.limit)
+	}
+	if off := time.Since(time.Unix(0, r.wall())).Abs(); off > time.Hour {
+		t.Errorf("the wall clock is off by %v", off)
+	}
+}
+
+// The group here takes a few looks to become empty, which is far less than the
+// default grace period and more than none.
+func TestNoGraceMeansTheDefault(t *testing.T) {
+	t.Parallel()
+
+	looks := 0
+	r := newRunner()
+	r.group.kill = func(_ int, signal syscall.Signal) error {
+		if signal == syscall.SIGKILL {
+			t.Error("the group was killed without a grace period")
+		}
+		looks++
+		if looks > 5 {
+			return syscall.ESRCH
+		}
+
+		return nil
+	}
+	c := newCommand(t, "true")
+	if result := r.run(t.Context(), &c); !result.Passed() {
+		t.Errorf("result = %+v, want a pass", result)
+	}
+}
+
+func TestDurationLeavesOutTheStopping(t *testing.T) {
+	t.Parallel()
+
+	clock := &jumpingClock{}
+	r := newRunner()
+	r.wall = clock.now
+	r.group.kill = func(int, syscall.Signal) error {
+		clock.jump(time.Hour)
+
+		return syscall.ESRCH
+	}
+	c := newCommand(t, "true")
+	if result := r.run(t.Context(), &c); result.Duration <= 0 || result.Duration >= time.Hour {
+		t.Errorf("Duration = %v, want it to end before the hour that stopping took", result.Duration)
+	}
+}
+
+type fakeState struct{ status any }
+
+func (s fakeState) Sys() any     { return s.status }
+func (fakeState) String() string { return "strange" }
+
+func TestUnknownEndingIsNotAPass(t *testing.T) {
+	t.Parallel()
+
+	const stopped = syscall.WaitStatus(0x137f)
+	if !stopped.Stopped() {
+		t.Fatal("the status does not say that the process was suspended")
+	}
+	tests := []struct {
+		name string
+		end  ending
+		want string
+	}{
+		{"failed wait", ending{err: syscall.ECHILD}, syscall.ECHILD.Error()},
+		{"neither exited nor signalled", ending{state: fakeState{stopped}}, "strange"},
+		{"no status of this system", ending{state: fakeState{nil}}, "strange"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			result := test.end.result()
+			if result.Outcome != Unknown || result.ExitCode != -1 || result.Passed() {
+				t.Errorf("result = %+v, want unknown", result)
+			}
+			if result.Err == nil || !strings.Contains(result.Err.Error(), test.want) {
+				t.Errorf("error = %v, want it to contain %q", result.Err, test.want)
+			}
+		})
+	}
+}
+
+// A process that no signal can end cannot be made to order, so the signals are
+// accepted here and not delivered.
+func TestLeftoverThatSurvivesIsNotAPass(t *testing.T) {
+	t.Parallel()
+
+	started := newPipe(t)
+	c := newCommand(t, forever+" & echo $$ 1<> "+started.path)
+	c.Grace = time.Millisecond
+	r := newRunner()
+	r.group = grouper{
+		kill:  func(int, syscall.Signal) error { return nil },
+		limit: time.Millisecond,
+	}
+	result := r.run(t.Context(), &c)
+	group := killInTheEnd(t, started.next(t))
+	if result.Outcome != Exited || result.ExitCode != 0 || result.Passed() {
+		t.Errorf("result = %+v, want an exit that does not pass", result)
+	}
+	if want := fmt.Sprintf("process group %d was not empty", group); result.Err == nil || !strings.Contains(result.Err.Error(), want) {
+		t.Errorf("error = %v, want it to contain %q", result.Err, want)
+	}
+}
+
+// A process that has ended keeps its place in the group until its parent waits
+// for it. What the system answers for such a group differs between Linux and
+// macOS, and neither answer may count as an empty group.
+func TestGroupOfZombiesIsNotSeenEmpty(t *testing.T) {
+	t.Parallel()
+
+	process, err := os.StartProcess("/bin/sh", []string{"sh", "-c", "exit 0"}, &os.ProcAttr{
+		Sys: &syscall.SysProcAttr{Setpgid: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	group := newRunner().group
+	group.limit = 50 * time.Millisecond
+	if err := group.stop(process.Pid, time.Millisecond); err == nil || !strings.Contains(err.Error(), "--init") {
+		t.Errorf("stop() = %v, want an error that explains --init", err)
+	}
+	if _, err := process.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if err := group.stop(process.Pid, time.Millisecond); err != nil {
+		t.Errorf("stop() = %v, want none for an empty group", err)
+	}
+}
+
+// killInTheEnd kills a process group when the test is over, and expects it to
+// have been there until then.
+func killInTheEnd(t *testing.T, id string) int {
+	t.Helper()
+	group, err := strconv.Atoi(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := syscall.Kill(-group, syscall.SIGKILL); err != nil {
+			t.Errorf("could not kill process group %d: %v", group, err)
+		}
+	})
+
+	return group
+}
+
+// A process of another user cannot be created without that user's rights, so the
+// refusal is made up here.
 func TestProcessThatMayNotBeStopped(t *testing.T) {
 	t.Parallel()
 
@@ -439,22 +661,24 @@ func TestProcessThatMayNotBeStopped(t *testing.T) {
 	t.Run("main process", func(t *testing.T) {
 		t.Parallel()
 		started := newPipe(t)
-		c := newCommand(t, fmt.Sprintf("echo $$ > %s; exec sleep 1000", started.path))
+		c := newCommand(t, fmt.Sprintf("echo $$ 1<> %s; %s", started.path, forever))
 		c.Grace = time.Millisecond
 		r := newRunner()
 		r.group = refuse
 		cancel, results := background(t, r, &c)
-		pid, err := strconv.Atoi(started.next(t))
-		if err != nil {
-			t.Fatal(err)
-		}
+		pid := killInTheEnd(t, started.next(t))
 		cancel()
 		result := <-results
-		if result.Outcome != Cancelled || result.Err == nil || !strings.Contains(result.Err.Error(), "by hand") {
-			t.Errorf("result = %+v, want an error that says to stop it by hand", result)
+		if result.Outcome != Cancelled || result.Err == nil {
+			t.Fatalf("result = %+v, want cancelled with an error", result)
 		}
-		if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil {
-			t.Error(err)
+		for _, want := range []string{
+			fmt.Sprintf("process group %d was not empty", pid),
+			fmt.Sprintf("process %d did not end when it was killed", pid),
+		} {
+			if !strings.Contains(result.Err.Error(), want) {
+				t.Errorf("error = %v, want it to contain %q", result.Err, want)
+			}
 		}
 	})
 }
@@ -464,7 +688,7 @@ func TestManyAtOnce(t *testing.T) {
 
 	var all sync.WaitGroup
 	for i := range 60 {
-		c := newCommand(t, fmt.Sprintf("echo out %[1]d; sleep 1000 & exit %[1]d", i))
+		c := newCommand(t, fmt.Sprintf("echo out %[1]d; %[2]s & exit %[1]d", i, forever))
 		all.Go(func() {
 			result := Run(t.Context(), c)
 			if result.Outcome != Exited || result.ExitCode != i || result.Err != nil {
@@ -478,7 +702,7 @@ func TestManyAtOnce(t *testing.T) {
 	all.Wait()
 }
 
-func TestNothingIsLeftInWomm(t *testing.T) {
+func TestNothingIsLeftBehind(t *testing.T) {
 	t.Parallel()
 
 	c := newCommand(t, standInCommand(t, "run-many", t.TempDir()))
