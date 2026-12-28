@@ -506,7 +506,9 @@ func TestTooDeep(t *testing.T) {
 
 	const limit = 5
 
-	folder := claimed(t)
+	// The error must not shorten this path, so it is long enough to be shortened.
+	folder := prepared(t)
+	folder.path = filepath.Join(filepath.Dir(folder.path), strings.Repeat("p", 2*maxShown))
 	folder.maxDepth = limit
 
 	allowed := filepath.Join(folder.path, strings.Repeat("d/", limit-1))
@@ -519,12 +521,12 @@ func TestTooDeep(t *testing.T) {
 	must(t, folder.claim(t.Context()))
 
 	// A path on macOS cannot have more than 1,024 bytes.
-	long := strings.Repeat("d", 120)
+	long := strings.Repeat("d", 110)
 	must(t, os.MkdirAll(filepath.Join(folder.path, strings.Repeat(long+"/", limit)), 0o700))
 
 	err := folder.Remove(t.Context())
-	if !errors.Is(err, ErrTooDeep) || len(err.Error()) > 600 {
-		t.Errorf("error = %v, want a short ErrTooDeep", err)
+	if !errors.Is(err, ErrTooDeep) || strings.Contains(err.Error(), long) {
+		t.Errorf("error = %v, want ErrTooDeep with the deep path shortened", err)
 	}
 
 	assertSays(t, err, strconv.Quote(folder.path)+": ", "nothing is mounted", "`rm -rf`", `One of them is "`)
@@ -867,6 +869,10 @@ func TestCannotMake(t *testing.T) {
 	}
 
 	assertSays(t, err, strconv.Quote(folder.path), "Make sure that you may write there and that the disk is not full")
+
+	if strings.Contains(err.Error(), "mkdirat") {
+		t.Errorf("error = %v, want the path once", err)
+	}
 }
 
 // openFiles counts what the test's process has open.
@@ -884,6 +890,10 @@ func TestNothingStaysOpen(t *testing.T) { //nolint:paralleltest // Other tests o
 	defer debug.SetGCPercent(debug.SetGCPercent(-1))
 
 	folder := claimed(t)
+
+	// Go opens files of its own the first time that it needs them.
+	must(t, folder.claim(t.Context()))
+
 	before := openFiles(t)
 
 	for range 5 {
