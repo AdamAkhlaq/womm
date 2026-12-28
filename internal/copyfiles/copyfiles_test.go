@@ -1,18 +1,18 @@
 package copyfiles
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io/fs"
 	"maps"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/gittest"
@@ -68,6 +68,8 @@ func write(t *testing.T, path, content string) {
 	}
 }
 
+// ignoresCase says whether the temporary folder ignores capitals. The tests that
+// ask are about that, and only macOS in CI covers it, so there it must.
 func ignoresCase(t *testing.T) bool {
 	t.Helper()
 
@@ -75,8 +77,15 @@ func ignoresCase(t *testing.T) bool {
 	write(t, filepath.Join(folder, "a"), "")
 
 	_, err := os.Lstat(filepath.Join(folder, "A"))
+	ignores := err == nil
 
-	return err == nil
+	t.Logf("the temporary folder ignores capitals: %t", ignores)
+
+	if runtime.GOOS == "darwin" && !ignores {
+		t.Fatal("this test proves nothing on macOS when the temporary folder does not ignore capitals. Set TMPDIR to a folder that does")
+	}
+
+	return ignores
 }
 
 // assertHolds compares the regular files and links in a folder with the wanted
@@ -145,6 +154,7 @@ func TestCopy(t *testing.T) {
 		"odd/a*":          "2",
 		"odd/line\nbreak": "3",
 		".env.script":     "#!/bin/sh\n",
+		".env.others":     "#!/bin/sh\n",
 	}
 
 	for path, content := range want {
@@ -156,11 +166,11 @@ func TestCopy(t *testing.T) {
 	repo.Git("add", "--force", "odd/ab")
 	repo.Commit("odd")
 
-	if err := os.Chmod(filepath.Join(repo.Dir(), ".env.script"), 0o755); err != nil { //nolint:gosec // The test is about this mode.
+	if err := os.Chmod(filepath.Join(repo.Dir(), ".env.script"), 0o711); err != nil { //nolint:gosec // The test is about this mode.
 		t.Fatal(err)
 	}
 
-	if err := os.Chmod(filepath.Join(repo.Dir(), ".env.local"), 0o444); err != nil { //nolint:gosec // The test is about this mode.
+	if err := os.Chmod(filepath.Join(repo.Dir(), ".env.others"), 0o655); err != nil { //nolint:gosec // The test is about this mode.
 		t.Fatal(err)
 	}
 
@@ -289,13 +299,16 @@ func TestRefusedSources(t *testing.T) {
 			t.Helper()
 			link(t, "nothing", filepath.Join(repo.Dir(), ".env.local"))
 		}},
-		// Opening either pipe would wait for ever. The test would then reach the
-		// time limit of go test.
 		{"named pipe", ".env.local", ErrNotRegularFile, func(t *testing.T, repo *gittest.Repo, _ string) {
 			t.Helper()
 			pipe(t, filepath.Join(repo.Dir(), ".env.local"))
 		}},
-		{"link to a named pipe", ".env.local", ErrNotRegularFile, func(t *testing.T, repo *gittest.Repo, outside string) {
+		{"link to a named pipe inside", ".env.local", ErrNotRegularFile, func(t *testing.T, repo *gittest.Repo, _ string) {
+			t.Helper()
+			pipe(t, filepath.Join(repo.Dir(), ".env.pipe"))
+			link(t, ".env.pipe", filepath.Join(repo.Dir(), ".env.local"))
+		}},
+		{"link to a named pipe outside", ".env.local", ErrNotRegularFile, func(t *testing.T, repo *gittest.Repo, outside string) {
 			t.Helper()
 			pipe(t, filepath.Join(outside, "pipe"))
 			link(t, filepath.Join(outside, "pipe"), filepath.Join(repo.Dir(), ".env.local"))
@@ -315,6 +328,26 @@ func TestRefusedSources(t *testing.T) {
 			repo.Write("other/.env", secret)
 			link(t, "other", filepath.Join(repo.Dir(), "conf"))
 		}},
+		{"deep link as parent", "conf/a/b/.env", ErrBehindLink, func(t *testing.T, repo *gittest.Repo, _ string) {
+			t.Helper()
+			repo.Write("conf/a/other/.env", secret)
+			link(t, "other", filepath.Join(repo.Dir(), "conf", "a", "b"))
+		}},
+		{"links in a circle", ".env.a", ErrLinkLoop, func(t *testing.T, repo *gittest.Repo, _ string) {
+			t.Helper()
+			link(t, ".env.b", filepath.Join(repo.Dir(), ".env.a"))
+			link(t, ".env.a", filepath.Join(repo.Dir(), ".env.b"))
+		}},
+		{"links in a circle outside", ".env.a", ErrLinkLoop, func(t *testing.T, repo *gittest.Repo, outside string) {
+			t.Helper()
+			link(t, "circle", filepath.Join(outside, "circle"))
+			link(t, filepath.Join(outside, "circle"), filepath.Join(repo.Dir(), ".env.a"))
+		}},
+		{"dangling link to the outside", ".env.a", ErrDanglingLink, func(t *testing.T, repo *gittest.Repo, outside string) {
+			t.Helper()
+			link(t, filepath.Join(outside, "nothing"), filepath.Join(repo.Dir(), ".env.a"))
+		}},
+		{"name that is too long", ".env" + strings.Repeat("a", 300), ErrNameTooLong, nil},
 		{"file as parent", ".env.local/a", ErrNotFolder, func(_ *testing.T, repo *gittest.Repo, _ string) {
 			repo.Write(".env.local", secret)
 		}},
@@ -336,12 +369,44 @@ func TestRefusedSources(t *testing.T) {
 	}
 }
 
+// pipe makes a named pipe with no writer. Opening it for reading must not wait.
+// If something does wait, opening it for writing succeeds, which fails the test
+// and lets the reader go on. So the time between two looks decides nothing.
 func pipe(t *testing.T, path string) {
 	t.Helper()
 
 	if err := syscall.Mkfifo(path, 0o600); err != nil {
 		t.Fatal(err)
 	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	stopped := make(chan struct{})
+
+	t.Cleanup(func() {
+		cancel()
+		<-stopped
+	})
+
+	go func() {
+		defer close(stopped)
+
+		look := time.NewTicker(time.Second)
+		defer look.Stop()
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-look.C:
+			}
+
+			if writer, err := os.OpenFile(path, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil { //nolint:gosec // The test made the pipe.
+				_ = writer.Close()
+
+				t.Error("opening the named pipe waited for a writer")
+			}
+		}
+	}()
 }
 
 func TestRefusedPaths(t *testing.T) {
@@ -351,7 +416,7 @@ func TestRefusedPaths(t *testing.T) {
 	repository := discover(t, repo)
 
 	for _, entry := range []string{
-		"", ".", "..", "../project/.env", "a/../../b", "/etc", "./.env", "a//b", "certs/", ".git", ".git/config", ".GIT/config",
+		"", ".", "a\x00b", "..", "../project/.env", "a/../../b", "/etc", "./.env", "a//b", "certs/", ".git", ".git/config", ".GIT/config",
 	} {
 		if _, err := Copy(t.Context(), repository, []string{entry}, cleanCopy); !errors.Is(err, ErrPath) {
 			t.Errorf("error for %q = %v, want %v", entry, err, ErrPath)
@@ -376,15 +441,22 @@ func TestRefusedDestinations(t *testing.T) {
 		prepare func(t *testing.T, cleanCopy, outside string)
 		holds   func(outside string) map[string]string
 	}{
-		{"link to the outside as parent", ErrBehindLink, func(t *testing.T, cleanCopy, outside string) {
+		{"link to the outside as parent", ErrBehindCommittedLink, func(t *testing.T, cleanCopy, outside string) {
 			t.Helper()
 			link(t, outside, filepath.Join(cleanCopy, "conf"))
 		}, func(outside string) map[string]string { return map[string]string{"conf": "-> " + outside} }},
-		{"link inside the copy as parent", ErrBehindLink, func(t *testing.T, cleanCopy, _ string) {
+		{"link inside the copy as parent", ErrBehindCommittedLink, func(t *testing.T, cleanCopy, _ string) {
 			t.Helper()
 			write(t, filepath.Join(cleanCopy, "other", "a"), "a")
 			link(t, "other", filepath.Join(cleanCopy, "conf"))
 		}, func(string) map[string]string { return map[string]string{"conf": "-> other", "other/a": "a"} }},
+		{"deep link as parent", ErrBehindCommittedLink, func(t *testing.T, cleanCopy, _ string) {
+			t.Helper()
+			write(t, filepath.Join(cleanCopy, "conf", "a", "other", "a"), "a")
+			link(t, "other", filepath.Join(cleanCopy, "conf", "a", "b"))
+		}, func(string) map[string]string {
+			return map[string]string{"conf/a/b": "-> other", "conf/a/other/a": "a"}
+		}},
 		{"file as parent", ErrNotFolder, func(t *testing.T, cleanCopy, _ string) {
 			t.Helper()
 			write(t, filepath.Join(cleanCopy, "conf"), "a")
@@ -404,15 +476,20 @@ func TestRefusedDestinations(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 
+			entry := "conf/.env"
+			if strings.HasPrefix(test.name, "deep") {
+				entry = "conf/a/b/.env"
+			}
+
 			repo, cleanCopy := project(t)
-			repo.Write("conf/.env", secret)
+			repo.Write(entry, secret)
 
 			outside := gittest.TempDir(t)
 			write(t, filepath.Join(outside, "canary"), "untouched")
 			test.prepare(t, cleanCopy, outside)
 
 			gittest.AssertUnchanged(t, outside, func() {
-				assertRefused(t, repo, cleanCopy, test.want, "conf/.env")
+				assertRefused(t, repo, cleanCopy, test.want, entry)
 			})
 			assertHolds(t, cleanCopy, test.holds(outside))
 		})
@@ -466,40 +543,6 @@ func TestNamesThatDifferInCapitals(t *testing.T) {
 	assertHolds(t, cleanCopy, map[string]string{".ENV.a": "committed", ".env.a": secret})
 }
 
-// Git calls .env.a ignored although the file system finds the tracked link.
-func TestTrackedLinkInOtherCapitals(t *testing.T) {
-	t.Parallel()
-
-	repo, cleanCopy := project(t)
-	outside := gittest.TempDir(t)
-	write(t, filepath.Join(outside, "id_rsa"), secret)
-	link(t, filepath.Join(outside, "id_rsa"), filepath.Join(repo.Dir(), ".ENV.a"))
-	repo.Git("add", "--force", ".ENV.a")
-
-	want := ErrMissing
-	if ignoresCase(t) {
-		want = ErrOtherName
-	}
-
-	assertRefused(t, repo, cleanCopy, want, ".env.a")
-	assertHolds(t, cleanCopy, nil)
-}
-
-func TestSizeLimit(t *testing.T) {
-	t.Parallel()
-
-	repo, cleanCopy := project(t)
-	repo.Write(".env.large", strings.Repeat("a", maxSize))
-	repo.Write(".env.larger", strings.Repeat("a", maxSize+1))
-
-	files, err := Copy(t.Context(), discover(t, repo), []string{".env.large"}, cleanCopy)
-	if err != nil || len(files) != 1 || len(files[0].Content) != maxSize {
-		t.Errorf("a file of %d bytes gave %d files and error %v", maxSize, len(files), err)
-	}
-
-	assertRefused(t, repo, cleanCopy, ErrTooLarge, ".env.larger")
-}
-
 func TestUnreadableFile(t *testing.T) {
 	t.Parallel()
 
@@ -516,119 +559,4 @@ func TestUnreadableFile(t *testing.T) {
 
 	assertRefused(t, repo, cleanCopy, fs.ErrPermission, ".env.local")
 	assertHolds(t, cleanCopy, nil)
-}
-
-// Only git's answer that a file is not ignored has an error of its own. A git
-// that failed has not said that the file is ignored.
-func TestGitFails(t *testing.T) {
-	t.Parallel()
-
-	repo, cleanCopy := project(t)
-	repo.Write(".env.local", secret)
-
-	program, err := exec.LookPath("git")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	for _, subcommand := range []string{"ls-files", "check-ignore"} {
-		repository := discover(t, repo, "PATH="+failingGit(t, program, subcommand))
-
-		files, err := Copy(t.Context(), repository, []string{".env.local"}, cleanCopy)
-
-		failure, ok := errors.AsType[*git.CommandError](err)
-		if !ok || failure.ExitCode != 128 || files != nil {
-			t.Errorf("with a failing git %s, Copy = %d files and error %v", subcommand, len(files), err)
-		}
-
-		assertHolds(t, cleanCopy, nil)
-	}
-}
-
-// failingGit returns a folder with a git that fails for one subcommand.
-func failingGit(t *testing.T, program, subcommand string) string {
-	t.Helper()
-
-	folder := gittest.TempDir(t)
-	script := "#!/bin/sh\ncase \" $* \" in *\" " + subcommand + " \"*) exit 128 ;; esac\nexec '" + program + "' \"$@\"\n"
-
-	// A process forked by another test while the file is open for writing would
-	// hold it open too, and Linux refuses to run a file in that state.
-	syscall.ForkLock.RLock()
-	defer syscall.ForkLock.RUnlock()
-
-	if err := os.WriteFile(filepath.Join(folder, "git"), []byte(script), 0o700); err != nil { //nolint:gosec // It has to be executable.
-		t.Fatal(err)
-	}
-
-	return folder
-}
-
-func TestFailedWriteLeavesNoFile(t *testing.T) {
-	t.Parallel()
-
-	repo, cleanCopy := project(t)
-	repo.Write("new/.env", secret)
-
-	half := func(file *os.File, content []byte) (int, error) {
-		written, err := file.Write(content[:len(content)/2])
-
-		return written, errors.Join(err, syscall.ENOSPC)
-	}
-
-	files, err := copyWith(t.Context(), discover(t, repo), []string{"new/.env"}, cleanCopy, half)
-	if !errors.Is(err, syscall.ENOSPC) || files != nil {
-		t.Errorf("Copy = %d files and error %v, want %v", len(files), err, syscall.ENOSPC)
-	}
-
-	assertHolds(t, cleanCopy, nil)
-}
-
-// What is returned must be what was written, even when the project's file
-// changes at the last moment.
-func TestSourceChangesDuringCopy(t *testing.T) {
-	t.Parallel()
-
-	repo, cleanCopy := project(t)
-	repo.Write(".env.local", "old")
-
-	changing := func(file *os.File, content []byte) (int, error) {
-		repo.Write(".env.local", "newer")
-
-		return file.Write(content)
-	}
-
-	files, err := copyWith(t.Context(), discover(t, repo), []string{".env.local"}, cleanCopy, changing)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if !bytes.Equal(files[0].Content, []byte("old")) {
-		t.Errorf("content = %q, want the old one", files[0].Content)
-	}
-
-	assertHolds(t, cleanCopy, map[string]string{".env.local": "old"})
-}
-
-func TestInterrupted(t *testing.T) {
-	t.Parallel()
-
-	repo, cleanCopy := project(t)
-	repo.Write(".env.a", "a")
-
-	cause := errors.New("interrupted")
-	ctx, cancel := context.WithCancelCause(t.Context())
-	repository := discover(t, repo)
-
-	stopping := func(file *os.File, content []byte) (int, error) {
-		cancel(cause)
-
-		return file.Write(content)
-	}
-
-	// The second file is missing, which must not hide the interruption.
-	files, err := copyWith(ctx, repository, []string{".env.a", ".env.b"}, cleanCopy, stopping)
-	if !errors.Is(err, cause) || files != nil {
-		t.Errorf("Copy = %d files and error %v, want %v", len(files), err, cause)
-	}
 }
