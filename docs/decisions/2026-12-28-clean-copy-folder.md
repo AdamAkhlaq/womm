@@ -2,7 +2,7 @@
 
 28 December 2026
 
-These choices add to section 7 of the [build plan](../plan.md). None of them changes a decision in it. They describe `internal/cleancopy`, which so far makes the folder of the clean copy and removes it with whatever checks left in it. The folder is empty: checking the snapshot out into it, the project's checkout settings, and the record of what the checkout wrote follow in that order. The engine must not use the package before all three are there.
+These choices add to section 7 of the [build plan](../plan.md). None of them changes a decision in it. They describe `internal/cleancopy`, and how it makes the folder of the clean copy and removes it with whatever checks left in it. What goes into the folder is in the note on [making the clean copy](2026-12-28-clean-copy.md).
 
 Everything was tried on Linux. The tests also run on macOS in CI, and what only that job shows is said below.
 
@@ -55,6 +55,8 @@ After a hard kill of womm its commands live on, each in its own session. One was
 3. **A second lock that the commands inherit.** The next run cannot take it while one of them lives, and can only say so. A program meant to stay, such as a build daemon, would hold it for ever.
 
 The first is recommended. None of them reaches a process that has left its group.
+
+womm's own git commands are among the survivors, and the answer must cover them too. One that was still checking out the old copy made a later `Create` fail, as the note on [making the clean copy](2026-12-28-clean-copy.md) says.
 
 ## For the pull requests that follow
 
