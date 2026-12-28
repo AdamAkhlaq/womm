@@ -105,10 +105,11 @@ func (r *Repository) recordedPath() (string, error) {
 }
 
 // resolveRecorded turns a relative path into the one that git 2.48 and newer
-// list. Git does it with the same function here as there, which allows for
-// folders that are missing.
+// list. Git resolves both with one function, which allows for folders that are
+// missing. The "./" keeps it from first redirecting a path that starts with one
+// of its own names, such as "refs" or "hooks".
 func (r *Repository) resolveRecorded(ctx context.Context, recorded string) (string, error) {
-	output, err := r.run(ctx, "-c", "core.precomposeunicode=false", "rev-parse", "--path-format=absolute", "--git-path", recorded)
+	output, err := r.run(ctx, "-c", "core.precomposeunicode=false", "rev-parse", "--path-format=absolute", "--git-path", "./"+recorded)
 
 	return withoutLineEnd(output), err
 }
@@ -123,11 +124,7 @@ func (r *Repository) checkOwnFolder(ctx context.Context, folder string) error {
 		link = r.GitDir + "/" + link
 	}
 
-	if _, err := os.Stat(link); errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
-		return nil
-	}
-
-	// This fails when what is there does not lead to a git directory.
+	// Git goes first, because the context can stop it if the disk does not answer.
 	output, err := r.run(ctx, "-c", "core.precomposeunicode=false", "rev-parse", "--resolve-git-dir", link)
 	if err == nil && sameFolder(withoutLineEnd(output), r.GitDir) {
 		return nil
@@ -135,6 +132,10 @@ func (r *Repository) checkOwnFolder(ctx context.Context, folder string) error {
 
 	if ctx.Err() != nil {
 		return err
+	}
+
+	if _, err := os.Stat(link); errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		return nil
 	}
 
 	return fmt.Errorf("git has %q recorded as the folder of the worktree in %q, but what is there now is not this worktree. %s", folder, r.Root, repairAdvice)

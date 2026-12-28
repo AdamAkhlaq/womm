@@ -126,6 +126,39 @@ func TestHeadByRecordedPath(t *testing.T) {
 	}
 }
 
+// Git has places of its own for these names in a linked worktree, and does not
+// use them for the path it lists. Each record would lead there to the worktree
+// that is gone. Before 2.48 this only shows that they are found as written.
+func TestHeadByRecordThatStartsWithGitsNames(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct{ name, hooksPath string }{
+		{name: "refs"},
+		{name: "objects"},
+		{name: "logs"},
+		{name: "info"},
+		{name: "hooks"},
+		{name: "hooks", hooksPath: "own/hooks"},
+	} {
+		t.Run(test.name+" "+test.hooksPath, func(t *testing.T) {
+			t.Parallel()
+
+			repo, _ := committed(t)
+			gone, moved := filepath.Join(repo.Dir(), "gone"), filepath.Join(gittest.TempDir(t), "moved")
+			linkedAt(t, repo, gone, "wrong")
+			rename(t, gone, moved)
+
+			if test.hooksPath != "" {
+				repo.Git("config", "core.hooksPath", filepath.Join(repo.Dir(), test.hooksPath))
+			}
+
+			repository, want := linkedAt(t, repo, filepath.Join(gittest.TempDir(t), "linked"), "right")
+			record(t, repository, test.name+"/../../gone/.git\n")
+			assertHeadIs(t, repository, want)
+		})
+	}
+}
+
 // The git that runs this test does one of the two, so both are played here.
 func TestHeadByRelativePathInEitherForm(t *testing.T) {
 	t.Parallel()
@@ -239,6 +272,14 @@ func TestHeadChecksRecordedFolder(t *testing.T) {
 			t.Helper()
 			gittest.Open(t, filepath.Dir(folder)).Write(filepath.Base(folder)+"/.git", "damaged\n")
 		}, true},
+		{"a .git that cannot be followed", func(t *testing.T, folder string) {
+			t.Helper()
+			gittest.Open(t, filepath.Dir(folder)).Write(filepath.Base(folder)+"/a.txt", "")
+
+			if err := os.Symlink(".git", filepath.Join(folder, ".git")); err != nil {
+				t.Fatal(err)
+			}
+		}, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -259,6 +300,38 @@ func TestHeadChecksRecordedFolder(t *testing.T) {
 				assertHeadIs(t, repository, want)
 			}
 		})
+	}
+}
+
+// Git then reports the link and not the folder it leads to.
+func TestHeadWhenDotGitIsLink(t *testing.T) {
+	t.Parallel()
+
+	repo, commit := committed(t)
+	worktree := repo.AddWorktree("other")
+	repository := discover(t, worktree)
+	link := filepath.Join(worktree.Dir(), ".git")
+
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Symlink(repository.GitDir, link); err != nil {
+		t.Fatal(err)
+	}
+
+	assertHeadIs(t, discover(t, worktree), Head{Commit: commit, Branch: "other"})
+}
+
+func TestHeadReportsFailedList(t *testing.T) {
+	t.Parallel()
+
+	repo, _ := committed(t)
+	repository := discover(t, repo)
+	useScript(t, repository, "exit 3\n")
+
+	if head, err := repository.Head(t.Context()); !exitedWith(err, 3) {
+		t.Errorf("head = %+v, %v, want git's own error", head, err)
 	}
 }
 
@@ -298,8 +371,11 @@ func TestHeadOfWorktreeRecordedAtMain(t *testing.T) {
 	repo.Git("clone", "--quiet", "--bare", ".", bare)
 
 	repository, want := linkedAt(t, gittest.Open(t, bare), filepath.Join(base, "linked"), "linked")
-	record(t, repository, bare+"/.git\n")
-	assertHeadIs(t, repository, want)
+
+	for _, path := range []string{bare, relative(t, repository.GitDir, bare)} {
+		record(t, repository, path+"/.git\n")
+		assertHeadIs(t, repository, want)
+	}
 }
 
 func TestHeadRefusesUnexpectedOutput(t *testing.T) {
@@ -364,8 +440,20 @@ exec '%s' "$@"
 		result <- err
 	}()
 
-	if _, err := bufio.NewReader(reader).ReadString('\n'); err != nil {
-		t.Fatal(err)
+	reached := make(chan error, 1)
+
+	go func() {
+		_, err := bufio.NewReader(reader).ReadString('\n')
+		reached <- err
+	}()
+
+	select {
+	case err := <-reached:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case err := <-result:
+		t.Fatalf("Head ended with %v and never checked the folder", err)
 	}
 
 	cancel(reason)
