@@ -96,10 +96,12 @@ func (s *Store) checkComplete(ctx context.Context, commit string) error {
 // find. That is the given error, with anything that git printed while it looked,
 // or ErrUnreadable if the object is there after all but damaged.
 func (s *Store) explainMissing(ctx context.Context, commit, object string, missing error) error {
-	// This asks only whether there is such an object, and exits with 1 if not.
+	// This asks only whether there is such an object, so it succeeds for one that
+	// is damaged. Which other exit code it gives depends on the remotes that git
+	// would have fetched from, and a signal says nothing about the object.
 	_, err := s.Run(ctx, &git.Command{Args: []string{"cat-file", "-e", object}})
 
-	if failure, ok := errors.AsType[*git.CommandError](err); ok && failure.ExitCode == 1 {
+	if failure, ok := errors.AsType[*git.CommandError](err); ok && failure.ExitCode > 0 {
 		if failure.Stderr == "" {
 			return missing
 		}

@@ -114,6 +114,11 @@ func TestExactRefuses(t *testing.T) {
 			if !errors.Is(err, test.want) || got != (Snapshot{}) {
 				t.Errorf("got %+v and %v, want %v", got, err, test.want)
 			}
+
+			// Git printed nothing here that the advice could be about.
+			if strings.Contains(err.Error(), "alternates") {
+				t.Errorf("error = %v, want no word about alternates", err)
+			}
 		})
 	}
 }
@@ -245,11 +250,18 @@ func TestExactWithDamagedObject(t *testing.T) {
 				hash := repo.Git("rev-parse", object)
 				path := objectPath(t, repo, object)
 
+				// Git names the file of a folder's object, whose folder is the start of
+				// the hash.
+				reason := hash[2:]
+				if object == "HEAD" {
+					reason = "object " + hash
+				}
+
 				// Without the folder, git does not see that this is missing.
 				remove(t, objectPath(t, repo, "HEAD:src/deep/a.txt"))
 				write(t, path, damage)
 
-				assertUnreadable(t, opened(t, repo), commit, hash[2:])
+				assertUnreadable(t, opened(t, repo), commit, reason)
 			})
 		}
 	}
@@ -281,9 +293,7 @@ func TestExactAtEndOfLongChain(t *testing.T) {
 
 	// Each clone borrows from the one before. Git follows six such steps.
 	for step := 1; step <= 6; step++ {
-		dir := filepath.Join(gittest.TempDir(t), "clone")
-		repo.Git("clone", "--quiet", "--shared", repo.Dir(), dir)
-		repo = gittest.Open(t, dir)
+		repo = borrowFrom(t, repo)
 
 		if step == 5 {
 			assertExact(t, prepared(t, repo, cacheDir).opened(t), repo, commit)
@@ -304,7 +314,7 @@ func TestExactAtEndOfLongChain(t *testing.T) {
 		t.Fatalf("error = %v, want ErrUnknownCommit", err)
 	}
 
-	for _, want := range []string{"too deep", "`git repack -a` in", "`git rev-parse --git-path objects/info/alternates`"} {
+	for _, want := range []string{"too deep", "`git repack -a` in them first", "run `git repack -a` in the project", "`git rev-parse --git-path objects/info/alternates`"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error = %v, want it to contain %q", err, want)
 		}
@@ -319,6 +329,76 @@ func TestExactAtEndOfLongChain(t *testing.T) {
 	if got := repo.Git("show", stash+":womm.yml"); got != "stashed" {
 		t.Errorf("the dropped stash holds %q", got)
 	}
+}
+
+// The advice for a long chain ends with the project no longer borrowing. A clone
+// that borrows from it then loses what it read through it, unless it has copies.
+func TestAdviceForClonesThatBorrowFromProject(t *testing.T) {
+	t.Parallel()
+
+	for name, repackFirst := range map[string]bool{"followed": true, "without the first step": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			lender, _ := committed(t)
+			lender.Checkout("gone")
+			lender.Write("a.txt", "only on this branch\n")
+			commit := lender.Commit("second")
+
+			project := borrowFrom(t, lender)
+			borrower := borrowFrom(t, project)
+
+			// The project no longer refers to the commit. The borrower still does.
+			project.Git("checkout", "--quiet", "-b", gittest.Branch, "origin/"+gittest.Branch)
+			project.Git("branch", "-D", "--quiet", "gone")
+			project.Git("branch", "-D", "--quiet", "--remotes", "origin/gone", "origin/HEAD")
+			project.Git("reflog", "expire", "--expire=now", "--all")
+
+			if repackFirst {
+				borrower.Git("repack", "-a", "--quiet")
+			}
+
+			project.Git("repack", "-a", "--quiet")
+			remove(t, filepath.Join(project.Dir(), ".git", "objects", "info", "alternates"))
+
+			answer := borrower.GitInput([]byte(commit+"\n"), "cat-file", "--batch-check=%(objecttype)")
+			if kept := answer == "commit"; kept != repackFirst {
+				t.Errorf("git says %q of the borrower's commit, want it kept: %t", answer, repackFirst)
+			}
+		})
+	}
+}
+
+func borrowFrom(t *testing.T, repo *gittest.Repo) *gittest.Repo {
+	t.Helper()
+
+	dir := filepath.Join(gittest.TempDir(t), "clone")
+	repo.Git("clone", "--quiet", "--shared", repo.Dir(), dir)
+
+	return gittest.Open(t, dir)
+}
+
+// With a promisor remote in the global file, git tries to fetch what is missing
+// and fails in another way than for an ordinary missing object.
+func TestExactWithGlobalPromisorRemote(t *testing.T) {
+	t.Parallel()
+
+	repo, first := committed(t)
+	repo.Write("womm.yml", "version: 2\n")
+	repo.Commit("second")
+
+	clone := repo.Clone("--filter=blob:none")
+	run := prepared(t, clone, t.TempDir())
+
+	clone.Git("config", "--global", "remote.test.url", "file://"+repo.Dir())
+	clone.Git("config", "--global", "remote.test.promisor", "true")
+	clone.Git("config", "--global", "remote.test.partialCloneFilter", "blob:none")
+
+	gittest.AssertUnchanged(t, clone.Dir(), func() {
+		if _, err := run.opened(t).Exact(t.Context(), first); !errors.Is(err, ErrIncompleteCommit) {
+			t.Errorf("error = %v, want ErrIncompleteCommit", err)
+		}
+	})
 }
 
 // Git may print a warning that has nothing to do with the object it looks for.
@@ -371,11 +451,13 @@ func TestExactWhenGitMisbehaves(t *testing.T) {
 
 	for name, test := range map[string]struct {
 		command, answer, want string
+		unknown               bool
 	}{
-		"looking up the commit fails": {"--batch-check", "exit 3", "exit code 3"},
-		"looking up the tree fails":   {"^{tree}", "exit 3", "exit code 3"},
-		"the tree is not a hash":      {"^{tree}", "echo nonsense; exit 0", "nonsense"},
-		"the tree is not there":       {"^{tree}", "exit 0", "not a full hash"},
+		"looking up the commit fails": {"--batch-check", "exit 3", "exit code 3", false},
+		"looking up the tree fails":   {"^{tree}", "exit 3", "exit code 3", false},
+		"the tree is not a hash":      {"^{tree}", "echo nonsense; exit 0", "nonsense", false},
+		"the tree is not there":       {"^{tree}", "exit 0", "not a full hash", false},
+		"a signal ends the search":    {"cat-file -e", "kill -KILL $$", ErrUnreadable.Error(), true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -383,6 +465,10 @@ func TestExactWhenGitMisbehaves(t *testing.T) {
 			fake := script(t, "git", "case \"$*\" in *'"+test.command+"'*) "+test.answer+" ;; esac\nexec '"+installed+"' \"$@\"\n")
 			repo, commit := committed(t)
 			store := prepared(t, repo, t.TempDir(), "PATH="+filepath.Dir(fake)).opened(t)
+
+			if test.unknown {
+				commit = strings.Repeat("1", len(commit))
+			}
 
 			got, err := store.Exact(t.Context(), commit)
 			if err == nil || !strings.Contains(err.Error(), test.want) || errors.Is(err, ErrNotCommit) || got != (Snapshot{}) {

@@ -24,4 +24,4 @@ var (
 // chainAdvice goes with git's own words when it did not find an object, because
 // it may have stopped looking. Do not add -d to the command: that would remove
 // work which nothing refers to any more, such as a dropped stash.
-const chainAdvice = "If this says that alternates are nested too deep, the project borrows objects through too many other clones. Run `git repack -a` in the project to give it copies of its own. Only when that has succeeded, remove the file that `git rev-parse --git-path objects/info/alternates` names there, and try again"
+const chainAdvice = "If this says that alternates are nested too deep, the project borrows objects through too many other clones. If other clones borrow from this project, run `git repack -a` in them first, or they can lose work. Then run `git repack -a` in the project to give it copies of its own. Only when that has succeeded, remove the file that `git rev-parse --git-path objects/info/alternates` names there, and try again"
