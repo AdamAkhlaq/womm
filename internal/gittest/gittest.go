@@ -56,8 +56,11 @@ func Environ(tb testing.TB) []string {
 	home := tb.TempDir()
 	config := filepath.Join(home, ".gitconfig")
 
-	// Lets Clone take --filter. A server reads this from its own configuration.
-	if err := os.WriteFile(config, []byte("[uploadpack]\n\tallowFilter = true\n"), 0o600); err != nil {
+	// The first lets Clone take --filter, which a server reads from its own
+	// configuration. The second stops git from leaving maintenance running in the
+	// background after a commit, which would change the repository under a test.
+	settings := "[uploadpack]\n\tallowFilter = true\n[maintenance]\n\tauto = false\n"
+	if err := os.WriteFile(config, []byte(settings), 0o600); err != nil {
 		tb.Fatal(err)
 	}
 
