@@ -243,12 +243,12 @@ func TestRunSucceedsWhenBackgroundProcessKeepsStdin(t *testing.T) {
 
 	start, letGo := background(t)
 	git := find(t, gittest.Environ(t))
-	git.stopDelay = 50 * time.Millisecond
+	git.stopDelay = time.Hour
 
 	// The input is more than a pipe holds, so womm is still writing it when git
-	// exits.
+	// exits. With Network the process is not stopped.
 	output, err := git.Run(t.Context(), &Command{
-		Dir: t.TempDir(), Args: []string{"-c", "alias.leave=!" + start + "echo left", "leave"}, Stdin: make([]byte, 4<<20),
+		Dir: t.TempDir(), Args: []string{"-c", "alias.leave=!" + start + "echo left", "leave"}, Stdin: make([]byte, 4<<20), Network: true,
 	})
 	if err != nil || string(output) != "left\n" {
 		t.Errorf("output = %q, %v, want success", output, err)

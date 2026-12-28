@@ -130,7 +130,7 @@ func (r *Repository) checkOwnFolder(ctx context.Context, folder string) error {
 		return nil
 	}
 
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || errors.Is(err, ErrStopped) {
 		return err
 	}
 
