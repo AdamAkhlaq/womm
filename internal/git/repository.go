@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -14,12 +15,14 @@ const (
 	originBranchPrefix = "refs/remotes/origin/"
 )
 
-// Repository is a repository seen from one of its working trees. Its paths are
-// absolute, with symbolic links resolved.
+// Repository is a repository seen from one of its working trees, or a bare one
+// of womm's own. The paths that Discover fills in are absolute, with symbolic
+// links resolved.
 type Repository struct {
 	git *Git
 
-	// Root is the top folder of the working tree.
+	// Root is the top folder of the working tree. It is empty in a bare
+	// repository.
 	Root string
 	// GitDir is the git directory of this working tree.
 	GitDir string
@@ -28,6 +31,21 @@ type Repository struct {
 	CommonDir string
 	// Shallow is true when part of the history is missing.
 	Shallow bool
+}
+
+// Bare returns the bare repository at an absolute path, without looking at what
+// is there. It is for womm's own storage. Each setting is NAME=value. Every
+// command gets them all, and they win over every configuration file and over
+// configuration in the environment.
+func (g *Git) Bare(dir string, settings ...string) *Repository {
+	configured := *g
+	configured.config = slices.Clone(g.config)
+
+	for _, setting := range settings {
+		configured.config = append(configured.config, "-c", setting)
+	}
+
+	return &Repository{git: &configured, GitDir: dir, CommonDir: dir}
 }
 
 // Discover finds the repository that a folder is in. It returns
@@ -228,11 +246,17 @@ func (r *Repository) symbolicRef(ctx context.Context, name string) (string, erro
 // Run is Git.Run bound to this repository and working tree. Git does not look
 // for the repository again, which could find another one: with core.worktree set,
 // the top of the working tree need not lead back to the git directory. Dir is
-// Root unless the command sets it.
+// Root unless the command sets it, or the git directory of a bare repository.
 func (r *Repository) Run(ctx context.Context, command *Command) ([]byte, error) {
 	bound := *command
-	bound.Dir = cmp.Or(command.Dir, r.Root)
-	bound.Env = append([]string{"GIT_DIR=" + r.GitDir, "GIT_WORK_TREE=" + r.Root}, command.Env...)
+	bound.Dir = cmp.Or(command.Dir, r.Root, r.GitDir)
+	bound.Env = []string{"GIT_DIR=" + r.GitDir}
+
+	if r.Root != "" {
+		bound.Env = append(bound.Env, "GIT_WORK_TREE="+r.Root)
+	}
+
+	bound.Env = append(bound.Env, command.Env...)
 
 	return r.git.Run(ctx, &bound)
 }

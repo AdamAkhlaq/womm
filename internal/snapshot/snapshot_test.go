@@ -1,0 +1,190 @@
+package snapshot
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/AdamAkhlaq/womm/internal/gittest"
+)
+
+func TestExact(t *testing.T) {
+	t.Parallel()
+
+	for _, format := range []string{"sha1", "sha256"} {
+		t.Run(format, func(t *testing.T) {
+			t.Parallel()
+
+			repo, first := committed(t, "--object-format="+format)
+			repo.Write("womm.yml", "version: 2\n")
+			head := repo.Commit("second")
+			store := opened(t, repo)
+
+			assertExact(t, store, repo, head)
+			assertExact(t, store, repo, first)
+
+			for commit, want := range map[string]string{first: "version: 1\n", head: "version: 2\n"} {
+				if got, err := store.ReadFile(t.Context(), commit, "womm.yml"); err != nil || string(got) != want {
+					t.Errorf("womm.yml = %q, %v, want %q", got, err, want)
+				}
+			}
+
+			entries, err := store.Tree(t.Context(), head)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			paths := make([]string, 0, len(entries))
+			for _, entry := range entries {
+				paths = append(paths, entry.Path)
+			}
+
+			if want := []string{"src/deep/a.txt", "womm.yml"}; !slices.Equal(paths, want) {
+				t.Errorf("the tree holds %q, want %q", paths, want)
+			}
+		})
+	}
+}
+
+func TestExactOfUnusualCommits(t *testing.T) {
+	t.Parallel()
+
+	repo := gittest.New(t)
+	empty := repo.Commit("nothing")
+
+	repo.Git("update-index", "--add", "--cacheinfo", "160000,"+empty[:39]+"0,submodule")
+	repo.Git("commit", "--quiet", "--message=submodule")
+
+	store := opened(t, repo)
+	assertExact(t, store, repo, empty)
+	// A submodule's commit is not in the project, and refusing it is not decided
+	// here.
+	assertExact(t, store, repo, repo.Git("rev-parse", "HEAD"))
+}
+
+func TestExactInShallowClone(t *testing.T) {
+	t.Parallel()
+
+	repo, first := committed(t)
+	repo.Write("womm.yml", "version: 2\n")
+	head := repo.Commit("second")
+
+	clone := repo.Clone("--depth=1")
+	store := opened(t, clone)
+	assertExact(t, store, clone, head)
+
+	if _, err := store.Exact(t.Context(), first); !errors.Is(err, ErrUnknownCommit) {
+		t.Errorf("error = %v for a commit beyond the shallow history, want ErrUnknownCommit", err)
+	}
+}
+
+func TestExactRefuses(t *testing.T) {
+	t.Parallel()
+
+	repo, commit := committed(t)
+	repo.Git("tag", "--annotate", "--message=tag", "v1")
+
+	store := opened(t, repo)
+
+	for name, test := range map[string]struct {
+		commit string
+		want   error
+	}{
+		"an unknown hash":              {strings.Repeat("1", 40), ErrUnknownCommit},
+		"a hash of the other length":   {strings.Repeat("1", 64), ErrUnknownCommit},
+		"nothing":                      {"", ErrNotFullHash},
+		"a short hash":                 {commit[:12], ErrNotFullHash},
+		"a hash in capitals":           {strings.ToUpper(commit), ErrNotFullHash},
+		"a branch":                     {gittest.Branch, ErrNotFullHash},
+		"HEAD":                         {"HEAD", ErrNotFullHash},
+		"a hash and something after":   {commit + "\n", ErrNotFullHash},
+		"a tree":                       {repo.Git("rev-parse", "HEAD^{tree}"), ErrNotCommit},
+		"a file":                       {repo.Git("rev-parse", "HEAD:womm.yml"), ErrNotCommit},
+		"a tag that leads to a commit": {repo.Git("rev-parse", "v1"), ErrNotCommit},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			got, err := store.Exact(t.Context(), test.commit)
+			if !errors.Is(err, test.want) || got != (Snapshot{}) {
+				t.Errorf("got %+v and %v, want %v", got, err, test.want)
+			}
+		})
+	}
+}
+
+func TestExactInPartialClone(t *testing.T) {
+	t.Parallel()
+
+	repo, first := committed(t)
+	repo.Write("womm.yml", "version: 2\n")
+	head := repo.Commit("second")
+
+	for _, filter := range []string{"blob:none", "tree:0"} {
+		t.Run(filter, func(t *testing.T) {
+			t.Parallel()
+
+			// The checkout fetches what HEAD needs, and nothing older.
+			clone := repo.Clone("--filter=" + filter)
+			run := prepared(t, clone, t.TempDir())
+
+			gittest.AssertUnchanged(t, clone.Dir(), func() {
+				store := run.opened(t)
+				assertExact(t, store, repo, head)
+
+				if _, err := store.Exact(t.Context(), first); !errors.Is(err, ErrIncompleteCommit) {
+					t.Errorf("error = %v, want ErrIncompleteCommit", err)
+				}
+			})
+
+			// What the error says to do.
+			clone.Git("fetch", "--quiet", "--refetch", "--no-filter", "origin")
+			assertExact(t, run.opened(t), repo, first)
+		})
+	}
+}
+
+func TestExactInDamagedProject(t *testing.T) {
+	t.Parallel()
+
+	for _, lost := range []string{"HEAD^{tree}", "HEAD:src", "HEAD:src/deep", "HEAD:src/deep/a.txt"} {
+		t.Run(lost, func(t *testing.T) {
+			t.Parallel()
+
+			repo, commit := committed(t)
+			hash := repo.Git("rev-parse", lost)
+
+			if err := os.Remove(filepath.Join(repo.Dir(), ".git", "objects", hash[:2], hash[2:])); err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := opened(t, repo).Exact(t.Context(), commit); !errors.Is(err, ErrIncompleteCommit) {
+				t.Errorf("error = %v, want ErrIncompleteCommit", err)
+			}
+		})
+	}
+}
+
+func TestExactAfterProjectWasRepackedAndPruned(t *testing.T) {
+	t.Parallel()
+
+	repo, commit := committed(t)
+	store := opened(t, repo)
+
+	repo.Git("gc", "--quiet", "--prune=now")
+	assertExact(t, store, repo, commit)
+
+	// The developer rewrites the commit and removes every trace of the old one.
+	repo.Git("commit", "--quiet", "--amend", "--message=rewritten")
+	repo.Git("reflog", "expire", "--expire=now", "--all")
+	repo.Git("gc", "--quiet", "--prune=now")
+
+	if _, err := store.Exact(t.Context(), commit); !errors.Is(err, ErrUnknownCommit) {
+		t.Errorf("error = %v for a commit that was pruned, want ErrUnknownCommit", err)
+	}
+
+	assertExact(t, store, repo, repo.Git("rev-parse", "HEAD"))
+}
