@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/storage"
@@ -38,7 +39,9 @@ var settings = []string{
 // Every worktree of the project shares it, and several runs may use it at once.
 type Store struct {
 	repository *git.Repository
+	project    *git.Repository
 	hashLength int
+	fetchLimit time.Duration
 }
 
 // Open returns the project's store, and makes it if it is missing. It returns
@@ -67,7 +70,7 @@ func open(ctx context.Context, g *git.Git, s *storage.Storage, project *git.Repo
 		}
 	}
 
-	store := &Store{repository: g.Bare(path, settings...), hashLength: sha1Length}
+	store := &Store{repository: g.Bare(path, settings...), project: project, hashLength: sha1Length, fetchLimit: fetchLimit}
 	if format == "sha256" {
 		store.hashLength = sha256Length
 	}
