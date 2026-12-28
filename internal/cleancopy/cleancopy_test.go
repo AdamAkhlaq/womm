@@ -1,10 +1,13 @@
 package cleancopy
 
 import (
+	"context"
 	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -50,7 +53,7 @@ func claimed(t *testing.T) *Copy {
 	t.Helper()
 
 	folder := prepared(t)
-	must(t, folder.claim())
+	must(t, folder.claim(t.Context()))
 
 	return folder
 }
@@ -74,8 +77,22 @@ func assertHolds(t *testing.T, dir string, want ...string) {
 func assertFresh(t *testing.T, folder *Copy) {
 	t.Helper()
 
-	assertHolds(t, filepath.Dir(folder.path), "project", "project.marker")
+	assertHolds(t, filepath.Dir(folder.path), filepath.Base(folder.path))
 	assertHolds(t, folder.path)
+}
+
+func assertSays(t *testing.T, err error, want ...string) {
+	t.Helper()
+
+	if err == nil {
+		t.Fatalf("no error, want one with %q", want)
+	}
+
+	for _, part := range want {
+		if !strings.Contains(err.Error(), part) {
+			t.Errorf("error = %v, want it to say %q", err, part)
+		}
+	}
 }
 
 func opened(t *testing.T, cacheDir string) *storage.Storage {
@@ -95,16 +112,21 @@ func opened(t *testing.T, cacheDir string) *storage.Storage {
 	return place
 }
 
+// The cache folder is behind a link, as it is when a user keeps it on another
+// disk. The storage package resolves that.
 func TestClaim(t *testing.T) {
 	t.Parallel()
 
-	place := opened(t, t.TempDir())
+	linked := filepath.Join(t.TempDir(), "cache")
+	must(t, os.Symlink(t.TempDir(), linked))
 
-	first, err := Claim(place)
+	place := opened(t, linked)
+
+	first, err := Claim(t.Context(), place)
 	must(t, err)
 	write(t, filepath.Join(first.Path(), "left", "behind"), "by a killed run")
 
-	second, err := Claim(place)
+	second, err := Claim(t.Context(), place)
 	must(t, err)
 
 	path, err := place.CopyPath()
@@ -113,11 +135,11 @@ func TestClaim(t *testing.T) {
 	resolved, err := filepath.EvalSymlinks(path)
 	must(t, err)
 
-	if first.Path() != resolved || second.Path() != resolved {
-		t.Errorf("paths are %q and %q, want %q", first.Path(), second.Path(), resolved)
+	if first.Path() != resolved || second.Path() != resolved || path != resolved {
+		t.Errorf("paths are %q and %q, want %q, which is %q resolved", first.Path(), second.Path(), resolved, path)
 	}
 
-	assertHolds(t, second.Path())
+	assertFresh(t, second)
 
 	info, err := os.Lstat(second.Path())
 	must(t, err)
@@ -126,53 +148,118 @@ func TestClaim(t *testing.T) {
 		t.Errorf("the mode is %v, so others may reach the copy", info.Mode())
 	}
 
-	must(t, second.Remove(), second.Remove())
+	must(t, second.Remove(t.Context()), second.Remove(t.Context()))
 	assertHolds(t, filepath.Dir(second.Path()))
+
+	must(t, os.Remove(filepath.Dir(second.Path())), second.Remove(t.Context()))
 }
 
-func TestClaimResolvesLinks(t *testing.T) {
+func TestClaimFails(t *testing.T) {
 	t.Parallel()
 
 	place := opened(t, t.TempDir())
+	stopped, cancel := context.WithCancel(t.Context())
 
-	path, err := place.CopyPath()
+	folder, err := Claim(t.Context(), place)
 	must(t, err)
+	cancel()
 
-	elsewhere := gittest.TempDir(t)
-	must(t, os.Remove(filepath.Dir(path)), os.Symlink(elsewhere, filepath.Dir(path)))
-
-	folder, err := Claim(place)
-	must(t, err)
-
-	if want := filepath.Join(elsewhere, filepath.Base(path)); folder.Path() != want {
-		t.Errorf("Path = %q, want %q", folder.Path(), want)
+	got, err := Claim(stopped, place)
+	if got != nil || !errors.Is(err, context.Canceled) {
+		t.Errorf("Claim = %v, %v, want no copy and the context's error", got, err)
 	}
+
+	must(t, os.Remove(folder.path), os.Remove(filepath.Dir(folder.path)))
+	write(t, filepath.Dir(folder.path), "")
+
+	got, err = Claim(t.Context(), place)
+	if got != nil {
+		t.Errorf("Claim = %v, want no copy", got)
+	}
+
+	assertSays(t, err, "womm cannot use", filepath.Dir(folder.path))
 }
 
-func TestClaimWithoutRoom(t *testing.T) {
-	t.Parallel()
-
-	folder := prepared(t)
-	must(t, os.Remove(filepath.Dir(folder.path)))
-
-	if err := folder.claim(); !errors.Is(err, fs.ErrNotExist) || !strings.Contains(err.Error(), strconv.Quote(folder.path)) {
-		t.Errorf("error = %v, want one that names the copy", err)
-	}
-}
-
-// The outside folder stands for the project, which a check can link to.
-func TestRemoveStaysInside(t *testing.T) {
-	t.Parallel()
+// project returns a folder outside the copy, which a check could link to.
+func project(t *testing.T) string {
+	t.Helper()
 
 	outside := gittest.TempDir(t)
 	write(t, filepath.Join(outside, "src", "file"), "the project's own")
 	must(t, chmod(filepath.Join(outside, "src", "file"), 0o400), chmod(filepath.Join(outside, "src"), 0o500))
 	t.Cleanup(func() { must(t, chmod(filepath.Join(outside, "src"), 0o700)) })
 
+	return outside
+}
+
+func TestFolderOfAllCopiesIsReal(t *testing.T) {
+	t.Parallel()
+
+	outside := project(t)
+	write(t, filepath.Join(outside, "project", "file"), "")
+
+	for name, put := range map[string]func(path string) error{
+		"link": func(path string) error { return os.Symlink(outside, path) },
+		"file": func(path string) error { return os.WriteFile(path, nil, 0o600) },
+		"pipe": func(path string) error { return syscall.Mkfifo(path, 0o600) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			folder := prepared(t)
+			parent := filepath.Dir(folder.path)
+			must(t, os.Remove(parent), put(parent))
+
+			gittest.AssertUnchanged(t, outside, func() {
+				for _, err := range []error{folder.Remove(t.Context()), folder.claim(t.Context())} {
+					if !errors.Is(err, ErrLinkedFolder) {
+						t.Errorf("error = %v, want ErrLinkedFolder", err)
+					}
+
+					assertSays(t, err, strconv.Quote(parent))
+				}
+			})
+		})
+	}
+}
+
+// Whatever a program made in the copy's place after a run, the next run clears.
+func TestAnythingInPlaceIsRemoved(t *testing.T) {
+	t.Parallel()
+
+	outside := project(t)
+
+	for name, put := range map[string]func(path string) error{
+		"folder made again": func(path string) error { return os.MkdirAll(path+"/node_modules/.cache", 0o700) },
+		"link to a folder":  func(path string) error { return os.Symlink(outside, path) },
+		"broken link":       func(path string) error { return os.Symlink("nowhere", path) },
+		"file":              func(path string) error { return os.WriteFile(path, nil, 0) },
+		"hard link":         func(path string) error { return os.Link(filepath.Join(outside, "src", "file"), path) },
+		"pipe":              func(path string) error { return syscall.Mkfifo(path, 0o600) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			folder := claimed(t)
+
+			gittest.AssertUnchanged(t, outside, func() {
+				must(t, os.Remove(folder.path), put(folder.path), folder.claim(t.Context()))
+				assertFresh(t, folder)
+				must(t, os.Remove(folder.path), put(folder.path), folder.Remove(t.Context()))
+				assertHolds(t, filepath.Dir(folder.path))
+			})
+		})
+	}
+}
+
+func TestRemoveStaysInside(t *testing.T) {
+	t.Parallel()
+
+	outside := project(t)
 	folder := claimed(t)
 	in := func(name string) string { return filepath.Join(folder.path, name) }
 
-	for _, name := range []string{"closed", "read-only", "unlistable", "read-only/deep/er"} {
+	for _, name := range []string{"closed", "read-only", "unlistable", "no search", "read-only/deep/er"} {
 		write(t, in(name+"/file"), "")
 		must(t, os.Symlink(filepath.Join(outside, "src"), in(name+"/link")))
 	}
@@ -181,105 +268,135 @@ func TestRemoveStaysInside(t *testing.T) {
 		os.Symlink(outside, in("link")),
 		os.Symlink(filepath.Join(outside, "src", "file"), in("file link")),
 		os.Symlink("nowhere", in("broken link")),
+		os.Symlink(".", in("endless link")),
 		os.Link(filepath.Join(outside, "src", "file"), in("read-only/hard link")),
 		syscall.Mkfifo(in("pipe\nwith a line break"), 0o600),
 		chmod(in("closed"), 0),
 		chmod(in("unlistable"), 0o300),
+		chmod(in("no search"), 0o600),
 		chmod(in("read-only/deep/er"), 0o500),
 		chmod(in("read-only/deep"), 0o500),
 		chmod(in("read-only"), 0o500),
 		chmod(folder.path, 0),
 	)
 
-	gittest.AssertUnchanged(t, outside, func() { must(t, folder.Remove()) })
+	gittest.AssertUnchanged(t, outside, func() { must(t, folder.Remove(t.Context())) })
 	assertHolds(t, filepath.Dir(folder.path))
 }
 
-func TestOnlyOwnCopyIsRemoved(t *testing.T) {
+// at runs an action the first time the removal reaches a point.
+func (c *Copy) at(point string, action func()) {
+	c.reached = func(name string) {
+		if name == point {
+			c.reached = func(string) {}
+
+			action()
+		}
+	}
+}
+
+// A program that outlived its run can put anything where a folder was, between
+// two steps of the removal. The folder it moved away stays as it was, and so does
+// what it put there.
+func TestFolderReplacedDuringRemoval(t *testing.T) {
 	t.Parallel()
 
-	for name, disturb := range map[string]func(t *testing.T, folder *Copy) (named string){
-		"no marker": func(t *testing.T, folder *Copy) string {
-			t.Helper()
-			must(t, os.Remove(folder.marker))
-
-			return folder.path
-		},
-		"empty marker": func(t *testing.T, folder *Copy) string {
-			t.Helper()
-			write(t, folder.marker, "")
-
-			return folder.path
-		},
-		"folder in place of the marker": func(t *testing.T, folder *Copy) string {
-			t.Helper()
-			must(t, os.Remove(folder.marker), os.Mkdir(folder.marker, 0o700))
-
-			return folder.path
-		},
-		"another folder": func(t *testing.T, folder *Copy) string {
-			t.Helper()
-			// The old folder stays, or the new one could get its inode number.
-			must(t, os.Rename(folder.path, folder.path+".moved"))
-			write(t, filepath.Join(folder.path, "mine"), "")
-
-			return folder.path
-		},
-		"link to the copy": func(t *testing.T, folder *Copy) string {
-			t.Helper()
-			must(t, os.Rename(folder.path, folder.path+".moved"), os.Symlink(folder.path+".moved", folder.path))
-
-			return folder.path
-		},
-		"file": func(t *testing.T, folder *Copy) string {
-			t.Helper()
-			must(t, os.Remove(folder.path))
-			write(t, folder.path, "")
-
-			return folder.path
-		},
-		"file under the first name": func(t *testing.T, folder *Copy) string {
-			t.Helper()
-			write(t, folder.unclaimed, "")
-
-			return folder.unclaimed
-		},
-		"folder with files under the first name": func(t *testing.T, folder *Copy) string {
-			t.Helper()
-			write(t, filepath.Join(folder.unclaimed, "mine"), "")
-
-			return folder.unclaimed
-		},
+	for name, put := range map[string]func(outside, path string) error{
+		"link outside": os.Symlink,
+		"link inside":  func(_, path string) error { return os.Symlink("other", path) },
+		"hard link":    func(outside, path string) error { return os.Link(filepath.Join(outside, "src", "file"), path) },
+		"pipe":         func(_, path string) error { return syscall.Mkfifo(path, 0o600) },
+		"folder":       func(_, path string) error { return os.Rename(filepath.Join(filepath.Dir(path), "other"), path) },
 	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
+		for point, mode := range map[string]fs.FileMode{"folder looked at": 0o700, "folder is closed": 0, "folder unlocked": 0} {
+			t.Run(name+", "+point, func(t *testing.T) {
+				t.Parallel()
 
-			folder := claimed(t)
-			named := disturb(t, folder)
+				if mode == 0 && ignoresPermissions(t) {
+					t.Skip("this user can open every folder")
+				}
 
-			gittest.AssertUnchanged(t, filepath.Dir(folder.path), func() {
-				for _, err := range []error{folder.Remove(), folder.claim()} {
-					if !errors.Is(err, ErrOccupied) || !strings.Contains(err.Error(), strconv.Quote(named)) {
-						t.Errorf("error = %v, want ErrOccupied with %s", err, named)
-					}
+				outside := project(t)
+				folder := prepared(t)
+				parent := filepath.Dir(folder.path)
+
+				write(t, filepath.Join(folder.path, "file"), "")
+				write(t, filepath.Join(parent, "other", "file"), "")
+				must(t, chmod(folder.path, mode), chmod(filepath.Join(parent, "other"), 0o750))
+
+				folder.at(point, func() { must(t, os.Rename(folder.path, folder.path+".moved"), put(outside, folder.path)) })
+
+				gittest.AssertUnchanged(t, outside, func() { assertSays(t, folder.Remove(t.Context()), strconv.Quote(folder.path)) })
+
+				must(t, chmod(folder.path+".moved", 0o700))
+				assertHolds(t, folder.path+".moved", "file")
+
+				kept := filepath.Join(parent, "other")
+				if name == "folder" {
+					kept = folder.path
+				}
+
+				assertHolds(t, kept, "file")
+
+				if info, err := os.Lstat(kept); err != nil || info.Mode().Perm() != 0o750 {
+					t.Errorf("the other folder is %v (%v), want its mode unchanged", info, err)
 				}
 			})
-
-			// What the error says to do is enough.
-			must(t, os.RemoveAll(named), folder.claim())
-
-			if _, err := os.Lstat(folder.unclaimed); !errors.Is(err, fs.ErrNotExist) {
-				t.Errorf("the folder is still under its first name (%v)", err)
-			}
-
-			assertHolds(t, folder.path)
-		})
+		}
 	}
+}
+
+// ignoresPermissions says whether the tests run as a user whom permission bits do
+// not stop, such as root.
+func ignoresPermissions(t *testing.T) bool {
+	t.Helper()
+
+	folder := t.TempDir()
+	must(t, chmod(folder, 0))
+
+	_, err := os.ReadDir(folder)
+	must(t, chmod(folder, 0o700))
+
+	return err == nil
+}
+
+func TestParentReplacedDuringRemoval(t *testing.T) {
+	t.Parallel()
+
+	folder := claimed(t)
+	parent := filepath.Dir(folder.path)
+	other := gittest.TempDir(t)
+	write(t, filepath.Join(other, "project", "file"), "")
+
+	folder.at("parent looked at", func() { must(t, os.Rename(parent, parent+".moved"), os.Symlink(other, parent)) })
+
+	gittest.AssertUnchanged(t, other, func() {
+		assertSays(t, folder.Remove(t.Context()), strconv.Quote(parent), errReplaced.Error())
+	})
+}
+
+func TestEntryGoneDuringRemoval(t *testing.T) {
+	t.Parallel()
+
+	folder := claimed(t)
+	write(t, filepath.Join(folder.path, "a"), "")
+	write(t, filepath.Join(folder.path, "b"), "")
+
+	folder.at("entry removed", func() {
+		_ = os.Remove(filepath.Join(folder.path, "a"))
+		_ = os.Remove(filepath.Join(folder.path, "b"))
+	})
+	must(t, folder.Remove(t.Context()))
+
+	must(t, folder.claim(t.Context()))
+	folder.at("folder looked at", func() { must(t, os.Remove(folder.path)) })
+	must(t, folder.Remove(t.Context()))
+	assertHolds(t, filepath.Dir(folder.path))
 }
 
 // killed runs an action that ends at its nth step, as if womm were killed there,
 // and returns the step. It returns nothing when the action has fewer steps.
-func killed(t *testing.T, folder *Copy, nth int, action func() error) (step string) {
+func killed(t *testing.T, folder *Copy, nth int, action func(context.Context) error) (step string) {
 	t.Helper()
 
 	folder.reached = func(name string) {
@@ -297,7 +414,7 @@ func killed(t *testing.T, folder *Copy, nth int, action func() error) (step stri
 		}
 	}()
 
-	must(t, action())
+	must(t, action(t.Context()))
 
 	return ""
 }
@@ -308,12 +425,12 @@ func TestKilledAtAnyStep(t *testing.T) {
 	for name, after := range map[string]func(*testing.T, *Copy){
 		"then claimed": func(t *testing.T, folder *Copy) {
 			t.Helper()
-			must(t, folder.claim())
+			must(t, folder.claim(t.Context()))
 			assertFresh(t, folder)
 		},
 		"then removed": func(t *testing.T, folder *Copy) {
 			t.Helper()
-			must(t, folder.Remove())
+			must(t, folder.Remove(t.Context()))
 			assertHolds(t, filepath.Dir(folder.path))
 		},
 	} {
@@ -325,7 +442,6 @@ func TestKilledAtAnyStep(t *testing.T) {
 			for nth := 1; ; nth++ {
 				folder := claimed(t)
 				write(t, filepath.Join(folder.path, "deep", "file"), "")
-				write(t, filepath.Join(folder.path, "file"), "")
 
 				step := killed(t, folder, nth, folder.claim)
 				if step == "" {
@@ -337,7 +453,9 @@ func TestKilledAtAnyStep(t *testing.T) {
 				after(t, folder)
 			}
 
-			want := []string{"entry removed", "entry removed", "copy removed", "folder made", "marker written", "folder in place"}
+			want := []string{
+				"parent looked at", "folder looked at", "folder looked at", "entry removed", "entry removed", "entry removed", "folder made",
+			}
 			if !slices.Equal(steps, want) {
 				t.Errorf("killed after %q, want %q", steps, want)
 			}
@@ -345,18 +463,99 @@ func TestKilledAtAnyStep(t *testing.T) {
 	}
 }
 
+func TestStoppedBetweenEntries(t *testing.T) {
+	t.Parallel()
+
+	folder := claimed(t)
+	for _, name := range []string{"a", "b", "c"} {
+		write(t, filepath.Join(folder.path, name), "")
+	}
+
+	cause := errors.New("interrupted by the test")
+	ctx, cancel := context.WithCancelCause(t.Context())
+
+	folder.at("entry removed", func() { cancel(cause) })
+
+	err := folder.Remove(ctx)
+	if !errors.Is(err, cause) {
+		t.Errorf("error = %v, want the cause", err)
+	}
+
+	assertSays(t, err, strconv.Quote(folder.path))
+
+	if left, err := os.ReadDir(folder.path); err != nil || len(left) != 2 {
+		t.Errorf("%v is left (%v), want two of three files", left, err)
+	}
+
+	must(t, folder.claim(t.Context()))
+	assertFresh(t, folder)
+}
+
+func TestTooDeep(t *testing.T) {
+	t.Parallel()
+
+	const limit = 5
+
+	folder := claimed(t)
+	folder.maxDepth = limit
+
+	allowed := filepath.Join(folder.path, strings.Repeat("d/", limit-1))
+	must(t, os.MkdirAll(allowed, 0o700))
+
+	for i := range 2 * limit {
+		must(t, os.Mkdir(filepath.Join(folder.path, strconv.Itoa(i)), 0o700))
+	}
+
+	must(t, folder.claim(t.Context()))
+
+	long := strings.Repeat("d", 250)
+	must(t, os.MkdirAll(filepath.Join(folder.path, strings.Repeat(long+"/", limit)), 0o700))
+
+	err := folder.Remove(t.Context())
+	if !errors.Is(err, ErrTooDeep) || len(err.Error()) > 1000 {
+		t.Errorf("error = %v, want a short ErrTooDeep", err)
+	}
+
+	folder.maxDepth = maxDepth
+	must(t, folder.claim(t.Context()))
+	assertFresh(t, folder)
+}
+
+func TestDeepestCopy(t *testing.T) {
+	t.Parallel()
+
+	folder := claimed(t)
+	top, err := os.OpenRoot(folder.path)
+	must(t, err)
+
+	// Too long for one path, so each folder is made from the one above.
+	for range maxDepth - 1 {
+		must(t, top.Mkdir("folder", 0o700))
+
+		next, err := top.OpenRoot("folder")
+		must(t, err, top.Close())
+
+		top = next
+	}
+
+	must(t, top.Close(), folder.Remove(t.Context()))
+	assertHolds(t, filepath.Dir(folder.path))
+}
+
 func TestMountedFolderIsKept(t *testing.T) {
 	t.Parallel()
+
+	long := strings.Repeat("d", 250)
 
 	for name, test := range map[string]struct {
 		folder string
 		mount  func(t *testing.T, folder *Copy, path string)
 	}{
-		"another device": {"src/data", func(_ *testing.T, folder *Copy, path string) {
+		"another device": {long + "/data", func(_ *testing.T, folder *Copy, path string) {
 			folder.device = func(info fs.FileInfo) any { return info.Name() == filepath.Base(path) }
 		}},
-		"listed":        {"src/data", list},
-		"over the copy": {"", list},
+		"listed":        {long + "/data", listMount},
+		"over the copy": {"", listMount},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -367,24 +566,27 @@ func TestMountedFolderIsKept(t *testing.T) {
 			test.mount(t, folder, mounted)
 
 			gittest.AssertUnchanged(t, mounted, func() {
-				if err := folder.Remove(); !errors.Is(err, ErrMounted) || !strings.Contains(err.Error(), strconv.Quote(mounted)) {
-					t.Errorf("error = %v, want ErrMounted", err)
+				for _, err := range []error{folder.Remove(t.Context()), folder.claim(t.Context())} {
+					if !errors.Is(err, ErrMounted) {
+						t.Errorf("error = %v, want ErrMounted", err)
+					}
+
+					assertSays(t, err, strconv.Quote(shorten(mounted)))
 				}
 			})
 
 			// Unmounted, as the error says.
-			folder.device = device
-			folder.mounts = filepath.Join(t.TempDir(), "none")
+			folder.device, folder.mounts = device, newCopy("").mounts
 
-			must(t, folder.claim())
+			must(t, folder.claim(t.Context()))
 			assertFresh(t, folder)
 		})
 	}
 }
 
-// list puts a mount point in a list like that of Linux, after others that are
-// not in the copy, and escapes them as Linux does.
-func list(t *testing.T, folder *Copy, point string) {
+// listMount puts a mount point in a list like that of Linux, after others that
+// are not in the copy, and escapes them as Linux does.
+func listMount(t *testing.T, folder *Copy, point string) {
 	t.Helper()
 
 	escape := strings.NewReplacer(" ", `\040`, "\t", `\011`, "\n", `\012`, `\`, `\134`)
@@ -400,47 +602,224 @@ func TestOtherMountsDoNotMatter(t *testing.T) {
 	t.Parallel()
 
 	folder := claimed(t)
-	list(t, folder, filepath.Dir(folder.path))
-	must(t, folder.Remove())
+	listMount(t, folder, filepath.Dir(folder.path))
+	must(t, folder.Remove(t.Context()))
 }
 
-// A program that outlived its run can put a link where a folder was, between the
-// moment womm looks at the folder and the moment it opens it.
-func TestFolderReplacedDuringRemoval(t *testing.T) {
+func TestUnknownMounts(t *testing.T) {
 	t.Parallel()
 
-	folder := claimed(t)
-	other := folder.path + "-of-another-project"
+	for name, list := range map[string]func(t *testing.T, path string){
+		"missing": func(*testing.T, string) {},
+		"folder": func(t *testing.T, path string) {
+			t.Helper()
+			must(t, os.Mkdir(path, 0o700))
+		},
+		"endless line": func(t *testing.T, path string) {
+			t.Helper()
+			write(t, path, strings.Repeat("x", maxMountLine+1))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	write(t, filepath.Join(other, "file"), "")
+			folder := claimed(t)
+			folder.mounts = filepath.Join(t.TempDir(), "mountinfo")
+			list(t, folder.mounts)
 
-	folder.device = func(info fs.FileInfo) any {
-		if info.IsDir() && info.Name() == filepath.Base(folder.path) {
-			_ = os.Rename(folder.path, folder.path+".moved")
-			_ = os.Symlink(filepath.Base(other), folder.path)
+			gittest.AssertUnchanged(t, folder.path, func() {
+				err := folder.Remove(t.Context())
+				if !errors.Is(err, ErrUnknownMounts) {
+					t.Errorf("error = %v, want ErrUnknownMounts", err)
+				}
+
+				assertSays(t, err, folder.mounts)
+			})
+		})
+	}
+}
+
+// Without this, a wrong name for the list would show nowhere.
+func TestSystemMountList(t *testing.T) {
+	t.Parallel()
+
+	mounts := newCopy("").mounts
+
+	if runtime.GOOS != "linux" {
+		if mounts != "" {
+			t.Errorf("the list is %q, and only Linux has one", mounts)
 		}
 
-		return true
+		return
 	}
 
-	gittest.AssertUnchanged(t, other, func() {
-		if err := folder.Remove(); err == nil || !strings.Contains(err.Error(), strconv.Quote(folder.path)) {
-			t.Errorf("error = %v, want one that names the copy", err)
-		}
-	})
+	folder := newCopy("/")
+	if err := folder.checkMounts(); !errors.Is(err, ErrMounted) {
+		t.Errorf("error = %v for the top folder, want ErrMounted, because %s lists it", err, mounts)
+	}
 }
 
-func TestEntryGoneDuringRemoval(t *testing.T) {
+func TestErrorsNameCauseAndAdvice(t *testing.T) {
+	t.Parallel()
+
+	long := strings.Repeat("a", 90) + strings.Repeat("é", 80) + "b"
+
+	for name, test := range map[string]struct {
+		disturb func(t *testing.T, folder *Copy)
+		cause   error
+		advice  []string
+	}{
+		"closed folder of all copies": {
+			func(t *testing.T, folder *Copy) { t.Helper(); must(t, chmod(filepath.Dir(folder.path), 0)) },
+			fs.ErrPermission,
+			[]string{"where it keeps its clean copies", "Make sure that the folder is yours"},
+		},
+		"unsearchable folder of all copies": {
+			func(t *testing.T, folder *Copy) { t.Helper(); must(t, chmod(filepath.Dir(folder.path), 0o400)) },
+			fs.ErrPermission,
+			[]string{"where it keeps its clean copies", "Make sure that the folder is yours"},
+		},
+		"read-only folder of all copies": {
+			func(t *testing.T, folder *Copy) { t.Helper(); must(t, chmod(filepath.Dir(folder.path), 0o500)) },
+			fs.ErrPermission,
+			[]string{"could not remove", "no program is still using", "nothing is mounted", "by hand"},
+		},
+		"copy that cannot be looked at": {
+			func(_ *testing.T, folder *Copy) { folder.path += strings.Repeat("a", 300) },
+			syscall.ENAMETOOLONG,
+			[]string{"could not remove", "no program is still using"},
+		},
+		"new file while removing": {
+			func(t *testing.T, folder *Copy) {
+				t.Helper()
+				write(t, folder.path+"/"+long+"/"+long+"/file", "")
+
+				folder.at("entry removed", func() { write(t, folder.path+"/"+long+"/"+long+"/new", "") })
+			},
+			syscall.ENOTEMPTY,
+			[]string{"could not remove", "no program is still using", "nothing is mounted", "by hand"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			if errors.Is(test.cause, fs.ErrPermission) && ignoresPermissions(t) {
+				t.Skip("this user can open every folder")
+			}
+
+			folder := claimed(t)
+			test.disturb(t, folder)
+
+			err := folder.claim(t.Context())
+			must(t, chmod(filepath.Dir(folder.path), 0o700))
+
+			if !errors.Is(err, test.cause) {
+				t.Errorf("error = %v, want one caused by %v", err, test.cause)
+			}
+
+			assertSays(t, err, test.advice...)
+
+			if strings.Contains(err.Error(), ": open") {
+				t.Errorf("error = %v, want the path once", err)
+			}
+
+			if strings.Count(err.Error(), long) > 0 || strings.ContainsRune(err.Error(), '\uFFFD') || strings.Contains(err.Error(), `\x`) {
+				t.Errorf("error = %v, want the long path cut between two letters", err)
+			}
+		})
+	}
+}
+
+func TestShorten(t *testing.T) {
+	t.Parallel()
+
+	short := strings.Repeat("a", 2*maxShown)
+	long := strings.Repeat("a", maxShown-1) + "é" + "é" + strings.Repeat("b", maxShown-1)
+
+	if got := shorten(short); got != short {
+		t.Errorf("shorten(%q) = %q, want no change", short, got)
+	}
+
+	if got, want := shorten(long), strings.Repeat("a", maxShown-1)+"..."+strings.Repeat("b", maxShown-1); got != want {
+		t.Errorf("shorten(%q) = %q, want %q", long, got, want)
+	}
+}
+
+func TestCannotMake(t *testing.T) {
 	t.Parallel()
 
 	folder := claimed(t)
-	last := filepath.Join(folder.path, "b")
 
-	write(t, filepath.Join(folder.path, "a"), "")
-	write(t, last, "")
+	folder.at("entry removed", func() { must(t, os.Mkdir(folder.path, 0o700)) })
+	assertSays(t, folder.claim(t.Context()), strconv.Quote(folder.path), "another program", "Stop it")
 
-	folder.reached = func(string) { _ = os.Remove(last) }
+	if ignoresPermissions(t) {
+		return
+	}
 
-	must(t, folder.Remove())
-	assertHolds(t, filepath.Dir(folder.path))
+	parent := filepath.Dir(folder.path)
+	folder.at("entry removed", func() { must(t, chmod(parent, 0o500)) })
+
+	err := folder.claim(t.Context())
+	must(t, chmod(parent, 0o700))
+
+	if !errors.Is(err, fs.ErrPermission) {
+		t.Errorf("error = %v, want one caused by the mode", err)
+	}
+
+	assertSays(t, err, strconv.Quote(folder.path), "Make sure that you may write there and that the disk is not full")
+}
+
+// openFiles counts what the test's process has open.
+func openFiles(t *testing.T) int {
+	t.Helper()
+
+	entries, err := os.ReadDir("/dev/fd")
+	must(t, err)
+
+	return len(entries)
+}
+
+func TestNothingStaysOpen(t *testing.T) { //nolint:paralleltest // Other tests open files too.
+	// Go closes files that nothing refers to when it collects garbage.
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+
+	folder := claimed(t)
+	before := openFiles(t)
+
+	for range 5 {
+		for _, name := range []string{"open", "closed", "read-only"} {
+			write(t, filepath.Join(folder.path, name, "file"), "")
+		}
+
+		must(t, chmod(filepath.Join(folder.path, "closed"), 0), chmod(filepath.Join(folder.path, "read-only"), 0o500))
+		must(t, folder.claim(t.Context()))
+
+		// The ways out after another program has interfered.
+		for _, point := range []string{"parent looked at", "folder looked at", "folder is closed", "folder unlocked"} {
+			path := folder.path
+			if point == "parent looked at" {
+				path = filepath.Dir(path)
+			}
+
+			must(t, chmod(folder.path, 0))
+			folder.at(point, func() { must(t, os.Rename(path, path+".moved"), os.Mkdir(path, 0o700)) })
+
+			if err := folder.Remove(t.Context()); err == nil && !ignoresPermissions(t) {
+				t.Errorf("no error although the folder was replaced when %s", point)
+			}
+
+			folder.reached = func(string) {}
+
+			if _, err := os.Lstat(path + ".moved"); err == nil {
+				must(t, os.Remove(path), os.Rename(path+".moved", path))
+			}
+
+			must(t, folder.claim(t.Context()))
+		}
+	}
+
+	if after := openFiles(t); after != before {
+		t.Errorf("%d files are open after the removals, and %d were before", after, before)
+	}
 }
