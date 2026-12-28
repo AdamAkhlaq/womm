@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -325,11 +326,12 @@ func TestReservedAndInvalidNamesAreRefused(t *testing.T) {
 		"never passes a GitHub token":  {"GH_TOKEN", "GITHUB_TOKEN", "WOMM_GITHUB_TOKEN"},
 		"only womm may set":            {"WOMM", "WOMM_ROOT", "WOMM_COMMIT", "WOMM_NEW"},
 		"always passes from the shell": {"PATH", "HOME", "USER", "SHELL", "TERM", "TMPDIR", "LANG", "LC_ALL", "LC_"},
-		"something other than the clean copy": {
-			"GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_CONFIG", "GIT_DIR", "GIT_GRAFT_FILE",
+		"which can make a check test something other than the clean copy, or not run at all": {
+			"GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_CONFIG", "GIT_DEFAULT_OBJECT_STORAGE_FORMAT",
+			"GIT_DEFAULT_REF_FORMAT", "GIT_DEFAULT_REF_STORAGE_FORMAT", "GIT_DIR", "GIT_GRAFT_FILE",
 			"GIT_IMPLICIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_NAMESPACE", "GIT_OBJECT_DIRECTORY", "GIT_OBJECT_STORAGE_FORMAT",
 			"GIT_PREFIX", "GIT_REFERENCE_BACKEND", "GIT_REF_STORAGE_FORMAT", "GIT_REPLACE_REF_BASE", "GIT_SHALLOW_FILE",
-			"GIT_WORK_TREE", "BASHOPTS", "BASH_ENV", "CDPATH", "SHELLOPTS",
+			"GIT_WORK_TREE", "BASHOPTS", "BASH_COMPAT", "BASH_ENV", "CDPATH", "OLDPWD", "SHELLOPTS", "TMOUT", "ZDOTDIR",
 		},
 		// Joined to a value, the last of these would set GH_TOKEN.
 		"is not a valid variable name": {"", "1A", "A-B", "A\n", "GH_TOKEN=x"},
@@ -364,7 +366,8 @@ func TestErrorDoesNotShowWhatFollowsAnEqualsSign(t *testing.T) {
 
 // The config package keeps its own copy of the rules. If they drifted apart, a
 // config that womm accepts would stop the run with a fault. Trying every name
-// written in either package means that one added to only one of them fails here.
+// written in either package means that one added to only one of them fails here,
+// within the limits that namesInSource describes.
 func TestConfigRefusesTheSameNames(t *testing.T) {
 	t.Parallel()
 
@@ -390,8 +393,11 @@ func TestConfigRefusesTheSameNames(t *testing.T) {
 	assertConfigAgrees(t, nil, nil, two, nil)
 }
 
-// namesInSource returns every string in a package's code, tests left out, that
-// could be the name of a variable.
+// namesInSource returns every word that could be the name of a variable in the
+// strings of a package's code, tests left out. It finds a name in a list, in a
+// longer text and in a pattern that spells it out. It does not see one that is
+// put together from parts, such as "GIT_" + "DIR", or one that only a pattern
+// such as "GIT_.*" matches.
 func namesInSource(t *testing.T, dir string) []string {
 	t.Helper()
 
@@ -399,6 +405,8 @@ func namesInSource(t *testing.T, dir string) []string {
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	words := regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*`)
 
 	var names []string
 
@@ -416,8 +424,8 @@ func namesInSource(t *testing.T, dir string) []string {
 			if literal, ok := node.(*ast.BasicLit); ok && literal.Kind == token.STRING {
 				if text, err := strconv.Unquote(literal.Value); err != nil {
 					t.Error(err)
-				} else if variablePattern.MatchString(text) {
-					names = append(names, text)
+				} else {
+					names = append(names, words.FindAllString(text, -1)...)
 				}
 			}
 

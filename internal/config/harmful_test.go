@@ -1,14 +1,19 @@
 package config
 
 import (
+	"bufio"
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/AdamAkhlaq/womm/internal/gittest"
 )
@@ -16,30 +21,40 @@ import (
 func TestHarmfulVariablesAreRefused(t *testing.T) {
 	t.Parallel()
 
-	const inCommand = ". Remove it. If one command needs it, set it in that command"
+	const (
+		inCommand     = ". Remove it. If one command needs it, set it in that command"
+		pathInCommand = inCommand + ", to a path inside the clean copy"
+	)
 
-	messages := map[string]string{
-		"GIT_DIR":                          "git would use the repository it names instead of the clean copy" + inCommand,
-		"GIT_COMMON_DIR":                   "git would use the repository it names instead of the clean copy" + inCommand,
-		"GIT_CONFIG":                       "git config would read and write the file it names instead of the clean copy's settings" + inCommand,
-		"GIT_WORK_TREE":                    "git would read and write files in the folder it names instead of the clean copy" + inCommand,
-		"GIT_IMPLICIT_WORK_TREE":           "git could treat the clean copy as a repository without files" + inCommand,
-		"GIT_PREFIX":                       "a script written for git could look for files in the wrong folder" + inCommand,
-		"GIT_INDEX_FILE":                   "git would use the index it names instead of the clean copy's" + inCommand,
-		"GIT_OBJECT_DIRECTORY":             "git would use stored files and commits from outside the clean copy" + inCommand,
-		"GIT_ALTERNATE_OBJECT_DIRECTORIES": "git would use stored files and commits from outside the clean copy" + inCommand,
-		"GIT_OBJECT_STORAGE_FORMAT":        "git would use stored files and commits from outside the clean copy" + inCommand,
-		"GIT_NAMESPACE":                    "git could use other branches and tags than the clean copy's" + inCommand,
-		"GIT_REF_STORAGE_FORMAT":           "git could use other branches and tags than the clean copy's" + inCommand,
-		"GIT_REFERENCE_BACKEND":            "git could use other branches and tags than the clean copy's" + inCommand,
-		"GIT_SHALLOW_FILE":                 "git could show another history than the clean copy has" + inCommand,
-		"GIT_GRAFT_FILE":                   "git could show another history than the clean copy has" + inCommand,
-		"GIT_REPLACE_REF_BASE":             "git could show another history than the clean copy has" + inCommand,
+	messages := map[string]string{ //nolint:gosec // OLDPWD is a folder and not a password.
+		"GIT_DIR":                           "git would use the repository it names instead of the clean copy" + pathInCommand,
+		"GIT_COMMON_DIR":                    "git would use the repository it names instead of the clean copy" + pathInCommand,
+		"GIT_CONFIG":                        "git config would read and write the file it names instead of the clean copy's settings" + pathInCommand,
+		"GIT_WORK_TREE":                     "git would read and write files in the folder it names instead of the clean copy" + pathInCommand,
+		"GIT_IMPLICIT_WORK_TREE":            "git could treat the clean copy as a repository without files" + inCommand,
+		"GIT_PREFIX":                        "a script written for git could look for files in the wrong folder" + inCommand,
+		"GIT_INDEX_FILE":                    "git would use the index it names instead of the clean copy's" + pathInCommand,
+		"GIT_OBJECT_DIRECTORY":              "git would use stored files and commits from outside the clean copy" + pathInCommand,
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES":  "git would use stored files and commits from outside the clean copy" + pathInCommand,
+		"GIT_OBJECT_STORAGE_FORMAT":         "git would use stored files and commits from outside the clean copy" + pathInCommand,
+		"GIT_NAMESPACE":                     "git could use other branches and tags than the clean copy's" + inCommand,
+		"GIT_REF_STORAGE_FORMAT":            "git could use other branches and tags than the clean copy's" + pathInCommand,
+		"GIT_REFERENCE_BACKEND":             "git could use other branches and tags than the clean copy's" + pathInCommand,
+		"GIT_DEFAULT_REF_STORAGE_FORMAT":    "a repository that a command creates could keep its branches and tags outside the clean copy" + pathInCommand,
+		"GIT_DEFAULT_REF_FORMAT":            "a repository that a command creates could keep its branches and tags outside the clean copy" + pathInCommand,
+		"GIT_DEFAULT_OBJECT_STORAGE_FORMAT": "a repository that a command creates could keep its files and commits outside the clean copy" + pathInCommand,
+		"GIT_SHALLOW_FILE":                  "git could show another history than the clean copy has" + pathInCommand,
+		"GIT_GRAFT_FILE":                    "git could show another history than the clean copy has" + pathInCommand,
+		"GIT_REPLACE_REF_BASE":              "git could show another history than the clean copy has" + inCommand,
 
-		"CDPATH":    `"cd" could enter a folder outside the clean copy. Remove it, and write the full path after "cd" where a command needs one`,
-		"SHELLOPTS": `it can make bash skip every command and still report success. Remove it, and use "set" in the command to change an option`,
-		"BASHOPTS":  `it can make bash read a command differently from how it is written. Remove it, and use "shopt" in a bash script to change an option`,
-		"BASH_ENV":  "bash would run the file it names before each script, and that file can end the script early. Remove it, and load that file in the scripts that need it",
+		"CDPATH":      `"cd" could enter a folder outside the clean copy. Remove it, and write the path after "cd" from the folder the command runs in, such as "cd packages/api"`,
+		"OLDPWD":      `"cd -" could enter a folder outside the clean copy. Remove it, and name the folder after "cd", from the folder the command runs in, such as "cd packages/api"`,
+		"TMOUT":       `bash would stop waiting for input after the time it gives, and a check that reads slow output could end early and pass. Remove it, and use "read -t" in a bash script to limit one wait`,
+		"SHELLOPTS":   `it can make bash skip every command and still report success. Remove it, and use "set" in the command to change an option`,
+		"BASHOPTS":    `it can make bash read a command differently from how it is written. Remove it, and use "shopt" in a bash script to change an option`,
+		"BASH_ENV":    "bash would run the file it names before each script, and that file can end the script early. Remove it, and load a file of the project in the scripts that need it",
+		"BASH_COMPAT": "it can make bash read a command differently from how it is written. Remove it, and set it inside the bash script that needs it",
+		"ZDOTDIR":     "zsh would run the start-up files in the folder it names before each script, and they can end the script early. Remove it, and load a file of the project in the scripts that need it",
 	}
 
 	for name := range harmfulVariables {
@@ -69,8 +84,8 @@ func TestHarmlessVariablesAreAllowed(t *testing.T) {
 		"GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0",
 		"GIT_CONFIG_PARAMETERS", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_SSL_CAINFO", "GIT_SSL_NO_VERIFY", "GIT_HTTP_USER_AGENT",
 		"GIT_HTTP_LOW_SPEED_TIME", "GIT_TERMINAL_PROMPT", "GIT_ASKPASS", "GIT_EDITOR", "GIT_PAGER", "GIT_CEILING_DIRECTORIES",
-		"GIT_NO_REPLACE_OBJECTS", "GIT_ATTR_SOURCE", "GIT_DEFAULT_REF_FORMAT", "GIT_EXEC_PATH", "GIT_QUARANTINE_PATH",
-		"GIT_TEMPLATE_DIR", "GIT_TRACE", "GIT_TRACE2_EVENT",
+		"GIT_NO_REPLACE_OBJECTS", "GIT_ATTR_SOURCE", "GIT_DEFAULT_HASH", "GIT_EXEC_PATH", "GIT_QUARANTINE_PATH",
+		"GIT_TEMPLATE_DIR", "GIT_TRACE", "GIT_TRACE2_EVENT", "GIT_LITERAL_PATHSPECS", "GIT_EXTERNAL_DIFF",
 		// Not git's own, but common names for facts about a build.
 		"GIT_BRANCH", "GIT_COMMIT", "GIT_SHA",
 		"ENV", "NODE_OPTIONS", "git_dir",
@@ -101,7 +116,9 @@ func TestGitsOwnListIsCovered(t *testing.T) {
 
 	for _, name := range names {
 		if isFreeVariable(name) && !slices.Contains(allowed, name) {
-			t.Errorf("%s ties git to one repository, and env may name it. Refuse it, or add it to the names this test allows", name)
+			t.Errorf("a newer git has added %s to the variables that tie it to one repository. This has nothing to do with your own change. "+
+				"Either refuse the name, by adding it to harmfulVariables in both internal/config and internal/runenv, or add it to the names "+
+				"that this test allows, with the reason in docs/decisions/2026-12-28-refused-environment-names.md", name)
 		}
 	}
 }
@@ -115,7 +132,8 @@ func TestWhatShellVariablesDo(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	startup := filepath.Join(outside, "startup")
+	// zsh finds the file by its name, and the others are given its path.
+	startup := filepath.Join(outside, ".zshenv")
 	if err := os.WriteFile(startup, []byte("exit 0\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +150,12 @@ func TestWhatShellVariablesDo(t *testing.T) {
 		"BASHOPTS hides a failure":              {"BASHOPTS=nocasematch", "case FAIL in fail) exit 0 ;; esac; exit 7", "new bash as sh", 7, 0},
 		"BASH_ENV hides a failure":              {"BASH_ENV=" + startup, "bash -c 'exit 7'; exit $?", "bash", 7, 0},
 		"CDPATH leaves the folder":              {"CDPATH=" + outside, "cd src || exit 7", "", 7, 0},
+		"BASH_COMPAT hides a failure":           {"BASH_COMPAT=3.1", `bash -c '[[ v1x2 =~ "1.2" ]] || exit 7'; exit $?`, "new bash", 7, 0},
+		"ZDOTDIR hides a failure":               {"ZDOTDIR=" + outside, "zsh -c 'exit 7'; exit $?", "zsh", 7, 0},
+		"OLDPWD leaves the folder":              {"OLDPWD=" + outside, "cd - && cd src || exit 7", "sh that inherits the last folder", 7, 0},
 		"ENV does nothing":                      {"ENV=" + startup, "exit 7", "", 7, 7},
+		// This shows that the file above would be noticed if it were read.
+		"ENV reaches an interactive shell": {"ENV=" + startup, "/bin/sh -i -c 'exit 7'; exit $?", "", 7, 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -150,35 +173,102 @@ func TestWhatShellVariablesDo(t *testing.T) {
 	}
 }
 
-func skipWithout(t *testing.T, needs string) {
-	t.Helper()
+// TMOUT is tried on a pipe that stays open. Without it bash waits for the line
+// that the test writes, and with it bash gives up by itself.
+func TestTMOUTHidesAFailure(t *testing.T) {
+	t.Parallel()
 
-	switch needs {
-	case "bash":
-		if _, err := exec.LookPath("bash"); err != nil {
-			t.Skip("bash is not installed")
-		}
-	case "bash as sh":
-		if exitCode(t, "UNUSED=x", `test -n "$BASH_VERSION"`) != 0 {
-			t.Skip("/bin/sh is not bash, and only bash reads the variable")
-		}
-	case "new bash as sh":
-		// BASHOPTS came with bash 4.1. macOS has 3.2.
-		if exitCode(t, "UNUSED=x", `test -n "$BASHOPTS"`) != 0 {
-			t.Skip("/bin/sh is not a bash that knows BASHOPTS")
-		}
+	skipWithout(t, "bash")
+
+	for variable, want := range map[string]int{"UNUSED=x": 7, "TMOUT=1": 0} {
+		t.Run(variable, func(t *testing.T) {
+			t.Parallel()
+
+			cmd := shell(t, variable, "exec bash -c 'echo waiting; while read -r line; do exit 7; done'")
+
+			input, err := cmd.StdinPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			output, err := cmd.StdoutPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+
+			if line, err := bufio.NewReader(output).ReadString('\n'); err != nil {
+				t.Errorf("bash printed %q and then: %v", line, err)
+			}
+
+			if want != 0 {
+				if _, err := io.WriteString(input, "error: found a problem\n"); err != nil {
+					t.Error(err)
+				}
+			}
+
+			if got := codeOf(t, cmd.Wait()); got != want {
+				t.Errorf("bash ended with %d, want %d", got, want)
+			}
+		})
 	}
 }
 
-// exitCode runs a command as womm runs a check, in an empty folder.
+func skipWithout(t *testing.T, needs string) {
+	t.Helper()
+
+	// Each command succeeds where the case can be tried.
+	condition, found := map[string]string{
+		"":     "true",
+		"bash": "command -v bash",
+		"zsh":  "command -v zsh",
+		// BASH_COMPAT came with bash 4.3. macOS has 3.2.
+		"new bash":   `bash -c '[ "${BASH_VERSINFO[0]}" -ge 5 ]'`,
+		"bash as sh": `test -n "$BASH_VERSION"`,
+		// BASHOPTS came with bash 4.1.
+		"new bash as sh": `test -n "$BASHOPTS"`,
+		// Old versions of bash forget the OLDPWD they are started with.
+		"sh that inherits the last folder": `case "$BASH_VERSION" in [1-4].*) exit 1 ;; esac`,
+	}[needs]
+	if !found {
+		t.Fatalf("there is no condition for %q", needs)
+	}
+
+	if exitCode(t, "UNUSED=x", condition) != 0 {
+		t.Skipf("this machine has no %s", needs)
+	}
+}
+
 func exitCode(t *testing.T, variable, command string) int {
 	t.Helper()
 
-	cmd := exec.CommandContext(t.Context(), "/bin/sh", "-e", "-c", command) //nolint:gosec // The test chooses the command.
-	cmd.Dir = t.TempDir()
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), variable}
+	return codeOf(t, shell(t, variable, command).Run())
+}
 
-	err := cmd.Run()
+// shell prepares a command as womm runs a check, in an empty folder. It has a
+// session of its own, so an interactive shell cannot reach the terminal of
+// whoever runs the tests.
+func shell(t *testing.T, variable, command string) *exec.Cmd {
+	t.Helper()
+
+	// Nothing here takes long. The limit only keeps a fault from hanging.
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	t.Cleanup(cancel)
+
+	cmd := exec.CommandContext(ctx, "/bin/sh", "-e", "-c", command) //nolint:gosec // The test chooses the command.
+	cmd.Dir = t.TempDir()
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + t.TempDir(), variable}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+
+	return cmd
+}
+
+func codeOf(t *testing.T, err error) int {
+	t.Helper()
+
 	if exit, ok := errors.AsType[*exec.ExitError](err); ok {
 		return exit.ExitCode()
 	}
