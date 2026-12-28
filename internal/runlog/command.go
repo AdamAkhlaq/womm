@@ -100,8 +100,6 @@ func parseFileName(name string) (Command, bool) {
 	switch command.kind {
 	case -1:
 		return Command{}, false
-	case setup:
-		command.number = 0
 	case check:
 		command = Check(rest)
 	default:

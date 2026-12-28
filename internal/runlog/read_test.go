@@ -85,7 +85,7 @@ func TestCommandsInOrder(t *testing.T) {
 
 	want := []Command{
 		Versions(1), Versions(2), Versions(10), Setup(), Before(1), Before(11),
-		Check("1"), Check("after-1"), Check("lint"), Check("setup"), Check("unit"), After(1),
+		Check("1"), Check("after-1"), Check("lint"), Check("setup"), Check("unit"), Check("unit-2"), After(1),
 	}
 	for _, command := range want {
 		writeLog(t, run, command, "")
@@ -144,7 +144,7 @@ func TestOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got, err := io.ReadAll(log)
+	got, err := io.ReadAll(io.LimitReader(log, 1<<20))
 	if err != nil || string(got) != content {
 		t.Errorf("got %d bytes, %v, want the %d that were written first", len(got), err, len(content))
 	}
@@ -170,7 +170,7 @@ func TestOpenThenEmptied(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if got, err := io.ReadAll(log); err != nil || string(got) != "con" {
+	if got, err := io.ReadAll(io.LimitReader(log, 100)); err != nil || string(got) != "con" {
 		t.Errorf("got %q, %v, want what is left", got, err)
 	}
 }

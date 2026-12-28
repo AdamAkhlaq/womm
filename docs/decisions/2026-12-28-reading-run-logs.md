@@ -15,8 +15,8 @@ These choices add to sections 5, 7 and 9 of the [build plan](../plan.md) and to 
 
 - **One view:** `Open` and `Tail` both stop at the size the log had when it was opened. The lines and the total of an excerpt come from the same bytes, so "last 40 of 812 lines" is right even while the log grows.
 - **A log that is emptied meanwhile,** as a command can do to its own, gives what can still be read. The total then counts the lines that were read and those that came before them.
-- **Speed:** the first pass only looks for line breaks, and the second interprets only the last lines. Measured once on the Linux development machine without the race detector, that was 2.6 GB/s for lines of 55 bytes. A log that is all one line is interpreted whole, at about 85 MB/s, or 12 seconds for 1 GB.
-- **Memory:** an excerpt has at most 1,000 lines of at most 1,000 characters, so its text takes at most 4 MB whatever the log holds. Beside that there are only buffers of a fixed size.
+- **Speed:** the first pass only looks for line breaks, and the second interprets only the last lines. Measured once on the Linux development machine without the race detector, that was about 2.4 GB/s for lines of 55 bytes. A log that is all one line is interpreted whole, at about 90 MB/s, or 11 seconds for 1 GB.
+- **Memory:** an excerpt has at most 1,000 lines of at most 1,000 characters, so its text takes at most 4 MB whatever the log holds. Beside that there are only buffers of a fixed size, and lines that were read and dropped until Go frees them. The bound also holds if the log is rewritten between the two passes. The tests stop themselves above 512 MB, so a fault here fails them and does not exhaust the machine.
 
 ## What a line is
 

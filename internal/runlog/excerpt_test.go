@@ -1,6 +1,7 @@
 package runlog
 
 import (
+	"bytes"
 	"errors"
 	"math"
 	"os"
@@ -28,8 +29,16 @@ func assertTail(t *testing.T, log string, n, total int, want ...string) {
 func assertExcerpt(t *testing.T, got Excerpt, total int, want ...string) {
 	t.Helper()
 
+	if len(got.Lines) > 1000 {
+		t.Fatalf("got %d lines, more than there may ever be", len(got.Lines))
+	}
+
 	lines := make([]string, len(got.Lines))
 	for i, line := range got.Lines {
+		if len(line.Text) > 1000*utf8.UTFMax {
+			t.Fatalf("line %d has %d bytes, more than there may ever be", i, len(line.Text))
+		}
+
 		lines[i] = line.String()
 	}
 
@@ -156,9 +165,11 @@ func TestNoSequenceSurvives(t *testing.T) {
 		}
 	}
 
-	lines, err := readLines(strings.NewReader(string(log)))
-	if err != nil || len(lines) < 1<<16 {
-		t.Fatalf("got %d lines, %v", len(lines), err)
+	const most = 1 << 17
+
+	lines, count, err := readLines(bytes.NewReader(log), most)
+	if err != nil || len(lines) != count || count < 1<<16 || count > most {
+		t.Fatalf("got %d lines of %d, %v", len(lines), count, err)
 	}
 
 	for _, line := range lines {
@@ -170,8 +181,11 @@ func TestNoSequenceSurvives(t *testing.T) {
 	}
 }
 
-// changing gives other content each time it is read, and fails when it has none.
+// changing gives other content each time it is read. It fails where that is
+// failing, and when there is none left.
 type changing []string
+
+const failing = "failing"
 
 var errBroken = errors.New("broken")
 
@@ -182,6 +196,10 @@ func (c *changing) ReadAt(block []byte, offset int64) (int, error) {
 
 	content := (*c)[0]
 	*c = (*c)[1:]
+
+	if content == failing {
+		return 0, errBroken
+	}
 
 	return strings.NewReader(content).ReadAt(block, offset)
 }
@@ -220,7 +238,7 @@ func TestTailOfAChangingLog(t *testing.T) {
 func TestTailCannotRead(t *testing.T) {
 	t.Parallel()
 
-	for _, reads := range []changing{{}, {"a\nb\n"}} {
+	for _, reads := range []changing{{failing, "a\nb\n"}, {"a\nb\n", failing}} {
 		got, err := tail(&reads, 4, 1)
 		if !errors.Is(err, errBroken) || got.Lines != nil {
 			t.Errorf("got %v, %v, want %v", got, err, errBroken)
@@ -228,13 +246,28 @@ func TestTailCannotRead(t *testing.T) {
 	}
 }
 
-// repeated is a log of one character, as long as anybody asks for.
-type repeated byte
+// repeated is a log of one character, and of another once it has been read to its
+// end. It fails if more is asked of it than reading it twice takes.
+type repeated struct {
+	first, second byte
+	size, given   int64
+}
 
-func (r repeated) ReadAt(block []byte, _ int64) (int, error) {
-	for i := range block {
-		block[i] = byte(r)
+func (r *repeated) ReadAt(block []byte, _ int64) (int, error) {
+	if r.given >= 2*r.size {
+		return 0, errors.New("the log was read more than twice")
 	}
+
+	char := r.first
+	if r.given >= r.size {
+		char = r.second
+	}
+
+	for i := range block {
+		block[i] = char
+	}
+
+	r.given += int64(len(block))
 
 	return len(block), nil
 }
@@ -243,25 +276,43 @@ func (r repeated) ReadAt(block []byte, _ int64) (int, error) {
 func TestTailInBoundedMemory(t *testing.T) { //nolint:paralleltest // See above.
 	const size = 2 << 20
 
-	for char, want := range map[byte]Excerpt{
-		'x':  {Lines: []Line{{strings.Repeat("x", 1000), size - 1000}}, Total: 1},
-		0:    {},
-		'\r': {},
+	for name, test := range map[string]struct {
+		log   repeated
+		total int
+		want  []Line
+		// used is how much may be allocated in all, kept or not.
+		used uint64
+	}{
+		"one line":         {repeated{first: 'x', second: 'x'}, 1, []Line{{strings.Repeat("x", 1000), size - 1000}}, size / 4},
+		"NUL bytes":        {repeated{}, 0, nil, size / 4},
+		"carriage returns": {repeated{first: '\r', second: '\r'}, 0, nil, size / 4},
+		// Without a bound this would hold a line for each byte. Making room for the
+		// next lines takes some memory again and again.
+		"rewritten as line breaks": {repeated{first: 'x', second: '\n'}, size, make([]Line, 40), 100 * size},
 	} {
 		var before, after runtime.MemStats
 
 		runtime.ReadMemStats(&before)
 
-		got, err := tail(repeated(char), size, 40)
+		test.log.size = size
+		got, err := tail(&test.log, size, 40)
 
 		runtime.ReadMemStats(&after)
 
-		if err != nil || got.Total != want.Total || !slices.Equal(got.Lines, want.Lines) {
-			t.Errorf("%q: got %.60v, %v", char, got, err)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
 		}
 
-		if used := after.TotalAlloc - before.TotalAlloc; used > size/4 {
-			t.Errorf("%q: %d bytes of memory for a line of %d", char, used, size)
+		if len(got.Lines) > 40 || cap(got.Lines) > 200 {
+			t.Fatalf("%s: got %d lines, with room for %d", name, len(got.Lines), cap(got.Lines))
+		}
+
+		if got.Total != test.total || !slices.Equal(got.Lines, test.want) {
+			t.Errorf("%s: got %d lines of %d", name, len(got.Lines), got.Total)
+		}
+
+		if used := after.TotalAlloc - before.TotalAlloc; used > test.used {
+			t.Errorf("%s: %d bytes of memory for a log of %d", name, used, size)
 		}
 	}
 }

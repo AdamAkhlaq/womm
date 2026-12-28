@@ -51,14 +51,14 @@ func tail(log io.ReaderAt, size int64, n int) (Excerpt, error) {
 		return Excerpt{}, err
 	}
 
-	lines, err := readLines(io.NewSectionReader(log, start, size-start))
+	lines, count, err := readLines(io.NewSectionReader(log, start, size-start), n)
 	if err != nil {
 		return Excerpt{}, err
 	}
 
 	// Counting the lines that were read, and not those that were found, keeps the
 	// two in step if the log was emptied in between.
-	return Excerpt{Lines: lines[max(len(lines)-n, 0):], Total: before + len(lines)}, nil
+	return Excerpt{Lines: lines, Total: before + count}, nil
 }
 
 // findTail returns where the last n lines start and how many lines come before
@@ -89,29 +89,38 @@ func findTail(log io.Reader, n int) (before int, start int64, err error) {
 	}
 }
 
-func readLines(log io.Reader) ([]Line, error) {
+// readLines returns the last n lines and how many there are. It never holds more,
+// since the log may have been rewritten after findTail read it.
+func readLines(log io.Reader, n int) (lines []Line, count int, err error) {
 	reader := bufio.NewReaderSize(log, blockSize)
 
-	var (
-		lines   []Line
-		current line
-	)
+	var current line
 
 	for {
 		// A byte that is not UTF-8 comes back as U+FFFD, the replacement character.
 		char, _, err := reader.ReadRune()
 		atEnd := errors.Is(err, io.EOF)
 
-		switch {
-		case atEnd && current.length == 0:
-			return lines, nil
-		case atEnd || char == '\n':
+		if err != nil && !atEnd {
+			return nil, 0, err
+		}
+
+		if char == '\n' || atEnd && current.length > 0 {
+			count++
+
 			lines = append(lines, Line{string(current.text), current.omitted})
+			if len(lines) > n {
+				lines[0] = Line{}
+				lines = lines[1:]
+			}
+
 			current = line{text: current.text[:0]}
-		case err != nil:
-			return nil, err
-		default:
+		} else if !atEnd {
 			current.add(char)
+		}
+
+		if atEnd {
+			return lines, count, nil
 		}
 	}
 }
@@ -130,7 +139,8 @@ func (l *line) add(char rune) {
 
 	l.state, outside = l.state.next(char)
 
-	if outside && char == '\r' {
+	// Always outside, because it ends any sequence.
+	if char == '\r' {
 		l.returned = true
 	}
 
