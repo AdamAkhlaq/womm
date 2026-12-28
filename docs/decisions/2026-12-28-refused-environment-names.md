@@ -22,13 +22,13 @@ Refused:
 - **`GIT_CONFIG`:** `git config` wrote to the other repository's configuration. No other git command reads this variable.
 - **`GIT_GRAFT_FILE`, `GIT_SHALLOW_FILE`, `GIT_REPLACE_REF_BASE`:** each changed which commits `git log` showed.
 - **`GIT_NAMESPACE`:** a push went to other references than the ones it named.
-- **`GIT_REF_STORAGE_FORMAT`, its older name `GIT_REFERENCE_BACKEND`, and `GIT_OBJECT_STORAGE_FORMAT`:** newer versions of git accept an address in these, such as `files:///some/folder`. With 2.98, either of the first two made `git branch` create the branch in the other repository, and the third made `git add` write an object there. Git 2.43 ignores all three.
+- **`GIT_REF_STORAGE_FORMAT`, its older name `GIT_REFERENCE_BACKEND`, and `GIT_OBJECT_STORAGE_FORMAT`:** newer versions of git accept an address in these, such as `files:///some/folder`. With 2.98, `git branch made` in a copy that borrows the other repository's objects, as womm's will, created the branch in the other repository with either of the first two. Between two unrelated repositories the same command failed with "not a valid branch point", and created the branch there when it was given a commit by its hash. The third made `git add` write an object into the other repository. Git 2.43 ignores all three.
 - **`GIT_DEFAULT_REF_STORAGE_FORMAT`, its older name `GIT_DEFAULT_REF_FORMAT`, and `GIT_DEFAULT_OBJECT_STORAGE_FORMAT`:** they apply to repositories that a check creates, and accept an address too. With 2.98, `git init` and a commit in a new repository changed the other repository's `HEAD` and created a branch there with either of the first two, and wrote three objects there with the third. Git 2.43 ignored the address.
 - **`GIT_IMPLICIT_WORK_TREE`, `GIT_PREFIX`:** git sets both for the programs it starts. Neither changed anything on its own. The first matters only together with `GIT_DIR`, and git replaces the second before it runs anything, but a script that reads it would look in the wrong folder. No project has a reason to pass either.
 
 Allowed:
 
-- **Configuration:** `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_COUNT` with its `GIT_CONFIG_KEY_*` and `GIT_CONFIG_VALUE_*`, and `GIT_CONFIG_PARAMETERS`, through which `git -c` passes the same thing on. They cannot move git: `core.worktree` given in either of the last two ways was ignored.
+- **Configuration:** `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_COUNT` with its `GIT_CONFIG_KEY_*` and `GIT_CONFIG_VALUE_*`, and `GIT_CONFIG_PARAMETERS`, through which `git -c` passes the same thing on. Configuration cannot move git away from the copy's own repository: `core.worktree` given in either of the last two ways was ignored, and so were `extensions.refStorage` and `extensions.objectStorage` through `GIT_CONFIG_COUNT`. On newer git it can place the storage of a repository that a check creates somewhere else, the real project included. `init.defaultRefStorageFormat`, `init.defaultRefFormat` and `init.defaultObjectStorageFormat` accept the same addresses as the three `GIT_DEFAULT_*` variables above. With 2.98 they did the same damage through `GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS` and a file named by `GIT_CONFIG_GLOBAL`, and git 2.43 ignored them. womm does not prevent this. It takes a deliberate address, these variables have many ordinary uses, and the same setting in the developer's own `~/.gitconfig` would apply anyway, because `HOME` is always passed.
 - **`GIT_NO_REPLACE_OBJECTS`** makes git show the history as it is stored.
 - **`GIT_CEILING_DIRECTORIES`, `GIT_DISCOVERY_ACROSS_FILESYSTEM`** limit or widen the search for a repository in the folders above. The copy's own `.git` is found first.
 - **`GIT_QUARANTINE_PATH`** only makes git refuse to change references, which fails loudly.
@@ -37,7 +37,7 @@ Allowed:
 - **`GIT_TRACE*`** can write to any file the developer names, and one that names a file inside the real `.git` would damage it. That takes a deliberate value, which git never sets by itself, and it does not change what is tested.
 - **Everything else** concerns identity, credentials, the network, editors, pagers, diff programs, messages, git's own test suite or the location of git's programs (`GIT_EXEC_PATH`), which is a choice of tool like `PATH`.
 
-**Allowed does not mean harmless.** Some of these variables can make a check that relies on git pass when it should fail, without moving git anywhere. With `GIT_LITERAL_PATHSPECS=1` or `GIT_NOGLOB_PATHSPECS=1`, `git diff --exit-code -- '*f'` exited 0 on a changed file. So did `git diff --exit-code` with `GIT_EXTERNAL_DIFF=true` and `GIT_EXTERNAL_DIFF_TRUST_EXIT_CODE=1` on 2.98. Through configuration, `core.fileMode=false` hid a changed file mode from `git status`, and `status.showUntrackedFiles=no` hid a new file. They stay allowed because they change how a tool behaves on the copy, which is the project's business. In `set` and `inherit` they are part of the fingerprint. In `inherit_untracked` nothing is, and that is what a project accepts by using it.
+**Allowed does not mean harmless.** Some of these variables can make a check that relies on git pass when it should fail, while git still uses the copy's own repository. With `GIT_LITERAL_PATHSPECS=1` or `GIT_NOGLOB_PATHSPECS=1`, `git diff --exit-code -- '*f'` exited 0 on a changed file. So did `git diff --exit-code` with `GIT_EXTERNAL_DIFF=true` and `GIT_EXTERNAL_DIFF_TRUST_EXIT_CODE=1` on 2.98. Through configuration, `core.fileMode=false` hid a changed file mode from `git status`, and `status.showUntrackedFiles=no` hid a new file. They stay allowed because they change how a tool behaves on the copy, which is the project's business. In `set` and `inherit` they are part of the fingerprint. In `inherit_untracked` nothing is, and that is what a project accepts by using it.
 
 ## Shell variables
 
@@ -64,6 +64,8 @@ All but `ENV` are refused.
 - **`CDPATH`** is searched before the current folder, so an inherited one can lead `cd packages/api && npm test` into the real project, and the check would then test the wrong files.
 - **`OLDPWD`** matters only to a command that goes back before it has gone anywhere, which is rare, but nothing is lost by refusing it.
 - **Functions that bash exports** have names such as `BASH_FUNC_test%%`, which were already refused as invalid.
+- **`FPATH`** stays allowed. zsh looks there for functions that a script loads by name with `autoload`, so it is a search path like `PATH`, and a script that loads none is not affected. With a file `chk` that says `exit 0` in that folder, `zsh -c 'autoload chk; chk; exit 7'` exited 0.
+- **`XDG_CONFIG_HOME`** stays allowed. fish reads its start-up file from there, which is general knowledge and was not tried, but the name has too many ordinary uses to refuse.
 
 ## A list and not a pattern
 
@@ -72,6 +74,10 @@ The refused names are a fixed list. A pattern such as every `GIT_*` name with ex
 `internal/git` drops by pattern, because there a harmless variable that is dropped costs nothing and nobody has to be told.
 
 The weakness of a list is covered by a test. `git rev-parse --local-env-vars` prints the variables that git itself ties to one repository, and the test fails if the installed git lists one that is neither refused nor allowed on purpose. It does not see everything: git leaves `GIT_NAMESPACE` and the storage variables, those for new repositories included, out of that list.
+
+## What the messages advise
+
+Most messages for git variables say to set the variable in the one command that needs it, to a path inside the clean copy. The storage variables take the name of a format, not a path: 2.98 refuses a path with "unknown ref storage format", and 2.43 ignores the variables. With 2.98, a new repository with `reftable` for its references or `files` for its objects worked. `GIT_REF_STORAGE_FORMAT` and `GIT_REFERENCE_BACKEND` also apply to a repository that exists, and `reftable` broke `git log` in one that uses `files`, so their messages ask for the format that the repository already has.
 
 ## Two copies of the list
 

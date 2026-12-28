@@ -3,6 +3,9 @@ package config
 const (
 	setInCommand     = "Remove it. If one command needs it, set it in that command"
 	setPathInCommand = setInCommand + ", to a path inside the clean copy"
+	setNewReferences = setInCommand + `, to the name of a format, such as "reftable"`
+	setReferences    = setInCommand + `, to the name of the format that its repository already has, such as "files"`
+	setObjects       = setInCommand + `, to the name of a format, such as "files"`
 	loadInScript     = "Remove it, and load a file of the project in the scripts that need it"
 
 	otherRepository = "git would use the repository it names instead of the clean copy"
@@ -35,13 +38,13 @@ var harmfulVariables = map[string]harm{
 	"GIT_INDEX_FILE":                    {"git would use the index it names instead of the clean copy's", setPathInCommand},
 	"GIT_OBJECT_DIRECTORY":              {otherObjects, setPathInCommand},
 	"GIT_ALTERNATE_OBJECT_DIRECTORIES":  {otherObjects, setPathInCommand},
-	"GIT_OBJECT_STORAGE_FORMAT":         {otherObjects, setPathInCommand},
+	"GIT_OBJECT_STORAGE_FORMAT":         {otherObjects, setObjects},
 	"GIT_NAMESPACE":                     {otherReferences, setInCommand},
-	"GIT_REF_STORAGE_FORMAT":            {otherReferences, setPathInCommand},
-	"GIT_REFERENCE_BACKEND":             {otherReferences, setPathInCommand},
-	"GIT_DEFAULT_REF_STORAGE_FORMAT":    {newReferences, setPathInCommand},
-	"GIT_DEFAULT_REF_FORMAT":            {newReferences, setPathInCommand},
-	"GIT_DEFAULT_OBJECT_STORAGE_FORMAT": {newObjects, setPathInCommand},
+	"GIT_REF_STORAGE_FORMAT":            {otherReferences, setReferences},
+	"GIT_REFERENCE_BACKEND":             {otherReferences, setReferences},
+	"GIT_DEFAULT_REF_STORAGE_FORMAT":    {newReferences, setNewReferences},
+	"GIT_DEFAULT_REF_FORMAT":            {newReferences, setNewReferences},
+	"GIT_DEFAULT_OBJECT_STORAGE_FORMAT": {newObjects, setObjects},
 	"GIT_SHALLOW_FILE":                  {otherHistory, setPathInCommand},
 	"GIT_GRAFT_FILE":                    {otherHistory, setPathInCommand},
 	"GIT_REPLACE_REF_BASE":              {otherHistory, setInCommand},

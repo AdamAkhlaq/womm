@@ -36,13 +36,13 @@ func TestHarmfulVariablesAreRefused(t *testing.T) {
 		"GIT_INDEX_FILE":                    "git would use the index it names instead of the clean copy's" + pathInCommand,
 		"GIT_OBJECT_DIRECTORY":              "git would use stored files and commits from outside the clean copy" + pathInCommand,
 		"GIT_ALTERNATE_OBJECT_DIRECTORIES":  "git would use stored files and commits from outside the clean copy" + pathInCommand,
-		"GIT_OBJECT_STORAGE_FORMAT":         "git would use stored files and commits from outside the clean copy" + pathInCommand,
+		"GIT_OBJECT_STORAGE_FORMAT":         "git would use stored files and commits from outside the clean copy" + inCommand + `, to the name of a format, such as "files"`,
 		"GIT_NAMESPACE":                     "git could use other branches and tags than the clean copy's" + inCommand,
-		"GIT_REF_STORAGE_FORMAT":            "git could use other branches and tags than the clean copy's" + pathInCommand,
-		"GIT_REFERENCE_BACKEND":             "git could use other branches and tags than the clean copy's" + pathInCommand,
-		"GIT_DEFAULT_REF_STORAGE_FORMAT":    "a repository that a command creates could keep its branches and tags outside the clean copy" + pathInCommand,
-		"GIT_DEFAULT_REF_FORMAT":            "a repository that a command creates could keep its branches and tags outside the clean copy" + pathInCommand,
-		"GIT_DEFAULT_OBJECT_STORAGE_FORMAT": "a repository that a command creates could keep its files and commits outside the clean copy" + pathInCommand,
+		"GIT_REF_STORAGE_FORMAT":            "git could use other branches and tags than the clean copy's" + inCommand + `, to the name of the format that its repository already has, such as "files"`,
+		"GIT_REFERENCE_BACKEND":             "git could use other branches and tags than the clean copy's" + inCommand + `, to the name of the format that its repository already has, such as "files"`,
+		"GIT_DEFAULT_REF_STORAGE_FORMAT":    "a repository that a command creates could keep its branches and tags outside the clean copy" + inCommand + `, to the name of a format, such as "reftable"`,
+		"GIT_DEFAULT_REF_FORMAT":            "a repository that a command creates could keep its branches and tags outside the clean copy" + inCommand + `, to the name of a format, such as "reftable"`,
+		"GIT_DEFAULT_OBJECT_STORAGE_FORMAT": "a repository that a command creates could keep its files and commits outside the clean copy" + inCommand + `, to the name of a format, such as "files"`,
 		"GIT_SHALLOW_FILE":                  "git could show another history than the clean copy has" + pathInCommand,
 		"GIT_GRAFT_FILE":                    "git could show another history than the clean copy has" + pathInCommand,
 		"GIT_REPLACE_REF_BASE":              "git could show another history than the clean copy has" + inCommand,
@@ -221,24 +221,28 @@ func skipWithout(t *testing.T, needs string) {
 	t.Helper()
 
 	// Each command succeeds where the case can be tried.
-	condition, found := map[string]string{
-		"":     "true",
-		"bash": "command -v bash",
-		"zsh":  "command -v zsh",
+	condition, found := map[string]struct {
+		command string
+		missing string
+	}{
+		"":     {"true", ""},
+		"bash": {"command -v bash", "bash is not installed"},
+		"zsh":  {"command -v zsh", "zsh is not installed"},
 		// BASH_COMPAT came with bash 4.3. macOS has 3.2.
-		"new bash":   `bash -c '[ "${BASH_VERSINFO[0]}" -ge 5 ]'`,
-		"bash as sh": `test -n "$BASH_VERSION"`,
-		// BASHOPTS came with bash 4.1.
-		"new bash as sh": `test -n "$BASHOPTS"`,
-		// Old versions of bash forget the OLDPWD they are started with.
-		"sh that inherits the last folder": `case "$BASH_VERSION" in [1-4].*) exit 1 ;; esac`,
+		"new bash":       {`bash -c '[ "${BASH_VERSINFO[0]}" -ge 5 ]'`, "bash is not installed, or is older than 5.0"},
+		"bash as sh":     {`test -n "$BASH_VERSION"`, "/bin/sh is not bash"},
+		"new bash as sh": {`test -n "$BASHOPTS"`, "/bin/sh is not bash 4.1 or newer"},
+		"sh that inherits the last folder": {
+			`test -z "$ZSH_VERSION" && case "$BASH_VERSION" in [1-4].*) exit 1 ;; esac`,
+			"/bin/sh is zsh or a bash older than 5.0, which do not take OLDPWD from the environment",
+		},
 	}[needs]
 	if !found {
 		t.Fatalf("there is no condition for %q", needs)
 	}
 
-	if exitCode(t, "UNUSED=x", condition) != 0 {
-		t.Skipf("this machine has no %s", needs)
+	if exitCode(t, "UNUSED=x", condition.command) != 0 {
+		t.Skip(condition.missing)
 	}
 }
 
