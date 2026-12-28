@@ -3,10 +3,12 @@ package lock
 import (
 	"errors"
 	"io/fs"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 )
@@ -17,7 +19,10 @@ func lockPath(t *testing.T) string {
 	return filepath.Join(t.TempDir(), "folder.lock")
 }
 
-func acquire(t *testing.T, path string) *Lock {
+// acquire returns a function that releases the lock, which the end of the test
+// does otherwise. It never calls Release twice: if that closed a descriptor
+// twice, it could close one that another test has just opened, and hang it.
+func acquire(t *testing.T, path string) (releaseOnce func()) {
 	t.Helper()
 
 	held, err := Acquire(path)
@@ -25,9 +30,10 @@ func acquire(t *testing.T, path string) *Lock {
 		t.Fatal(err)
 	}
 
-	t.Cleanup(func() { release(t, held) })
+	releaseOnce = sync.OnceFunc(func() { release(t, held) })
+	t.Cleanup(releaseOnce)
 
-	return held
+	return releaseOnce
 }
 
 func release(t *testing.T, held *Lock) {
@@ -61,34 +67,34 @@ func TestLockIsExclusiveWithinOneProcess(t *testing.T) {
 	t.Parallel()
 
 	path := lockPath(t)
-	first := acquire(t, path)
+	releaseFirst := acquire(t, path)
 	assertHeld(t, path)
 	// The refused attempt has closed its own descriptor, which must not matter.
 	assertHeld(t, path)
 
-	release(t, first)
-
-	second := acquire(t, path)
-	// Releasing the first lock again must not end the second one.
-	release(t, first)
-	assertHeld(t, path)
-
-	release(t, second)
+	releaseFirst()
 	acquire(t, path)
+	assertHeld(t, path)
+}
+
+func TestSecondReleaseDoesNotEndALaterLock(t *testing.T) {
+	t.Parallel()
+
+	startHelper(t, roleReleaseTwice, lockPath(t)).expect(sayDone)
 }
 
 func TestLockIsExclusiveBetweenProcesses(t *testing.T) {
 	t.Parallel()
 
 	path := lockPath(t)
-	mine := acquire(t, path)
+	releaseMine := acquire(t, path)
 
 	refused := startHelper(t, roleHold, path)
 	refused.expect(sayHeld)
 	refused.exit()
 	assertHeld(t, path)
 
-	release(t, mine)
+	releaseMine()
 
 	startHelper(t, roleHold, path).expect(sayAcquired)
 	assertHeld(t, path)
@@ -140,7 +146,11 @@ func TestReleaseDoesNotDependOnCopiesOfTheDescriptor(t *testing.T) {
 	t.Parallel()
 
 	path := lockPath(t)
-	held := acquire(t, path)
+
+	held, err := Acquire(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	// A process that is being started has such a copy until it runs its program.
 	duplicate, err := syscall.Dup(held.fd)
@@ -169,17 +179,21 @@ func TestLockOutlivesTheLastReferenceToIt(t *testing.T) {
 	collected := make(chan struct{})
 	runtime.AddCleanup(new([64]byte), func(done chan struct{}) { close(done) }, collected)
 
-	for waiting := true; waiting; {
+	for attempt := 0; ; attempt++ {
+		if attempt == 1000 {
+			t.Fatal("the garbage collector ran no cleanup")
+		}
+
 		runtime.GC()
 
 		select {
 		case <-collected:
-			waiting = false
+			assertHeld(t, path)
+
+			return
 		default:
 		}
 	}
-
-	assertHeld(t, path)
 }
 
 func TestHeldErrorSaysWhatToDo(t *testing.T) {
@@ -199,10 +213,10 @@ func TestLocksOnDifferentPathsAreIndependent(t *testing.T) {
 	folder := t.TempDir()
 	one, two := filepath.Join(folder, "one"), filepath.Join(folder, "two")
 
-	first := acquire(t, one)
+	releaseFirst := acquire(t, one)
 	startHelper(t, roleHold, two).expect(sayAcquired)
 
-	release(t, first)
+	releaseFirst()
 	assertHeld(t, two)
 	acquire(t, one)
 }
@@ -329,12 +343,150 @@ func TestFailureToLockIsNotAcquiredAndNotHeld(t *testing.T) {
 	}
 }
 
+func TestOnlySuccessIsAcquiredAndOnlyOneErrorIsHeld(t *testing.T) {
+	t.Parallel()
+
+	const path = "/folder.lock"
+
+	if err := lockError(path, nil); err != nil {
+		t.Errorf("success gave the error %v", err)
+	}
+
+	for _, cause := range []error{syscall.EWOULDBLOCK, syscall.EAGAIN} {
+		if held, ok := errors.AsType[*HeldError](lockError(path, cause)); !ok || held.Path != path {
+			t.Errorf("%v gave %v, want a *HeldError for %s", cause, held, path)
+		}
+	}
+
+	for _, cause := range []error{
+		syscall.ENOLCK, syscall.ENOTSUP, syscall.EOPNOTSUPP, syscall.ENOSYS, syscall.EINVAL, syscall.EBADF,
+		syscall.EACCES, syscall.EPERM, syscall.EIO, syscall.EINTR, syscall.EDEADLK, syscall.ESTALE,
+		errors.New("something unexpected"),
+	} {
+		err := lockError(path, cause)
+		assertRefused(t, err, "could not be locked")
+
+		if !errors.Is(err, cause) {
+			t.Errorf("got the error %v, want one caused by %v", err, cause)
+		}
+	}
+}
+
+func TestInterruptedCallIsRepeated(t *testing.T) {
+	t.Parallel()
+
+	for _, last := range []error{nil, syscall.EWOULDBLOCK} {
+		results := []error{syscall.EINTR, syscall.EINTR, last}
+		calls := 0
+
+		err := uninterrupted(func() error {
+			if calls == len(results) {
+				t.Fatalf("the call was repeated after it gave %v", last)
+			}
+
+			calls++
+
+			return results[calls-1]
+		})
+		if !errors.Is(err, last) || calls != len(results) {
+			t.Errorf("got the error %v after %d calls, want %v after %d", err, calls, last, len(results))
+		}
+	}
+}
+
+func TestAttemptsLeaveNoDescriptorOpen(t *testing.T) {
+	t.Parallel()
+
+	startHelper(t, roleRepeat, lockPath(t)).expect(sayDone)
+}
+
+// A helper does this, since a mistake would close the standard input of all tests.
+func TestZeroLockReleasesNothing(t *testing.T) {
+	t.Parallel()
+
+	startHelper(t, roleZero, "").expect(sayDone)
+}
+
+func TestAdviceOnOpening(t *testing.T) {
+	t.Parallel()
+
+	for cause, advice := range map[syscall.Errno]string{
+		syscall.ELOOP:      "Remove the link",
+		syscall.EISDIR:     "Remove the folder",
+		syscall.ENOENT:     "Create that folder",
+		syscall.ENOTDIR:    "Create that folder",
+		syscall.EACCES:     "may write to both",
+		syscall.EPERM:      "may write to both",
+		syscall.EROFS:      "may write to both",
+		syscall.EMFILE:     "raise the limit",
+		syscall.ENFILE:     "raise the limit",
+		syscall.ENXIO:      "such as a socket",
+		syscall.EOPNOTSUPP: "such as a socket",
+		syscall.ENOSPC:     "the disk that holds it",
+		syscall.EIO:        "the disk that holds it",
+	} {
+		if got := adviceOnOpening(cause); !strings.Contains(got, advice) {
+			t.Errorf("the advice for %q is %q, want it to contain %q", cause.Error(), got, advice)
+		}
+	}
+}
+
+func TestSocketInItsPlaceIsRefused(t *testing.T) {
+	t.Parallel()
+
+	// The path of a socket is limited to about 100 bytes.
+	folder, err := os.MkdirTemp("", "lock") //nolint:usetesting // The folder of t.TempDir is too long on macOS.
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = os.RemoveAll(folder) })
+
+	path := filepath.Join(folder, "s")
+
+	listener, err := new(net.ListenConfig).Listen(t.Context(), "unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = listener.Close() })
+
+	held, err := Acquire(path)
+	if held != nil {
+		release(t, held)
+	}
+
+	assertRefused(t, err, "such as a socket")
+}
+
 func TestReleaseReportsFailureEveryTime(t *testing.T) {
 	t.Parallel()
 
-	broken := &Lock{path: "/folder.lock", fd: -1}
+	broken := &Lock{path: "/folder.lock", acquired: true, fd: -1}
 	for range 2 {
-		assertRefused(t, broken.Release(), "could not be released")
+		err := broken.Release()
+		assertRefused(t, err, "unlocking it failed")
+		assertRefused(t, err, "closing it failed")
+	}
+}
+
+func TestReleaseFailsIfEitherStepDoes(t *testing.T) {
+	t.Parallel()
+
+	const path = "/folder.lock"
+
+	if err := releaseError(path, nil, nil); err != nil {
+		t.Errorf("success gave the error %v", err)
+	}
+
+	unlocking := releaseError(path, syscall.ENOLCK, nil)
+	assertRefused(t, unlocking, "unlocking it failed")
+
+	closing := releaseError(path, nil, syscall.EIO)
+	assertRefused(t, closing, "closing it failed")
+
+	if !errors.Is(unlocking, syscall.ENOLCK) || !errors.Is(closing, syscall.EIO) {
+		t.Errorf("got the errors %v and %v, want each to have its cause", unlocking, closing)
 	}
 }
 
@@ -358,7 +510,7 @@ func TestLockFileIsEmptyAndPrivate(t *testing.T) {
 	t.Parallel()
 
 	path := lockPath(t)
-	held := acquire(t, path)
+	releaseIt := acquire(t, path)
 
 	check := func(when string) {
 		info, err := os.Lstat(path)
@@ -372,7 +524,7 @@ func TestLockFileIsEmptyAndPrivate(t *testing.T) {
 	}
 
 	check("while held,")
-	release(t, held)
+	releaseIt()
 	check("once released,")
 }
 
@@ -386,7 +538,7 @@ func TestExistingContentIsLeftAlone(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	release(t, acquire(t, path))
+	acquire(t, path)()
 
 	got, err := os.ReadFile(path) //nolint:gosec // The test chose the path.
 	if err != nil {

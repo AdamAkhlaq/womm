@@ -8,7 +8,9 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 // The test binary runs itself as a helper when roleVariable is set. A helper
@@ -26,6 +28,12 @@ const (
 	roleRace = "race"
 	// roleWait reports, waits and reports again.
 	roleWait = "wait"
+	// roleRepeat makes many attempts of every kind with few descriptors to spare.
+	roleRepeat = "repeat"
+	// roleZero releases a Lock that nobody acquired.
+	roleZero = "zero"
+	// roleReleaseTwice releases a lock again while a later one is held.
+	roleReleaseTwice = "release-twice"
 
 	sayAcquired = "acquired"
 	sayHeld     = "held"
@@ -38,6 +46,10 @@ func TestMain(m *testing.M) {
 	if role == "" {
 		os.Exit(m.Run())
 	}
+
+	// A helper ends with its input. This only bounds the life of one whose input a
+	// broken build has mixed up, and no test waits for it.
+	time.AfterFunc(5*time.Minute, func() { os.Exit(1) })
 
 	if err := help(role, os.Getenv(pathVariable)); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -57,6 +69,12 @@ func help(role, path string) error {
 		fmt.Println(sayDone)
 
 		return nil
+	case roleRepeat:
+		return repeat(path)
+	case roleZero:
+		return releaseZero()
+	case roleReleaseTwice:
+		return releaseTwice(path)
 	case roleRace:
 		fmt.Println(sayReady)
 
@@ -89,6 +107,100 @@ func help(role, path string) error {
 	fmt.Println(sayAcquired)
 
 	return waitForEnd(os.Stdin)
+}
+
+func repeat(path string) error {
+	const descriptors = 64
+
+	var limit syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &limit); err != nil {
+		return err
+	}
+
+	limit.Cur = descriptors
+	if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &limit); err != nil {
+		return err
+	}
+
+	namedPipe := path + ".pipe"
+	if err := syscall.Mkfifo(namedPipe, 0o600); err != nil {
+		return err
+	}
+
+	if _, err := Acquire(path); err != nil {
+		return err
+	}
+
+	for range 2 * descriptors {
+		_, err := Acquire(path)
+		if _, held := errors.AsType[*HeldError](err); !held {
+			return fmt.Errorf("a held lock gave the error %w", err)
+		}
+
+		if _, err = Acquire(namedPipe); err == nil || errors.Is(err, syscall.EMFILE) {
+			return fmt.Errorf("a named pipe gave the error %w", err)
+		}
+
+		other, err := Acquire(path + ".other")
+		if err != nil {
+			return err
+		}
+
+		if err := other.Release(); err != nil {
+			return err
+		}
+	}
+
+	fmt.Println(sayDone)
+
+	return nil
+}
+
+func releaseTwice(path string) error {
+	first, err := Acquire(path)
+	if err != nil {
+		return err
+	}
+
+	err = first.Release()
+	if err != nil {
+		return err
+	}
+
+	// This one most likely has the descriptor that the first one had.
+	if _, err = Acquire(path); err != nil {
+		return err
+	}
+
+	err = first.Release()
+	if err != nil {
+		return err
+	}
+
+	_, err = Acquire(path)
+	if _, held := errors.AsType[*HeldError](err); !held {
+		return fmt.Errorf("the second release ended the later lock, which then gave the error %w", err)
+	}
+
+	fmt.Println(sayDone)
+
+	return nil
+}
+
+func releaseZero() error {
+	var zero Lock
+	if zero.Release() == nil {
+		return errors.New("releasing the zero value gave no error")
+	}
+
+	var stat syscall.Stat_t
+	if err := syscall.Fstat(0, &stat); err != nil {
+		return fmt.Errorf("standard input was closed: %w", err)
+	}
+
+	fmt.Println(sayDone)
+
+	return nil
 }
 
 func waitForEnd(file *os.File) error {
@@ -125,6 +237,8 @@ func startHelper(tb testing.TB, role, path string, extra ...*os.File) *helper {
 	cmd.Stdin = stdin
 	cmd.Stdout = stdout
 	cmd.ExtraFiles = extra
+	// A group of its own lets the cleanup end the helper's child as well.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	if err := cmd.Start(); err != nil {
 		tb.Fatal(err)
@@ -136,8 +250,10 @@ func startHelper(tb testing.TB, role, path string, extra ...*os.File) *helper {
 	h := &helper{tb: tb, cmd: cmd, input: input, output: bufio.NewReader(output)}
 
 	tb.Cleanup(func() {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+
 		if !h.ended {
-			h.kill()
+			_ = cmd.Wait()
 		}
 	})
 
@@ -163,12 +279,12 @@ func pipe(tb testing.TB) (reader, writer *os.File) {
 func (h *helper) line() string {
 	h.tb.Helper()
 
-	line, err := h.output.ReadString('\n')
+	line, err := h.output.ReadSlice('\n')
 	if err != nil {
-		h.tb.Fatalf("the helper ended without saying anything more: %v", err)
+		h.tb.Fatalf("the helper said no further line: %v", err)
 	}
 
-	return strings.TrimSuffix(line, "\n")
+	return strings.TrimSuffix(string(line), "\n")
 }
 
 func (h *helper) expect(want string) {

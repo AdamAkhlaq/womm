@@ -1,5 +1,7 @@
 // Package lock takes exclusive locks on files. The operating system holds each
-// lock, so it ends with the process that took it, however that process ends.
+// lock and ends it when the process that took it ends, however that happens. If
+// that process was starting another at that instant, the lock ends a moment later,
+// once the new process runs its program or fails to.
 //
 // A lock file is never deleted, by this package or by its callers. Two processes
 // could otherwise each hold a lock on a different file with the same path.
@@ -14,9 +16,13 @@ import (
 )
 
 // Lock is a lock that this process holds until it calls Release or ends. It
-// stays held even if the caller loses its last reference to the Lock.
+// stays held even if the caller loses its last reference to the Lock. Only
+// Acquire makes a usable one.
 type Lock struct {
 	path string
+	// acquired tells a Lock from its zero value, whose descriptor would be
+	// standard input.
+	acquired bool
 	// fd is a bare descriptor because the garbage collector closes an os.File
 	// that nothing refers to, which would end the lock in the middle of a run.
 	fd      int
@@ -45,7 +51,7 @@ func Acquire(path string) (*Lock, error) {
 		return nil, err
 	}
 
-	return &Lock{path: path, fd: fd}, nil
+	return &Lock{path: path, acquired: true, fd: fd}, nil
 }
 
 // Release ends the lock and leaves its file in place. Further calls do nothing
@@ -53,14 +59,15 @@ func Acquire(path string) (*Lock, error) {
 //
 // If it fails, the lock may stay held until this process ends, and ends then.
 func (l *Lock) Release() error {
+	if !l.acquired {
+		return errors.New("there is no lock to release, because none was acquired. Call Acquire first and release the lock that it returns")
+	}
+
 	l.once.Do(func() {
 		// Closing is not enough on its own. A process that is being started has a
 		// copy of the descriptor for a moment, and the lock lasts as long as any
 		// copy does unless it is ended explicitly.
-		err := errors.Join(flock(l.fd, syscall.LOCK_UN), syscall.Close(l.fd))
-		if err != nil {
-			l.failure = fmt.Errorf("the lock file %s could not be released: %w. The lock ends when this womm process does, so wait for that before starting another run", l.path, err)
-		}
+		l.failure = releaseError(l.path, flock(l.fd, syscall.LOCK_UN), syscall.Close(l.fd))
 	})
 
 	return l.failure
@@ -101,16 +108,7 @@ func open(path string) (int, error) {
 }
 
 func take(fd int, path string) error {
-	err := flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)
-
-	switch {
-	case err == nil:
-		return nil
-	case errors.Is(err, syscall.EWOULDBLOCK):
-		return &HeldError{Path: path}
-	default:
-		return fmt.Errorf("the file %s could not be locked: %w. Check that its file system supports file locks, as a local disk does, and try again", path, err)
-	}
+	return lockError(path, flock(fd, syscall.LOCK_EX|syscall.LOCK_NB))
 }
 
 func flock(fd, how int) error {

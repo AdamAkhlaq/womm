@@ -22,6 +22,36 @@ func (e *HeldError) Error() string {
 	return fmt.Sprintf("the lock file %s is in use, most likely by another womm run. Wait for that run to finish, or stop it, and try again. To see which process has the file open, run: lsof %s", e.Path, quoted)
 }
 
+// lockError turns the outcome of the attempt to lock into what Acquire returns.
+// Only success counts as acquired, and only the one refusal as held.
+func lockError(path string, err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, syscall.EWOULDBLOCK):
+		return &HeldError{Path: path}
+	default:
+		return fmt.Errorf("the file %s could not be locked: %w. Check that its file system supports file locks, as a local disk does, and try again", path, err)
+	}
+}
+
+func releaseError(path string, unlocking, closing error) error {
+	if unlocking != nil {
+		unlocking = fmt.Errorf("unlocking it failed: %w", unlocking)
+	}
+
+	if closing != nil {
+		closing = fmt.Errorf("closing it failed: %w", closing)
+	}
+
+	err := errors.Join(unlocking, closing)
+	if err == nil {
+		return nil
+	}
+
+	return fmt.Errorf("the lock file %s could not be released: %w. The lock ends when this womm process does, so wait for that before starting another run", path, err)
+}
+
 func adviceOnOpening(err error) string {
 	switch {
 	case errors.Is(err, syscall.ELOOP):
@@ -32,6 +62,10 @@ func adviceOnOpening(err error) string {
 		return "The folder it belongs in is missing. Create that folder and try again"
 	case errors.Is(err, fs.ErrPermission), errors.Is(err, syscall.EROFS):
 		return "Check that you own the file and its folder and may write to both, and try again"
+	case errors.Is(err, syscall.EMFILE), errors.Is(err, syscall.ENFILE):
+		return "Close programs that have many files open, or raise the limit that `ulimit -n` shows, and try again"
+	case errors.Is(err, syscall.ENXIO), errors.Is(err, syscall.EOPNOTSUPP):
+		return "Something other than a regular file, such as a socket, is in its place. Remove it and try again"
 	default:
 		return "Check the folder it belongs in and the disk that holds it, and try again"
 	}
