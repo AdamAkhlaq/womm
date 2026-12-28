@@ -1,9 +1,12 @@
 package runlog
 
 import (
+	"cmp"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
+	"strings"
 )
 
 const suffix = ".log"
@@ -15,6 +18,7 @@ var checkName = regexp.MustCompile(`^[a-z0-9-]{1,200}$`)
 
 type kind int
 
+// The order is the one in which to show the logs of a run.
 const (
 	versions kind = iota
 	setup
@@ -81,4 +85,29 @@ func (c Command) fileName() string {
 	default:
 		return kindNames[c.kind] + "-" + strconv.Itoa(c.number) + suffix
 	}
+}
+
+// parseFileName is the reverse of fileName, and refuses a name that fileName
+// never gives.
+func parseFileName(name string) (Command, bool) {
+	prefix, rest, _ := strings.Cut(strings.TrimSuffix(name, suffix), "-")
+
+	// If the rest is not a number, or not as fileName writes it, the comparison
+	// below fails.
+	number, _ := strconv.Atoi(rest)
+	command := Command{kind: kind(slices.Index(kindNames[:], prefix)), number: number}
+
+	switch command.kind {
+	case -1:
+		return Command{}, false
+	case check:
+		command = Check(rest)
+	default:
+	}
+
+	return command, command.valid() && command.fileName() == name
+}
+
+func compareCommands(a, b Command) int {
+	return cmp.Or(cmp.Compare(a.kind, b.kind), cmp.Compare(a.number, b.number), cmp.Compare(a.check, b.check))
 }
