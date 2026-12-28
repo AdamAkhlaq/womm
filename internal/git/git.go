@@ -30,6 +30,7 @@ const (
 type Git struct {
 	path        string
 	environment []string
+	config      []string
 	version     string
 	stopDelay   time.Duration
 }
@@ -43,7 +44,7 @@ func Find(ctx context.Context, environ []string) (*Git, error) {
 		return nil, err
 	}
 
-	git := &Git{path: path, environment: baseEnvironment(environ), stopDelay: defaultStopDelay}
+	git := &Git{path: path, environment: baseEnvironment(environ), config: fixedConfig, stopDelay: defaultStopDelay}
 
 	git.version, err = git.readVersion(ctx)
 	if err != nil {
@@ -184,7 +185,7 @@ func (g *Git) start(ctx context.Context, command *Command) (printed, complaints 
 }
 
 func (g *Git) prepare(ctx context.Context, command *Command) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, g.path, slices.Concat(fixedConfig, command.Args)...) //nolint:gosec // The program is git, and no shell reads the arguments.
+	cmd := exec.CommandContext(ctx, g.path, slices.Concat(g.config, command.Args)...) //nolint:gosec // The program is git, and no shell reads the arguments.
 	cmd.Dir = command.Dir
 	cmd.Env = slices.Clone(g.environment)
 	cmd.WaitDelay = g.stopDelay
