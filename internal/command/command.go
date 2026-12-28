@@ -1,0 +1,106 @@
+// Package command runs one command of a project in a shell, in a session of its
+// own, and reports how it ended.
+package command
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// DefaultGrace is how long a process group has to end after it is asked to.
+const DefaultGrace = 5 * time.Second
+
+// Command is one command and everything it needs.
+type Command struct {
+	// Text is what the shell runs. It may hold several lines.
+	Text string
+	// Dir is the absolute path of the folder to run in.
+	Dir string
+	// Env is the complete environment, as NAME=value. Nothing is added to it or
+	// inherited, so an empty list gives the shell an empty environment.
+	Env []string
+	// LogPath is the absolute path of the file that receives standard output and
+	// standard error. It is created if needed, readable only by its owner, and
+	// appended to if it exists. Its folder must exist.
+	LogPath string
+	// Timeout is how long the command may run. Zero means no limit.
+	Timeout time.Duration
+	// Grace is how long the process group has between being asked to end and
+	// being killed. Zero means DefaultGrace.
+	Grace time.Duration
+}
+
+// Outcome is the way a command ended.
+type Outcome string
+
+const (
+	// Unknown means that womm could not learn how the command ended. It is the
+	// zero value, so a Result that nobody filled in is not a pass.
+	Unknown Outcome = ""
+	// NotStarted means that the command never ran.
+	NotStarted Outcome = "not started"
+	// Exited means that the command ended by itself with an exit code.
+	Exited Outcome = "exited"
+	// Signalled means that a signal which womm did not send ended the command.
+	Signalled Outcome = "signalled"
+	// TimedOut means that the command reached its timeout, however it then ended.
+	TimedOut Outcome = "timed out"
+	// Cancelled means that the caller's context ended before the command was seen
+	// to end, however it then ended, or before it started.
+	Cancelled Outcome = "cancelled"
+)
+
+// Result says how a command ended. Use Passed to ask whether it succeeded.
+type Result struct {
+	Outcome Outcome
+	// ExitCode is the exit code when Outcome is Exited, and -1 otherwise.
+	ExitCode int
+	// Signal is the number of the signal when Outcome is Signalled, and 0
+	// otherwise.
+	Signal int
+	// Duration is how long the command ran, up to when it ended or womm began to
+	// stop it. Time the machine spent asleep counts.
+	Duration time.Duration
+	// Err says what went wrong and what to do. It is always set for NotStarted and
+	// Unknown. With any other outcome it means that a process of the command may
+	// still be running, because womm could not stop it.
+	Err error
+}
+
+// Passed reports whether the command ended by itself with exit code 0, within its
+// timeout, and left nothing running that womm could not stop.
+func (r Result) Passed() bool {
+	return r.Outcome == Exited && r.ExitCode == 0 && r.Err == nil
+}
+
+func failed(outcome Outcome, err error) Result {
+	return Result{Outcome: outcome, ExitCode: -1, Err: err}
+}
+
+func (c *Command) check() error {
+	if strings.TrimSpace(c.Text) == "" {
+		return errors.New("there is no command to run, and an empty one would count as a success. Write the command to run")
+	}
+	if !filepath.IsAbs(c.Dir) {
+		return fmt.Errorf("the working folder %q is not an absolute path. Give its full path", c.Dir)
+	}
+	if !filepath.IsAbs(c.LogPath) {
+		return fmt.Errorf("the log file %q is not an absolute path. Give its full path", c.LogPath)
+	}
+
+	info, err := os.Stat(c.Dir)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return fmt.Errorf("the working folder %s does not exist. Create it, or correct the path: %w", c.Dir, err)
+	case err != nil:
+		return fmt.Errorf("the working folder %s cannot be read. Check its permissions: %w", c.Dir, err)
+	case !info.IsDir():
+		return fmt.Errorf("the working folder %s is not a folder. Correct the path", c.Dir)
+	}
+
+	return nil
+}
