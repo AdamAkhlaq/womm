@@ -31,6 +31,15 @@ const (
 var (
 	minimalVariables = []string{"PATH", "HOME", "USER", "SHELL", "TERM", "TMPDIR", "LANG"}
 	tokenVariables   = []string{"GH_TOKEN", "GITHUB_TOKEN", "WOMM_GITHUB_TOKEN"}
+	// harmfulVariables would point a check at something other than the clean
+	// copy, or stop a shell from running it as written.
+	harmfulVariables = []string{
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_CONFIG", "GIT_DIR", "GIT_GRAFT_FILE",
+		"GIT_IMPLICIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_NAMESPACE", "GIT_OBJECT_DIRECTORY", "GIT_OBJECT_STORAGE_FORMAT",
+		"GIT_PREFIX", "GIT_REFERENCE_BACKEND", "GIT_REF_STORAGE_FORMAT", "GIT_REPLACE_REF_BASE", "GIT_SHALLOW_FILE",
+		"GIT_WORK_TREE",
+		"BASHOPTS", "BASH_ENV", "CDPATH", "SHELLOPTS",
+	}
 
 	variablePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	portPattern     = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
@@ -177,6 +186,8 @@ func checkNames(env config.Env) error {
 			return refuse("env names %s, and womm never passes a GitHub token to commands", name)
 		case name == ownVariable || strings.HasPrefix(name, ownPrefix):
 			return refuse("env names %s, which only womm may set", name)
+		case slices.Contains(harmfulVariables, name):
+			return refuse("env names %s, which can make a check test something other than the clean copy, or not run at all", name)
 		case isMinimal(name):
 			return refuse("env names %s, which womm always passes from the shell", name)
 		case seen[name]:
