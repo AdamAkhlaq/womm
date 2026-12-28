@@ -2,6 +2,8 @@ package ports
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -9,37 +11,132 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
 
-// The test binary runs itself as a helper when folderVariable is set. A helper
-// prints a line when it is ready, waits for descriptor 3 to end, reserves
-// portsPerHelper ports and prints them on one line. When its standard input ends
-// it exits without releasing them.
+// The test binary runs itself as a helper when roleVariable is set.
 const (
+	roleVariable   = "WOMM_PORTS_TEST_ROLE"
 	folderVariable = "WOMM_PORTS_TEST_FOLDER"
+
+	// roleReserve prints a line when it is ready, waits for descriptor 3 to end,
+	// reserves portsPerHelper ports and prints them on one line. When its standard
+	// input ends it exits without releasing them.
+	roleReserve = "reserve"
+	// roleStart starts roleInspect processes while it tests ports, and prints how
+	// many of them inherited a socket.
+	roleStart = "start"
+	// roleInspect exits with inheritedCode if it inherited a network socket.
+	roleInspect = "inspect"
+
 	portsPerHelper = 100
 	sayReady       = "ready"
+	inheritedCode  = 3
+	// descriptors is more than a helper ever has open.
+	descriptors = 256
 )
 
 func TestMain(m *testing.M) {
-	folder := os.Getenv(folderVariable)
-	if folder == "" {
+	role := os.Getenv(roleVariable)
+	if role == "" {
 		os.Exit(m.Run())
 	}
 
-	// A helper ends with its input, and so with the tests. This only bounds the
-	// life of one in a broken build, and no test waits for it.
+	// A helper ends with its input, and so with the tests, or when its work is
+	// done. This only bounds the life of one in a broken build, and no test waits
+	// for it.
 	time.AfterFunc(5*time.Minute, func() { os.Exit(1) })
 
-	if err := help(folder); err != nil {
+	if err := help(role); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-func help(folder string) error {
+func help(role string) error {
+	switch role {
+	case roleReserve:
+		return helpReserve(os.Getenv(folderVariable))
+	case roleStart:
+		return helpStart()
+	case roleInspect:
+		for fd := 3; fd < descriptors; fd++ {
+			switch name, _ := syscall.Getsockname(fd); name.(type) {
+			case *syscall.SockaddrInet4, *syscall.SockaddrInet6:
+				os.Exit(inheritedCode)
+			}
+		}
+
+		return nil
+	default:
+		return fmt.Errorf("there is no role %q", role)
+	}
+}
+
+func helpStart() error {
+	const starters, startsEach, testers = 4, 25, 4
+
+	// Whatever this process itself inherited goes no further.
+	for fd := 3; fd < descriptors; fd++ {
+		syscall.CloseOnExec(fd)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var tests, starts sync.WaitGroup
+
+	failures := make(chan error, testers+starters)
+
+	for range testers {
+		tests.Go(func() {
+			for ctx.Err() == nil {
+				// With 0 the system picks a port that nobody else uses.
+				if _, err := isFree(0); err != nil {
+					failures <- err
+
+					return
+				}
+			}
+		})
+	}
+
+	var inherited atomic.Int32
+
+	for range starters {
+		starts.Go(func() {
+			for range startsEach {
+				cmd := exec.CommandContext(ctx, os.Args[0]) //nolint:gosec // It runs this test binary.
+				// Under the race detector a process otherwise waits a second to exit.
+				cmd.Env = []string{roleVariable + "=" + roleInspect, "GORACE=atexit_sleep_ms=0"}
+
+				err := cmd.Run()
+				if exit, ok := errors.AsType[*exec.ExitError](err); ok && exit.ExitCode() == inheritedCode {
+					inherited.Add(1)
+				} else if err != nil {
+					failures <- err
+
+					return
+				}
+			}
+		})
+	}
+
+	starts.Wait()
+	cancel()
+	tests.Wait()
+	close(failures)
+
+	fmt.Printf("%d of %d inherited a socket\n", inherited.Load(), starters*startsEach)
+
+	return <-failures
+}
+
+func helpReserve(folder string) error {
 	fmt.Println(sayReady)
 
 	if _, err := io.Copy(io.Discard, os.NewFile(3, "start")); err != nil {
@@ -61,6 +158,16 @@ func help(folder string) error {
 	_, err = io.Copy(io.Discard, os.Stdin)
 
 	return err
+}
+
+func helperCommand(t *testing.T, role, folder string) *exec.Cmd {
+	t.Helper()
+
+	cmd := exec.CommandContext(t.Context(), os.Args[0]) //nolint:gosec // It runs this test binary.
+	cmd.Env = []string{roleVariable + "=" + role, folderVariable + "=" + folder}
+	cmd.Stderr = os.Stderr
+
+	return cmd
 }
 
 func manyNames(count int) []string {
@@ -96,9 +203,7 @@ func startHelpers(t *testing.T, folder string, count int) []*helper {
 	outputs := make([]*bufio.Reader, count)
 
 	for i := range helpers {
-		cmd := exec.CommandContext(t.Context(), os.Args[0]) //nolint:gosec // It runs this test binary.
-		cmd.Env = []string{folderVariable + "=" + folder}
-		cmd.Stderr = os.Stderr
+		cmd := helperCommand(t, roleReserve, folder)
 		cmd.ExtraFiles = []*os.File{start}
 
 		// Kept open until the helper has been waited for, or until this process ends.

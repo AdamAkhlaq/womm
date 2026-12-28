@@ -298,7 +298,8 @@ func TestEveryPortIsTriedOnceAndThenItFails(t *testing.T) {
 	_, err := reserve(folder, []string{"app", "db"}, candidates(), func(port int) (bool, error) {
 		tries[port]++
 
-		return false, nil
+		// The first name gets the tenth port. The second must go on from there.
+		return len(tries) == 10, nil
 	})
 	if !errors.Is(err, ErrNoFreePort) || !strings.Contains(err.Error(), "from 23000 to 23999") || !strings.Contains(err.Error(), "try again") {
 		t.Errorf("got the error %v, want %v", err, ErrNoFreePort)

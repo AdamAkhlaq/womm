@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -90,24 +91,7 @@ func ways(t *testing.T) []way {
 
 // bind returns an open socket and its port, which the system picks if it is 0.
 func (w way) bind(port int) (fd, bound int, err error) {
-	syscall.ForkLock.RLock()
-	defer syscall.ForkLock.RUnlock()
-
-	fd, err = syscall.Socket(w.family, w.kind, 0)
-	if err != nil {
-		return -1, 0, err
-	}
-
-	syscall.CloseOnExec(fd)
-
-	bound, err = w.bindSocket(fd, port)
-	if err != nil {
-		_ = syscall.Close(fd)
-
-		return -1, 0, err
-	}
-
-	return fd, bound, nil
+	return openSocket(w.family, w.kind, func(fd int) (int, error) { return w.bindSocket(fd, port) })
 }
 
 func (w way) bindSocket(fd, port int) (int, error) {
@@ -117,34 +101,57 @@ func (w way) bindSocket(fd, port int) (int, error) {
 		}
 	}
 
-	var address syscall.Sockaddr
-
 	if w.family == syscall.AF_INET {
 		inet4 := &syscall.SockaddrInet4{Port: port}
 		if w.loopback {
 			inet4.Addr = [4]byte{127, 0, 0, 1}
 		}
 
-		address = inet4
-	} else {
-		only := 1
-		if w.both {
-			only = 0
-		}
-
-		if err := syscall.SetsockoptInt(fd, syscall.IPPROTO_IPV6, syscall.IPV6_V6ONLY, only); err != nil {
-			return 0, err
-		}
-
-		inet6 := &syscall.SockaddrInet6{Port: port}
-		if w.loopback {
-			inet6.Addr[15] = 1
-		}
-
-		address = inet6
+		return bindSocket(fd, inet4)
 	}
 
-	if err := syscall.Bind(fd, address); err != nil {
+	only := 1
+	if w.both {
+		only = 0
+	}
+
+	if err := syscall.SetsockoptInt(fd, syscall.IPPROTO_IPV6, syscall.IPV6_V6ONLY, only); err != nil {
+		return 0, err
+	}
+
+	inet6 := &syscall.SockaddrInet6{Port: port}
+	if w.loopback {
+		inet6.Addr[15] = 1
+	}
+
+	return bindSocket(fd, inet6)
+}
+
+// openSocket returns a new socket that bind has bound, and its port.
+func openSocket(family, kind int, bind func(fd int) (int, error)) (fd, port int, err error) {
+	syscall.ForkLock.RLock()
+	defer syscall.ForkLock.RUnlock()
+
+	fd, err = syscall.Socket(family, kind, 0)
+	if err != nil {
+		return -1, 0, err
+	}
+
+	syscall.CloseOnExec(fd)
+
+	port, err = bind(fd)
+	if err != nil {
+		_ = syscall.Close(fd)
+
+		return -1, 0, err
+	}
+
+	return fd, port, nil
+}
+
+func bindSocket(fd int, address syscall.Sockaddr) (port int, err error) {
+	err = syscall.Bind(fd, address)
+	if err != nil {
 		return 0, err
 	}
 
@@ -193,6 +200,101 @@ func TestBoundPortIsNotHandedOut(t *testing.T) {
 			assertBusy(t, port)
 		})
 	}
+}
+
+// The other holders use every address or the usual loopback one. A test of a port
+// that covered only the loopback address would find all of those and miss this.
+func TestPortBoundOnAnotherAddressIsNotHandedOut(t *testing.T) {
+	t.Parallel()
+
+	held := 0
+
+	for _, address := range otherAddresses(t) {
+		fd, port, err := bindTo(address)
+		if errors.Is(err, syscall.EADDRNOTAVAIL) || errors.Is(err, syscall.EAFNOSUPPORT) {
+			t.Logf("%s is left out, because it cannot be bound: %v", address, err)
+
+			continue
+		}
+
+		if err != nil {
+			t.Fatalf("%s: %v", address, err)
+		}
+
+		assertBusy(t, port)
+
+		_ = syscall.Close(fd)
+		held++
+	}
+
+	if held == 0 {
+		t.Skip("this machine has no address other than 127.0.0.1 and ::1")
+	}
+}
+
+// otherAddresses returns the addresses of this machine without 127.0.0.1 and
+// ::1. On Linux 127.0.0.2 is always one of them.
+func otherAddresses(t *testing.T) []*net.TCPAddr {
+	t.Helper()
+
+	var addresses []*net.TCPAddr
+	if runtime.GOOS == "linux" {
+		addresses = append(addresses, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 2)})
+	}
+
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for i := range interfaces {
+		// The interface may have gone since it was listed.
+		found, err := interfaces[i].Addrs()
+		if err != nil {
+			continue
+		}
+
+		for _, address := range found {
+			network, ok := address.(*net.IPNet)
+			if !ok || network.IP.Equal(net.IPv4(127, 0, 0, 1)) || network.IP.Equal(net.IPv6loopback) {
+				continue
+			}
+
+			other := &net.TCPAddr{IP: network.IP}
+			if network.IP.IsLinkLocalUnicast() && network.IP.To4() == nil {
+				other.Zone = interfaces[i].Name
+			}
+
+			addresses = append(addresses, other)
+		}
+	}
+
+	return addresses
+}
+
+// bindTo binds a TCP port that the system picks, on one address, and does not
+// listen.
+func bindTo(address *net.TCPAddr) (fd, port int, err error) {
+	if ip := address.IP.To4(); ip != nil {
+		return openSocket(syscall.AF_INET, syscall.SOCK_STREAM, func(fd int) (int, error) {
+			return bindSocket(fd, &syscall.SockaddrInet4{Addr: [4]byte(ip)})
+		})
+	}
+
+	inet6 := &syscall.SockaddrInet6{Addr: [16]byte(address.IP.To16())}
+
+	if address.Zone != "" {
+		found, err := net.InterfaceByName(address.Zone)
+		if err != nil {
+			return -1, 0, syscall.EADDRNOTAVAIL
+		}
+
+		inet6.ZoneId = uint32(found.Index) //nolint:gosec // The index of an interface is small and positive.
+	}
+
+	return openSocket(syscall.AF_INET6, syscall.SOCK_STREAM, func(fd int) (int, error) {
+		return bindSocket(fd, inet6)
+	})
 }
 
 func TestPortOfAConnectionIsNotHandedOut(t *testing.T) {
@@ -247,26 +349,32 @@ func TestReservedPortsCanBeBoundAtOnce(t *testing.T) {
 	usable := ways(t)
 	folder := t.TempDir()
 
-	var err error
+	const (
+		attempts = 100
+		allowed  = 5
+	)
+
+	var failures []error
 
 	// Any program on the machine, such as another copy of these tests, may use a
-	// port just after it was reserved. That cannot explain a hundred failures, each
-	// with ports of its own.
-	for range 100 {
-		reservation, failure := Reserve(folder, []string{"app", "db", "mail"})
-		if failure != nil {
-			t.Fatal(failure)
+	// port just after it was reserved. With 12 copies running that happened to 1
+	// reservation in 3600, so more than a few failures have another cause.
+	for range attempts {
+		reservation, err := Reserve(folder, []string{"app", "db", "mail"})
+		if err != nil {
+			t.Fatal(err)
 		}
 
 		t.Cleanup(func() { release(t, reservation) })
 
-		err = bindAll(t, usable, reservation.Ports())
-		if err == nil {
-			return
+		if err := bindAll(t, usable, reservation.Ports()); err != nil {
+			failures = append(failures, err)
 		}
 	}
 
-	t.Errorf("no reservation had only ports that could be bound. The last failure was: %v", err)
+	if len(failures) > allowed {
+		t.Errorf("%d of %d reservations had a port that could not be bound, want at most %d. The first failure was: %v", len(failures), attempts, allowed, failures[0])
+	}
 }
 
 func bindAll(t *testing.T, usable []way, ports map[string]int) error {
@@ -329,5 +437,18 @@ func TestPortThatCannotBeTestedIsAnError(t *testing.T) {
 	free, err := isFree(1 << 16)
 	if free || err == nil || !strings.Contains(err.Error(), "could not be tested") {
 		t.Errorf("got %v and the error %v, want an error", free, err)
+	}
+}
+
+func TestNoProcessInheritsASocket(t *testing.T) {
+	t.Parallel()
+
+	output, err := helperCommand(t, roleStart, "").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got, want := string(output), "0 of 100 inherited a socket\n"; got != want {
+		t.Errorf("of the processes started while ports were tested, %q, want %q", got, want)
 	}
 }
