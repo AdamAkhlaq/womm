@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/AdamAkhlaq/womm/internal/gittest"
 )
@@ -420,7 +421,7 @@ func TestHeadStoppedWhileCheckingFolder(t *testing.T) {
 
 	repo, _ := committed(t)
 	repository := discover(t, repo.AddWorktree("other"))
-	release, _ := fifo(t, "release")
+	release, releaseWriter := fifo(t, "release")
 	started, _, reader := scriptOutput(t, "started")
 
 	useScript(t, repository, fmt.Sprintf(`case "$*" in *resolve-git-dir*)
@@ -433,11 +434,14 @@ exec '%s' "$@"
 
 	reason := errors.New("the test stopped it")
 	ctx, cancel := context.WithCancelCause(t.Context())
-	result := make(chan error, 1)
+	done := make(chan struct{})
+
+	var headErr error
 
 	go func() {
-		_, err := repository.Head(ctx)
-		result <- err
+		defer close(done)
+
+		_, headErr = repository.Head(ctx)
 	}()
 
 	reached := make(chan error, 1)
@@ -452,13 +456,63 @@ exec '%s' "$@"
 		if err != nil {
 			t.Fatal(err)
 		}
-	case err := <-result:
-		t.Fatalf("Head ended with %v and never checked the folder", err)
+	case <-done:
+		t.Fatalf("Head ended with %v and never checked the folder", headErr)
 	}
 
 	cancel(reason)
+	waitOrLetGo(done, func() { _ = releaseWriter.Close() })
 
-	if err := <-result; !errors.Is(err, reason) {
-		t.Errorf("error = %v, want it to wrap the cause", err)
+	if !errors.Is(headErr, reason) {
+		t.Errorf("error = %v, want it to wrap the cause", headErr)
+	}
+}
+
+// Nothing is at the recorded place, which is fine once git has said so. Without
+// an answer from git it is not.
+func TestCheckOwnFolderNeedsAnswer(t *testing.T) {
+	t.Parallel()
+
+	repo, _ := committed(t)
+	missing := filepath.Join(repo.Dir(), "missing")
+	repository := discover(t, repo)
+
+	if err := repository.checkOwnFolder(t.Context(), missing); err != nil {
+		t.Errorf("error = %v, want none when git answers", err)
+	}
+
+	notEmpty := *repository.git
+	notEmpty.stopDelay = 0
+	notEmpty.group = grouper{kill: neverGone(), limit: time.Millisecond}
+
+	stopNow := make(chan struct{})
+	close(stopNow)
+
+	stopped := *repository.git
+	stopped.stopNow = stopNow
+
+	unstartable := *repository.git
+	unstartable.path = filepath.Join(repo.Dir(), "no-git-here")
+
+	for name, test := range map[string]struct {
+		git  Git
+		want error
+	}{
+		"group that never empties": {notEmpty, ErrStillRunning},
+		"stopped":                  {stopped, ErrStopped},
+		"cannot be started":        {unstartable, os.ErrNotExist},
+	} {
+		other := *repository
+		other.git = &test.git
+
+		if err := other.checkOwnFolder(t.Context(), missing); !errors.Is(err, test.want) {
+			t.Errorf("%s: error = %v, want %v", name, err, test.want)
+		}
+	}
+
+	useScript(t, repository, "kill -KILL $$\n")
+
+	if err := repository.checkOwnFolder(t.Context(), missing); !exitedWith(err, -1) {
+		t.Errorf("git was killed: error = %v, want one about the signal", err)
 	}
 }

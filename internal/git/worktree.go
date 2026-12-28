@@ -125,12 +125,13 @@ func (r *Repository) checkOwnFolder(ctx context.Context, folder string) error {
 	}
 
 	// Git goes first, because the context can stop it if the disk does not answer.
+	// Only an exit code is an answer.
 	output, err := r.run(ctx, "-c", "core.precomposeunicode=false", "rev-parse", "--resolve-git-dir", link)
 	if err == nil && sameFolder(withoutLineEnd(output), r.GitDir) {
 		return nil
 	}
 
-	if ctx.Err() != nil || errors.Is(err, ErrStopped) {
+	if failure, ok := errors.AsType[*CommandError](err); err != nil && (!ok || failure.ExitCode < 0) {
 		return err
 	}
 

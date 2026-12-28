@@ -1,10 +1,12 @@
 package git
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/AdamAkhlaq/womm/internal/gittest"
 )
@@ -58,6 +60,50 @@ func script(t *testing.T, name, body string) string {
 	}
 
 	return path
+}
+
+// waitOrLetGo waits until done is closed. If nothing comes of it, it lets go of
+// what the test holds, so that done can be closed at all. It never judges: the
+// test fails because of what was then able to happen, such as a marker file that
+// a script writes when it is let go. It counts its own turns and not the time, so
+// a machine that stands still does not use them up.
+func waitOrLetGo(done <-chan struct{}, letGo func()) {
+	const turns = 500
+
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+
+	for range turns {
+		select {
+		case <-done:
+			return
+		case <-tick.C:
+		}
+	}
+
+	letGo()
+	<-done
+}
+
+// runOrStop is Run for a command that must end by itself. One that does not is
+// stopped, and the error says so.
+func runOrStop(t *testing.T, git *Git, command *Command) (output []byte, err error) {
+	t.Helper()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		output, err = git.Run(ctx, command)
+	}()
+
+	waitOrLetGo(done, cancel)
+
+	return output, err
 }
 
 func assertMissing(t *testing.T, path, complaint string) {

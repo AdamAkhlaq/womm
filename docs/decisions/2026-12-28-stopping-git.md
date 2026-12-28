@@ -15,9 +15,11 @@ These choices add to sections 3 and 7 of the [build plan](../plan.md) and to the
 ## What `Run` returns
 
 - **`ErrStopped`** whenever the context had ended or the channel was closed by the time womm saw git end, or before git started. This holds whatever git's exit code. A git that cleans up and exits 0 while it is being stopped is therefore never a success. If the context had ended, the error wraps its cause too, also when both had happened.
-- **Once womm has seen git end by itself,** a request to stop that comes later does not change the result. It only shortens the wait for what git left behind.
+- **Once womm has seen git end by itself,** a request to stop that comes later does not change the result. Closing the channel then shortens the wait for what git left behind. A context that ends then changes nothing at all.
 - **`ErrStillRunning`** when the group was not seen empty 5 seconds after the first SIGKILL. It can come together with `ErrStopped`. It is never a `CommandError` as well, even if git failed: callers read answers from exit codes, such as 1 for "no such setting", and would then drop the error. Git's own message is in the text.
 - **SIGKILL is repeated** until the group is empty, because a process can start another one while the group is being killed.
+- **How long it can take:** once womm has been told to stop, or has seen git end, `Run` returns after at most the 5 seconds of the grace period, 5 seconds of repeated SIGKILL, and one last read of at most about 1 MiB from each of git's two outputs. Closing the channel takes away what is left of the grace period. The last read has a limit because a leftover can write as fast as womm reads. Everything that git wrote is within the limit: a pipe holds 64 KiB, and Linux does not let an ordinary user raise that above 1 MiB unless the system's settings were changed.
+- **Only an exit code is an answer.** A git that was stopped, could not be started or was killed has said nothing, and neither has one that comes with `ErrStillRunning`. Code that reads something from a failure must look for a `CommandError` with an exit code of 0 or more, and return every other error.
 
 ## What the system answers
 
@@ -41,17 +43,20 @@ Nothing was run on macOS. The source of git makes the same calls there, so the t
 The programs that stay in the group need a remote. A command without `Network` is refused every transport, so git asks for no credentials and starts no ssh. That is where the line is drawn:
 
 - **Without `Network`,** whatever is left in the group is stopped, with the same grace period. These are the commands that run filters, such as a checkout. A filter that leaves a process behind could otherwise write into the clean copy after `Run` has returned.
-- **With `Network`,** what is left is not touched. Stopping it would empty the developer's credential cache, or cut a shared ssh connection that goes through a proxy command. Principle 3 of the plan forbids that. Such a command runs git and the developer's own ssh and credential helpers, and not the project's programs.
+- **With `Network`,** what is left is not touched when git exits by itself. Stopping it would empty the developer's credential cache, or cut a shared ssh connection that goes through a proxy command. Principle 3 of the plan forbids that. Such a command runs git and the developer's own ssh and credential helpers, and not the project's programs.
+- **When something else kills git,** such as the system when memory runs out, the group is stopped in both cases. Such a git could not end what it had started, and `index-pack` could go on writing. The result is still the `CommandError` that says a signal ended git.
 - **When womm stops git,** the whole group is stopped in both cases, as before. A credential cache which that very command started then goes too, since womm cannot tell it from a program that is still writing. One that was running before is in another group and is never touched.
 
-What git printed is taken when git ends, before anything is stopped, so a leftover adds nothing to it.
+What git printed is taken when git ends, before any leftover is stopped. What a leftover wrote to the same output until then is part of it, and what it writes while it is being stopped is not. When womm stops git itself, the output is taken once the group is gone.
 
 ## For the pull requests that follow
 
 - **Which channel:** give `git.Find` the same channel as every command's `StopNow`. The `Done` channel of a context is the best one, if that context is made from `context.Background()` and not from the run's own. With one made from the run's context, the first signal would already stop at once.
-- **Cancel the run's context first,** then close the channel. Code that looks at `ctx.Err()` to tell a stop from a failure then sees both. Code that has only the error should ask for `ErrStopped`. A fetch that was stopped must not count as one that failed, or womm would go on with an older base.
+- **Cancel the run's context first,** then close the channel. Code that was given that context, or one made from it, and looks at `ctx.Err()` then sees both. That is not enough for code with a context of its own, such as clearing up after a stop. It must ask for `ErrStopped` itself.
+- **A caller with a time limit of its own,** such as the fetch of the base, gets `ErrStopped` for its own limit too, and there falling back is what is wanted. The order in which to ask is: if the outer context has ended, or if `ErrStopped` came while the caller's own limit has not passed, the run was stopped. Only then is it the limit. A fetch that was stopped must not count as one that took too long, or womm would go on with an older base.
+- **Look at the context and the channel again** after `Run` returns, before recording or posting anything. A request to stop that arrives while leftovers are being stopped, which can take about 10 seconds, still returns success.
 - **Clearing up after the run,** if it needs git, needs a context that has not ended. Once the channel is closed, a git that was given it starts nothing more.
-- **`ErrStillRunning`** means that something may still be writing where git was at work. Do not use what the command made, record no pass, show the error, and exit with code 4, or 130 when the run was interrupted. Do not remove the clean copy then, because the process could write into it again. The next run removes it.
+- **`ErrStillRunning`** means that something may still be writing where git was at work. Record no pass and show the error. Do not replace it with another error or with its text alone: `errors.Is` must still find it. What becomes of the clean copy then is for `internal/cleancopy` to decide.
 - **Never check out files in a command with `Network`.** Fetch first, then check out in a second command. `git clone` and `git pull` do both.
 - **`git credential` commands** need `Network` if they are ever used, because without it the credential cache that they start is stopped.
 - **A git that was killed** cannot clean up. It can leave lock files and unfinished packs. In the clean copy they go with the copy. In womm's own storage a lock on a reference would make later commands fail, so whatever writes references there must cope with it.

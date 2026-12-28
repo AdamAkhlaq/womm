@@ -34,7 +34,7 @@ These choices add to sections 3, 7 and 12 of the [build plan](../plan.md). None 
 - **`origin` without an address,** or with an empty one, counts as no such remote.
 - **A recorded default branch** is returned as recorded, even when `origin` no longer has it.
 - **Stopping:** when the context ends, the whole process group of git is asked to terminate. Whatever is left of it after 5 seconds is killed. The note on [stopping git](2026-12-28-stopping-git.md) has the rest, and how a caller stops git at once.
-- **Finishing:** a command is over when git exits, and git's exit code decides the outcome. A background process that git or ssh leaves behind, such as a credential cache or a shared connection, may hold the output open. womm takes what git wrote and does not wait for that process to close it. After a command that may contact a remote, it leaves that process alone. After any other, it stops what is left in git's process group.
+- **Finishing:** a command is over when git exits, and git's exit code decides the outcome. A background process that git or ssh leaves behind, such as a credential cache or a shared connection, may hold the output open. womm takes what git wrote and does not wait for that process to close it. After a command that may contact a remote and exits by itself, it leaves that process alone. After any other, it stops what is left in git's process group.
 
 ## For the pull requests that follow
 

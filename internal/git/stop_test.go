@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -19,13 +20,9 @@ import (
 	"github.com/AdamAkhlaq/womm/internal/gittest"
 )
 
-const (
-	// endless is a grace period that no test can wait for, so what was killed was
-	// killed because the StopNow channel said so.
-	endless = time.Hour
-	// brokenTest ends a test that would otherwise wait for ever.
-	brokenTest = time.Minute
-)
+// endless is a grace period that no test can wait for, so what was killed was
+// killed because the StopNow channel said so.
+const endless = time.Hour
 
 // watchedGroup passes signals on to the system and says how far the stopping of
 // a process group is.
@@ -34,8 +31,6 @@ type watchedGroup struct {
 	waiting       chan struct{}
 	once          sync.Once
 	asked, killed atomic.Bool
-	// giveUp turns every signal into a kill, which ends a broken test.
-	giveUp atomic.Bool
 }
 
 func (w *watchedGroup) kill(pid int, signal syscall.Signal) error {
@@ -48,11 +43,30 @@ func (w *watchedGroup) kill(pid int, signal syscall.Signal) error {
 		w.once.Do(func() { close(w.waiting) })
 	}
 
-	if w.giveUp.Load() {
-		signal = syscall.SIGKILL
-	}
-
 	return syscall.Kill(pid, signal)
+}
+
+// manySignals is far more than a group gets within the few milliseconds that
+// these tests allow for stopping one that never goes.
+const manySignals = 1000
+
+// neverGone stands in for kill, accepts every signal and delivers none. After
+// very many it says that the group is gone, which a test then finds wrong.
+func neverGone() func(int, syscall.Signal) error {
+	return neverGoneAnswering(func(int, syscall.Signal) error { return nil })
+}
+
+func neverGoneAnswering(answer func(int, syscall.Signal) error) func(int, syscall.Signal) error {
+	signals := 0
+
+	return func(pid int, signal syscall.Signal) error {
+		signals++
+		if signals > manySignals {
+			return syscall.ESRCH
+		}
+
+		return answer(pid, signal)
+	}
 }
 
 // standIn is a script that takes the place of git, and what a test needs to
@@ -63,22 +77,25 @@ type standIn struct {
 	group *watchedGroup
 	// marker is a file that the script writes if it is ever let go.
 	marker string
-	pids   *bufio.Reader
+	// letGo ends the waiting of every process of the script.
+	letGo func()
+	pids  *bufio.Reader
 }
 
-// newStandIn makes a git from a shell script. The script can use $forever, which
+// newStandIn makes a git from a shell script. The script can use forever, which
 // waits for as long as the test runs and then writes the marker, and prints
 // process ids to descriptor 3 for the test.
 func newStandIn(t *testing.T, body string, options ...Option) *standIn {
 	t.Helper()
 
-	release, _ := fifo(t, "release")
+	release, releaseWriter := fifo(t, "release")
 	started, _, reader := scriptOutput(t, "started")
 	marker := filepath.Join(t.TempDir(), "marker")
 
 	program := script(t, "git", `case "$*" in *" version") echo "git version 2.99.0"; exit;; esac
 exec 4<'`+release+`' 3>'`+started+`'
-forever() { read -r line <&4; echo written >'`+marker+`'; }
+marker='`+marker+`'
+forever() { read -r line <&4; echo written >"$marker"; }
 `+body)
 
 	environ := append(gittest.Environ(t), "PATH="+filepath.Dir(program)+":"+os.Getenv("PATH"))
@@ -92,39 +109,42 @@ forever() { read -r line <&4; echo written >'`+marker+`'; }
 	git.stopDelay = endless
 	git.group.kill = group.kill
 
-	return &standIn{Git: git, group: group, marker: marker, pids: bufio.NewReader(reader)}
+	return &standIn{
+		Git: git, group: group, marker: marker, letGo: func() { _ = releaseWriter.Close() },
+		pids: bufio.NewReader(reader),
+	}
 }
 
+// answer is what Run returns, once done is closed.
 type answer struct {
+	done   chan struct{}
 	output []byte
 	err    error
 }
 
 // background runs the script while the test goes on, and returns the ids of the
-// processes it said it has. However the test ends, the script is stopped.
-func (s *standIn) background(ctx context.Context, t *testing.T, network bool) (answers <-chan answer, pids []int) {
+// processes it said it has. However the test ends, the script is let go.
+func (s *standIn) background(ctx context.Context, t *testing.T, network bool) (got *answer, pids []int) {
 	t.Helper()
 
 	ctx, cancel := context.WithCancel(ctx)
 	dir := t.TempDir()
-	results := make(chan answer, 1)
-	done := make(chan struct{})
+	got = &answer{done: make(chan struct{})}
 
 	go func() {
-		defer close(done)
+		defer close(got.done)
 
 		// No script reads this input, which is more than a pipe holds.
-		output, err := s.Run(ctx, &Command{Dir: dir, Args: []string{"work"}, Stdin: make([]byte, 1<<20), Network: network})
-		results <- answer{output, err}
+		got.output, got.err = s.Run(ctx, &Command{Dir: dir, Args: []string{"work"}, Stdin: make([]byte, 1<<20), Network: network})
 	}()
 
 	t.Cleanup(func() {
-		s.group.giveUp.Store(true)
+		s.letGo()
 		cancel()
-		<-done
+		<-got.done
 	})
 
-	return results, s.started(t)
+	return got, s.started(t)
 }
 
 func (s *standIn) started(t *testing.T) []int {
@@ -147,27 +167,33 @@ func (s *standIn) started(t *testing.T) []int {
 	return pids
 }
 
-func (s *standIn) waitForGrace(t *testing.T) {
+// waitForGrace returns once the grace period is under way.
+func (s *standIn) waitForGrace(t *testing.T, got *answer) {
 	t.Helper()
+
+	either := make(chan struct{})
+
+	go func() {
+		defer close(either)
+
+		select {
+		case <-s.group.waiting:
+		case <-got.done:
+		}
+	}()
+
+	waitOrLetGo(either, s.letGo)
 
 	select {
 	case <-s.group.waiting:
-	case <-time.After(brokenTest):
-		t.Fatal("git was not asked to end")
+	default:
+		t.Fatalf("there was no grace period, and Run returned %v", got.err)
 	}
 }
 
-func wait(t *testing.T, answers <-chan answer) answer {
-	t.Helper()
-
-	select {
-	case got := <-answers:
-		return got
-	case <-time.After(brokenTest):
-		t.Fatal("git was not stopped at once")
-
-		return answer{}
-	}
+// wait returns once Run has. The script writes the marker if it had to be let go.
+func (s *standIn) wait(got *answer) {
+	waitOrLetGo(got.done, s.letGo)
 }
 
 // assertGone needs no waiting: Run returns only once the group is empty. What is
@@ -223,14 +249,14 @@ func TestStopNow(t *testing.T) {
 				ctx, cancel := context.WithCancelCause(t.Context())
 				defer cancel(nil)
 
-				answers, pids := git.background(ctx, t, test.network)
+				got, pids := git.background(ctx, t, test.network)
 
 				if test.cancel {
 					cancel(reason)
 				}
 
 				if test.grace {
-					git.waitForGrace(t)
+					git.waitForGrace(t, got)
 				}
 
 				if sent {
@@ -239,7 +265,7 @@ func TestStopNow(t *testing.T) {
 					close(stopNow)
 				}
 
-				got := wait(t, answers)
+				git.wait(got)
 				git.assertGone(t, pids)
 
 				if !git.group.asked.Load() || !git.group.killed.Load() {
@@ -260,7 +286,7 @@ func TestStopNow(t *testing.T) {
 
 // assertDone checks what Run returned for a script that printed "done" and ended
 // by itself.
-func assertDone(t *testing.T, got answer, code int) {
+func assertDone(t *testing.T, got *answer, code int) {
 	t.Helper()
 
 	succeeded := got.err == nil
@@ -273,8 +299,12 @@ func TestStopBeforeGitStarts(t *testing.T) {
 	t.Parallel()
 
 	stopNow := make(chan struct{}, 1)
-	git := newStandIn(t, "echo ran", StopNow(stopNow))
+	git := newStandIn(t, "echo written >\"$marker\"; echo ran", StopNow(stopNow))
 	command := &Command{Dir: t.TempDir(), Args: []string{"work"}}
+
+	// No signal is delivered, so a script that starts in spite of everything gets
+	// to its end and leaves its marker.
+	git.Git.group.kill = func(pid int, _ syscall.Signal) error { return syscall.Kill(pid, 0) }
 
 	reason := errors.New("the test cancelled it")
 	ctx, cancel := context.WithCancelCause(t.Context())
@@ -290,9 +320,15 @@ func TestStopBeforeGitStarts(t *testing.T) {
 		t.Errorf("with a value in the channel: %q, %v", output, err)
 	}
 
+	assertMissing(t, git.marker, "git was started")
+
 	// The value is gone, and it never closed the channel.
 	if output, err := git.Run(t.Context(), command); err != nil || string(output) != "ran\n" {
 		t.Errorf("after the value was taken: %q, %v, want success", output, err)
+	}
+
+	if err := os.Remove(git.marker); err != nil {
+		t.Errorf("git left no marker where it should have run: %v", err)
 	}
 
 	close(stopNow)
@@ -302,6 +338,8 @@ func TestStopBeforeGitStarts(t *testing.T) {
 			t.Errorf("with a closed channel: %q, %v", output, err)
 		}
 	}
+
+	assertMissing(t, git.marker, "git was started")
 }
 
 func TestStopNowHoldsForEverythingFromOneGit(t *testing.T) {
@@ -333,11 +371,6 @@ func TestStopNowHoldsForEverythingFromOneGit(t *testing.T) {
 	if _, err := Find(t.Context(), repo.Environ(), StopNow(stopNow)); !errors.Is(err, ErrStopped) {
 		t.Errorf("Find: error = %v, want ErrStopped", err)
 	}
-
-	// Nothing is there, which would be fine had git been able to say so.
-	if err := repository.checkOwnFolder(t.Context(), filepath.Join(repo.Dir(), "missing")); !errors.Is(err, ErrStopped) {
-		t.Errorf("checkOwnFolder: error = %v, want ErrStopped", err)
-	}
 }
 
 func TestStopNowIsShared(t *testing.T) {
@@ -347,7 +380,7 @@ func TestStopNowIsShared(t *testing.T) {
 	defer stop()
 
 	git := newStandIn(t, ignoring+child+"forever", StopNow(stopNow.Done()))
-	answers := make([]<-chan answer, 20)
+	answers := make([]*answer, 20)
 	pids := make([]int, 0, 2*len(answers))
 
 	for i := range answers {
@@ -360,62 +393,55 @@ func TestStopNowIsShared(t *testing.T) {
 	stop()
 
 	for _, one := range answers {
-		if got := wait(t, one); !errors.Is(got.err, ErrStopped) {
-			t.Errorf("error = %v, want ErrStopped", got.err)
+		git.wait(one)
+
+		if !errors.Is(one.err, ErrStopped) {
+			t.Errorf("error = %v, want ErrStopped", one.err)
 		}
 	}
 
 	git.assertGone(t, pids)
 }
 
-// lateContext calls a function just before womm begins to wait for git.
+// lateContext ends, or closes a channel, just as womm asks for the second time.
+// It asks for the first time before git starts, and then once it has seen git
+// end. Until then nothing but the end of git can be seen.
 type lateContext struct {
 	context.Context //nolint:containedctx // This is a context.
 
-	before func()
+	asked int
+	late  func() error
 }
 
-func (c lateContext) Done() <-chan struct{} {
-	c.before()
+func (c *lateContext) Err() error {
+	c.asked++
+	if c.asked < 2 {
+		return nil
+	}
 
-	return c.Context.Done()
+	return c.late()
 }
 
 // Git has ended with success and has been asked to stop before womm looks.
 func TestSuccessDoesNotHideRequestToStop(t *testing.T) {
 	t.Parallel()
 
-	for _, withContext := range []bool{false, true} {
-		t.Run(fmt.Sprintf("context: %t", withContext), func(t *testing.T) {
-			t.Parallel()
+	stopNow := make(chan struct{})
+	git := newStandIn(t, "echo done", StopNow(stopNow))
+	command := &Command{Dir: t.TempDir(), Args: []string{"work"}}
 
-			// Which of the two womm sees first is up to chance, so it is tried often.
-			for range 30 {
-				stopNow, stop := context.WithCancel(t.Context())
-				git := newStandIn(t, "echo $$ >&3", StopNow(stopNow.Done()))
+	ending := &lateContext{Context: t.Context(), late: func() error { return context.Canceled }}
+	if output, err := git.Run(ending, command); !errors.Is(err, ErrStopped) || !errors.Is(err, context.Canceled) || string(output) != "done\n" {
+		t.Errorf("context: got %q and %v, want the output and ErrStopped", output, err)
+	}
 
-				ctx, cancel := context.WithCancel(t.Context())
-				late := lateContext{ctx, func() {
-					pid := git.started(t)[0]
-					for syscall.Kill(pid, 0) == nil {
-						<-time.After(time.Millisecond)
-					}
+	closing := &lateContext{Context: t.Context(), late: func() error {
+		close(stopNow)
 
-					if withContext {
-						cancel()
-					} else {
-						stop()
-					}
-				}}
-
-				if _, err := git.Run(late, &Command{Dir: t.TempDir(), Args: []string{"work"}}); !errors.Is(err, ErrStopped) {
-					t.Errorf("error = %v, want ErrStopped", err)
-				}
-
-				stop()
-				cancel()
-			}
-		})
+		return nil
+	}}
+	if output, err := git.Run(closing, command); !errors.Is(err, ErrStopped) || string(output) != "done\n" {
+		t.Errorf("channel: got %q and %v, want the output and ErrStopped", output, err)
 	}
 }
 
@@ -427,11 +453,11 @@ func TestSuccessWhileBeingStoppedIsNotSuccess(t *testing.T) {
 	// before the shell had taken the trap out of it would be lost.
 	git := newStandIn(t, "forever >/dev/null 2>&1 &\ntrap 'echo cleaned; exit 0' TERM\necho $$ $! >&3\nwait")
 	ctx, cancel := context.WithCancel(t.Context())
-	answers, pids := git.background(ctx, t, false)
+	got, pids := git.background(ctx, t, false)
 
 	cancel()
+	git.wait(got)
 
-	got := wait(t, answers)
 	if !errors.Is(got.err, ErrStopped) || !errors.Is(got.err, context.Canceled) || string(got.output) != "cleaned\n" {
 		t.Errorf("got %q and %v, want what git printed and ErrStopped", got.output, got.err)
 	}
@@ -460,9 +486,10 @@ func TestLeftoverIsStopped(t *testing.T) {
 			git := newStandIn(t, test.script)
 			git.stopDelay = test.grace
 
-			answers, pids := git.background(t.Context(), t, false)
+			got, pids := git.background(t.Context(), t, false)
+			git.wait(got)
 
-			if got := wait(t, answers); got.err != nil || string(got.output) != "done\n" {
+			if got.err != nil || string(got.output) != "done\n" {
 				t.Errorf("got %q and %v, want success", got.output, got.err)
 			}
 
@@ -475,7 +502,7 @@ func TestLeftoverIsStopped(t *testing.T) {
 	}
 }
 
-// The output is what was printed until git ended.
+// What a leftover prints while it is being stopped is not part of the output.
 func TestLeftoverAddsNothingToOutput(t *testing.T) {
 	t.Parallel()
 
@@ -485,10 +512,70 @@ read -r line <ready
 echo $$ $! >&3
 echo done
 `)
-	answers, pids := git.background(t.Context(), t, false)
+	got, pids := git.background(t.Context(), t, false)
 
-	assertDone(t, wait(t, answers), 0)
+	git.wait(got)
+	assertDone(t, got, 0)
 	git.assertGone(t, pids)
+}
+
+// Something other than womm killed git, which then could not see to its children.
+func TestLeftoverOfKilledGitIsStopped(t *testing.T) {
+	t.Parallel()
+
+	git := newStandIn(t, child+"kill -KILL $$")
+	got, pids := git.background(t.Context(), t, true)
+
+	git.wait(got)
+	git.assertGone(t, pids)
+
+	if !exitedWith(got.err, -1) || errors.Is(got.err, ErrStopped) {
+		t.Errorf("error = %v, want a CommandError about a signal", got.err)
+	}
+}
+
+// brokenPipe takes nothing, for a reason that is not git's.
+type brokenPipe struct {
+	io.WriteCloser
+
+	err error
+}
+
+func (p brokenPipe) Write([]byte) (int, error) { return 0, p.err }
+
+func TestInputError(t *testing.T) {
+	t.Parallel()
+
+	problem := errors.New("the test broke the input")
+	git := newStandIn(t, "echo done; exit \"$(($# - 5))\"")
+	git.feed = func(pipe io.WriteCloser, input []byte) func() error {
+		return feed(brokenPipe{pipe, problem}, input)
+	}
+
+	run := func(args ...string) error {
+		_, err := git.Run(t.Context(), &Command{Dir: t.TempDir(), Args: args, Stdin: []byte("input")})
+
+		return err
+	}
+
+	if err := run("work"); !errors.Is(err, problem) {
+		t.Errorf("error = %v, want the one about the input", err)
+	}
+
+	// Git's own failure says more.
+	if err := run("work", "and", "fail"); !exitedWith(err, 2) {
+		t.Errorf("error = %v, want exit code 2", err)
+	}
+}
+
+// The decision note states both.
+func TestTimeToStop(t *testing.T) {
+	t.Parallel()
+
+	git := find(t, gittest.Environ(t))
+	if git.stopDelay != 5*time.Second || git.group.limit != 5*time.Second {
+		t.Errorf("git has %v to end and %v to be gone once killed, want 5 seconds each", git.stopDelay, git.group.limit)
+	}
 }
 
 // A filter can leave a process that would go on writing into a checkout.
@@ -540,19 +627,21 @@ func TestRunReportsWhatItCouldNotStop(t *testing.T) {
 
 				git := newStandIn(t, test.script)
 				git.stopDelay = time.Millisecond
-				git.Git.group = grouper{kill: func(int, syscall.Signal) error { return refusal }, limit: time.Millisecond}
+				git.Git.group = grouper{limit: time.Millisecond, kill: neverGoneAnswering(func(int, syscall.Signal) error { return refusal })}
 
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 
-				answers, pids := git.background(ctx, t, false)
+				got, pids := git.background(ctx, t, false)
 
 				if test.cancel {
 					killInTheEnd(t, pids[0])
 					cancel()
 				}
 
-				got := wait(t, answers)
+				git.wait(got)
+				assertMissing(t, git.marker, "Run waited for what cannot be stopped")
+
 				if !errors.Is(got.err, ErrStillRunning) || errors.Is(got.err, ErrStopped) != test.cancel || refusal != nil && !errors.Is(got.err, refusal) {
 					t.Errorf("error = %v", got.err)
 				}
@@ -614,7 +703,7 @@ func TestStoppingGroup(t *testing.T) {
 
 			var sent []syscall.Signal
 
-			limit := brokenTest
+			limit := endless
 			if test.want != nil {
 				limit = 5 * groupPoll
 			}
@@ -625,6 +714,9 @@ func TestStoppingGroup(t *testing.T) {
 				}
 
 				sent = append(sent, signal)
+				if len(sent) > manySignals {
+					return syscall.ESRCH
+				}
 
 				return test.answers[min(len(sent), len(test.answers))-1]
 			}}
@@ -652,7 +744,7 @@ func TestGroupOfZombiesIsNotSeenEmpty(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	group := grouper{kill: syscall.Kill, limit: 50 * time.Millisecond}
+	group := grouper{kill: neverGoneAnswering(syscall.Kill), limit: 50 * time.Millisecond}
 
 	if err := group.stop(process.Pid, time.Millisecond, nil); !errors.Is(err, ErrStillRunning) || !strings.Contains(err.Error(), "--init") {
 		t.Errorf("error = %v, want ErrStillRunning with an explanation of --init", err)
@@ -661,6 +753,8 @@ func TestGroupOfZombiesIsNotSeenEmpty(t *testing.T) {
 	if _, err := process.Wait(); err != nil {
 		t.Fatal(err)
 	}
+
+	group.kill = syscall.Kill
 
 	if err := group.stop(process.Pid, time.Millisecond, nil); err != nil {
 		t.Errorf("error = %v, want none for an empty group", err)

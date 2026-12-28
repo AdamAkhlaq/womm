@@ -37,6 +37,7 @@ type Git struct {
 	stopDelay   time.Duration
 	stopNow     <-chan struct{}
 	group       grouper
+	feed        feeder
 }
 
 // Option is a choice for every command that a Git runs.
@@ -70,6 +71,7 @@ func Find(ctx context.Context, environ []string, options ...Option) (*Git, error
 		config:      fixedConfig,
 		stopDelay:   defaultStopDelay,
 		group:       grouper{kill: syscall.Kill, limit: killLimit},
+		feed:        feed,
 	}
 
 	for _, option := range options {
@@ -130,7 +132,7 @@ type Command struct {
 	// refused, which also stops git from fetching objects that a partial clone
 	// lacks into the project.
 	//
-	// What such a command leaves in the background is left alone when it ends by
+	// What such a command leaves in the background is left alone when it exits by
 	// itself, because it can be the developer's credential cache or part of a
 	// shared ssh connection. So it must not also check out files, which runs
 	// filters.
@@ -145,10 +147,10 @@ type Command struct {
 // ErrStopped, whatever git's exit code. It also wraps the context's cause if the
 // context ended.
 //
-// Without Network, whatever git leaves in its process group is stopped too, and
-// that does not change the result. In every case, an ErrStillRunning means that
-// womm could not see the group empty. It is never a CommandError as well, so
-// nobody takes the exit code for an answer.
+// Without Network, or when something else killed git, whatever git leaves in its
+// process group is stopped too, and that does not change the result. In every
+// case, an ErrStillRunning means that womm could not see the group empty. It is
+// never a CommandError as well, so nobody takes the exit code for an answer.
 //
 // Git looks for the repository from Dir. To run a command in a repository that
 // Discover returned, use Repository.Run.
@@ -195,7 +197,7 @@ type outcome struct {
 
 // start runs git until it has ended or was stopped.
 func (g *Git) start(ctx context.Context, command *Command) (ran outcome) {
-	if ran.stopped = interruption(ctx, received(g.stopNow)); ran.stopped != nil {
+	if _, ran.stopped = g.interruption(ctx, false); ran.stopped != nil {
 		return ran
 	}
 
@@ -228,7 +230,7 @@ func (g *Git) start(ctx context.Context, command *Command) (ran outcome) {
 	stdout.start()
 	stderr.start()
 
-	fed := feed(stdin, command.Stdin)
+	fed := g.feed(stdin, command.Stdin)
 
 	collect := func() {
 		var printedErr, complaintsErr error
@@ -252,15 +254,18 @@ func (g *Git) start(ctx context.Context, command *Command) (ran outcome) {
 
 	// Asked even when git has ended, so that success never hides a request to stop
 	// that came first.
-	atOnce = atOnce || received(g.stopNow)
-	ran.stopped = interruption(ctx, atOnce)
+	atOnce, ran.stopped = g.interruption(ctx, atOnce)
 
-	// Before anything is stopped, so that what is left behind adds nothing.
+	// Before anything is stopped, so that nothing is added while that goes on.
 	if !running {
 		collect()
 	}
 
-	if ran.stopped != nil || !command.Network {
+	// A git that something else killed could not stop what it had started.
+	exit, _ := errors.AsType[*exec.ExitError](ran.err)
+	killed := exit != nil && !exit.Exited()
+
+	if ran.stopped != nil || killed || !command.Network {
 		grace := g.stopDelay
 		if atOnce {
 			grace = 0
@@ -282,14 +287,19 @@ func (g *Git) start(ctx context.Context, command *Command) (ran outcome) {
 	return ran
 }
 
-func interruption(ctx context.Context, atOnce bool) error {
+// interruption says whether womm was told to stop, and whether to stop at once,
+// which stays true if it was already known.
+func (g *Git) interruption(ctx context.Context, known bool) (atOnce bool, err error) {
+	ended := ctx.Err() != nil
+	atOnce = known || received(g.stopNow)
+
 	switch {
-	case ctx.Err() != nil:
-		return fmt.Errorf("%w (%w)", ErrStopped, context.Cause(ctx))
+	case ended:
+		return atOnce, fmt.Errorf("%w (%w)", ErrStopped, context.Cause(ctx))
 	case atOnce:
-		return ErrStopped
+		return true, ErrStopped
 	default:
-		return nil
+		return false, nil
 	}
 }
 
@@ -304,8 +314,11 @@ func received(channel <-chan struct{}) bool {
 	}
 }
 
-// feed writes git's input while git runs. The function it returns ends the
-// writing and says what went wrong. Git need not read everything.
+// feeder writes git's input while git runs. The function it returns ends the
+// writing and says what went wrong.
+type feeder func(pipe io.WriteCloser, input []byte) (finish func() error)
+
+// feed is the feeder of every Git. Git need not read everything.
 func feed(pipe io.WriteCloser, input []byte) (finish func() error) {
 	if pipe == nil {
 		return func() error { return nil }
