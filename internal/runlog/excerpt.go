@@ -1,0 +1,198 @@
+package runlog
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+const (
+	longestExcerpt = 1000
+	// longestLine is in characters.
+	longestLine = 1000
+	blockSize   = 64 * 1024
+)
+
+// Excerpt is the end of a log.
+type Excerpt struct {
+	Lines []Line
+	// Total is the number of lines in the whole log.
+	Total int
+}
+
+// Line is a line of a log, much as a terminal would leave it but without colours.
+// It is valid UTF-8 and holds no control character but the tab.
+type Line struct {
+	Text string
+	// Omitted is how many characters at the end of the line are not in Text,
+	// because the line is too long.
+	Omitted int
+}
+
+// String returns the text, and says so if some of the line is missing.
+func (l Line) String() string {
+	if l.Omitted == 0 {
+		return l.Text
+	}
+
+	return fmt.Sprintf("%s [%d more characters]", l.Text, l.Omitted)
+}
+
+// tail returns the last n lines in the first size bytes of a log.
+func tail(log io.ReaderAt, size int64, n int) (Excerpt, error) {
+	n = min(max(n, 0), longestExcerpt)
+
+	before, start, err := findTail(io.NewSectionReader(log, 0, size), n)
+	if err != nil {
+		return Excerpt{}, err
+	}
+
+	lines, err := readLines(io.NewSectionReader(log, start, size-start))
+	if err != nil {
+		return Excerpt{}, err
+	}
+
+	// Counting the lines that were read, and not those that were found, keeps the
+	// two in step if the log was emptied in between.
+	return Excerpt{Lines: lines[max(len(lines)-n, 0):], Total: before + len(lines)}, nil
+}
+
+// findTail returns where the last n lines start and how many lines come before
+// them. What follows the last line break is not among the n, because only reading
+// it shows whether it is a line.
+func findTail(log io.Reader, n int) (before int, start int64, err error) {
+	reader := bufio.NewReaderSize(log, blockSize)
+	// The start of line i is at i modulo n+1.
+	starts := make([]int64, n+1)
+	breaks := 0
+	offset := int64(0)
+
+	for {
+		part, err := reader.ReadSlice('\n')
+		offset += int64(len(part))
+
+		switch {
+		case err == nil:
+			breaks++
+			starts[breaks%len(starts)] = offset
+		case errors.Is(err, io.EOF):
+			before = max(breaks-n, 0)
+
+			return before, starts[before%len(starts)], nil
+		case !errors.Is(err, bufio.ErrBufferFull):
+			return 0, 0, err
+		}
+	}
+}
+
+func readLines(log io.Reader) ([]Line, error) {
+	reader := bufio.NewReaderSize(log, blockSize)
+
+	var (
+		lines   []Line
+		current line
+	)
+
+	for {
+		// A byte that is not UTF-8 comes back as U+FFFD, the replacement character.
+		char, _, err := reader.ReadRune()
+		atEnd := errors.Is(err, io.EOF)
+
+		switch {
+		case atEnd && current.length == 0:
+			return lines, nil
+		case atEnd || char == '\n':
+			lines = append(lines, Line{string(current.text), current.omitted})
+			current = line{text: current.text[:0]}
+		case err != nil:
+			return nil, err
+		default:
+			current.add(char)
+		}
+	}
+}
+
+// line is a line that is being read.
+type line struct {
+	text     []byte
+	length   int
+	omitted  int
+	returned bool
+	state    state
+}
+
+func (l *line) add(char rune) {
+	var outside bool
+
+	l.state, outside = l.state.next(char)
+
+	if outside && char == '\r' {
+		l.returned = true
+	}
+
+	if !outside || char != '\t' && (unicode.IsControl(char) || char > '~' && unicode.In(char, unicode.Cf, unicode.Zl, unicode.Zp)) {
+		return
+	}
+
+	// Not at the carriage return itself, or a line that ends in \r\n would be
+	// empty.
+	if l.returned {
+		*l = line{text: l.text[:0]}
+	}
+
+	if l.length == longestLine {
+		l.omitted++
+
+		return
+	}
+
+	l.text = utf8.AppendRune(l.text, char)
+	l.length++
+}
+
+// state is the place in a terminal's escape sequence, as ECMA-48 defines them.
+type state int
+
+const (
+	outside state = iota
+	// escape follows the escape character.
+	escape
+	// intermediate is in a short sequence, such as one that picks a character set.
+	intermediate
+	// control is in a control sequence, such as one that sets a colour.
+	control
+	// message is in a string for the terminal, such as a window title or a link.
+	message
+)
+
+// next returns the state after a character, and whether the character is outside
+// every sequence. One that cannot belong to the sequence it is in ends it, so a
+// broken sequence hides as little as possible.
+func (s state) next(char rune) (state, bool) {
+	switch {
+	case char == '\x1b':
+		return escape, false
+	case s == outside && char <= '~':
+		return outside, true
+	// The characters from U+0080 on stand for the escape character and another.
+	case char == '\u009b', s == escape && char == '[':
+		return control, false
+	case strings.ContainsRune("\u0090\u0098\u009d\u009e\u009f", char),
+		s == escape && strings.ContainsRune("]PX^_", char),
+		s == message && !unicode.IsControl(char):
+		return message, false
+	case s == control && char >= ' ' && char <= '?':
+		return control, false
+	case (s == escape || s == intermediate) && char >= ' ' && char <= '/':
+		return intermediate, false
+	case s == control && char >= '@' && char <= '~',
+		(s == escape || s == intermediate) && char >= '0' && char <= '~':
+		return outside, false
+	default:
+		return outside, true
+	}
+}
