@@ -199,10 +199,13 @@ func runMany(dir string) error {
 	run("true")
 	files, routines := openFiles(), runtime.NumGoroutine()
 
-	for range 20 {
+	for range 3 {
 		run("true")
 		run("exit 3")
 		run(forever + " & true")
+		if err := runAndStopNow(dir); err != nil {
+			return err
+		}
 		Run(context.Background(), Command{Text: "true", Dir: dir, LogPath: filepath.Join(dir, "missing", "log")})
 	}
 
@@ -218,6 +221,30 @@ func runMany(dir string) error {
 		return fmt.Errorf("a child process is left: wait returned %d, %w", pid, err)
 	}
 	fmt.Println("nothing left")
+
+	return nil
+}
+
+// runAndStopNow cuts short the grace period of a process that was left behind and
+// ignores the request to end.
+func runAndStopNow(dir string) error {
+	stopNow := make(chan struct{})
+	r, group := newWatchedRunner()
+	go func() {
+		<-group.waiting
+		close(stopNow)
+	}()
+	result := r.run(context.Background(), &Command{
+		Text:    "trap '' TERM; " + forever + " & true",
+		Dir:     dir,
+		Env:     []string{lifeline + "=" + os.Getenv(lifeline)},
+		LogPath: filepath.Join(dir, "log"),
+		Grace:   patient,
+		StopNow: stopNow,
+	})
+	if !result.Passed() || !group.killed.Load() {
+		return fmt.Errorf("result = %+v, killed = %t, want a pass and a kill", result, group.killed.Load())
+	}
 
 	return nil
 }

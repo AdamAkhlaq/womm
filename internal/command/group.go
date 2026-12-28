@@ -17,22 +17,23 @@ type grouper struct {
 	limit time.Duration
 }
 
-// stop asks a process group to end and kills it after the grace period. It
-// returns at once when the group is already empty. An error means that the group
-// was never seen empty, so a process may still be running.
-func (g grouper) stop(id int, grace time.Duration) error {
+// stop asks a process group to end and kills it after the grace period, or as
+// soon as now is closed. It returns at once when the group is already empty. An
+// error means that the group was never seen empty, so a process may still be
+// running.
+func (g grouper) stop(id int, grace time.Duration, now <-chan struct{}) error {
 	if err := g.kill(-id, syscall.SIGTERM); errors.Is(err, syscall.ESRCH) {
 		return nil
 	}
 
 	const onlyLook = syscall.Signal(0)
-	if err := g.untilGone(id, onlyLook, grace); errors.Is(err, syscall.ESRCH) {
+	if err := g.untilGone(id, onlyLook, grace, now); errors.Is(err, syscall.ESRCH) {
 		return nil
 	}
 
 	// The signal is repeated because a process can start another one while the
 	// group is being killed.
-	err := g.untilGone(id, syscall.SIGKILL, g.limit)
+	err := g.untilGone(id, syscall.SIGKILL, g.limit, nil)
 	if errors.Is(err, syscall.ESRCH) {
 		return nil
 	}
@@ -48,9 +49,10 @@ func (g grouper) stop(id int, grace time.Duration) error {
 	return problem
 }
 
-// untilGone sends a signal to a group until the group is empty or the limit has
-// passed, and returns what the last attempt returned: ESRCH for an empty group.
-func (g grouper) untilGone(id int, signal syscall.Signal, limit time.Duration) error {
+// untilGone sends a signal to a group until the group is empty, the limit has
+// passed or enough is closed, and returns what the last attempt returned: ESRCH
+// for an empty group.
+func (g grouper) untilGone(id int, signal syscall.Signal, limit time.Duration, enough <-chan struct{}) error {
 	deadline := time.After(limit)
 	tick := time.NewTicker(groupPoll)
 	defer tick.Stop()
@@ -63,6 +65,8 @@ func (g grouper) untilGone(id int, signal syscall.Signal, limit time.Duration) e
 
 		select {
 		case <-deadline:
+			return err
+		case <-enough:
 			return err
 		case <-tick.C:
 		}
