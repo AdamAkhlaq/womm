@@ -22,7 +22,7 @@ These choices add to sections 6, 7 and 8 of the [build plan](../plan.md). None o
 - **Values** are everything after the first `=` and pass unchanged, line breaks and bytes that are not UTF-8 included. An empty value is set, not unset.
 - **The character U+0000** is not looked for. No real environment can hold it, the config refuses it, and Go refuses to start a process with it.
 - **A missing `PATH` or `HOME` stays missing,** as does any other minimal variable. An invented value would hide a problem in the developer's shell. Without `PATH`, `sh` searches a list of folders built into it and does not pass that list on, so ordinary system tools are found and tools installed elsewhere are not. Without `HOME`, `$HOME` is empty, and what `~` means depends on the shell: dash leaves it as it is, and bash looks the user up. A command that needs either normally fails, which is never a false pass.
-- **`sh` adds a few variables of its own,** such as `PWD`, and `SHLVL` and `_` where it is bash. They describe the shell that runs the command and do not come from the developer's.
+- **`sh` adds a few variables of its own,** such as `PWD`, and `SHLVL` and `_` where it is bash. Without `SHELL` or `TERM`, bash also gives itself a value, `dumb` for `TERM`, which the programs it starts do not receive. All of these come from the shell that runs the command and not from the developer's.
 
 ## The run id
 

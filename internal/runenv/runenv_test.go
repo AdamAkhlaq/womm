@@ -182,7 +182,7 @@ func TestVariables(t *testing.T) {
 func TestShellEnvironmentIsReadAsShReadsIt(t *testing.T) {
 	t.Parallel()
 
-	shell := []string{"LANG=first", "TERM", "=x", "USER=", "LANG=last"}
+	shell := []string{"LANG=first", "LC_TEST", "=x", "USER=", "LANG=last"}
 
 	reader, writer, err := os.Pipe()
 	if err != nil {
@@ -195,7 +195,7 @@ func TestShellEnvironmentIsReadAsShReadsIt(t *testing.T) {
 		}
 	})
 
-	script := `printf '%s\n' "LANG=$LANG" "TERM ${TERM+is set}" "USER=${USER-not set}"`
+	script := `printf '%s\n' "LANG=$LANG" "LC_TEST ${LC_TEST+is set}" "USER=${USER-not set}"`
 	process, err := os.StartProcess("/bin/sh", []string{"sh", "-c", script}, &os.ProcAttr{
 		Env:   shell,
 		Files: []*os.File{nil, writer, os.Stderr},
@@ -218,7 +218,7 @@ func TestShellEnvironmentIsReadAsShReadsIt(t *testing.T) {
 		t.Errorf("sh ended with %v, %v", state, err)
 	}
 
-	if got, want := string(output), "LANG=last\nTERM \nUSER=\n"; got != want {
+	if got, want := string(output), "LANG=last\nLC_TEST \nUSER=\n"; got != want {
 		t.Errorf("sh saw %q, want %q", got, want)
 	}
 
