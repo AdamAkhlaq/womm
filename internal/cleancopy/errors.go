@@ -25,12 +25,16 @@ var (
 	ErrCheckout = errors.New("womm could not check out the files to test. Make sure that the disk is not full. If git names a filter, make sure that its program is installed, and that its command holds no path relative to the project, because the filter runs in womm's clean copy")
 	// ErrSnapshot means that the parts of a snapshot do not belong together.
 	ErrSnapshot = errors.New("this snapshot does not agree with itself, so womm does not test it. This is a mistake in womm. Please report it")
+	// ErrSetting means that womm cannot give the copy a setting of the project's.
+	ErrSetting = errors.New("womm's clean copy has to be checked out with the same git settings as the project, and with this one it cannot be. Correct the setting in the project's or your own git configuration and try again. To name a file that only the project's folder holds, write its absolute path")
+	// ErrFilter means that a file needs a filter that has no command.
+	ErrFilter = errors.New("this filter is required and has no command, so git left the file as it is stored. Set the filter up as the tool that it belongs to describes, or turn its `required` setting off, and try again")
 	// ErrMalformedCommit means that git read other files from the commit than the
 	// commit lists.
 	ErrMalformedCommit = errors.New("git checked out something else than what this commit lists. Most likely one of the commit's folders holds its entries in the wrong order or one of them twice, which git itself never writes. `git fsck` in the project names the folder. Make the commit again with git and try again")
 	// ErrAltered means that something in the copy is of another kind than in the
-	// commit, or that the copy's HEAD has moved.
-	ErrAltered = errors.New("this is not as in the commit, although git reported no problem. Most likely a filter in your git configuration changed womm's clean copy while git wrote it. Correct or remove that filter and try again. If there is none, look for a path in the commit that differs from this one only in capitals or accents")
+	// commit, or that its HEAD or a file of womm's in its .git has changed.
+	ErrAltered = errors.New("this is not as the checkout should have left it, although git reported no problem. Most likely a filter in your git configuration changed womm's clean copy while git wrote it. Correct or remove that filter and try again. If there is none, look for a path in the commit that differs from this one only in capitals or accents")
 	// ErrIncomplete means that the checkout left out a file, whatever git said.
 	ErrIncomplete = errors.New("this path of the commit is not in womm's clean copy, although git reported no problem. Try again. If it happens again, check the project with `git fsck`, and look for a path in the commit that differs from this one only in capitals or accents")
 	// ErrClash means that the file system takes two paths of the snapshot for

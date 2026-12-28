@@ -1,6 +1,7 @@
 package cleancopy
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -63,12 +64,17 @@ func Create(ctx context.Context, source *Source, tested snapshot.Snapshot) (*Cop
 		return nil, stopped(ctx, source.explain(ctx, tested.Commit, err))
 	}
 
+	carried, err := source.conversion(ctx, entries)
+	if err != nil {
+		return nil, stopped(ctx, err)
+	}
+
 	folder, err := Claim(ctx, source.Storage)
 	if err != nil {
 		return nil, err
 	}
 
-	if err := source.fill(ctx, tested.Commit, entries, folder); err != nil {
+	if err := source.fill(ctx, tested.Commit, entries, carried, folder); err != nil {
 		err = stopped(ctx, err)
 
 		// The context may be what stopped the checkout.
@@ -112,7 +118,7 @@ func (s *Source) read(ctx context.Context, tested snapshot.Snapshot) ([]git.Tree
 }
 
 // fill makes the repository in an empty folder and checks the commit out.
-func (s *Source) fill(ctx context.Context, commit string, entries []git.TreeEntry, folder *Copy) error {
+func (s *Source) fill(ctx context.Context, commit string, entries []git.TreeEntry, carried *conversion, folder *Copy) error {
 	repository := s.Git.Bare(filepath.Join(folder.path, ".git"), settings...)
 	repository.Root = folder.path
 
@@ -122,28 +128,41 @@ func (s *Source) fill(ctx context.Context, commit string, entries []git.TreeEntr
 
 	folder.reached("repository made")
 
-	if err := checkOut(ctx, commit, repository); err != nil {
+	// A setting can depend on the branch, and the copy will have none.
+	_, err := repository.Run(ctx, &git.Command{Args: []string{"update-ref", "--no-deref", "HEAD", commit}})
+	if err != nil {
+		return s.explain(ctx, commit, err)
+	}
+
+	if applyErr := carried.apply(ctx, repository); errors.Is(applyErr, ErrSetting) {
+		return applyErr
+	} else if applyErr != nil {
+		return folder.cannotMake(applyErr)
+	}
+
+	before, err := observe(ctx, repository)
+	if err != nil {
+		return folder.cannotMake(err)
+	}
+
+	// Not `git checkout`, which can leave out a file whose object is missing and
+	// still succeed.
+	_, err = repository.Run(ctx, &git.Command{Args: []string{"read-tree", "-m", "-u", commit}})
+	if err != nil {
 		return s.explain(ctx, commit, err)
 	}
 
 	folder.reached("checked out")
 
-	if err := confirm(ctx, commit, repository, entries); err != nil {
+	if err := before.confirm(ctx, commit, repository, entries); err != nil {
 		return s.explain(ctx, commit, err)
 	}
 
-	return nil
+	return carried.checkFilters(ctx, repository, entries)
 }
 
-func checkOut(ctx context.Context, commit string, repository *git.Repository) error {
-	// Not `git checkout`, which can leave out a file whose object is missing and
-	// still succeed.
-	for _, args := range [][]string{{"update-ref", "--no-deref", "HEAD", commit}, {"read-tree", "-m", "-u", commit}} {
-		if _, err := repository.Run(ctx, &git.Command{Args: args}); err != nil {
-			return err
-		}
-	}
-
+// confirmIndex makes sure that git read from the commit what it lists.
+func confirmIndex(ctx context.Context, commit string, repository *git.Repository) error {
 	_, err := repository.Run(ctx, &git.Command{Args: []string{"diff-index", "--cached", "--quiet", commit, "--"}})
 	if failure, ok := errors.AsType[*git.CommandError](err); ok && failure.ExitCode == 1 {
 		return fmt.Errorf("commit %s: %w", commit, ErrMalformedCommit)
@@ -213,37 +232,95 @@ func alternatesLine(path string) string {
 	return path + "\n"
 }
 
+// ownFiles are in the copy before the checkout, or must not be there after it. A
+// filter that changed one could turn off a check below, make the next git command
+// wait for ever, or send what it writes to another place.
+var ownFiles = []string{".git/HEAD", ".git/config", ".git/commondir", ".git/shallow", ".git/info/attributes", ".git/objects/info/alternates"}
+
+// observation is what womm knows of the copy before the checkout runs the
+// developer's filters.
+type observation struct {
+	disk  abilities
+	files map[string][]byte
+}
+
+func observe(ctx context.Context, repository *git.Repository) (*observation, error) {
+	// Git writes modes whatever the developer has set, so only what it found out
+	// about the disk counts, which is in the copy's own file. For links it goes by
+	// the developer too.
+	modes, err := isOn(ctx, repository, "--local", "core.fileMode")
+	if err != nil {
+		return nil, err
+	}
+
+	links, err := isOn(ctx, repository, "core.symlinks")
+	if err != nil {
+		return nil, err
+	}
+
+	o := &observation{disk: abilities{modes: modes, links: links}, files: make(map[string][]byte)}
+
+	for _, name := range ownFiles {
+		content, readErr := os.ReadFile(filepath.Join(repository.Root, name)) //nolint:gosec // The names are constant.
+		if readErr == nil {
+			o.files[name] = content
+		} else if !errors.Is(readErr, fs.ErrNotExist) {
+			return nil, readErr
+		}
+	}
+
+	return o, nil
+}
+
 // confirm makes sure that the copy is what the checkout should have left, since
 // git reports success for more than that.
-func confirm(ctx context.Context, commit string, repository *git.Repository, entries []git.TreeEntry) error {
-	// The first line is the commit, and the second is a branch if there is one.
-	head, err := repository.Run(ctx, &git.Command{Args: []string{"rev-parse", "HEAD", "--symbolic-full-name", "HEAD"}})
-	if err != nil {
-		return err
-	}
-
-	if string(head) != commit+"\nHEAD\n" {
-		return fmt.Errorf("HEAD, which is %q: %w", head, ErrAltered)
-	}
-
-	var disk abilities
-
-	for name, able := range map[string]*bool{"core.fileMode": &disk.modes, "core.symlinks": &disk.links} {
-		value, configErr := repository.Run(ctx, &git.Command{Args: []string{"config", "--type=bool", "--default=true", "--get", name}})
-		if configErr != nil {
-			return configErr
-		}
-
-		*able = string(value) == "true\n"
-	}
-
+func (o *observation) confirm(ctx context.Context, commit string, repository *git.Repository, entries []git.TreeEntry) error {
 	top, err := os.OpenRoot(repository.Root)
 	if err != nil {
 		return fmt.Errorf("womm could not look at its clean copy: %w. Try again", err)
 	}
 	defer func() { _ = top.Close() }()
 
-	return confirmFiles(top, entries, disk)
+	// This comes before git runs again.
+	if err := o.confirmOwn(top); err != nil {
+		return err
+	}
+
+	if err := confirmIndex(ctx, commit, repository); err != nil {
+		return err
+	}
+
+	return confirmFiles(top, entries, o.disk)
+}
+
+func (o *observation) confirmOwn(top *os.Root) error {
+	folders := make(map[string]bool)
+
+	for _, folder := range []string{".git/objects/info/", ".git/objects/pack/", ".git/refs/heads/", ".git/refs/tags/"} {
+		if err := confirmFolders(top, folder, folders); err != nil {
+			return err
+		}
+	}
+
+	for _, name := range ownFiles {
+		want, made := o.files[name]
+
+		info, err := top.Lstat(name)
+		if !made && errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+
+		var content []byte
+		if err == nil && info.Mode().IsRegular() {
+			content, err = top.ReadFile(name)
+		}
+
+		if err != nil || !made || !bytes.Equal(content, want) || !info.Mode().IsRegular() {
+			return fmt.Errorf("%q: %w", name, ErrAltered)
+		}
+	}
+
+	return nil
 }
 
 // abilities say what git keeps apart in the copy: it finds out what the disk can
@@ -260,10 +337,6 @@ func confirmFiles(top *os.Root, entries []git.TreeEntry, disk abilities) error {
 	folders := make(map[string]bool)
 	files := make(map[uint64]string, len(entries))
 
-	if err := confirmFolders(top, ".git/", folders); err != nil {
-		return err
-	}
-
 	for _, entry := range entries {
 		if err := confirmFolders(top, entry.Path, folders); err != nil {
 			return err
@@ -275,7 +348,9 @@ func confirmFiles(top *os.Root, entries []git.TreeEntry, disk abilities) error {
 		}
 
 		number := system(info).Ino
-		if other, found := files[number]; found {
+		if other, found := files[number]; found && other == entry.Path {
+			return fmt.Errorf("%q is in the commit twice: %w", other, ErrMalformedCommit)
+		} else if found {
 			return fmt.Errorf("%q and %q: %w", other, entry.Path, ErrClash)
 		}
 

@@ -31,10 +31,10 @@ func sourceOf(t *testing.T, repo *gittest.Repo) *Source {
 	return sourceIn(t, repo, t.TempDir())
 }
 
-func sourceIn(t *testing.T, repo *gittest.Repo, cacheDir string) *Source {
+func sourceIn(t *testing.T, repo *gittest.Repo, cacheDir string, environ ...string) *Source {
 	t.Helper()
 
-	found, err := git.Find(t.Context(), repo.Environ())
+	found, err := git.Find(t.Context(), append(repo.Environ(), environ...))
 	must(t, err)
 
 	project, err := found.Discover(t.Context(), repo.Dir())
@@ -570,7 +570,21 @@ func TestCheckoutThatIsNotLikeTheCommit(t *testing.T) {
 		"folder leads outside":   {`rm -r src; ln -s "$OUTSIDE" src`, ErrAltered, `"src"`},
 		"git folder is a link":   {"mv .git moved; ln -s moved .git", ErrAltered, `".git"`},
 		"HEAD moved":             {"git update-ref --no-deref HEAD HEAD~1", ErrAltered, "HEAD"},
-		"HEAD is on a branch":    {"git update-ref refs/heads/new HEAD; git symbolic-ref HEAD refs/heads/new", ErrAltered, "refs/heads/new"},
+		"HEAD is on a branch":    {"git update-ref refs/heads/new HEAD; git symbolic-ref HEAD refs/heads/new", ErrAltered, "HEAD"},
+		"mode ability is off":    {"git config core.fileMode false", ErrAltered, `".git/config"`},
+		"link ability is off":    {"git config core.symlinks false", ErrAltered, `".git/config"`},
+		"files lie elsewhere":    {`git config core.worktree "$OUTSIDE"`, ErrAltered, `".git/config"`},
+		"objects are a link":     {"mv .git/objects moved; ln -s ../moved .git/objects", ErrAltered, `".git/objects"`},
+		"packs are a link":       {"mv .git/objects/pack moved; ln -s ../../moved .git/objects/pack", ErrAltered, `".git/objects/pack"`},
+		"object lists a link":    {"mv .git/objects/info moved; ln -s ../../moved .git/objects/info", ErrAltered, `".git/objects/info"`},
+		"branches are a link":    {"mv .git/refs/heads moved; ln -s ../../moved .git/refs/heads", ErrAltered, `".git/refs/heads"`},
+		"tags are a link":        {"mv .git/refs/tags moved; ln -s ../../moved .git/refs/tags", ErrAltered, `".git/refs/tags"`},
+		"history is cut":         {"git rev-parse HEAD >.git/shallow", ErrAltered, `".git/shallow"`},
+		"other borrowed objects": {`echo "$OUTSIDE" >>.git/objects/info/alternates`, ErrAltered, `".git/objects/info/alternates"`},
+		"attributes appear":      {"mkdir .git/info; : >.git/info/attributes", ErrAltered, `".git/info/attributes"`},
+		"common folder appears":  {"echo . >.git/commondir", ErrAltered, `".git/commondir"`},
+		"pipe for a file":        {"rm .git/objects/info/alternates; mkfifo .git/objects/info/alternates", ErrAltered, `".git/objects/info/alternates"`},
+		"configuration is wrong": {"echo '[' >>.git/config", ErrAltered, `".git/config"`},
 		"object lost since then": {`rm a "$OBJECT"`, snapshot.ErrIncompleteCommit, "object"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -598,21 +612,54 @@ func TestCheckoutThatIsNotLikeTheCommit(t *testing.T) {
 	}
 }
 
-// Git takes such a commit without a word, and leaves files out of its index.
-func TestCommitWithUnsortedFolder(t *testing.T) {
+// Git checks such a commit out without a word.
+func TestCommitWithMalformedFolder(t *testing.T) {
 	t.Parallel()
 
-	repo := gittest.New(t)
-	hash := repo.GitInput([]byte("content"), "hash-object", "-w", "--stdin")
+	for name, entries := range map[string][]string{
+		"wrong order":  {"100644 b", "100644 a"},
+		"file twice":   {"100644 a", "100644 a"},
+		"folder twice": {"40000 folder", "40000 folder"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	raw, err := hex.DecodeString(hash)
-	must(t, err)
+			repo := gittest.New(t)
+			file := repo.GitInput([]byte("content"), "hash-object", "-w", "--stdin")
+			folder := repo.GitInput([]byte("100644 blob "+file+"\tfile\n"), "mktree")
+			content := ""
 
-	folder := repo.GitInput([]byte("100644 b\x00"+string(raw)+"100644 a\x00"+string(raw)), "hash-object", "-w", "--literally", "-t", "tree", "--stdin")
-	commit := repo.Git("commit-tree", "-m", "unsorted", folder)
-	source := sourceOf(t, repo)
+			for _, entry := range entries {
+				hash := file
+				if strings.HasPrefix(entry, "40000") {
+					hash = folder
+				}
 
-	assertSays(t, refused(t, source, exact(t, source, commit), ErrMalformedCommit), commit)
+				raw, err := hex.DecodeString(hash)
+				must(t, err)
+
+				content += entry + "\x00" + string(raw)
+			}
+
+			top := repo.GitInput([]byte(content), "hash-object", "-w", "--literally", "-t", "tree", "--stdin")
+			source := sourceOf(t, repo)
+
+			_ = refused(t, source, exact(t, source, repo.Git("commit-tree", "-m", "malformed", top)), ErrMalformedCommit)
+		})
+	}
+}
+
+// Only one exit code means that the index and the commit differ.
+func TestIndexCannotBeCompared(t *testing.T) {
+	t.Parallel()
+
+	repo := sample(t)
+	copied := sourceOf(t, repo).Git.Bare(filepath.Join(repo.Dir(), ".git"))
+
+	err := confirmIndex(t.Context(), strings.Repeat("1", 40), copied)
+	if failure, ok := errors.AsType[*git.CommandError](err); !ok || failure.ExitCode == 1 || errors.Is(err, ErrMalformedCommit) {
+		t.Errorf("error = %v, want git's own", err)
+	}
 }
 
 func TestSnapshotThatDisagrees(t *testing.T) {
@@ -651,6 +698,29 @@ func TestDeveloperTurnedLinksOff(t *testing.T) {
 	if !info.Mode().IsRegular() {
 		t.Errorf("the link is %v, so this test proves nothing", info.Mode())
 	}
+}
+
+// Git reads more words for on than one.
+func TestDeveloperTurnedLinksOn(t *testing.T) {
+	t.Parallel()
+
+	repo := sample(t)
+	repo.Git("config", "--global", "core.symlinks", "yes")
+	_ = created(t, sourceOf(t, repo), repo.Git("rev-parse", "HEAD"))
+}
+
+// The setting says that modes do not count, but git writes them all the same.
+func TestEnvironmentCannotTurnModesOff(t *testing.T) {
+	t.Parallel()
+
+	repo := sample(t)
+	repo.Write(".gitattributes", "src/deep/b filter=changing\n")
+	head := repo.Commit("filter")
+	repo.Git("config", "--global", "filter.changing.smudge", "chmod a-x run.sh; cat")
+
+	source := sourceIn(t, repo, t.TempDir(), "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=core.fileMode", "GIT_CONFIG_VALUE_0=false")
+
+	assertSays(t, refused(t, source, exact(t, source, head), ErrAltered), `"run.sh"`)
 }
 
 // The system limits a whole path to 4,096 bytes on Linux and 1,024 on macOS, and
@@ -786,7 +856,7 @@ func TestKilledDuringCheckout(t *testing.T) {
 		folder, err := Claim(t.Context(), source.Storage)
 		must(t, err)
 
-		step := killed(t, folder, nth, func(ctx context.Context) error { return source.fill(ctx, head, entries, folder) })
+		step := killed(t, folder, nth, func(ctx context.Context) error { return source.fill(ctx, head, entries, &conversion{}, folder) })
 		if step == "" {
 			break
 		}
@@ -826,6 +896,12 @@ func TestConfirmFiles(t *testing.T) {
 		"file for a link on a disk without links": {func(root string) error {
 			return errors.Join(os.Remove(root+"/link"), os.WriteFile(root+"/link", nil, 0o600))
 		}, abilities{true, false}, nil, nil},
+		"pipe for a link": {func(root string) error {
+			return errors.Join(os.Remove(root+"/link"), syscall.Mkfifo(root+"/link", 0o600))
+		}, abilities{true, true}, ErrAltered, []string{`"link"`}},
+		"folder for a link on a disk without links": {func(root string) error {
+			return errors.Join(os.Remove(root+"/link"), os.Mkdir(root+"/link", 0o700))
+		}, abilities{true, false}, ErrAltered, []string{`"link"`}},
 		"link on a disk without links": {func(string) error { return nil }, abilities{true, false}, ErrAltered, []string{`"link"`}},
 		"name that is too long":        {func(string) error { return nil }, abilities{true, true}, syscall.ENAMETOOLONG, []string{"could not look at", "Try again"}},
 	} {
