@@ -208,6 +208,10 @@ func TestKeep(t *testing.T) {
 			}
 		})
 
+		if !filepath.IsAbs(folder) {
+			t.Fatalf("the check ran in %q", folder)
+		}
+
 		assertHolds(t, folder, "file", "committed\n")
 		assertHolds(t, folder, "secret", "hush\n")
 		assertHolds(t, folder, "result", "made\n")
