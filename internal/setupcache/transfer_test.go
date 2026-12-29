@@ -540,6 +540,11 @@ func TestContentCannotBeCopied(t *testing.T) {
 		"full disk": {func(context.Context, *os.File, *os.File) (int64, error) {
 			return 0, &fs.PathError{Op: "write", Err: syscall.ENOSPC}
 		}, "writing", syscall.ENOSPC},
+		"bad disk at the end": {func(ctx context.Context, to, from *os.File) (int64, error) {
+			size, err := copyContent(ctx, to, from)
+
+			return size, errors.Join(err, &fs.PathError{Op: "read", Err: syscall.EIO})
+		}, "reading", syscall.EIO},
 		"bad disk": {func(context.Context, *os.File, *os.File) (int64, error) {
 			return 0, &fs.PathError{Op: "read", Err: syscall.EIO}
 		}, "reading", syscall.EIO},
