@@ -30,6 +30,10 @@ func unfinishedName() string {
 // error.
 func (c *Cache) sweep(ctx context.Context, caches *os.Root) error {
 	names, err := c.transfer(nil).list(caches)
+	if err != nil {
+		err = fmt.Errorf("the folder of all setup caches could not be listed: %w", reason(err))
+	}
+
 	failed := []error{err}
 
 	for _, name := range names {

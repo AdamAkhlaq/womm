@@ -460,6 +460,21 @@ func TestInterruptedAtEveryStep(t *testing.T) {
 	}
 }
 
+func TestStoppedBeforeTheSaveBegins(t *testing.T) {
+	t.Parallel()
+
+	c, p := prepareOld(t)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	c.reached = func(string) { cancel() }
+
+	gittest.AssertUnchanged(t, p.to, func() {
+		if _, err := c.Save(ctx); !errors.Is(err, context.Canceled) {
+			t.Errorf("error = %v, want context.Canceled", err)
+		}
+	})
+}
+
 // Without the lock, the first save may fail. A whole cache is there all the same, and
 // no other cache suffers.
 func TestAnotherSaveAtEveryStep(t *testing.T) {

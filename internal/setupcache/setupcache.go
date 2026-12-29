@@ -55,6 +55,8 @@ type Cache struct {
 	// create opens the record that is to be written.
 	create func(caches *os.Root, path string) (*os.File, error)
 	now    func() time.Time
+	// lstat looks at what may be a cache.
+	lstat func(caches *os.Root, path string) (os.FileInfo, error)
 	// transfer makes what copies and deletes trees.
 	transfer func(*choice) *transfer
 	// reached is called at each point where a test may stop womm, or do what another
@@ -98,7 +100,7 @@ func New(options *Options) (*Cache, error) {
 		return nil, fmt.Errorf("womm accepted a malformed \"cache\" in its config: %w. "+fault, err)
 	}
 
-	c := &Cache{Options: *options, sync: syncDisk, syncRecord: (*os.File).Sync, create: create, now: time.Now, transfer: newTransfer, reached: func(string) {}}
+	c := &Cache{Options: *options, sync: syncDisk, syncRecord: (*os.File).Sync, create: create, now: time.Now, lstat: (*os.Root).Lstat, transfer: newTransfer, reached: func(string) {}}
 
 	switch runtime.GOOS {
 	case "linux":
