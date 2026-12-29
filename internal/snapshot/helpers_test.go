@@ -14,6 +14,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/gittest"
@@ -233,10 +234,17 @@ func assertOnlyStore(t *testing.T, snapshots string) {
 const (
 	helperVariable = "WOMM_TEST_OPEN"
 	halfWay        = "half way\n"
+	// leaveVariable holds the pipe that leaveInGroup waits for.
+	leaveVariable = "WOMM_TEST_LEAVE"
 )
 
-// TestMain lets the test binary be another womm that opens a store.
+// TestMain lets the test binary be another womm that opens a store, or a program
+// that leaves something in git's process group.
 func TestMain(m *testing.M) {
+	if pipe := os.Getenv(leaveVariable); pipe != "" {
+		leaveInGroup(pipe)
+	}
+
 	if os.Getenv(helperVariable) == "" {
 		os.Exit(runTests(m))
 	}
@@ -245,6 +253,32 @@ func TestMain(m *testing.M) {
 		fmt.Println(err)
 		os.Exit(1)
 	}
+}
+
+// leaveInGroup puts a process into the group that it was started in and leaves
+// that group. It never waits for the process, which therefore stays a member
+// even when it is killed. This is over when nobody has the pipe open for writing
+// any more, or after a minute.
+func leaveInGroup(pipe string) {
+	time.AfterFunc(time.Minute, func() { os.Exit(1) })
+
+	reader, err := os.Open(pipe) //nolint:gosec // The test chose this path.
+	if err == nil {
+		err = exec.Command("/bin/sleep", "30").Start() //nolint:noctx // Nothing may wait for it.
+	}
+
+	if err = errors.Join(err, syscall.Setpgid(0, 0)); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+
+	// Whoever started this goes on when the output ends.
+	fmt.Println("left")
+
+	_ = os.Stdout.Close()
+	_, _ = io.Copy(io.Discard, reader)
+
+	os.Exit(0)
 }
 
 func runTests(m *testing.M) int {
