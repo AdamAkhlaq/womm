@@ -146,13 +146,19 @@ func (r *Repository) reachedFrom(ctx context.Context, folder string) (string, er
 		return below(folder, name), nil
 	}
 
-	_, err := r.git.Run(ctx, &Command{Dir: folder, Args: []string{"config", "--get", "core.worktree"}})
-	if err == nil {
-		return r.GitDir, nil
+	output, err := r.git.Run(ctx, &Command{Dir: folder, Args: []string{
+		"config", "--null", "--no-includes", "--show-scope", "--get-all", "core.worktree",
+	}})
+	if err != nil && !exitedWith(err, 1) {
+		return "", err
 	}
 
-	if !exitedWith(err, 1) {
-		return "", err
+	// When it looks for the working tree, git reads only the repository's own files,
+	// and no file that they include.
+	for entry := range slices.Chunk(strings.Split(string(output), "\x00"), 2) {
+		if scope := entry[0]; scope == "local" || scope == "worktree" {
+			return r.GitDir, nil
+		}
 	}
 
 	// PWD can be left over from the program that started womm, such as make -C.
