@@ -1,0 +1,492 @@
+package run_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/AdamAkhlaq/womm/internal/base"
+	"github.com/AdamAkhlaq/womm/internal/config"
+	"github.com/AdamAkhlaq/womm/internal/git"
+	"github.com/AdamAkhlaq/womm/internal/gittest"
+	"github.com/AdamAkhlaq/womm/internal/lock"
+	"github.com/AdamAkhlaq/womm/internal/run"
+	"github.com/AdamAkhlaq/womm/internal/snapshot"
+	"github.com/AdamAkhlaq/womm/internal/storage"
+	"github.com/AdamAkhlaq/womm/internal/unsupported"
+)
+
+func TestChoose(t *testing.T) {
+	t.Parallel()
+	makeProject(t)
+
+	t.Run("a subject", chooseSubject)
+	t.Run("an error", chooseError)
+	t.Run("HEAD moves", headMoves)
+	t.Run("stopped", stopped)
+	t.Run("not started", notStarted)
+}
+
+func chooseSubject(t *testing.T) {
+	t.Parallel()
+
+	for name, test := range map[string]struct {
+		head string
+		base string
+		gone bool
+		// base is what the snapshot was merged into, and commit is what is tested.
+		// Without a commit it is a new merge.
+		wantCommit, wantBase string
+		wantReason           base.Reason
+		wantParallel         int
+		wantChecks           string
+	}{
+		"exact on a detached HEAD": {
+			head: made.commits["feature"], wantCommit: "feature", wantReason: base.ReasonDetached, wantParallel: 3, wantChecks: "unit",
+		},
+		"exact on the base branch": {
+			head: onBranch("main"), wantCommit: "main", wantReason: base.ReasonOnBase, wantParallel: 1, wantChecks: "unit",
+		},
+		"exact with no base": {
+			head: onBranch("feature"), base: "none", wantCommit: "feature", wantReason: base.ReasonNoBase, wantParallel: 3, wantChecks: "unit",
+		},
+		"merge into a fresh base": {
+			head: onBranch("feature"), wantBase: "origin/main", wantParallel: 3, wantChecks: "unit from-base",
+		},
+		"the commit contains its base": {
+			head: onBranch("feature"), base: "start", wantCommit: "feature", wantBase: "origin/start", wantParallel: 3, wantChecks: "unit",
+		},
+		"origin is gone": {
+			head: onBranch("feature"), gone: true, wantCommit: "feature", wantBase: "main", wantParallel: 3, wantChecks: "unit",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			p := copyAt(t, test.head)
+			if test.base != "" {
+				p.options.Base = &test.base
+			}
+
+			if test.gone {
+				p.withoutOrigin(t)
+			}
+
+			p.assertUnchanged(t, func() {
+				subject, err := run.Choose(t.Context(), &p.options)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				assertSnapshot(t, subject, test.wantCommit, test.wantBase)
+
+				if got := subject.Decision.Reason; got != test.wantReason {
+					t.Errorf("the reason is %q, want %q", got, test.wantReason)
+				}
+
+				if (subject.StaleBase != nil) != test.gone {
+					t.Errorf("the base is stale because of %v, and that origin is gone is %t", subject.StaleBase, test.gone)
+				}
+
+				if got := checks(subject.Config); subject.Config.Parallel == nil || *subject.Config.Parallel != test.wantParallel || got != test.wantChecks {
+					t.Errorf("the config is %+v, want parallel %d and the checks %s", subject.Config, test.wantParallel, test.wantChecks)
+				}
+
+				// The first file asks for no version of womm.
+				if got := subject.Config.RequiresUnchecked; got != (test.wantParallel == 3) {
+					t.Errorf("RequiresUnchecked = %t with parallel %d", got, test.wantParallel)
+				}
+
+				assertUsable(t, subject, p)
+				p.assertHeldUntilReleased(t, subject)
+			})
+		})
+	}
+}
+
+func assertSnapshot(t *testing.T, subject *run.Subject, wantCommit, wantBase string) {
+	t.Helper()
+
+	got := subject.Snapshot
+	if got.Base != made.commits[wantBase] {
+		t.Errorf("the base is %q, want %q, which is %s", got.Base, made.commits[wantBase], wantBase)
+	}
+
+	if wantCommit != "" {
+		if got.Kind != snapshot.Exact || got.Commit != made.commits[wantCommit] || !got.OwnFiles {
+			t.Errorf("the snapshot is %+v, want exactly %s, which is %s", got, made.commits[wantCommit], wantCommit)
+		}
+
+		return
+	}
+
+	parents, err := subject.Store.Run(t.Context(), &git.Command{Args: []string{"rev-parse", got.Commit + "^1", got.Commit + "^2"}})
+	if want := got.Base + "\n" + subject.Decision.Head.Commit + "\n"; err != nil || string(parents) != want {
+		t.Errorf("the parents are %q, %v, want %q", parents, err, want)
+	}
+
+	if got.Kind != snapshot.Merged || got.OwnFiles {
+		t.Errorf("the snapshot is %+v, want a merge result", got)
+	}
+}
+
+func checks(settings *config.Config) string {
+	names := make([]string, 0, len(settings.Checks))
+	for i := range settings.Checks {
+		names = append(names, settings.Checks[i].Name)
+	}
+
+	return strings.Join(names, " ")
+}
+
+// assertUsable checks what the making of the clean copy needs besides the
+// snapshot.
+func assertUsable(t *testing.T, subject *run.Subject, p *project) {
+	t.Helper()
+
+	if subject.Git == nil || subject.Project.Root != p.repo.Dir() {
+		t.Errorf("git is %v and the project %+v, want the one at %s", subject.Git, subject.Project, p.repo.Dir())
+	}
+
+	if path, err := subject.Storage.LockPath(); err != nil || path != p.lockPath(t) {
+		t.Errorf("the storage has the lock %q, %v, want that of the working folder", path, err)
+	}
+}
+
+func (p *project) assertHeldUntilReleased(t *testing.T, subject *run.Subject) {
+	t.Helper()
+
+	second, err := run.Choose(t.Context(), &p.options)
+	if held, ok := errors.AsType[*lock.HeldError](err); !ok || second != nil || run.ExitCode(err) != 4 || held.Path != p.lockPath(t) {
+		t.Errorf("a second run gives %v, %v, want that the lock is held", second, err)
+	}
+
+	for range 2 {
+		if err := subject.Release(); err != nil {
+			t.Error(err)
+		}
+	}
+
+	p.assertLockFree(t)
+}
+
+func chooseError(t *testing.T) {
+	t.Parallel()
+
+	for name, test := range map[string]struct {
+		branch, base  string
+		change        func(p *project, t *testing.T)
+		want          func(error) bool
+		wantCode      int
+		wantUnchecked bool
+		wantText      []string
+	}{
+		"the base is no branch name": {branch: "feature", base: "origin/main", want: isA[*base.NameError], wantCode: 2},
+		"origin lacks the base":      {branch: "feature", base: "missing", want: is(snapshot.ErrNoSuchBranch), wantCode: 2},
+		"no base at all":             {branch: "feature", base: "missing", change: (*project).withoutOrigin, want: is(snapshot.ErrNoBase), wantCode: 4},
+		"a conflict":                 {branch: "conflict", want: is(snapshot.ErrConflict), wantCode: 4},
+		"no shared history":          {branch: "apart", want: is(snapshot.ErrNoSharedHistory), wantCode: 4},
+		"a broken file at HEAD":      {branch: "broken", want: isA[*base.FileError], wantCode: 2, wantUnchecked: true},
+		"a broken file": {
+			branch: "broken", base: "none", want: isA[*config.ParseError], wantCode: 2, wantUnchecked: true,
+			wantText: []string{"womm.yml in commit " + made.commits["broken"], "womm.yml:3:", "not from your working files"},
+		},
+		"no file": {
+			branch: "early", base: "none", want: is(git.ErrFileNotInCommit), wantCode: 2,
+			wantText: []string{"womm.yml in commit " + made.commits["early"], "Add it, commit it"},
+		},
+		"no file in the merge result": {
+			branch: "early", base: "old", want: is(git.ErrFileNotInCommit), wantCode: 2,
+			wantText: []string{"merging commit " + made.commits["early"] + " into its base " + made.commits["origin/old"], "--base none"},
+		},
+		"a link":              {branch: "link", base: "none", want: is(git.ErrNotRegularFile), wantCode: 2},
+		"a large file":        {branch: "large", base: "none", want: isA[*config.ParseError], wantCode: 2},
+		"a huge file":         {branch: "huge", base: "none", want: isA[*run.ConfigError], wantCode: 2, wantText: []string{"far too large"}},
+		"a submodule":         {branch: "modules", base: "none", want: isA[*unsupported.ContentError], wantCode: 4, wantText: []string{"library"}},
+		"a submodule of base": {branch: "feature", base: "modules", want: isA[*unsupported.ContentError], wantCode: 4, wantUnchecked: true},
+		"a lost file":         {branch: "feature", base: "none", change: (*project).loseFile, want: is(snapshot.ErrIncompleteCommit), wantCode: 4},
+		"a damaged file":      {branch: "feature", base: "none", change: (*project).damageFile, want: isA[*git.CommandError], wantCode: 4},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			p := copyAt(t, onBranch(test.branch))
+			if test.base != "" {
+				p.options.Base = &test.base
+			}
+
+			if test.change != nil {
+				test.change(p, t)
+			}
+
+			p.assertUnchanged(t, func() {
+				subject, err := run.Choose(t.Context(), &p.options)
+				if subject != nil || !test.want(err) || run.ExitCode(err) != test.wantCode {
+					t.Fatalf("Choose = %v, %v (%T), with the exit code %d, want another error or %d", subject, err, err, run.ExitCode(err), test.wantCode)
+				}
+
+				if got := run.RequiresUnchecked(err); got != test.wantUnchecked {
+					t.Errorf("RequiresUnchecked = %t, want %t", got, test.wantUnchecked)
+				}
+
+				for _, want := range test.wantText {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("error = %v, want it to contain %q", err, want)
+					}
+				}
+			})
+			p.assertLockFree(t)
+		})
+	}
+}
+
+func is(target error) func(error) bool {
+	return func(err error) bool { return errors.Is(err, target) }
+}
+
+func isA[E error](err error) bool {
+	_, ok := errors.AsType[E](err)
+
+	return ok
+}
+
+func headMoves(t *testing.T) {
+	t.Parallel()
+
+	for name, test := range map[string]struct{ base, wantCommit, wantBase string }{
+		"exact": {base: "none", wantCommit: "feature"},
+		"merge": {base: "main", wantBase: "origin/main"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			p := copyAt(t, onBranch("feature"))
+			p.options.Base = &test.base
+			// This is the first command after HEAD was read.
+			p.useStandIn(t, " --show-object-format ", "echo '"+onBranch("conflict")+"' >'"+filepath.Join(p.repo.Dir(), ".git", "HEAD")+"'")
+
+			subject, err := run.Choose(t.Context(), &p.options)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if moved := p.repo.Git("rev-parse", "HEAD"); moved != made.commits["conflict"] {
+				t.Fatalf("HEAD is %s and has not moved", moved)
+			}
+
+			if want := (git.Head{Commit: made.commits["feature"], Branch: "feature"}); subject.Decision.Head != want {
+				t.Errorf("HEAD was %+v, want %+v", subject.Decision.Head, want)
+			}
+
+			assertSnapshot(t, subject, test.wantCommit, test.wantBase)
+
+			if *subject.Config.Parallel != 3 {
+				t.Errorf("the config is %+v, want that of the first commit", subject.Config)
+			}
+
+			if err := subject.Release(); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}
+
+var errEnded = errors.New("ended by the test")
+
+func stopped(t *testing.T) {
+	t.Parallel()
+
+	started, goOn := makePipe(t, "started"), makePipe(t, "goOn")
+
+	// Open for reading too, so that this does not wait. When the test's process
+	// ends, so does whatever still reads from the pipe.
+	hold, err := os.OpenFile(goOn, os.O_RDWR, 0) //nolint:gosec // The test chose this path.
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer func() { _ = hold.Close() }()
+
+	// Every run uses the same storage, so that each trips over what an earlier one
+	// left behind.
+	p := copyAt(t, onBranch("feature"))
+	p.options.Base = new(gittest.Branch)
+
+	p.assertUnchanged(t, func() {
+		for _, step := range []string{
+			" version ", " --is-bare-repository ", " worktree list ", " --show-object-format ", " init ", " fetch ",
+			" merge-tree ", " commit-tree ", " --batch-check=%(objectsize) ", " cat-file blob ", " --quiet --no-walk ",
+		} {
+			for _, byChannel := range []bool{true, false} {
+				p.stopAt(t, started, hold, step, byChannel)
+			}
+		}
+
+		p.options.Environ = p.repo.Environ()
+		p.options.StopNow = nil
+
+		subject, err := run.Choose(t.Context(), &p.options)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		assertSnapshot(t, subject, "", "origin/main")
+
+		if subject.StaleBase != nil {
+			t.Errorf("the base is stale: %v", subject.StaleBase)
+		}
+
+		if err := subject.Release(); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+func makePipe(t *testing.T, name string) string {
+	t.Helper()
+
+	path := filepath.Join(gittest.TempDir(t), name)
+	if err := syscall.Mkfifo(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	return path
+}
+
+// stopAt tells womm to stop while a git command runs.
+func (p *project) stopAt(t *testing.T, started string, hold *os.File, step string, byChannel bool) {
+	t.Helper()
+
+	// This waits for the test to read the first pipe, and then to be stopped. It
+	// starts no other program, because one that is left behind may stay in the
+	// process table and look as if it still ran.
+	finished := filepath.Join(t.TempDir(), "finished")
+	p.useStandIn(t, step, fmt.Sprintf("echo >'%s'; read -r line <'%s'; echo >'%s'; exit 1", started, hold.Name(), finished))
+
+	// This passes only when nobody stops git, and then lets the test fail.
+	limit := time.AfterFunc(10*time.Second, func() { _, _ = hold.WriteString("go on\n") })
+	defer limit.Stop()
+
+	stop := make(chan struct{})
+	p.options.StopNow = stop
+
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+
+	go func() {
+		// If git never comes here, Choose succeeds and the test fails.
+		if _, err := os.ReadFile(started); err != nil { //nolint:gosec // The test chose this path.
+			return
+		}
+
+		if byChannel {
+			close(stop)
+		} else {
+			cancel(errEnded)
+		}
+	}()
+
+	subject, err := run.Choose(ctx, &p.options)
+	if subject != nil || !errors.Is(err, git.ErrStopped) || run.ExitCode(err) != 130 {
+		t.Fatalf("stopped at %q, by the channel: %t: Choose = %v, %v, want git.ErrStopped", step, byChannel, subject, err)
+	}
+
+	if _, unfinished := os.Lstat(finished); unfinished == nil {
+		t.Fatalf("stopped at %q, by the channel: %t: git was left to finish", step, byChannel)
+	}
+
+	if errors.Is(err, errEnded) == byChannel {
+		t.Errorf("stopped at %q, by the channel: %t: error = %v, want the context's cause if it ended", step, byChannel, err)
+	}
+
+	p.assertLockFree(t)
+
+	left, err := filepath.Glob(filepath.Join(p.options.CacheDir, "womm", "v*", "*", "*", "git.new-*"))
+	if err != nil || len(left) > 0 {
+		t.Errorf("stopped at %q: %q was left behind, %v", step, left, err)
+	}
+}
+
+// These runs do not come as far as the lock.
+func notStarted(t *testing.T) {
+	t.Parallel()
+
+	p := copyAt(t, onBranch("feature"))
+	outside := gittest.TempDir(t)
+	ended, cancel := context.WithCancelCause(t.Context())
+	cancel(errEnded)
+
+	closed := make(chan struct{})
+	close(closed)
+
+	for name, test := range map[string]struct {
+		ctx      context.Context //nolint:containedctx // It belongs to the case.
+		change   func(options *run.Options)
+		want     []error
+		wantCode int
+	}{
+		"no git":        {change: func(o *run.Options) { o.Environ = nil }, want: []error{git.ErrNotInstalled}, wantCode: 4},
+		"no repository": {change: func(o *run.Options) { o.Dir = outside }, want: []error{git.ErrNotRepository}, wantCode: 4},
+		"no cache folder": {
+			change: func(o *run.Options) { o.CacheDir = filepath.Join(p.repo.Dir(), "cache") }, want: []error{storage.ErrInsideProject}, wantCode: 4,
+		},
+		"no git, and the context has ended": {
+			ctx: ended, change: func(o *run.Options) { o.Environ = nil }, want: []error{git.ErrStopped, errEnded, git.ErrNotInstalled}, wantCode: 130,
+		},
+		"no git, and the channel is closed": {
+			change: func(o *run.Options) { o.Environ, o.StopNow = nil, closed }, want: []error{git.ErrStopped, git.ErrNotInstalled}, wantCode: 130,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			options := p.options
+			test.change(&options)
+
+			ctx := test.ctx
+			if ctx == nil {
+				ctx = t.Context()
+			}
+
+			subject, err := run.Choose(ctx, &options)
+			if subject != nil || run.ExitCode(err) != test.wantCode || slices.ContainsFunc(test.want, func(want error) bool { return !errors.Is(err, want) }) {
+				t.Errorf("Choose = %v, %v, with the exit code %d, want %v and %d", subject, err, run.ExitCode(err), test.want, test.wantCode)
+			}
+		})
+	}
+}
+
+func TestExitCode(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		err  error
+		want int
+	}{
+		{nil, 4},
+		{errors.New("something new"), 4},
+		{git.ErrStillRunning, 4},
+		{&git.CommandError{ExitCode: 1}, 4},
+		{context.DeadlineExceeded, 4},
+		{git.ErrStopped, 130},
+		{context.Canceled, 130},
+		{errors.Join(git.ErrStopped, git.ErrStillRunning), 130},
+		{fmt.Errorf("%w: %w", snapshot.ErrNoSuchBranch, git.ErrStopped), 130},
+		{errors.Join(&base.NameError{}, errors.New("the lock could not be released")), 2},
+		{&base.FileError{Err: git.ErrNotRegularFile}, 2},
+		{&base.RecordError{Err: &git.CommandError{ExitCode: 128}}, 2},
+		{base.ErrNoBase, 2},
+		{snapshot.ErrNotBranchName, 2},
+	} {
+		if got := run.ExitCode(test.err); got != test.want {
+			t.Errorf("ExitCode(%v) = %d, want %d", test.err, got, test.want)
+		}
+	}
+}

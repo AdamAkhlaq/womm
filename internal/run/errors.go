@@ -1,0 +1,125 @@
+package run
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/AdamAkhlaq/womm/internal/base"
+	"github.com/AdamAkhlaq/womm/internal/config"
+	"github.com/AdamAkhlaq/womm/internal/git"
+	"github.com/AdamAkhlaq/womm/internal/snapshot"
+)
+
+// The exit codes of a run that came to no result.
+const (
+	ExitUsage       = 2
+	ExitCouldNotRun = 4
+	ExitInterrupted = 130
+)
+
+var errHuge = errors.New("the file is far too large to be a womm.yml. Check that it is the right file, correct it and try again")
+
+// ConfigError means that the snapshot has no womm.yml that womm can use.
+type ConfigError struct {
+	// Head is the full hash of the commit at HEAD.
+	Head string
+	// Snapshot is where womm looked for the file.
+	Snapshot snapshot.Snapshot
+	// Err is a *config.ParseError, or says why there was nothing to parse.
+	Err error
+}
+
+func (e *ConfigError) Error() string {
+	if e.Snapshot.Kind == snapshot.Merged {
+		return fmt.Sprintf("womm cannot use womm.yml as it is after merging commit %s into its base %s:\n%v\nThe base may have changed the file. Correct it on your branch and commit it, or, if the base has a correction, merge the base into your branch. With --base none womm tests your commit exactly as it is", e.Head, e.Snapshot.Base, e.Err)
+	}
+
+	return fmt.Sprintf("womm cannot use womm.yml in commit %s:\n%v\nwomm reads it from the commit and not from your working files, so commit any correction", e.Snapshot.Commit, e.Err)
+}
+
+func (e *ConfigError) Unwrap() error {
+	return e.Err
+}
+
+// uncheckedError is an error that came after womm.yml was found to be good, but
+// for a version of womm that could not be checked.
+type uncheckedError struct {
+	err error
+}
+
+func (e *uncheckedError) Error() string {
+	return e.err.Error()
+}
+
+func (e *uncheckedError) Unwrap() error {
+	return e.err
+}
+
+// RequiresUnchecked reports whether an error comes with a womm.yml that asks for
+// a version of womm, while the running one is a development build. The file may be
+// right for the womm that it asks for, so whoever prints the error must say so.
+func RequiresUnchecked(err error) bool {
+	if _, ok := errors.AsType[*uncheckedError](err); ok {
+		return true
+	}
+
+	problem, ok := errors.AsType[*config.ParseError](err)
+
+	return ok && problem.RequiresUnchecked
+}
+
+// ExitCode returns the exit code for an error that ended a run before it came to
+// a result. The error's own text is the message.
+//
+// It never gives a code that says anything about a check. An error that it does
+// not know, and even no error, means that womm could not run.
+func ExitCode(err error) int {
+	// An interruption comes first, whatever else went wrong meanwhile.
+	if errors.Is(err, git.ErrStopped) || errors.Is(err, context.Canceled) {
+		return ExitInterrupted
+	}
+
+	for _, wrong := range []error{base.ErrNoBase, snapshot.ErrNoSuchBranch, snapshot.ErrNotBranchName} {
+		if errors.Is(err, wrong) {
+			return ExitUsage
+		}
+	}
+
+	_, badConfig := errors.AsType[*ConfigError](err)
+	_, badFile := errors.AsType[*base.FileError](err)
+	_, badName := errors.AsType[*base.NameError](err)
+	_, badRecord := errors.AsType[*base.RecordError](err)
+
+	if badConfig || badFile || badName || badRecord {
+		return ExitUsage
+	}
+
+	return ExitCouldNotRun
+}
+
+// interrupted returns the error of a step, or git.ErrStopped if womm was told to
+// stop by now. Such an error still holds the one of the step.
+func interrupted(ctx context.Context, stopNow <-chan struct{}, err error) error {
+	select {
+	case <-stopNow:
+	case <-ctx.Done():
+	default:
+		return err
+	}
+
+	if errors.Is(err, git.ErrStopped) {
+		return err
+	}
+
+	stopped := git.ErrStopped
+	if cause := context.Cause(ctx); cause != nil {
+		stopped = fmt.Errorf("%w (%w)", stopped, cause)
+	}
+
+	if err == nil {
+		return stopped
+	}
+
+	return fmt.Errorf("%w\nBefore that: %w", stopped, err)
+}
