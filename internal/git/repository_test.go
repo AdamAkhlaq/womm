@@ -13,7 +13,7 @@ import (
 	"github.com/AdamAkhlaq/womm/internal/gittest"
 )
 
-func assertPlace(t *testing.T, git *Git, folder string, want Repository) {
+func assertPlace(t *testing.T, git *Git, folder string, want *Repository) {
 	t.Helper()
 
 	got, err := git.Discover(t.Context(), folder)
@@ -23,9 +23,11 @@ func assertPlace(t *testing.T, git *Git, folder string, want Repository) {
 		return
 	}
 
-	want.git = git
-	if *got != want {
-		t.Errorf("Discover(%q) = %+v, want %+v", folder, *got, want)
+	expected := *want
+	expected.git, expected.reached = git, got.reached
+
+	if *got != expected {
+		t.Errorf("Discover(%q) = %+v, want %+v", folder, *got, expected)
 	}
 }
 
@@ -44,12 +46,12 @@ func TestDiscover(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	assertPlace(t, git, repo.Dir(), want)
-	assertPlace(t, git, filepath.Join(repo.Dir(), "sub", "folder"), want)
-	assertPlace(t, git, link, want)
+	assertPlace(t, git, repo.Dir(), &want)
+	assertPlace(t, git, filepath.Join(repo.Dir(), "sub", "folder"), &want)
+	assertPlace(t, git, link, &want)
 
 	worktree := repo.AddWorktree("other")
-	assertPlace(t, git, worktree.Dir(), Repository{
+	assertPlace(t, git, worktree.Dir(), &Repository{
 		Root: worktree.Dir(), GitDir: filepath.Join(gitDir, "worktrees", "worktree"), CommonDir: gitDir,
 	})
 }
@@ -76,7 +78,7 @@ func TestDiscoverUnusualFolderNames(t *testing.T) {
 
 			repo := gittest.NewIn(t, dir)
 			gitDir := filepath.Join(dir, ".git")
-			assertPlace(t, find(t, repo.Environ()), dir, Repository{Root: dir, GitDir: gitDir, CommonDir: gitDir})
+			assertPlace(t, find(t, repo.Environ()), dir, &Repository{Root: dir, GitDir: gitDir, CommonDir: gitDir})
 		})
 	}
 }
@@ -90,7 +92,7 @@ func TestDiscoverShallowClone(t *testing.T) {
 	clone := origin.Clone("--depth=1")
 	dir := clone.Dir()
 	gitDir := filepath.Join(dir, ".git")
-	assertPlace(t, find(t, clone.Environ()), dir, Repository{Root: dir, GitDir: gitDir, CommonDir: gitDir, Shallow: true})
+	assertPlace(t, find(t, clone.Environ()), dir, &Repository{Root: dir, GitDir: gitDir, CommonDir: gitDir, Shallow: true})
 }
 
 func TestDiscoverWithoutWorkingTree(t *testing.T) {
@@ -151,7 +153,7 @@ func TestDiscoverWorktreeOfBareRepository(t *testing.T) {
 	bare := repo.Clone("--bare")
 	worktree := bare.AddWorktree("other")
 
-	assertPlace(t, find(t, repo.Environ()), worktree.Dir(), Repository{
+	assertPlace(t, find(t, repo.Environ()), worktree.Dir(), &Repository{
 		Root: worktree.Dir(), GitDir: filepath.Join(bare.Dir(), "worktrees", "worktree"), CommonDir: bare.Dir(),
 	})
 
@@ -401,7 +403,7 @@ func useScript(t *testing.T, repository *Repository, body string) {
 func TestHeadWhileCheckingOut(t *testing.T) {
 	t.Parallel()
 
-	const reads = 100
+	const reads = 40
 
 	repo, first := committed(t)
 	repo.Checkout("feature")

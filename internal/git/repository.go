@@ -1,8 +1,10 @@
 package git
 
 import (
+	"bytes"
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -31,6 +33,10 @@ type Repository struct {
 	CommonDir string
 	// Shallow is true when part of the history is missing.
 	Shallow bool
+
+	// reached is GitDir as git would name it in the folder that Discover was
+	// given, with the links that led there. It is empty in a bare repository.
+	reached string
 }
 
 // Bare returns the bare repository at an absolute path, without looking at what
@@ -52,14 +58,18 @@ func (g *Git) Bare(dir string, settings ...string) *Repository {
 // ErrNotRepository, ErrBareRepository, ErrInsideGitDir or ErrOutsideWorkTree
 // when the folder is not in a working tree, and a CommandError when git refuses
 // the repository, for example because another user owns it.
+//
+// Give it the folder as the developer reached it, as os.Getwd does, and not with
+// symbolic links resolved: settings can depend on that. See Repository.Run.
 func (g *Git) Discover(ctx context.Context, folder string) (*Repository, error) {
-	folder, err := filepath.Abs(folder)
+	folder, err := absolute(folder)
 	if err != nil {
 		return nil, fmt.Errorf("could not find the current folder: %w. Change to a folder that exists and try again", err)
 	}
 
+	// A path can hold a line break, so it comes last, and one to a command.
 	facts, err := g.Run(ctx, &Command{Dir: folder, Args: []string{
-		"rev-parse", "--is-bare-repository", "--is-inside-git-dir", "--is-inside-work-tree", "--is-shallow-repository",
+		"rev-parse", "--is-bare-repository", "--is-inside-git-dir", "--is-inside-work-tree", "--is-shallow-repository", "--git-dir",
 	}})
 	if exitedWith(err, 128) {
 		err = explainNoRepository(folder, err)
@@ -74,6 +84,13 @@ func (g *Git) Discover(ctx context.Context, folder string) (*Repository, error) 
 		return nil, unexpectedOutput("rev-parse", facts)
 	}
 
+	_, last, _ := bytes.Cut(facts, fmt.Appendf(nil, "%t\n%t\n%t\n%t\n", bare, inGitDir, inWorkTree, shallow))
+
+	reached := withoutLineEnd(last)
+	if reached == "" {
+		return nil, unexpectedOutput("rev-parse", facts)
+	}
+
 	switch {
 	case bare:
 		return nil, fmt.Errorf("%q: %w", folder, ErrBareRepository)
@@ -83,9 +100,9 @@ func (g *Git) Discover(ctx context.Context, folder string) (*Repository, error) 
 		return nil, fmt.Errorf("%q: %w", folder, ErrOutsideWorkTree)
 	}
 
-	repository := &Repository{git: g, Shallow: shallow}
+	// In the top folder git answers ".git".
+	repository := &Repository{git: g, Shallow: shallow, reached: below(folder, reached)}
 
-	// One path to a command, because a path can hold a line break.
 	for flag, path := range map[string]*string{
 		"--show-toplevel":  &repository.Root,
 		"--git-dir":        &repository.GitDir,
@@ -103,6 +120,30 @@ func (g *Git) Discover(ctx context.Context, folder string) (*Repository, error) 
 	}
 
 	return repository, nil
+}
+
+// absolute is filepath.Abs without cleaning the result, which would remove ".."
+// before links are followed and could lead to another folder.
+func absolute(folder string) (string, error) {
+	if filepath.IsAbs(folder) {
+		return folder, nil
+	}
+
+	current, err := os.Getwd()
+	if err != nil || filepath.Clean(folder) == "." {
+		return current, err
+	}
+
+	return below(current, folder), nil
+}
+
+// below joins two paths as git does, without changing either.
+func below(folder, path string) string {
+	if filepath.IsAbs(path) {
+		return path
+	}
+
+	return strings.TrimSuffix(folder, "/") + "/" + path
 }
 
 // explainNoRepository says why git found no repository. Git gives every reason
@@ -223,7 +264,7 @@ func (r *Repository) DefaultBranch(ctx context.Context) (branch string, recorded
 func (r *Repository) OriginURL(ctx context.Context) (url string, found bool, err error) {
 	// For a remote with settings but no address, get-url answers with the
 	// remote's name.
-	addresses, err := r.run(ctx, "config", "--null", "--get-all", "remote.origin.url")
+	addresses, err := r.Run(ctx, &Command{Args: []string{"config", "--null", "--get-all", "remote.origin.url"}})
 	if exitedWith(err, 1) {
 		return "", false, nil
 	}
@@ -237,7 +278,7 @@ func (r *Repository) OriginURL(ctx context.Context) (url string, found bool, err
 		return "", false, nil
 	}
 
-	output, err := r.run(ctx, "remote", "get-url", "origin")
+	output, err := r.Run(ctx, &Command{Args: []string{"remote", "get-url", "origin"}})
 	if err != nil {
 		return "", false, err
 	}
@@ -263,10 +304,44 @@ func (r *Repository) symbolicRef(ctx context.Context, name string) (string, erro
 // for the repository again, which could find another one: with core.worktree set,
 // the top of the working tree need not lead back to the git directory. Dir is
 // Root unless the command sets it, or the git directory of a bare repository.
+//
+// Git is told the git directory by the path that the developer took, so that a
+// condition such as `includeIf "gitdir:~/work/"` holds here when it holds in
+// their shell, also when ~/work is a link. In a Dir below Root git uses the path
+// without links, there as here. It returns ErrMoved, and never output that could
+// be another repository's, when that path no longer leads to GitDir, before git
+// runs or once it has.
 func (r *Repository) Run(ctx context.Context, command *Command) ([]byte, error) {
+	if r.reached == "" {
+		return r.runAt(ctx, r.GitDir, command)
+	}
+
+	if err := r.confirmReached(); err != nil {
+		return nil, err
+	}
+
+	output, err := r.runAt(ctx, r.reached, command)
+
+	// An exit code can be an answer too, so this also goes before a CommandError.
+	if moved := r.confirmReached(); moved != nil && !errors.Is(err, ErrStopped) && !errors.Is(err, ErrStillRunning) {
+		return nil, moved
+	}
+
+	return output, err
+}
+
+func (r *Repository) confirmReached() error {
+	if sameFolder(r.reached, r.GitDir) {
+		return nil
+	}
+
+	return fmt.Errorf("%q led to %q: %w", r.reached, r.GitDir, ErrMoved)
+}
+
+func (r *Repository) runAt(ctx context.Context, gitDir string, command *Command) ([]byte, error) {
 	bound := *command
 	bound.Dir = cmp.Or(command.Dir, r.Root, r.GitDir)
-	bound.Env = []string{"GIT_DIR=" + r.GitDir}
+	bound.Env = []string{"GIT_DIR=" + gitDir}
 
 	if r.Root != "" {
 		bound.Env = append(bound.Env, "GIT_WORK_TREE="+r.Root)
@@ -277,8 +352,10 @@ func (r *Repository) Run(ctx context.Context, command *Command) ([]byte, error) 
 	return r.git.Run(ctx, &bound)
 }
 
+// run is for womm's own reads, which do not go by the developer's settings. It
+// uses the path without links, so git names worktrees without links too.
 func (r *Repository) run(ctx context.Context, args ...string) ([]byte, error) {
-	return r.Run(ctx, &Command{Args: args})
+	return r.runAt(ctx, r.GitDir, &Command{Args: args})
 }
 
 // withoutLineEnd removes the one line break that git adds, and no more: a path

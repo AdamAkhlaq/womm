@@ -1,0 +1,357 @@
+package git
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/AdamAkhlaq/womm/internal/gittest"
+)
+
+// linked is a project whose folder lies on another disk, so to speak, and is
+// reached through links in the developer's home folder:
+//
+//	disk/work/project    the repository, on the branch main
+//	disk/work/other      a linked worktree of it, on the branch other
+//	disk/work/separate   its git directory is disk/store
+//	disk/work/dotgit     its .git is a link to disk/dotgit
+//	home/work            a link to disk/work
+//	home/project         a link to disk/work/project
+//	home/near/project    another link to it
+type linked struct {
+	*gittest.Repo
+
+	disk, home, commit string
+}
+
+// conditions are the names of the conditional includes that each case is asked
+// about. In the text, HOME and DISK stand for the two folders.
+var conditions = map[string]string{
+	"work":     "gitdir:~/work/",
+	"stars":    "gitdir:~/work/**",
+	"capitals": "gitdir/i:~/WORK/",
+	"link":     "gitdir:~/project/",
+	"exact":    "gitdir:~/project/.git",
+	"near":     "gitdir:~/near/",
+	"real":     "gitdir:DISK/work/",
+	"branch":   "onbranch:main",
+	"remote":   "hasconfig:remote.*.url:https://example.com/**",
+}
+
+func newLinked(t *testing.T) *linked {
+	t.Helper()
+
+	disk := gittest.TempDir(t)
+	repo := gittest.NewIn(t, filepath.Join(disk, "work", "project"))
+	repo.Write("sub/a.txt", "one\n")
+	commit := repo.Commit("first")
+	repo.Git("config", "remote.origin.url", "https://example.com/project.git")
+	repo.Git("worktree", "add", "--quiet", "-b", "other", filepath.Join(disk, "work", "other"))
+	repo.Git("init", "--quiet", "--initial-branch="+gittest.Branch, "--separate-git-dir="+filepath.Join(disk, "store"), filepath.Join(disk, "work", "separate"))
+	repo.Git("init", "--quiet", "--initial-branch="+gittest.Branch, filepath.Join(disk, "work", "dotgit"))
+
+	// Git resolves links in the home folder when it reads "~" in a condition.
+	home, err := filepath.EvalSymlinks(valueOf(repo.Environ(), "HOME"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	near := filepath.Join(home, "near")
+
+	if err := errors.Join(
+		os.Rename(filepath.Join(disk, "work", "dotgit", ".git"), filepath.Join(disk, "dotgit")),
+		os.Symlink(filepath.Join(disk, "dotgit"), filepath.Join(disk, "work", "dotgit", ".git")),
+		os.Mkdir(near, 0o700),
+		os.Symlink(filepath.Join(disk, "work"), filepath.Join(home, "work")),
+		os.Symlink(repo.Dir(), filepath.Join(home, "project")),
+		os.Symlink(repo.Dir(), filepath.Join(near, "project")),
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	made := &linked{Repo: repo, disk: disk, home: home, commit: commit}
+	for name, condition := range conditions {
+		made.include(t, "--global", strings.ReplaceAll(condition, "DISK", disk), "[womm]\n\tseen = "+name+"\n")
+	}
+
+	return made
+}
+
+// include makes the --global or the --local configuration include a file on a
+// condition.
+func (l *linked) include(t *testing.T, scope, condition, content string) {
+	t.Helper()
+
+	path := filepath.Join(t.TempDir(), "included")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	l.Git("config", scope, "--add", "includeIf."+condition+".path", path)
+}
+
+func valueOf(environ []string, name string) string {
+	value := ""
+
+	for _, variable := range environ {
+		if after, found := strings.CutPrefix(variable, name+"="); found {
+			value = after
+		}
+	}
+
+	return value
+}
+
+// seen gives the conditions that hold, sorted.
+func seen(t *testing.T, run func(command *Command) ([]byte, error)) []string {
+	t.Helper()
+
+	output, err := run(&Command{Args: []string{"config", "--get-all", "womm.seen"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return slices.Sorted(strings.FieldsSeq(string(output)))
+}
+
+// This compares womm with git itself, started as a shell in the folder starts it.
+// It cannot run beside other tests: each case changes the current folder and PWD.
+func TestSettingsAreThoseOfTheShell(t *testing.T) {
+	project := newLinked(t)
+	worktree := []string{"real", "remote"}
+	direct := append([]string{"branch"}, worktree...)
+	through := func(names ...string) []string { return slices.Sorted(slices.Values(append(names, direct...))) }
+	work := []string{"capitals", "stars", "work"}
+	elsewhere := gittest.New(t)
+
+	for _, test := range []struct {
+		name, folder, pwd string
+		want              []string
+	}{
+		{"direct", "DISK/work/project", "", direct},
+		{"link above", "HOME/work/project", "", through(work...)},
+		{"link itself", "HOME/project", "", through("exact", "link")},
+		{"subfolder", "HOME/work/project/sub", "", direct},
+		{"worktree", "HOME/work/other", "", worktree},
+		{"separate git directory", "HOME/work/separate", "", []string{"branch"}},
+		{".git is a link", "HOME/work/dotgit", "", slices.Sorted(slices.Values(append([]string{"branch"}, work...)))},
+		{"PWD unset", "HOME/work/project", "unset", direct},
+		{"PWD is another folder", "HOME/work/project", "HOME", direct},
+		{"PWD is another repository", "HOME/work/project", elsewhere.Dir(), direct},
+		{"PWD is another way", "HOME/work/project", "HOME/near/project", through("near")},
+		{"PWD with ..", "HOME/work/project", "HOME/near/../work/project", through("near")},
+		{"PWD with .. after a link", "HOME/work/project", "HOME/near/project/../project", through("near")},
+		{"PWD with a slash at the end", "HOME/project", "HOME/project/", through("exact", "link")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			place := strings.NewReplacer("DISK", project.disk, "HOME", project.home)
+			folder, pwd := place.Replace(test.folder), place.Replace(test.pwd)
+
+			t.Chdir(folder)
+
+			switch pwd {
+			case "":
+				pwd = folder
+			case "unset":
+				pwd = ""
+			}
+
+			t.Setenv("PWD", pwd)
+
+			git := find(t, append(project.Environ(), "PWD="+pwd))
+			shell := seen(t, func(command *Command) ([]byte, error) { return git.Run(t.Context(), command) })
+
+			repository, err := git.Discover(t.Context(), ".")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			gittest.AssertUnchanged(t, project.disk, func() {
+				got := seen(t, func(command *Command) ([]byte, error) { return repository.Run(t.Context(), command) })
+				if !slices.Equal(got, shell) || !slices.Equal(got, test.want) {
+					t.Errorf("womm sees %v, git in the shell %v, want %v", got, shell, test.want)
+				}
+			})
+
+			if strings.Contains(repository.Root+repository.GitDir+repository.CommonDir, project.home) {
+				t.Errorf("%+v has a path with a link in it", repository)
+			}
+		})
+	}
+}
+
+// Without following the link first, the ".." would lead to a folder that is not
+// there.
+func TestDiscoverRelativeFolder(t *testing.T) {
+	project := newLinked(t)
+	t.Chdir(project.home)
+
+	repository, err := find(t, project.Environ()).Discover(t.Context(), "near/project/../other")
+	if want := filepath.Join(project.disk, "work", "other"); err != nil || repository.Root != want {
+		t.Errorf("found %+v, %v, want %s", repository, err, want)
+	}
+}
+
+func TestDiscoverWithoutGitDirectoryInTheAnswer(t *testing.T) {
+	t.Parallel()
+
+	git := newStandIn(t, `case "$*" in *--is-bare-repository*) printf 'false\nfalse\ntrue\nfalse\n' ;; *) echo /somewhere ;; esac`)
+
+	if repository, err := git.Discover(t.Context(), t.TempDir()); err == nil || !strings.Contains(err.Error(), "rev-parse") {
+		t.Errorf("found %+v, %v, want an error", repository, err)
+	}
+}
+
+// Git's own variables do not lead womm to another repository, so its settings are
+// those of the folder, whatever the shell says.
+func TestSettingsDoNotGoByInheritedGitDir(t *testing.T) {
+	t.Parallel()
+
+	project := newLinked(t)
+	git := find(t, append(project.Environ(), "GIT_DIR="+filepath.Join(project.home, "project", ".git")))
+
+	repository, err := git.Discover(t.Context(), filepath.Join(project.home, "work", "project"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got := seen(t, func(command *Command) ([]byte, error) { return repository.Run(t.Context(), command) })
+	if want := []string{"branch", "capitals", "real", "remote", "stars", "work"}; !slices.Equal(got, want) {
+		t.Errorf("womm sees %v, want %v", got, want)
+	}
+}
+
+func TestOriginURLFromFileForLinkedFolder(t *testing.T) {
+	t.Parallel()
+
+	project := newLinked(t)
+	project.Git("config", "--unset", "remote.origin.url")
+	// Git refuses an address in an included file next to a condition on addresses.
+	project.Git("config", "--global", "--unset", "includeIf."+conditions["remote"]+".path")
+	project.include(t, "--local", "gitdir:~/work/", "[remote \"origin\"]\n\turl = gh:project\n[url \"https://example.com/\"]\n\tinsteadOf = gh:\n")
+
+	repository, err := find(t, project.Environ()).Discover(t.Context(), filepath.Join(project.home, "work", "project"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	url, found, err := repository.OriginURL(t.Context())
+	if want := "https://example.com/project"; err != nil || !found || url != want {
+		t.Errorf("origin = %q, %t, %v, want %q", url, found, err, want)
+	}
+}
+
+// The path that leads to the project can lead to another one a moment later.
+func TestRunRefusesAnotherRepository(t *testing.T) {
+	t.Parallel()
+
+	project := newLinked(t)
+	other := gittest.New(t)
+	link := filepath.Join(project.home, "project")
+
+	repository, err := find(t, project.Environ()).Discover(t.Context(), link)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	marker := filepath.Join(t.TempDir(), "marker")
+	turn := "rm '" + link + "' && ln -s '" + other.Dir() + "' '" + link + "'"
+	refused := func(when, script string) {
+		t.Helper()
+
+		output, err := repository.Run(t.Context(), &Command{Args: []string{"-c", "alias.work=!" + script, "work"}})
+		if !errors.Is(err, ErrMoved) || exitedWith(err, 1) || len(output) != 0 {
+			t.Errorf("%s: %q, %v, want ErrMoved alone", when, output, err)
+		} else if !strings.Contains(err.Error(), link) || !strings.Contains(err.Error(), repository.GitDir) {
+			t.Errorf("%s: %q does not name both paths", when, err)
+		}
+	}
+	back := func() {
+		t.Helper()
+
+		if err := errors.Join(os.Remove(link), os.Symlink(project.Dir(), link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	refused("while git succeeds", "echo out; "+turn)
+	refused("before git starts", "echo ran >'"+marker+"'")
+	assertMissing(t, marker, "git was started")
+
+	if head, headErr := repository.Head(t.Context()); headErr != nil || head.Commit != project.commit {
+		t.Errorf("HEAD = %+v, %v, want the project's own %s", head, headErr, project.commit)
+	}
+
+	back()
+
+	// That womm was told to stop says more than what became of the path.
+	ending := &lateContext{Context: t.Context(), late: func() error { return context.Canceled }}
+	if _, stopErr := repository.Run(ending, &Command{Args: []string{"-c", "alias.work=!" + turn, "work"}}); !errors.Is(stopErr, ErrStopped) {
+		t.Errorf("stopped: %v, want ErrStopped", stopErr)
+	}
+
+	back()
+	refused("while git fails", turn+"; exit 1")
+	back()
+
+	if _, err := repository.Run(t.Context(), &Command{Args: []string{"rev-parse", "HEAD"}}); err != nil {
+		t.Errorf("once the path leads to the project again: %v", err)
+	}
+
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+
+	refused("without the link", "echo ran >'"+marker+"'")
+	assertMissing(t, marker, "git was started")
+}
+
+func TestStderrOfSuccess(t *testing.T) {
+	t.Parallel()
+
+	repo, _ := committed(t)
+	repo.Write(".gitattributes", "*.txt filter=broken\n")
+	repo.Commit("attributes")
+
+	repository := discover(t, repo)
+	run := func(want int, args ...string) string {
+		t.Helper()
+
+		printed := "from before"
+
+		_, err := repository.Run(t.Context(), &Command{Args: args, Stderr: &printed})
+		if want == 0 && err != nil || want != 0 && !exitedWith(err, want) {
+			t.Errorf("git %v: %v, want exit code %d", args, err, want)
+		}
+
+		if failure, ok := errors.AsType[*CommandError](err); ok && failure.Stderr != printed {
+			t.Errorf("got %q, and the error says %q", printed, failure.Stderr)
+		}
+
+		return printed
+	}
+
+	if got := run(0, "-c", "filter.broken.smudge=false", "cat-file", "--filters", "HEAD:a.txt"); !strings.Contains(got, "external filter 'false' failed") {
+		t.Errorf("a filter that failed printed %q", got)
+	}
+
+	if got := run(0, "rev-parse", "HEAD"); got != "" {
+		t.Errorf("a command that printed nothing gave %q", got)
+	}
+
+	for _, code := range []int{0, 3} {
+		got := run(code, "-c", fmt.Sprintf("alias.noisy=!printf '%%02000d end' 0 >&2; exit %d", code), "noisy")
+		if len(got) != maxStderr+3 || !strings.HasPrefix(got, "...0") || !strings.HasSuffix(got, "0 end") {
+			t.Errorf("exit code %d: %q is not the bounded end", code, got)
+		}
+	}
+
+	if got := run(0, "-c", "alias.address=!echo https://me:SECRET@host/ >&2", "address"); got != "https://host/" {
+		t.Errorf("got %q, want the address without its credentials", got)
+	}
+}
