@@ -33,6 +33,7 @@ func TestChoose(t *testing.T) {
 	t.Run("the fetch ends badly", fetchEndsBadly)
 	t.Run("stopped", stopped)
 	t.Run("not started", notStarted)
+	t.Run("a merge result is tested", mergeResult)
 }
 
 func chooseSubject(t *testing.T) {

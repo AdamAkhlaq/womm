@@ -46,12 +46,14 @@ These choices add to sections 5, 6 and 7 of the [build plan](../plan.md). None o
 ### Putting away
 
 1. **The ports go first.** Nothing uses them after `after`, their release is immediate, and removing the copy can take long or be stopped.
-2. **Then the clean copy,** unless `Keep` is set and the engine has run. A copy that was never finished is always removed. One that was kept is in the outcome, and the next run removes it.
+2. **Then the clean copy,** unless `Keep` is set and the engine has run. A copy that was never finished is always removed. One that was kept is in the outcome, unless a command moved or deleted it, and the next run removes it.
 3. **The lock last, by the caller,** with `Subject.Release`, whatever `Test` returned. `Test` refuses a `Subject` that was released, even if the release failed.
 
 The first two happen also when the engine panics, and the panic goes on to the caller. A failure in either is a warning and changes no exit code.
 
 **The first stop does not stop the removal,** whether it is the end of the context or the closed channel. Only when both have ended does womm leave the rest of the copy. It can hold the `copy` files, and the warning says so. The next run removes it. `cleancopy.Create` removes an unfinished copy of its own whatever has ended.
+
+**The same holds for a copy that an earlier run left.** One stop at the start of a run lets womm finish removing it, although the run is already over, because it holds the same secrets. After the second stop the rest stays, and that is a warning as well as the error of the run, since the command does not show why a run was interrupted. This warning always names the `copy` files, as womm does not know what the config of the earlier run was.
 
 **A check that moves the copy away** fails the run, because `Verify` then says that the copy itself was removed or replaced. womm removes only what is at the copy's own path, so what the check moved stays where it put it, with the `copy` files.
 
