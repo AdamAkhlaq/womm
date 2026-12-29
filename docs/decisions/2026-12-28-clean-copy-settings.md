@@ -9,7 +9,7 @@ The measure is a linked worktree. The files of the copy have the same bytes and 
 ## What is carried
 
 - **These settings and no others:** `core.autocrlf`, `core.eol`, `core.attributesFile`, and `clean`, `smudge`, `process` and `required` of every filter.
-- **The values in force in the project.** git is asked there, so files included by folder or by branch count, with one gap that the section on differences describes. The project's own value wins over the developer's global one. An empty value is carried as an empty value.
+- **The values in force in the project.** git is asked there, so files included by folder or by branch count as they do in the developer's shell. The project's own value wins over the developer's global one. An empty value is carried as an empty value.
 - **The project's `info/attributes`.** For a linked worktree git reads the one in the common git folder, and so does womm.
 
 | Left behind | Why |
@@ -67,4 +67,3 @@ Whether modes count when womm looks at the files is what git found out about the
 What stays open, with `Create` succeeding:
 
 - Other ordinary files in `.git`. Tools such as git-lfs keep some there. `http-alternates` is one that git reads only for a server that it fetches from, so it does no harm.
-- Any path that is not in the commit, until the pull request that adds `Verify`. A pipe at `src/.gitattributes` made `git commit` in a check wait for ever.
