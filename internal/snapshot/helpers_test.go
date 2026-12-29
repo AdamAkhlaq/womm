@@ -102,7 +102,7 @@ func assertExact(t *testing.T, store *Store, repo *gittest.Repo, commit string) 
 	t.Helper()
 
 	got, err := store.Exact(t.Context(), commit)
-	if want := (Snapshot{Kind: Exact, Commit: commit, Tree: repo.Git("rev-parse", commit+"^{tree}")}); err != nil || got != want {
+	if want := (Snapshot{Kind: Exact, Commit: commit, Tree: repo.Git("rev-parse", commit+"^{tree}"), OwnFiles: true}); err != nil || got != want {
 		t.Errorf("Exact = %+v, %v, want %+v", got, err, want)
 	}
 }

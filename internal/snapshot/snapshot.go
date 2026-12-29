@@ -28,6 +28,13 @@ type Snapshot struct {
 	Commit string
 	// Tree is the full hash of the commit's top folder.
 	Tree string
+	// Base is the full hash of the base commit that Merge was given. Exact leaves
+	// it empty.
+	Base string
+	// OwnFiles is true when the files are exactly those of the commit that Exact or
+	// Merge was given. It is for telling the user. Whatever marks a commit must
+	// compare the trees itself and not trust this.
+	OwnFiles bool
 }
 
 // Exact returns the snapshot of one commit of the project, named by its full
@@ -66,7 +73,7 @@ func (s *Store) Exact(ctx context.Context, commit string) (Snapshot, error) {
 		return Snapshot{}, fmt.Errorf("git gave %.200q as the top folder of commit %s, which is not a full hash. Check that the git on PATH is an ordinary git, then try again", tree, commit)
 	}
 
-	return Snapshot{Kind: Exact, Commit: commit, Tree: tree}, nil
+	return Snapshot{Kind: Exact, Commit: commit, Tree: tree, OwnFiles: true}, nil
 }
 
 // checkComplete makes sure that every folder of a commit can be read and that
