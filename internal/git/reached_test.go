@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -243,8 +244,14 @@ func TestDiscoverInRemovedFolder(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := git.Discover(t.Context(), "."); err == nil || !strings.Contains(err.Error(), "could not find the current folder") {
-		t.Errorf("error = %v, want one about the current folder", err)
+	want := "could not find the current folder"
+	if runtime.GOOS == "darwin" {
+		// macOS still gives the name of the folder, but no program starts in it.
+		want = "Check that the folder exists"
+	}
+
+	if _, err := git.Discover(t.Context(), "."); err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("error = %v, want %q", err, want)
 	}
 }
 
