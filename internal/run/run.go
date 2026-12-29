@@ -1,0 +1,248 @@
+// Package run joins the parts of womm into a run. So far it decides what is
+// tested, up to the point where the clean copy can be made.
+package run
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+
+	"github.com/AdamAkhlaq/womm/internal/base"
+	"github.com/AdamAkhlaq/womm/internal/config"
+	"github.com/AdamAkhlaq/womm/internal/git"
+	"github.com/AdamAkhlaq/womm/internal/lock"
+	"github.com/AdamAkhlaq/womm/internal/snapshot"
+	"github.com/AdamAkhlaq/womm/internal/storage"
+	"github.com/AdamAkhlaq/womm/internal/unsupported"
+)
+
+const (
+	configFile = "womm.yml"
+
+	// longestRead is in bytes, and far above what config.Parse accepts. It only
+	// keeps womm from reading a huge file into memory.
+	longestRead = 1 << 20
+)
+
+// Options say what a run was asked to do.
+type Options struct {
+	// Dir is the folder womm was started in.
+	Dir string
+	// Environ is womm's own environment, as os.Environ gives it.
+	Environ []string
+	// CacheDir is the user's cache folder, as storage.CacheDir gives it.
+	CacheDir string
+	// Base is the value of --base, or nil when it was not given.
+	Base *string
+	// Version is that of the running womm.
+	Version string
+	// StopNow stops git at once when it is closed. Never send on it. Nil means
+	// never. See git.StopNow for a channel that is good for this.
+	StopNow <-chan struct{}
+}
+
+// Subject is what a run tests. Nothing has been tested yet, so it says nothing
+// about any result.
+type Subject struct {
+	Git     *git.Git
+	Project *git.Repository
+	Storage *storage.Storage
+	Store   *snapshot.Store
+	// Decision holds HEAD as it was read, once, and why the commit is tested
+	// exactly as it is, if so.
+	Decision *base.Decision
+	// Snapshot is what is tested. It names the base commit too. Whatever marks a
+	// commit takes the snapshot again and never trusts OwnFiles, which is only for
+	// telling the user.
+	Snapshot snapshot.Snapshot
+	// StaleBase is why the base could not be fetched, in words that can be
+	// printed. The base is then the one that the project last fetched. It is nil
+	// when the base is fresh or was not needed.
+	StaleBase error
+	// Config is the womm.yml of the snapshot.
+	Config *config.Config
+
+	lock *lock.Lock
+}
+
+// Choose locks the working folder and works out what a run in it tests. The lock
+// is held until Release is called. When Choose returns an error, nothing is held
+// and there is no Subject.
+//
+// ExitCode and RequiresUnchecked say more about an error. Whenever womm was told
+// to stop before Choose returned, the error is git.ErrStopped, with the context's
+// cause if the context ended.
+func Choose(ctx context.Context, options *Options) (*Subject, error) {
+	return chooseFetching(ctx, options, (*snapshot.Store).FetchBase)
+}
+
+// fetcher fetches a base as snapshot.Store.FetchBase does.
+type fetcher func(store *snapshot.Store, ctx context.Context, name string) (snapshot.Base, error)
+
+func chooseFetching(ctx context.Context, options *Options, fetch fetcher) (*Subject, error) {
+	subject := &Subject{}
+
+	// Asked last of all, because some steps do not run git, and because a step can
+	// fail for its own reason in the moment when womm is told to stop.
+	err := interrupted(ctx, options.StopNow, subject.choose(ctx, options, fetch))
+	if err == nil {
+		return subject, nil
+	}
+
+	return nil, errors.Join(err, subject.Release())
+}
+
+// Release ends the lock on the working folder. Call it when the clean copy is
+// gone. Further calls do nothing and return the same result. Without a lock, as
+// for a nil Subject, it does nothing.
+//
+// An error is no more than a warning: it says nothing about the checks. The lock
+// then counts as held until the process ends.
+func (s *Subject) Release() error {
+	if s == nil || s.lock == nil {
+		return nil
+	}
+
+	return s.lock.Release()
+}
+
+func (s *Subject) choose(ctx context.Context, options *Options, fetch fetcher) error {
+	if err := s.open(ctx, options); err != nil {
+		return err
+	}
+
+	if err := s.take(ctx, options, fetch); err != nil {
+		return err
+	}
+
+	var err error
+
+	if s.Config, err = s.readConfig(ctx, options.Version); err != nil {
+		return err
+	}
+
+	if err = s.checkSupported(ctx); err != nil && s.Config.RequiresUnchecked {
+		return &uncheckedError{err: err}
+	}
+
+	return err
+}
+
+// open finds the project and locks the working folder. Before the lock it only
+// reads, and makes womm's own folders.
+func (s *Subject) open(ctx context.Context, options *Options) error {
+	var err error
+
+	if s.Git, err = git.Find(ctx, options.Environ, git.StopNow(options.StopNow)); err != nil {
+		return err
+	}
+
+	if s.Project, err = s.Git.Discover(ctx, options.Dir); err != nil {
+		return err
+	}
+
+	if s.Storage, err = storage.Open(options.CacheDir, s.Project); err != nil {
+		return err
+	}
+
+	path, err := s.Storage.LockPath()
+	if err != nil {
+		return err
+	}
+
+	s.lock, err = lock.Acquire(path)
+
+	return err
+}
+
+// take reads HEAD, decides between the commit there and its merge result, and
+// records the snapshot in womm's own storage.
+func (s *Subject) take(ctx context.Context, options *Options, fetch fetcher) error {
+	var err error
+
+	if s.Decision, err = base.Resolve(ctx, s.Project, options.Base, options.Version); err != nil {
+		return err
+	}
+
+	if s.Store, err = snapshot.Open(ctx, s.Git, s.Storage, s.Project); err != nil {
+		return err
+	}
+
+	// Never the name HEAD, which may lead to another commit by now.
+	commit := s.Decision.Head.Commit
+
+	if s.Decision.Exact() {
+		s.Snapshot, err = s.Store.Exact(ctx, commit)
+
+		return err
+	}
+
+	tip, err := fetch(s.Store, ctx, s.Decision.Base)
+	if err != nil {
+		return err
+	}
+
+	// The fetch did not fail. It asked in a folder that is no longer the project.
+	if errors.Is(tip.Stale, git.ErrMoved) {
+		return tip.Stale
+	}
+
+	s.StaleBase = tip.Stale
+	s.Snapshot, err = s.Store.Merge(ctx, commit, tip.Commit)
+
+	return err
+}
+
+// readConfig loads womm.yml from the snapshot.
+func (s *Subject) readConfig(ctx context.Context, running string) (*config.Config, error) {
+	refused := func(err error) error {
+		return &ConfigError{Head: s.Decision.Head.Commit, Snapshot: s.Snapshot, Err: err}
+	}
+
+	commit := s.Snapshot.Commit
+
+	size, err := s.Store.Run(ctx, &git.Command{
+		Args: []string{"cat-file", "--batch-check=%(objectsize)"}, Stdin: fmt.Appendf(nil, "%s:%s\n", commit, configFile),
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	// Git prints no number when there is no such file, which gives 0 here and an
+	// error from ReadFile.
+	if bytes, _ := strconv.ParseInt(strings.TrimSpace(string(size)), 10, 64); bytes > longestRead {
+		return nil, refused(errHuge)
+	}
+
+	content, err := s.Store.ReadFile(ctx, commit, configFile)
+
+	for _, reason := range []error{git.ErrFileNotInCommit, git.ErrNotRegularFile} {
+		if errors.Is(err, reason) {
+			return nil, refused(reason)
+		}
+	}
+
+	if err != nil {
+		return nil, err
+	}
+
+	settings, err := config.Parse(content, running)
+	if err != nil {
+		return nil, refused(err)
+	}
+
+	return settings, nil
+}
+
+// checkSupported looks in womm's own storage, because the project does not have
+// the commit of a merge result.
+func (s *Subject) checkSupported(ctx context.Context) error {
+	path, err := s.Storage.SnapshotsPath()
+	if err != nil {
+		return err
+	}
+
+	return unsupported.Check(ctx, s.Git.Bare(path), s.Snapshot.Commit)
+}
