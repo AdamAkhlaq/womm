@@ -2,9 +2,11 @@ package run_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -346,11 +348,33 @@ func fullRun(t *testing.T, c *commands) {
 		t.Errorf("Runs = %v, %v, want %q", runs, err, outcome.RunID)
 	}
 
+	c.assertSources(t, subject)
+
 	if err := subject.Release(); err != nil {
 		t.Error(err)
 	}
 
 	c.assertLockFree(t)
+}
+
+// assertSources looks at what the setup fingerprint gets from git and from the disk.
+func (c *commands) assertSources(t *testing.T, subject *run.Subject) {
+	t.Helper()
+
+	entries, err := subject.Store.Tree(t.Context(), subject.Snapshot.Commit)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	files, err := run.SetupFiles(subject, entries)
+	if err != nil || len(files) != 1 || files[0].Path != "see" || files[0].Mode != "100644" || files[0].Hash != c.repo.Git("rev-parse", "HEAD:see") {
+		t.Errorf("SetupFiles = %+v, %v, want the file see", files, err)
+	}
+
+	copied, err := run.Copied(t.Context(), subject)
+	if want := map[string][sha256.Size]byte{secretFile: sha256.Sum256([]byte(secret))}; err != nil || !maps.Equal(copied, want) {
+		t.Errorf("Copied = %v, %v, want %v", copied, err, want)
+	}
 }
 
 // keptAndPanics keeps the copy of a run that fails. The next one removes it, and

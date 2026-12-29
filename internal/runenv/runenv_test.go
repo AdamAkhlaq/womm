@@ -319,6 +319,53 @@ func TestConfigGroupsAreKeptApart(t *testing.T) {
 	}
 }
 
+// What a fingerprint covers must be what the commands got, so each value is compared
+// with their list, and what is left of that list with what does not count.
+func TestCounted(t *testing.T) {
+	t.Parallel()
+
+	shell := []string{"B=old", "B=new=1", "A=", "UNTRACKED=2", "CI=shell", "PATH=/bin", "LC_ALL=C", "OTHER=3"}
+
+	environment, err := New(shell, config.Env{
+		Set:              map[string]string{"NOTHING": "", "CI": "true"},
+		Inherit:          []string{"MISSING", "B", "A"},
+		InheritUntracked: []string{"UNTRACKED", "UNTRACKED_MISSING"},
+	}, []string{"web"}, Run{ID: testID, Root: testRoot, Ports: map[string]int{"web": 4000}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	set, inherited := environment.Counted()
+
+	if want := []Variable{{"CI", "true", true}, {"NOTHING", "", true}}; !slices.Equal(set, want) {
+		t.Errorf("set is %+v, want %+v", set, want)
+	}
+
+	if want := []Variable{{"A", "", true}, {"B", "new=1", true}, {"MISSING", "", false}}; !slices.Equal(inherited, want) {
+		t.Errorf("inherited is %+v, want %+v", inherited, want)
+	}
+
+	left := environment.Variables()
+
+	for _, variable := range slices.Concat(set, inherited) {
+		before := len(left)
+		left = slices.DeleteFunc(left, func(entry string) bool { return strings.HasPrefix(entry, variable.Name+"=") })
+
+		if got := slices.Contains(environment.Variables(), variable.Name+"="+variable.Value); got != variable.IsSet || (len(left) < before) != variable.IsSet {
+			t.Errorf("%+v is not what the commands get", variable)
+		}
+	}
+
+	assertEntries(t, left, withOwn("LC_ALL=C", "PATH=/bin", "UNTRACKED=2", "WOMM_PORT_WEB=4000"))
+
+	// A list that the caller changes is its own.
+	set[0].Value = "changed"
+
+	if again, _ := environment.Counted(); again[0].Value != "true" {
+		t.Errorf("set is %+v after the caller changed its list", again)
+	}
+}
+
 func TestReservedAndInvalidNamesAreRefused(t *testing.T) {
 	t.Parallel()
 
