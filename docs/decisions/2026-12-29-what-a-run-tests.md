@@ -1,8 +1,8 @@
-# Deciding what a run tests
+# Deciding what a run tests, and testing it
 
 29 December 2026
 
-These choices add to sections 5, 6 and 7 of the [build plan](../plan.md). None of them changes a decision in it. They describe `internal/run`, which joins the parts of womm into a run. So far it covers steps 1 and 2 of section 7: from the folder womm was started in to a snapshot that can be copied. It makes no clean copy, runs no command of the project and prints nothing.
+These choices add to sections 5, 6 and 7 of the [build plan](../plan.md). None of them changes a decision in it. They describe `internal/run`, which joins the parts of womm into a run. `Choose` covers steps 1 and 2 of section 7, from the folder womm was started in to a snapshot that can be copied. `Test` covers the clean copy and the commands, and puts everything away. It knows no passes and no setup cache yet, and nothing here prints.
 
 ## The shape
 
@@ -33,13 +33,43 @@ These choices add to sections 5, 6 and 7 of the [build plan](../plan.md). None o
 - **`git.ErrMoved` is exit code 4 and never a stale base.** `FetchBase` takes it for a fetch that failed, so `Choose` looks for it in the reason. That look can go once `FetchBase` returns it as an error, which `Choose` already passes on. The project is then not the one that womm was started in, and the message says to go to its folder again.
 - **`RequiresUnchecked`** says of an error what `Config.RequiresUnchecked` says of a config. It also knows about a file that was fine when a later step failed. It does not know about one at HEAD that parsed when the run then ended before the snapshot had a file, such as with a conflict, because `base.Decision` does not say so.
 
+## Testing it
+
+`Subject.Test` always returns an `Outcome`, also after an error, because a warning about a copy that could not be removed matters then too. It works in this order: claim the folder of the copy, make the copy, copy the `copy` files, reserve the ports, choose the run's id, build the environment, start the logs, run the engine.
+
+- **Nothing runs in a copy that is not finished.** The engine starts only when every step before it has succeeded.
+- **The folder is claimed before `cleancopy.Create`,** which claims it again. `Create` first reads the project, and when that fails, a copy that an earlier run left would stay, with the secrets in it.
+- **The `copy` files are listed in the copy's own `.git/info/exclude`.** Neither `cleancopy` nor `copyfiles` did that, and the notes of both ask for it. Without it, `git status` in a check shows a file that only the project's `info/exclude` or the developer's global file ignores, and `git clean -fd` deletes it. `Verify` takes no notice of the files or of the list.
+- **The environment** is built from `Options.Environ`, for the same folder that the engine gets.
+- **The logs stay,** and those of all but the last 20 runs go. If they cannot be removed, that is a warning.
+
+### Putting away
+
+1. **The ports go first.** Nothing uses them after `after`, their release is immediate, and removing the copy can take long or be stopped.
+2. **Then the clean copy,** unless `Keep` is set and the engine has run. A copy that was never finished is always removed. One that was kept is in the outcome, and the next run removes it.
+3. **The lock last, by the caller,** with `Subject.Release`, whatever `Test` returned. `Test` refuses a `Subject` that was released, even if the release failed.
+
+The first two happen also when the engine panics, and the panic goes on to the caller. A failure in either is a warning and changes no exit code.
+
+**The first stop does not stop the removal,** whether it is the end of the context or the closed channel. Only when both have ended does womm leave the rest of the copy. It can hold the `copy` files, and the warning says so. The next run removes it. `cleancopy.Create` removes an unfinished copy of its own whatever has ended.
+
+### The exit code of an outcome
+
+`Outcome.ExitCode` is `ExitCode` of `Outcome.Err` if there is one, and otherwise follows the verdict: 0, 1, 4 or 130.
+
+- **An interruption still wins.** womm asks once more after everything is put away, so a stop during the removal gives 130 even if every check had passed.
+- **`git.ErrStillRunning` leaves no result standing,** wherever it is found: in the error, a warning or the record. The exit code is 4, or 130 after a stop, and the error names the copy's path, because what is still running may write there. No step after the copy is made runs git today except for the `copy` files, so in the record and the warnings this is a safeguard.
+
 ## For the pull requests that follow
 
-- **The folder and the commands:** `Git`, `Project`, `Storage` and `Store` are the fields of `cleancopy.Source`, and `Snapshot` is what `cleancopy.Create` copies. The channel in `Options.StopNow` also goes to `engine.Input`. Call `Release` only when the copy is gone or is kept on purpose, and also after an error. After a failed `Release` the lock counts as held until the process ends. `cleancopy.Copy.Remove` needs a context that has not ended, because Ctrl-C has ended the run's own. `cleancopy.Create` still has to return what an optional filter printed when it failed, and the developer has to be warned of it. Errors of the clean copy and of `copy` files need no entry in `ExitCode`, because 4 is what they should give.
-- **The command line** fills `Options`, and prints `Decision.Reason`, `Snapshot.Base`, `StaleBase` and `Snapshot.OwnFiles` in the summary. It quotes `Decision.Base`, says when `requires` was not checked, prints a failed `Release` as a warning, and passes all text through `report` in `internal/cli`.
-- **Signals:** the first cancels the context, and the second closes `StopNow`. That channel must not come from the run's own context.
+- **`cleancopy.Create`** still has to return what an optional filter printed when it failed. `Test` then adds it to the warnings.
+- **Commands of a killed run** can still be alive when the next run makes its copy at the same path, as the note on the [folder of the clean copy](2026-12-28-clean-copy-folder.md) says. Nothing settles that yet, and it has to be settled before a pass or a tick can rest on a run.
+- **The setup cache** goes into the engine, between `versions` and `setup`. `Test` only has to hand it over.
+- **The fingerprint** takes the content of the `copy` files from what `copyfiles.Copy` returns. `Test` drops that today.
+- **The command line** fills `Options`, and prints `Decision.Reason`, `Snapshot.Base`, `StaleBase` and `Snapshot.OwnFiles` in the summary. It quotes `Decision.Base`, says when `requires` was not checked, prints a failed `Release` as a warning, shows `Outcome.Err`, every warning and every `Err` in the record, ends with `Outcome.ExitCode`, and passes all text through `report` in `internal/cli`.
+- **Signals:** the first cancels the context, and the second closes `StopNow`. A third should end womm itself, because a file system that hangs can hold up even the second. That channel must not come from the run's own context.
 - **`--wip`** is a further field of `Options`. `take` then reads HEAD itself, does not call `base.Resolve`, and records a snapshot of a third kind.
-- **`--only`, `--keep` and `--json`** change nothing here. They act on the `Config` and on what follows.
+- **`--keep`** is `TestOptions.Keep`. **`--only` and `--json`** change nothing here. They act on the `Config` and on what follows.
 - **Passes** take the files from `Snapshot.Tree` and their folder from `Storage`.
 - **Marking** needs a snapshot of the kind `Exact`, taken again just before, and compares the trees itself, without trusting `OwnFiles`. A method of `Subject` can also look whether the lock file is still in its place, which needs one on `lock.Lock` first.
 - **`base.Resolve` reads the `womm.yml` at HEAD whole,** without a limit on its size. A limit belongs in `git.Repository.ReadFile`, for every caller.

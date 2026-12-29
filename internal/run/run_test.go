@@ -386,7 +386,8 @@ func stopped(t *testing.T) {
 			p.stopAt(t, started, step, true)
 		}
 
-		// The linter sees to it that every step gets the context.
+		// These are the steps in which the context is passed on by different code. The
+		// linter does not see one that is cut off from its cancellation.
 		for _, step := range []string{" worktree list ", " fetch ", " cat-file blob "} {
 			p.stopAt(t, started, step, false)
 		}

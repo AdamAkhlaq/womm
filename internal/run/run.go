@@ -1,5 +1,5 @@
-// Package run joins the parts of womm into a run. So far it decides what is
-// tested, up to the point where the clean copy can be made.
+// Package run joins the parts of womm into a run. Choose decides what is tested,
+// and Test runs the commands of womm.yml in a clean copy of it.
 package run
 
 import (
@@ -38,8 +38,8 @@ type Options struct {
 	Base *string
 	// Version is that of the running womm.
 	Version string
-	// StopNow stops git at once when it is closed. Never send on it. Nil means
-	// never. See git.StopNow for a channel that is good for this.
+	// StopNow stops git and every command at once when it is closed. Never send on
+	// it. Nil means never. See git.StopNow for a channel that is good for this.
 	StopNow <-chan struct{}
 }
 
@@ -64,7 +64,12 @@ type Subject struct {
 	// Config is the womm.yml of the snapshot.
 	Config *config.Config
 
-	lock *lock.Lock
+	lock     *lock.Lock
+	released bool
+
+	// Both are those of the Options.
+	environ []string
+	stopNow <-chan struct{}
 }
 
 // Choose locks the working folder and works out what a run in it tests. The lock
@@ -82,7 +87,7 @@ func Choose(ctx context.Context, options *Options) (*Subject, error) {
 type fetcher func(store *snapshot.Store, ctx context.Context, name string) (snapshot.Base, error)
 
 func chooseFetching(ctx context.Context, options *Options, fetch fetcher) (*Subject, error) {
-	subject := &Subject{}
+	subject := &Subject{environ: options.Environ, stopNow: options.StopNow}
 
 	// Asked last of all, because some steps do not run git, and because a step can
 	// fail for its own reason in the moment when womm is told to stop.
@@ -104,6 +109,8 @@ func (s *Subject) Release() error {
 	if s == nil || s.lock == nil {
 		return nil
 	}
+
+	s.released = true
 
 	return s.lock.Release()
 }

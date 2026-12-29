@@ -1,0 +1,233 @@
+package run
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+
+	"github.com/AdamAkhlaq/womm/internal/cleancopy"
+	"github.com/AdamAkhlaq/womm/internal/copyfiles"
+	"github.com/AdamAkhlaq/womm/internal/engine"
+	"github.com/AdamAkhlaq/womm/internal/ports"
+	"github.com/AdamAkhlaq/womm/internal/runenv"
+	"github.com/AdamAkhlaq/womm/internal/runlog"
+)
+
+// keptRuns is how many runs of a working folder keep their logs.
+const keptRuns = 20
+
+var (
+	errNotLocked  = errors.New("womm tried to test a working folder that it has not locked. This is a mistake in womm. Please report it")
+	errSecondStop = errors.New("it was told to stop at once")
+)
+
+// TestOptions say how a Subject is tested.
+type TestOptions struct {
+	// Keep leaves the clean copy in place once the commands have run.
+	Keep bool
+	// Progress is that of engine.Input, and can be nil.
+	Progress chan<- engine.Result
+}
+
+// Test makes the clean copy, runs the commands of womm.yml in it and puts
+// everything away again but the logs. It never returns nil.
+//
+// The caller holds the lock, and calls Release after Test, whatever Test returned
+// and also when it panics. Calls must not overlap, and none may follow Release,
+// even one that failed.
+//
+// To stop a run, cancel the context, and close Options.StopNow to stop it at once.
+// The context comes first, because the comparison of the files hears nothing else.
+// After either one alone the clean copy is still removed. After both, what is left
+// of it stays until the next run in the same working folder.
+func (s *Subject) Test(ctx context.Context, options *TestOptions) *Outcome {
+	outcome := &Outcome{}
+	outcome.warn(s.StaleBase)
+
+	err := s.test(ctx, options, outcome)
+
+	// Asked last of all, so that no result stands once womm was told to stop.
+	outcome.conclude(interrupted(ctx, s.stopNow, err))
+
+	return outcome
+}
+
+func (s *Subject) test(ctx context.Context, options *TestOptions, outcome *Outcome) error {
+	if s.lock == nil || s.released {
+		return errNotLocked
+	}
+
+	// Create claims the folder too, but only after it has read the project. What an
+	// earlier run left there holds secrets, and has to go even if that fails.
+	claimed, err := cleancopy.Claim(ctx, s.Storage)
+	if err != nil {
+		return err
+	}
+
+	outcome.copyPath = claimed.Path()
+
+	defer func() {
+		if options.Keep && outcome.Record != nil {
+			outcome.KeptCopy = claimed.Path()
+		} else {
+			outcome.warn(s.remove(ctx, claimed))
+		}
+	}()
+
+	source := &cleancopy.Source{Git: s.Git, Project: s.Project, Storage: s.Storage, Store: s.Store}
+
+	folder, err := cleancopy.Create(ctx, source, s.Snapshot)
+	if err != nil {
+		return err
+	}
+
+	// The files hold secrets. A fingerprint will need what this returns, and until
+	// then nothing keeps it.
+	if _, err = copyfiles.Copy(ctx, s.Project, s.Config.Copy, folder.Path()); err != nil {
+		return err
+	}
+
+	err = hideFromGit(folder.Path(), s.Config.Copy)
+	if err != nil {
+		return err
+	}
+
+	reserved, err := s.reserve()
+	if err != nil {
+		return err
+	}
+	// Before the copy goes, because that can take long and be stopped.
+	defer func() { outcome.warn(reserved.Release()) }()
+
+	input := engine.Input{
+		Config: s.Config, Root: folder.Path(), Commit: s.Snapshot.Commit,
+		Verify: folder.Verify, StopNow: s.stopNow, Progress: options.Progress,
+	}
+
+	if outcome.RunID, err = runenv.NewRunID(); err != nil {
+		return err
+	}
+
+	input.Env, err = runenv.New(s.environ, s.Config.Env, s.Config.Ports, runenv.Run{ID: outcome.RunID, Root: input.Root, Ports: reserved.Ports()})
+	if err != nil {
+		return err
+	}
+
+	if input.Logs, err = s.startLogs(outcome); err != nil {
+		return err
+	}
+
+	outcome.Record = engine.Run(ctx, input)
+
+	return nil
+}
+
+func (s *Subject) reserve() (*ports.Reservation, error) {
+	dir, err := s.Storage.PortsDir()
+	if err != nil {
+		return nil, err
+	}
+
+	return ports.Reserve(dir, s.Config.Ports)
+}
+
+func (s *Subject) startLogs(outcome *Outcome) (runlog.Run, error) {
+	dir, err := s.Storage.LogsDir()
+	if err != nil {
+		return runlog.Run{}, err
+	}
+
+	logs, err := runlog.Start(dir, outcome.RunID)
+	if err == nil {
+		outcome.warn(logs.Prune(keptRuns))
+	}
+
+	return logs, err
+}
+
+// remove deletes the copy, also after the stop that ended the run.
+func (s *Subject) remove(ctx context.Context, folder *cleancopy.Copy) error {
+	removal, cancel := untilSecondStop(ctx, s.stopNow)
+	defer cancel(nil)
+
+	err := folder.Remove(removal)
+	if err != nil && len(s.Config.Copy) > 0 {
+		err = fmt.Errorf("%w. What is left can include the `copy` files and any secrets in them", err)
+	}
+
+	return err
+}
+
+// untilSecondStop returns a context that ends once ctx has ended and the channel
+// is closed, in whatever order, or when cancel is called, which the caller does.
+func untilSecondStop(ctx context.Context, stopNow <-chan struct{}) (removal context.Context, cancel context.CancelCauseFunc) {
+	removal, cancel = context.WithCancelCause(context.WithoutCancel(ctx))
+
+	// Both can be over already, and then nothing more is to be deleted.
+	select {
+	case <-stopNow:
+		if ctx.Err() != nil {
+			cancel(errSecondStop)
+		}
+	default:
+	}
+
+	go func() {
+		for _, stop := range []<-chan struct{}{stopNow, ctx.Done()} {
+			select {
+			case <-stop:
+			case <-removal.Done():
+				return
+			}
+		}
+
+		cancel(errSecondStop)
+	}()
+
+	return removal, cancel
+}
+
+// hideFromGit lists files in the exclude file of the copy, or git would show and
+// clean away those that only the project's own exclude file or the developer's
+// names. Create has made sure that .git holds no link.
+func hideFromGit(root string, files []string) error {
+	if len(files) == 0 {
+		return nil
+	}
+
+	var lines strings.Builder
+
+	escape := strings.NewReplacer(`\`, `\\`, `*`, `\*`, `?`, `\?`, `[`, `\[`, ` `, `\ `)
+	for _, file := range files {
+		lines.WriteString("\n/" + escape.Replace(file))
+	}
+
+	top, err := os.OpenRoot(root)
+	if err != nil {
+		return cannotHide(err)
+	}
+	defer func() { _ = top.Close() }()
+
+	if err = top.MkdirAll(".git/info", 0o700); err != nil {
+		return cannotHide(err)
+	}
+
+	// A filter may have made the file.
+	list, err := top.OpenFile(".git/info/exclude", os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+	if err != nil {
+		return cannotHide(err)
+	}
+
+	_, err = list.WriteString(lines.String() + "\n")
+	if err = errors.Join(err, list.Close()); err != nil {
+		return cannotHide(err)
+	}
+
+	return nil
+}
+
+func cannotHide(err error) error {
+	return fmt.Errorf("womm could not list the `copy` files in the exclude file of its clean copy: %w. Make sure that the disk is not full and try again", err)
+}
