@@ -161,8 +161,11 @@ func TestUsedStaysInTheFolderThatWasCompared(t *testing.T) {
 
 	must(t, os.Symlink(filepath.Dir(p.to), link))
 
+	moved := false
 	c.reached = func(point string) {
 		if point == "places compared" {
+			moved = true
+
 			must(t, os.Remove(link), os.Symlink(p.from, link))
 		}
 	}
@@ -172,6 +175,10 @@ func TestUsedStaysInTheFolderThatWasCompared(t *testing.T) {
 		must(t, err)
 	})
 	assertKeys(t, p.to, key, other)
+
+	if !moved {
+		t.Error("nothing moved the link")
+	}
 }
 
 func TestNamesGoBeforeAnythingIsDeleted(t *testing.T) {
@@ -331,6 +338,32 @@ func TestCacheThatCannotBeLookedAt(t *testing.T) {
 	assertKeys(t, p.to, numbered(1), key, other)
 }
 
+func TestLookAtACacheFails(t *testing.T) {
+	t.Parallel()
+
+	for _, failing := range []string{numbered(1), numbered(1) + "/" + recordName} {
+		c, p := caching(t)
+		for i, name := range []string{key, other, numbered(1)} {
+			putCache(t, p.to, name, past.Add(-time.Duration(i)*time.Hour), "file")
+		}
+
+		c.lstat = func(caches *os.Root, path string) (os.FileInfo, error) {
+			if path == failing {
+				return nil, &fs.PathError{Op: "lstat", Path: path, Err: syscall.EIO}
+			}
+
+			return caches.Lstat(path)
+		}
+
+		unknown, err := c.Used(t.Context())
+		if unknown != nil || !errors.Is(err, syscall.EIO) || !strings.Contains(err.Error(), numbered(1)+`" could not be looked at`) {
+			t.Errorf("Used = %q, %v, want an error about the cache", unknown, err)
+		}
+
+		assertKeys(t, p.to, numbered(1), key, other)
+	}
+}
+
 // What is not a cache stays as it is, is named, and does not count as one of the two.
 func TestWhatIsNoCacheStays(t *testing.T) {
 	t.Parallel()
@@ -472,8 +505,17 @@ func TestUsedFindsNoCache(t *testing.T) {
 					want = "womm removed no old setup cache, because its folder " + strconv.Quote(p.to)
 				}
 
-				if _, err := c.Used(t.Context()); err == nil || !strings.Contains(err.Error(), want) {
+				_, err := c.Used(t.Context())
+				if err == nil || !strings.Contains(err.Error(), want) {
 					t.Errorf("error = %v, want %q", err, want)
+				}
+
+				if _, repeats := errors.AsType[*fs.PathError](err); repeats {
+					t.Errorf("error = %#v, want only the cause", err)
+				}
+
+				if name == "nothing" && !errors.Is(err, fs.ErrNotExist) {
+					t.Errorf("error = %v, want that there is nothing", err)
 				}
 			})
 		})
@@ -591,6 +633,94 @@ func TestCachesCannotBeListed(t *testing.T) {
 			t.Errorf("error = %v, want EIO", err)
 		}
 	})
+}
+
+// The errors of the os package name paths, and only one of them would be shown.
+func TestTwoFaultsAtOnce(t *testing.T) {
+	t.Parallel()
+
+	c, p := prepareOld(t)
+	listed := false
+	c.transfer = func(chosen *choice) *transfer {
+		failing := newTransfer(chosen)
+		if chosen != nil {
+			failing.copyContent = func(context.Context, *os.File, *os.File) (int64, error) { return 0, syscall.ENOSPC }
+
+			return failing
+		}
+
+		readNames := failing.readNames
+		failing.readNames = func(folder *os.File) ([]string, error) {
+			if listed {
+				return readNames(folder)
+			}
+
+			listed = true
+
+			return nil, &fs.PathError{Op: "readdirent", Path: folder.Name(), Err: syscall.EIO}
+		}
+
+		return failing
+	}
+
+	_, err := c.Save(t.Context())
+	if !errors.Is(err, syscall.ENOSPC) || !errors.Is(err, syscall.EIO) || !strings.Contains(err.Error(), `writing "node_modules/`) || !strings.Contains(err.Error(), "could not be listed") || strings.Contains(err.Error(), "readdirent") {
+		t.Errorf("error = %v, want both faults", err)
+	}
+
+	readCache(t, p.to+"/"+key)
+	readCache(t, p.to+"/"+other)
+
+	c.transfer = newTransfer
+	c.create = func(*os.Root, string) (*os.File, error) {
+		return nil, &fs.PathError{Op: "openat", Path: "/path", Err: syscall.ENOSPC}
+	}
+
+	if _, err := c.Save(t.Context()); !errors.Is(err, syscall.ENOSPC) || strings.Contains(err.Error(), "openat") {
+		t.Errorf("error = %v, want only the cause", err)
+	}
+
+	for _, cause := range []error{syscall.ENOSPC, errMounted} {
+		joined := errors.Join(&fs.PathError{Op: "sync", Path: "/path", Err: cause}, errors.Join(nil, &os.LinkError{Op: "rename", Old: "/path", New: "/other", Err: syscall.EIO}))
+		if got := reason(joined); !errors.Is(got, cause) || !errors.Is(got, syscall.EIO) || strings.Contains(got.Error(), "path") {
+			t.Errorf("reason = %v, want both causes without a path", got)
+		}
+	}
+}
+
+func TestUseCannotBeRecorded(t *testing.T) {
+	t.Parallel()
+
+	c, p := caching(t)
+	write(t, p.to+"/another")
+
+	for i, name := range []string{key, other, oldest} {
+		putCache(t, p.to, name, past.Add(-time.Duration(i)*time.Hour), "file")
+	}
+
+	looks := 0
+	c.lstat = func(caches *os.Root, path string) (os.FileInfo, error) {
+		info, err := caches.Lstat(path)
+
+		// The cache goes when it was looked at and before it is marked.
+		looks++
+		if looks == 2 {
+			must(t, os.Rename(p.to+"/"+key, p.outside+"/"+key))
+		}
+
+		return info, err
+	}
+
+	unknown, err := c.Used(t.Context())
+	if !errors.Is(err, fs.ErrNotExist) || !strings.Contains(err.Error(), "could not be marked as used") {
+		t.Errorf("error = %v, want that the use was not recorded", err)
+	}
+
+	assertSame(t, "what is unknown", unknown, []string{"another"})
+
+	for _, name := range []string{other, oldest} {
+		readCache(t, p.to+"/"+name)
+	}
 }
 
 // Root may rename in every folder.
