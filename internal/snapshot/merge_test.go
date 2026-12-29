@@ -51,15 +51,31 @@ func all(changes ...change) change {
 	}
 }
 
+func writeLines(repo *gittest.Repo) {
+	repo.Write("lines", lines)
+	repo.Commit("start")
+}
+
+var commonStart = &template{make: writeLines}
+
 // diverged returns a repository whose base, main, and whose commit, on the
-// branch work, each have a change of their own on top of a common start.
+// branch work, each have a change of their own on top of a common start. Without
+// a start of its own, that is the file lines alone.
 func diverged(t *testing.T, start, onBase, onWork change, initArgs ...string) (repo *gittest.Repo, commit, base string) {
 	t.Helper()
 
-	repo = gittest.New(t, initArgs...)
-	repo.Write("lines", lines)
-	start(repo)
-	repo.Commit("start")
+	if len(initArgs) == 0 {
+		repo, _ = commonStart.copy(t)
+	} else {
+		repo = gittest.New(t, initArgs...)
+		writeLines(repo)
+	}
+
+	if start != nil {
+		start(repo)
+		repo.Commit("start of this test")
+	}
+
 	repo.Checkout("work")
 	onWork(repo)
 	commit = repo.Commit("on work")
@@ -125,9 +141,7 @@ func assertMerged(t *testing.T, store *Store, repo *gittest.Repo, commit, base s
 		t.Errorf("the merge commit and its parents are %s, want the parents %s and %s", facts, base, commit)
 	}
 
-	if _, err := store.Exact(t.Context(), got.Commit); err != nil {
-		t.Errorf("the store cannot use the merge commit: %v", err)
-	}
+	assertUsable(t, store, got.Commit)
 
 	return got
 }
@@ -157,21 +171,21 @@ func TestMergeIsWhatGitMerges(t *testing.T) {
 	theirs, ours := writes("lines", "base\n"), writes("lines", "work\n")
 
 	for name, test := range map[string]struct{ start, onBase, onWork change }{
-		"different files":          {nothing, writes("a", "a\n"), writes("b", "b\n")},
-		"one file":                 {nothing, top, bottom},
-		"the same change":          {nothing, top, all(top, writes("b", "b\n"))},
-		"nothing new on the base":  {nothing, nothing, top},
-		"the same files":           {nothing, top, top},
-		"renamed and changed":      {nothing, runs("mv", "lines", "moved"), top},
+		"different files":          {nil, writes("a", "a\n"), writes("b", "b\n")},
+		"one file":                 {nil, top, bottom},
+		"the same change":          {nil, top, all(top, writes("b", "b\n"))},
+		"nothing new on the base":  {nil, nothing, top},
+		"the same files":           {nil, top, top},
+		"renamed and changed":      {nil, runs("mv", "lines", "moved"), top},
 		"a folder that was moved":  {manyFiles("old"), runs("mv", "old", "new"), writes("old/file1", "changed\n1\n"+lines)},
-		"a mode and a change":      {nothing, executable("lines"), top},
+		"a mode and a change":      {nil, executable("lines"), top},
 		"a file that was removed":  {writes("a", "a\n"), runs("rm", "--quiet", "a"), top},
 		"a file becomes a folder":  {writes("a", "a\n"), all(runs("rm", "--quiet", "a"), writes("a/b", "b\n")), top},
 		"a binary file":            {writes("a", "a\x00a"), writes("a", "a\x00b"), top},
-		"a submodule":              {nothing, addSubmodule("1"), top},
+		"a submodule":              {nil, addSubmodule("1"), top},
 		"a union":                  {writes(".gitattributes", "lines merge=union\n"), theirs, ours},
 		"a union in a folder":      {all(writes("in/.gitattributes", "a merge=union\n"), writes("in/a", "")), writes("in/a", "base\n"), writes("in/a", "work\n")},
-		"a union new on the base":  {nothing, all(writes(".gitattributes", "lines merge=union\n"), theirs), ours},
+		"a union new on the base":  {nil, all(writes(".gitattributes", "lines merge=union\n"), theirs), ours},
 		"a driver nobody has":      {writes(".gitattributes", "lines merge=custom\n"), top, bottom},
 		"an attributes folder":     {writes(".gitattributes/file", "lines merge=union\n"), top, bottom},
 		"unusual names":            {writes("é \"\\\t\nx", lines), writes("é \"\\\t\nx", "top\n"+lines), writes("é \"\\\t\nx", lines+"bottom\n")},
@@ -197,15 +211,15 @@ func TestMergeRefusesConflicts(t *testing.T) {
 		start, onBase, onWork change
 		paths                 []string
 	}{
-		"content":          {nothing, theirs, ours, []string{"lines"}},
-		"modify, delete":   {nothing, theirs, runs("rm", "--quiet", "lines"), []string{"lines"}},
-		"delete, modify":   {nothing, runs("rm", "--quiet", "lines"), ours, []string{"lines"}},
-		"rename, rename":   {nothing, runs("mv", "lines", "a"), runs("mv", "lines", "b"), []string{"lines", "a", "b"}},
-		"rename, delete":   {nothing, runs("mv", "lines", "a"), runs("rm", "--quiet", "lines"), []string{"a"}},
-		"add, add":         {nothing, writes("a", "base\n"), writes("a", "work\n"), []string{"a"}},
-		"file and folder":  {nothing, writes("a", "base\n"), writes("a/b", "work\n"), []string{"a~BASE"}},
-		"file and link":    {nothing, writes("a", "base\n"), links("elsewhere", "a"), []string{"a"}},
-		"added with modes": {nothing, writes("a", "a\n"), all(writes("a", "a\n"), executable("a")), []string{"a"}},
+		"content":          {nil, theirs, ours, []string{"lines"}},
+		"modify, delete":   {nil, theirs, runs("rm", "--quiet", "lines"), []string{"lines"}},
+		"delete, modify":   {nil, runs("rm", "--quiet", "lines"), ours, []string{"lines"}},
+		"rename, rename":   {nil, runs("mv", "lines", "a"), runs("mv", "lines", "b"), []string{"lines", "a", "b"}},
+		"rename, delete":   {nil, runs("mv", "lines", "a"), runs("rm", "--quiet", "lines"), []string{"a"}},
+		"add, add":         {nil, writes("a", "base\n"), writes("a", "work\n"), []string{"a"}},
+		"file and folder":  {nil, writes("a", "base\n"), writes("a/b", "work\n"), []string{"a~BASE"}},
+		"file and link":    {nil, writes("a", "base\n"), links("elsewhere", "a"), []string{"a"}},
+		"added with modes": {nil, writes("a", "a\n"), all(writes("a", "a\n"), executable("a")), []string{"a"}},
 		"binary":           {writes("a", "a\x00a"), writes("a", "a\x00b"), writes("a", "a\x00c"), []string{"a"}},
 		"submodule":        {addSubmodule("1"), addSubmodule("2"), addSubmodule("3"), []string{"sub"}},
 		"new in a folder that was moved": {
@@ -216,7 +230,7 @@ func TestMergeRefusesConflicts(t *testing.T) {
 			writes("old/another", "another\n"), nil,
 		},
 		"attributes that forbid it":     {writes(".gitattributes", "lines -merge\n"), writes("lines", "top\n"+lines), writes("lines", lines+"bottom\n"), []string{"lines"}},
-		"attributes only on the branch": {nothing, theirs, all(writes(".gitattributes", "lines merge=union\n"), ours), []string{"lines"}},
+		"attributes only on the branch": {nil, theirs, all(writes(".gitattributes", "lines merge=union\n"), ours), []string{"lines"}},
 		// Git stores the target of a link as if it were its content.
 		"attributes as a link's target": {links("lines merge=union", ".gitattributes"), theirs, ours, []string{"lines"}},
 		"attributes in a link":          {all(writes("target", "lines merge=union\n"), links("target", ".gitattributes")), theirs, ours, []string{"lines"}},
@@ -266,7 +280,7 @@ func TestMergeNamesOnlySomeConflicts(t *testing.T) {
 				}
 			}
 
-			repo, commit, base := diverged(t, nothing, many("base\n"), many("work\n"))
+			repo, commit, base := diverged(t, nil, many("base\n"), many("work\n"))
 			_, err := opened(t, repo).Merge(t.Context(), commit, base)
 
 			if !errors.Is(err, ErrConflict) || !strings.HasSuffix(err.Error(), want) || strings.Count(err.Error(), "\n  \"") != maxConflicts {
@@ -564,7 +578,7 @@ func TestMergeWithIncompleteAncestor(t *testing.T) {
 func TestMergeInPartialClone(t *testing.T) {
 	t.Parallel()
 
-	origin, commit, base := diverged(t, nothing, writes("lines", "top\n"+lines), writes("lines", lines+"bottom\n"))
+	origin, commit, base := diverged(t, nil, writes("lines", "top\n"+lines), writes("lines", lines+"bottom\n"))
 	origin.Git("checkout", "--quiet", "--detach", base)
 	origin.Git("rm", "--quiet", "lines")
 	origin.Write("other", "")
@@ -761,6 +775,9 @@ func TestMergeWhenGitMisbehaves(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	repo, commit, base := simple(t)
+	tree := repo.Git("rev-parse", base+"^{tree}")
+
 	for name, test := range map[string]struct {
 		command, answer, want string
 		conflict              bool
@@ -783,8 +800,7 @@ func TestMergeWhenGitMisbehaves(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			repo, commit, base := simple(t)
-			answer := strings.NewReplacer("TREE", repo.Git("rev-parse", base+"^{tree}"), "BASE", base).Replace(test.answer)
+			answer := strings.NewReplacer("TREE", tree, "BASE", base).Replace(test.answer)
 			fake := script(t, "git", "case \" $* \" in *'"+test.command+"'*) "+answer+" ;; esac\nexec '"+installed+"' \"$@\"\n")
 			run := prepared(t, repo, t.TempDir(), "PATH="+filepath.Dir(fake))
 
@@ -895,6 +911,33 @@ func TestExplainFailedMergeKeepsWhatIsNotAnAnswer(t *testing.T) {
 			if got := explainFailedMerge(t.Context(), check, []string{"ancestor"}, test.merge); !errors.Is(got, reason) || got.Error() != reason.Error() {
 				t.Errorf("%s, says %s: error = %v, want it as it is", name, place, got)
 			}
+		}
+	}
+}
+
+// The first ancestor that cannot be read does not end the search, because another
+// can say what to do.
+func TestExplainFailedMergeAsksAboutEveryAncestor(t *testing.T) {
+	t.Parallel()
+
+	answer := &git.CommandError{ExitCode: 128, Stderr: "reason"}
+
+	for last, want := range map[error]error{ErrIncompleteCommit: ErrIncompleteCommit, ErrUnreadable: ErrUnreadable, nil: ErrUnreadable} {
+		var asked []string
+
+		check := func(_ context.Context, commit string) error {
+			asked = append(asked, commit)
+
+			if commit == "first" {
+				return fmt.Errorf("first: %w", ErrUnreadable)
+			}
+
+			return last
+		}
+
+		got := explainFailedMerge(t.Context(), check, []string{"first", "last"}, answer)
+		if !errors.Is(got, want) || !strings.Contains(got.Error(), "reason") || len(asked) != 2 {
+			t.Errorf("when the last gives %v: error = %v after asking about %q, want %v and git's reason", last, got, asked, want)
 		}
 	}
 }
