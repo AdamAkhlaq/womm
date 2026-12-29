@@ -1,6 +1,7 @@
 package cleancopy
 
 import (
+	"cmp"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -83,6 +84,7 @@ var models string
 type model struct {
 	once   sync.Once
 	name   string
+	format string
 	commit string
 }
 
@@ -92,7 +94,7 @@ func (m *model) copied(t *testing.T, fill func(repo *gittest.Repo) string) *gitt
 	made := filepath.Join(models, m.name)
 
 	m.once.Do(func() {
-		repo := gittest.NewIn(t, made)
+		repo := gittest.NewIn(t, made, "--object-format="+cmp.Or(m.format, "sha1"))
 		m.commit = fill(repo)
 	})
 
@@ -278,6 +280,17 @@ func TestCannotInitialise(t *testing.T) {
 	assertNothingLeft(t, source)
 }
 
+// topOf opens a folder as womm opens a copy.
+func topOf(t *testing.T, path string) *os.Root {
+	t.Helper()
+
+	top, err := openTop(path)
+	must(t, err)
+	t.Cleanup(func() { _ = top.Close() })
+
+	return top
+}
+
 // Git would run with a configuration that a filter wrote.
 func TestOwnFilesComeBeforeGit(t *testing.T) {
 	t.Parallel()
@@ -288,7 +301,7 @@ func TestOwnFilesComeBeforeGit(t *testing.T) {
 	before := &observation{files: map[string][]byte{".git/config": []byte("content")}}
 
 	// This has no git to run.
-	err := before.confirm(t.Context(), plain.commit, &git.Repository{Root: top}, nil)
+	err := before.confirm(t.Context(), plain.commit, &git.Repository{Root: top}, topOf(t, top), nil)
 	if !errors.Is(err, ErrAltered) {
 		t.Errorf("error = %v, want %v", err, ErrAltered)
 	}
