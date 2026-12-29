@@ -20,7 +20,6 @@ var sha256Pattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // Fingerprint is a SHA-256 made by this package. Two of them can be compared with
 // ==. The zero value is none, and its text is neither a key nor accepted by Parse.
-// Store what String returns, because encoding/json writes a Fingerprint as {}.
 type Fingerprint struct {
 	sum [sha256.Size]byte
 }
@@ -33,7 +32,7 @@ func Parse(text string) (Fingerprint, error) {
 		return Fingerprint{}, ErrMalformed
 	}
 
-	if _, err := hex.Decode(read.sum[:], []byte(text)); err != nil || read == (Fingerprint{}) {
+	if _, err := hex.Decode(read.sum[:], []byte(text)); err != nil || read.IsZero() {
 		return Fingerprint{}, ErrMalformed
 	}
 
@@ -42,11 +41,34 @@ func Parse(text string) (Fingerprint, error) {
 
 // String returns 64 lowercase hexadecimal characters.
 func (f Fingerprint) String() string {
-	if f == (Fingerprint{}) {
+	if f.IsZero() {
 		return "no fingerprint"
 	}
 
 	return hex.EncodeToString(f.sum[:])
+}
+
+// IsZero reports whether f is none. A reader of stored fingerprints must ask,
+// because encoding/json leaves the zero value for null and for a missing field.
+func (f Fingerprint) IsZero() bool { return f == Fingerprint{} }
+
+// MarshalText returns what String does, and an error for the zero value.
+func (f Fingerprint) MarshalText() ([]byte, error) {
+	if f.IsZero() {
+		return nil, refuse("there is none to store")
+	}
+
+	return []byte(f.String()), nil
+}
+
+// UnmarshalText does what Parse does.
+func (f *Fingerprint) UnmarshalText(text []byte) error {
+	read, err := Parse(string(text))
+	if err == nil {
+		*f = read
+	}
+
+	return err
 }
 
 // InputError means that no fingerprint was made, because the caller gave something

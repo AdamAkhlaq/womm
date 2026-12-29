@@ -3,10 +3,12 @@ package fingerprint
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"math/rand/v2"
 	"reflect"
 	"slices"
@@ -63,6 +65,13 @@ func TestGoldenValues(t *testing.T) {
 	long := example()
 	long.Files = Files{{"yarn.lock", "120000", long1}, {"lib", "160000", long2}}
 
+	edges := example()
+	edges.Definition.Run = manyBytes("x")
+	edges.Environment.Set[0].Value = SetTo("")
+	edges.Environment.Inherited[0].Value = SetTo("")
+	edges.Copied[0].Content = ContentOf(nil)
+	edges.Copied[1].Content = ContentOf([]byte(manyBytes("x")))
+
 	for name, test := range map[string]struct {
 		input *SetupInput
 		want  string
@@ -70,6 +79,7 @@ func TestGoldenValues(t *testing.T) {
 		"smallest":       {smallest(), "e58e935a487e87949471ff9c21db152d7141cf918c5e869d442c003a02cb630b"},
 		"example":        {example(), "b8344e5319fbe39e0d5650027493eb0c4a547593163dacbf9e1934b16cba1bad"},
 		"SHA-256 object": {long, "18b02fcb64e5c3bb92287f65e0c38559475b654650b333f35965cc2603f5003f"},
+		"long and empty": {edges, "4ec1fc375a9dfd37e96c4b4379303e88a61efa783756b6e80a381a2d90a6ed2f"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -103,7 +113,7 @@ func changes() []change {
 		{"file now a link", "Files.Mode", "Files", func(i *SetupInput) { i.Files[0].Mode = "120000" }},
 		{"file now a submodule", "Files.Mode", "Files", func(i *SetupInput) { i.Files[0].Mode = "160000" }},
 		{"content of a file", "Files.Hash", "Files", func(i *SetupInput) { i.Files[0].Hash = id2 }},
-		{"object format", "Files.Hash", "Files", func(i *SetupInput) { i.Files[0].Hash = long1 }},
+		{"object format", "Files.Hash", "Files", func(i *SetupInput) { i.Files[0].Hash, i.Files[1].Hash = long1, long2 }},
 		{"two files swapped", "Files.Hash", "Files", func(i *SetupInput) { i.Files[0].Hash, i.Files[1].Hash = id2, id1 }},
 		{"one file less", "Files.Path", "Files", func(i *SetupInput) { i.Files = i.Files[:1] }},
 
@@ -279,6 +289,97 @@ func TestInputsThatLookAlike(t *testing.T) {
 	}
 }
 
+// manyBytes is longer than 16 bits can count.
+func manyBytes(end string) string { return strings.Repeat("a", 70_000) + end }
+
+func TestAllOfALongTextCounts(t *testing.T) {
+	t.Parallel()
+
+	of := func(end string) map[string]encoding {
+		return map[string]encoding{
+			"command": encoded(t, (&SetupDefinition{Run: manyBytes(end)}).encode),
+			"value":   encoded(t, Environment{Set: []Variable{{"A", SetTo(manyBytes(end))}}}.encode),
+			"content": encoded(t, CopiedFiles{{"a", ContentOf([]byte(manyBytes(end))), false}}.encode),
+		}
+	}
+
+	other := of("y")
+	for name, e := range of("x") {
+		if bytes.Equal(e, other[name]) {
+			t.Errorf("the end of a long %s does not count", name)
+		}
+	}
+
+	// No text can be long enough to show that no part of its length is lost.
+	var e encoding
+
+	e.count(math.MaxInt)
+
+	if want := binary.BigEndian.AppendUint64(nil, math.MaxInt); !bytes.Equal(e, want) {
+		t.Errorf("got %x, want %x", e, want)
+	}
+}
+
+func TestCacheKey(t *testing.T) {
+	t.Parallel()
+
+	one, two := setupOf(t, example()), setupOf(t, smallest())
+	keys := map[string]string{}
+
+	for _, test := range []struct {
+		setup Setup
+		path  string
+	}{
+		{one, "/copies/a"}, {two, "/copies/a"}, {one, "/copies/b"}, {one, "/copies/a/copies/b"}, {one, "/copies"}, {one, "/"},
+	} {
+		key, err := test.setup.CacheKey(test.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err = Parse(key); err != nil {
+			t.Errorf("%q is not a key: %v", key, err)
+		}
+
+		if other, found := keys[key]; found {
+			t.Errorf("%s has the key of %s", test.path, other)
+		}
+
+		keys[key] = test.path
+	}
+
+	// It changes with formatVersion, as those of TestGoldenValues do.
+	if got, _ := one.CacheKey("/copies/a"); got != "27a85d8f694bd08d7fea1512fe94751cfa0f33c9f0a11ea1554dac28f346b054" {
+		t.Errorf("got %s", got)
+	}
+}
+
+func TestCacheKeyRefuses(t *testing.T) {
+	t.Parallel()
+
+	good, forgotten := setupOf(t, example()), setupOf(t, example())
+	forgotten.Fingerprint = Fingerprint{}
+
+	for name, test := range map[string]struct {
+		setup Setup
+		path  string
+		want  string
+	}{
+		"no setup":       {Setup{}, "/copies/a", "there is none"},
+		"only parts":     {forgotten, "/copies/a", "there is none"},
+		"no path":        {good, "", `clean copy, "", is not an absolute path`},
+		"relative path":  {good, "copies/a", "is not an absolute path"},
+		"needless slash": {good, "/copies/a/", "in its simplest form"},
+	} {
+		key, err := test.setup.CacheKey(test.path)
+		if _, ok := errors.AsType[*InputError](err); !ok || key != "" {
+			t.Errorf("%s: got the key %q and the error %v, want an *InputError", name, key, err)
+		} else if !strings.Contains(err.Error(), test.want) {
+			t.Errorf("%s: got %q, want it to contain %q", name, err, test.want)
+		}
+	}
+}
+
 func encoded(t *testing.T, encode func() (encoding, error)) encoding {
 	t.Helper()
 
@@ -342,8 +443,9 @@ func randomParts(random *rand.Rand) []randomPart {
 	versions := Versions(list(random, func(*rand.Rand) Version { return Version{"v" + text(random), pick(random, long1, long2)} }))
 	machine := Machine{pick(random, "a", "aa", "b"), pick(random, "a", "aa", "b")}
 
+	ids := pick(random, []string{id1, id2}, []string{long1, long2})
 	files := Files(named(random, func(name string) File {
-		return File{name, pick(random, "100644", "100755", "120000", "160000"), pick(random, id1, id2, long1)}
+		return File{name, pick(random, "100644", "100755", "120000", "160000"), pick(random, ids...)}
 	}))
 	copied := CopiedFiles(named(random, func(name string) CopiedFile {
 		return CopiedFile{name, ContentOf([]byte(text(random))), random.IntN(2) == 0}
@@ -415,6 +517,7 @@ func TestRefusedInputs(t *testing.T) {
 		"file given twice":        {func(i *SetupInput) { i.Files = append(i.Files, i.Files[0]) }, `the file "yarn.lock" is given twice`},
 		"file without an id":      {func(i *SetupInput) { i.Files[0].Hash = "" }, `the file "yarn.lock" has no full object id`},
 		"short id":                {func(i *SetupInput) { i.Files[0].Hash = id1[:39] }, "no full object id"},
+		"ids of two kinds":        {func(i *SetupInput) { i.Files[0].Hash = long1 }, `the files "a.lock" and "yarn.lock" have object ids of two kinds`},
 		"id in capitals":          {func(i *SetupInput) { i.Files[0].Hash = strings.ToUpper(id1) }, "no full object id"},
 		"folder":                  {func(i *SetupInput) { i.Files[0].Mode = "040000" }, `has the mode "040000"`},
 		"file without a mode":     {func(i *SetupInput) { i.Files[0].Mode = "" }, `has the mode ""`},

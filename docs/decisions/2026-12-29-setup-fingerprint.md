@@ -12,6 +12,27 @@ Every doubt is settled by the first principle, never a false pass. Two setups th
 - **Each part has a hash of its own,** and the setup fingerprint is the hash of the six labels and hashes. The record of a pass can then store each part, and `womm --dry-run` can say which one changed. No value has to be stored for that.
 - **The parts** are the definition, the files, the versions, the machine type, the environment and the copied files. The label is part of the hash, so an empty list of files and an empty list of copied files have different hashes.
 
+## The format, version 1
+
+A number is eight bytes, the highest first. A text is its length in bytes as a number, and then its bytes. A list is the number of its entries as a number, and then the entries. A yes is the number 1 and a no the number 0. Nothing else stands between fields.
+
+Everything that is hashed starts with the text `womm`, the number 1, which is the format version, and its label as a text. Then come the fields, in this order:
+
+| What | Label | Fields |
+| --- | --- | --- |
+| Definition | `setup definition` | `setup.run` as a text, the list of `setup.files` as texts, the list of `setup.cache` as texts |
+| Files | `files` | A list. For each file: its path, its mode as six digits such as `100644`, `sha1` or `sha256`, and its object id. All four are texts |
+| Versions | `versions` | A list. For each command: the command and the SHA-256 of its output, both as texts |
+| Machine type | `machine` | The operating system and the processor type, both as texts |
+| Environment | `environment` | A list for `env.set` and then one for `env.inherit`. For each variable: its name as a text, whether it is set as a yes or a no, and if it is set, its value as a text. Nothing follows a no |
+| Copied files | `copied files` | A list. For each file: its path as a text, the SHA-256 of its content as a text, and whether it is executable as a yes or a no |
+| Setup fingerprint | `setup` | For each of the six parts above, in that order: its name and its hash, both as texts. The names are `definition`, `files`, `versions`, `machine`, `environment` and `copied files` |
+| Key of a setup cache | `setup cache` | The setup fingerprint and the path of the clean copy, both as texts |
+
+- **Hashes that womm was given as characters stay so:** an object id is a text of 40 or 64 lowercase hexadecimal characters, and the hash of an output one of 64. The hashes that this package makes, which are those of the content of a `copy` file, of the parts and of the setup, are texts of the 32 bytes themselves.
+- **The definition has two labels.** It is hashed under `setup definition`, because a check will have a definition of another form, and the setup fingerprint calls it `definition`. The other five have the same label in both places.
+- **The order:** files, copied files and the variables of each list are sorted by the bytes of their path or name. All other lists stay as they are given.
+
 ## What counts
 
 - **Patterns count as text, in their order.** Another list in `setup.files` that selects the same files gives another fingerprint. That costs a cache. Comparing only what is selected would be right too, but a changed list is a changed setup to its reader, and the last pattern that matches decides, so the order has a meaning.
@@ -32,11 +53,13 @@ Each of these is a mistake of the caller. No fingerprint is made, and the error 
 - **A `copy` file whose content was not read,** and a variable of which nobody said whether it is set. Both have types whose zero value means that it was forgotten. So reading a file is the caller's work, and so is its error.
 - **A path or a name that is empty or given twice** in a list where each must be there once.
 - **Patterns in `setup.files` without any file, and files without a pattern.** Files that were never gathered would look like files that never change.
+- **Object ids of both kinds in one input.** One repository has only one kind.
 - **No command, no machine type, an object id that is not a full one, a mode that git gives to no file, and an output that is not a SHA-256.**
 
 ## The type, and secrets
 
-- **A `Fingerprint` is made by this package only.** Its bytes are not exported, and `Parse` accepts nothing but 64 lowercase hexadecimal characters. The zero value stands for none. Its text is `no fingerprint`, which `internal/setupcache` refuses as a key, and `Parse` refuses 64 zeros. `encoding/json` would write a `Fingerprint` as `{}`, so what is stored is its text.
+- **A `Fingerprint` is made by this package only.** Its bytes are not exported, and `Parse` accepts nothing but 64 lowercase hexadecimal characters. The zero value stands for none. Its text is `no fingerprint`, which `internal/setupcache` refuses as a key, and `Parse` refuses 64 zeros.
+- **In JSON a `Fingerprint` is its text.** Writing the zero value is an error, and reading does what `Parse` does. Without that, `encoding/json` would write `{}` and read it back as zeros, and two such records would look equal. One case stays open: for `null` and for a missing field, `encoding/json` calls nothing and leaves the zero value without an error. So whatever reads a record in milestone 3 must refuse it when `IsZero` is true for any of its fingerprints.
 - **No value of a variable and nothing about the content of a `copy` file is shown,** in an error or when somebody prints an input. Both are kept behind a pointer to a string, which `fmt` and `log/slog` do not follow. A `String` method would not be enough, because `fmt` does not call it on what lies in an unexported field, and a pointer to an array is followed for some verbs. A name with a `=` in it may hold a value, so the error does not repeat it.
 - **A hash is not a secret kept safe.** Whoever can read the hash of a short value can guess the value. The plan stores hashes with the passes, in a folder that only the user can read.
 
@@ -49,11 +72,15 @@ Each of these is a mistake of the caller. No fingerprint is made, and the error 
 ## What is not noticed
 
 - **What `setup.files` does not list.** The plan names this as a known trade-off. A symbolic link is one case that is easy to miss: git stores only where it leads, so when a listed `requirements.txt` leads to `deps/requirements.txt`, a change of the second is not noticed unless it is listed too. The user documentation should say so.
-- **Variables that womm always passes,** such as `PATH`, as the plan has it. A tool that they lead to belongs in `versions`.
+- **Variables that womm always passes,** as the plan has it. A tool that `PATH` leads to belongs in `versions`. womm's own are among them: `WOMM_RUN_ID`, `WOMM_ROOT` and the port numbers in `WOMM_PORT_<NAME>`. So when setup writes a port number or the run id into a folder that is cached, a later run gets the old one back. `WOMM_ROOT` is safe, because the key of the cache covers it. The user documentation should say so.
 
 ## What the caller owes
 
-- **The path of the clean copy is not in the fingerprint.** The plan keys a cache by both. A fingerprint always has 64 characters as text, so the SHA-256 of that text followed by the path is a key in which nothing can move from one to the other.
+- **The key of a cache comes from `Setup.CacheKey`** and is never put together by hand. The plan keys a cache by the fingerprint and the path of the clean copy, and the method joins them. It refuses a setup without a fingerprint, because hashing the text of the zero value with a path would give a key in the right form that every setup at that path shares. It also refuses a path that is not absolute or not in its simplest form. The path must be the same text that `setupcache.Options.Copy` gets.
 - **The files** are the entries of the snapshot's tree whose paths `pattern.List.Select` returns for `setup.files`, with `womm.yml` left out unless it is named, as for a check. When `Select` returns an error, there is no fingerprint.
 - **The values of the variables** must be those that the commands received. `internal/runenv` holds them, kept apart as this package needs them, and has no method yet that returns them.
 - **The content of the `copy` files** is what `copyfiles.Copy` returns. It should be hashed at once with `ContentOf` and then let go.
+
+## Still open
+
+A project can have `setup.files: ['!a']` when it has no `setup.cache`. The config accepts that, and the list selects nothing, so `Select` returns an error and there is no setup fingerprint. Without a cache nobody needs one yet. But the fingerprint of every check will cover that of the setup, so the pull request that needs it has to decide what such a project gets.

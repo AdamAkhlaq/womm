@@ -1,6 +1,8 @@
 package fingerprint
 
 import (
+	"encoding/json"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -61,6 +63,50 @@ func TestParseRefuses(t *testing.T) {
 				t.Errorf("got the fingerprint %s with an error", read)
 			}
 		})
+	}
+}
+
+func TestSetupInJSON(t *testing.T) {
+	t.Parallel()
+
+	made := setupOf(t, example())
+
+	text, err := json.Marshal(made)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if want := `{"Fingerprint":"` + made.Fingerprint.String() + `","Definition":"` + made.Definition.String() + `",`; !strings.HasPrefix(string(text), want) {
+		t.Errorf("got %s, want it to start with %s", text, want)
+	}
+
+	var read Setup
+	if err = json.Unmarshal(text, &read); err != nil || read != made {
+		t.Errorf("read %v and the error %v, want %v", read, err, made)
+	}
+
+	made.Copied = Fingerprint{}
+
+	_, err = json.Marshal(made)
+	if _, ok := errors.AsType[*InputError](err); !ok {
+		t.Errorf("a part that is missing gives the error %v, want an *InputError", err)
+	}
+
+	for _, stored := range []string{`{}`, `""`, `"no fingerprint"`, `"` + strings.Repeat("0", 64) + `"`} {
+		kept := read.Files
+		if err := json.Unmarshal([]byte(stored), &kept); err == nil || kept != read.Files {
+			t.Errorf("%s was read as %s, with the error %v", stored, kept, err)
+		}
+	}
+
+	// No error is possible here, so a reader has to ask.
+	var missing Setup
+	if err := json.Unmarshal([]byte(`{"Fingerprint":null}`), &missing); err != nil || !missing.Fingerprint.IsZero() || !missing.Files.IsZero() {
+		t.Errorf("read %v and the error %v, want zero values", missing, err)
+	}
+
+	if read.Fingerprint.IsZero() {
+		t.Error("a fingerprint that was read counts as none")
 	}
 }
 

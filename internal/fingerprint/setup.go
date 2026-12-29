@@ -1,6 +1,7 @@
 package fingerprint
 
 import (
+	"path/filepath"
 	"slices"
 	"strings"
 )
@@ -59,6 +60,23 @@ func OfSetup(input *SetupInput) (Setup, error) {
 	return setup, nil
 }
 
+// CacheKey returns the key of the setup cache for the clean copy at a path, which
+// is the text that setupcache.Options.Copy gets. It is for setups that OfSetup made.
+func (s *Setup) CacheKey(cleanCopy string) (string, error) {
+	switch {
+	case s.Fingerprint.IsZero():
+		return "", refuse("the key of a setup cache needs that of the setup, and there is none")
+	case !filepath.IsAbs(cleanCopy) || filepath.Clean(cleanCopy) != cleanCopy:
+		return "", refuse("the path of the clean copy, %q, is not an absolute path in its simplest form", cleanCopy)
+	}
+
+	e := newEncoding("setup cache")
+	e.text(string(s.Fingerprint.sum[:]))
+	e.text(cleanCopy)
+
+	return e.fingerprint().String(), nil
+}
+
 func (d *SetupDefinition) encode() (encoding, error) {
 	if d.Run == "" {
 		return nil, refuse("setup has no command")
@@ -89,6 +107,8 @@ func (f Files) encode() (encoding, error) {
 		switch {
 		case format == "":
 			return nil, refuse("the file %q has no full object id", file.Path)
+		case format != objectFormat(files[0].Hash):
+			return nil, refuse("the files %q and %q have object ids of two kinds", files[0].Path, file.Path)
 		case !slices.Contains([]string{"100644", "100755", "120000", "160000"}, file.Mode):
 			return nil, refuse("the file %q has the mode %q, which git gives to no file", file.Path, file.Mode)
 		}
