@@ -27,12 +27,17 @@ const helpText = `womm - Works On My Machine
 
 Run your checks locally. Mark the commit on GitHub only if they pass.
 
-This is an early build that cannot run checks yet.
+This is an early build that cannot mark a commit yet.
 
 Usage:
+  womm --no-mark     run the checks of the last commit, and mark nothing
   womm logs [name]   show the output of the last run in this folder
   womm --version     print the version
   womm --help        print this help
+
+With --no-mark:
+  --base <branch>    test the commit as merged into this branch of origin
+  --base none        test the commit exactly as it is
 `
 
 // Main runs womm with the given arguments, without the program name, and
@@ -50,44 +55,68 @@ func Main(ctx context.Context, args []string, process *Process) int {
 	}
 
 	flags := flag.NewFlagSet("womm", flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
 	showVersion := flags.Bool("version", false, "")
 
-	err := flags.Parse(args)
+	var chosen runFlags
+
+	chosen.addTo(flags)
+
+	names, err := parse(flags, args)
 	switch {
 	case errors.Is(err, flag.ErrHelp):
 		return printResult(stdout, stderr, helpText)
 	case err != nil:
 		return usageError(stderr, "womm", err.Error())
-	case flags.NArg() > 0:
-		return usageError(stderr, "womm", fmt.Sprintf("unexpected argument %q", flags.Arg(0)))
+	case len(names) > 0:
+		return usageError(stderr, "womm", fmt.Sprintf("unexpected argument %q", names[0]))
 	case *showVersion:
 		return printResult(stdout, stderr, "womm "+currentVersion()+"\n")
 	default:
-		return usageError(stderr, "womm", "this build cannot run checks yet")
+		return runChecks(ctx, &chosen, process)
 	}
 }
 
 // parse returns the arguments that are not flags. Unlike the flag package alone,
-// it also accepts flags after them, up to an argument "--".
+// it also accepts flags after them, up to an argument "--" that is not the value
+// of a flag.
 func parse(flags *flag.FlagSet, args []string) (names []string, err error) {
 	flags.SetOutput(io.Discard)
 
-	for {
-		if err := flags.Parse(args); err != nil {
+	for len(args) > 0 {
+		switch {
+		case args[0] == "--":
+			return append(names, args[1:]...), nil
+		case !strings.HasPrefix(args[0], "-") || args[0] == "-":
+			names, args = append(names, args[0]), args[1:]
+
+			continue
+		}
+
+		size := 1
+		if takesNext(flags, args[0]) {
+			size = min(2, len(args))
+		}
+
+		if err := flags.Parse(args[:size]); err != nil {
 			return nil, err
 		}
 
-		rest := flags.Args()
-
-		last := len(args) - len(rest) - 1
-		if len(rest) == 0 || last >= 0 && args[last] == "--" {
-			return append(names, rest...), nil
-		}
-
-		names = append(names, rest[0])
-		args = rest[1:]
+		args = args[size:]
 	}
+
+	return names, nil
+}
+
+// takesNext reports whether the value of a flag is the argument after it.
+func takesNext(flags *flag.FlagSet, arg string) bool {
+	found := flags.Lookup(strings.TrimPrefix(arg[1:], "-"))
+	if found == nil {
+		return false
+	}
+
+	onOff, ok := found.Value.(interface{ IsBoolFlag() bool })
+
+	return !ok || !onOff.IsBoolFlag()
 }
 
 func printResult(stdout, stderr io.Writer, text string) int {
