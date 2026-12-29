@@ -33,7 +33,8 @@ var (
 	// commit lists.
 	ErrMalformedCommit = errors.New("git checked out something else than what this commit lists. Most likely one of the commit's folders holds its entries in the wrong order or one of them twice, which git itself never writes. `git fsck` in the project names the folder. Make the commit again with git and try again")
 	// ErrAltered means that something in the copy is of another kind than in the
-	// commit, or that its HEAD or a file of womm's in its .git has changed.
+	// commit, that the copy's .git holds a link or a special file, or that a file
+	// of womm's there has changed.
 	ErrAltered = errors.New("this is not as the checkout should have left it, although git reported no problem. Most likely a filter in your git configuration changed womm's clean copy while git wrote it. Correct or remove that filter and try again. If there is none, look for a path in the commit that differs from this one only in capitals or accents")
 	// ErrIncomplete means that the checkout left out a file, whatever git said.
 	ErrIncomplete = errors.New("this path of the commit is not in womm's clean copy, although git reported no problem. Try again. If it happens again, check the project with `git fsck`, and look for a path in the commit that differs from this one only in capitals or accents")
