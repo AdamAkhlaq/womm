@@ -10,17 +10,20 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/AdamAkhlaq/womm/internal/gittest"
 )
 
 var (
-	key   = strings.Repeat("0a", 32)
-	other = strings.Repeat("0b", 32)
+	key    = strings.Repeat("0a", 32)
+	other  = strings.Repeat("0b", 32)
+	oldest = strings.Repeat("0c", 32)
 )
 
 // caching returns a cache of node_modules in p.to for the copy in p.from, which has
@@ -256,6 +259,10 @@ func TestSaveWithTheRealSystem(t *testing.T) {
 		t.Errorf("error = %v for a closed folder: only on Linux is there a call that can fail", err)
 	}
 
+	if start := time.Now(); c.now().Before(start) {
+		t.Error("the clock is wrong")
+	}
+
 	if err := c.syncRecord(closed); err == nil {
 		t.Error("the record is not synced")
 	}
@@ -314,17 +321,44 @@ func (c *Cache) step(action func(nth int, point string)) {
 	}
 }
 
+// putCache makes a whole cache with some files, used at a given time, in far fewer steps
+// than a save.
+func putCache(t *testing.T, caches, name string, used time.Time, files ...string) {
+	t.Helper()
+
+	folder := caches + "/" + name
+	r := record{Version: layoutVersion, Key: name}
+	folders := map[string]bool{}
+
+	must(t, os.MkdirAll(folder+"/"+contentName, 0o700))
+
+	for _, file := range files {
+		write(t, folder+"/"+contentName+"/"+file)
+
+		r.Total.Files++
+		r.Total.Bytes += int64(len("in " + filepath.Base(file)))
+
+		for above := filepath.Dir(file); above != "."; above = filepath.Dir(above) {
+			folders[above] = true
+		}
+	}
+
+	r.Total.Folders = len(folders)
+
+	text, err := json.Marshal(r)
+	must(t, err, os.WriteFile(folder+"/"+recordName, text, 0o600), os.Chtimes(folder+"/"+recordName, used, used))
+}
+
 // prepareOld makes an old cache with the same key and content of its own, another
 // cache, and what a killed save left.
 func prepareOld(t *testing.T) (*Cache, places) {
 	t.Helper()
 
 	c, p := caching(t)
-	write(t, p.from+"/node_modules/old")
-	c.mustSave(t)
-	must(t, os.Rename(p.to+"/"+key, p.to+"/"+other))
-	c.mustSave(t)
-	must(t, os.Remove(p.from+"/node_modules/old"))
+	for _, name := range []string{key, other} {
+		putCache(t, p.to, name, past, "node_modules/a/file", "node_modules/file", "node_modules/old")
+	}
+
 	write(t, p.to+"/"+unfinished+"left/content/file")
 
 	return c, p
@@ -375,6 +409,8 @@ func TestInterruptedAtEveryStep(t *testing.T) {
 
 			for last := 1; ; last++ {
 				c, p := prepareOld(t)
+				putCache(t, p.to, oldest, past.Add(-time.Hour), "file")
+
 				ctx, cancel := context.WithCancel(t.Context())
 				point := ""
 
@@ -415,7 +451,7 @@ func TestInterruptedAtEveryStep(t *testing.T) {
 				assertKeys(t, p.to, key, other)
 			}
 
-			for _, point := range []string{"name taken away", "entry looked at", "file looked at", "content written", "content on the disk", "record written", "old cache out of the way", "cache in place"} {
+			for _, point := range []string{"name taken away", "entry looked at", "file looked at", "content written", "content on the disk", "record written", "old cache out of the way", "cache in place", "cache marked as used", "old cache taken away"} {
 				if !slices.Contains(points, point) {
 					t.Errorf("no step was %q in %q", point, points)
 				}
@@ -746,6 +782,45 @@ func TestInsideEachOther(t *testing.T) {
 	}
 }
 
+// Another program moves a link above one of the two folders after they were compared.
+func TestLinkMovedAfterTheComparison(t *testing.T) {
+	t.Parallel()
+
+	for name, move := range map[string]func(c *Cache, p places, link string) error{
+		"above the caches": func(c *Cache, p places, link string) error {
+			c.Folder = link + "/to"
+
+			return os.Mkdir(p.from+"/to", 0o700)
+		},
+		"above the copy": func(c *Cache, p places, link string) error {
+			c.Copy = link + "/from"
+
+			return errors.Join(os.Mkdir(p.from+"/from", 0o700), os.Mkdir(p.from+"/from/node_modules", 0o700), os.WriteFile(p.from+"/from/node_modules/wrong", nil, 0o600))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			c, p := caching(t)
+			link := p.outside + "/link"
+			must(t, os.Symlink(filepath.Dir(p.to), link), move(c, p, link))
+
+			c.reached = func(point string) {
+				if point == "places compared" {
+					must(t, os.Remove(link), os.Symlink(p.from, link))
+				}
+			}
+
+			gittest.AssertUnchanged(t, p.from, func() { c.mustSave(t) })
+			assertKeys(t, p.to, key)
+
+			if _, err := os.Lstat(p.to + "/" + key + "/" + contentName + "/node_modules/wrong"); err == nil {
+				t.Error("the cache holds what is in another folder")
+			}
+		})
+	}
+}
+
 func TestCapitalsLeadToTheSameFolder(t *testing.T) {
 	t.Parallel()
 
@@ -786,11 +861,14 @@ func TestUnknownLeftovers(t *testing.T) {
 		return listing
 	}
 
-	if _, err := c.Save(t.Context()); !errors.Is(err, syscall.EIO) || !strings.Contains(err.Error(), "In its folder") {
-		t.Errorf("error = %v, want one about the folder of all caches", err)
+	saved, err := c.Save(t.Context())
+	must(t, err)
+
+	if !errors.Is(saved.Left, syscall.EIO) || !strings.Contains(saved.Left.Error(), "In its folder") {
+		t.Errorf("left = %v, want one about the folder of all caches", saved.Left)
 	}
 
-	assertKeys(t, p.to)
+	assertKeys(t, p.to, key)
 }
 
 func TestNameNotTakenAway(t *testing.T) {
@@ -835,7 +913,12 @@ func TestFolderOfAllCachesIsReal(t *testing.T) {
 			must(t, os.Remove(p.to), put(p))
 
 			gittest.AssertUnchanged(t, p.outside, func() {
-				if _, err := c.Save(t.Context()); err == nil || !strings.Contains(err.Error(), p.to) && !strings.Contains(err.Error(), "clean copy") {
+				want := "its folder " + strconv.Quote(p.to) + " is not one"
+				if name == "link for the copy" {
+					want = "womm cannot use the clean copy"
+				}
+
+				if _, err := c.Save(t.Context()); err == nil || !strings.Contains(err.Error(), want) {
 					t.Errorf("error = %v, want one that says where", err)
 				}
 			})
@@ -960,8 +1043,12 @@ func TestFolderSwappedWhileRemoved(t *testing.T) {
 			}
 
 			gittest.AssertUnchanged(t, p.to+"/canary", func() {
-				if _, err := c.Save(t.Context()); (err == nil) != (at == "folder opened") || err != nil && !strings.Contains(err.Error(), "could not be removed") {
-					t.Errorf("error = %v, want one about the folder only if it was not open yet", err)
+				saved, err := c.Save(t.Context())
+				must(t, err)
+
+				// The second look finds only the link.
+				if saved.Left != nil {
+					t.Errorf("left = %v", saved.Left)
 				}
 			})
 
@@ -975,8 +1062,16 @@ func TestFolderSwappedWhileRemoved(t *testing.T) {
 func TestStoppedWhileRemoving(t *testing.T) {
 	t.Parallel()
 
+	for _, folder := range []string{unfinished + "left/", unfinished} {
+		stopWhileRemoving(t, folder)
+	}
+}
+
+func stopWhileRemoving(t *testing.T, before string) {
+	t.Helper()
+
 	c, p := caching(t)
-	write(t, p.to+"/"+unfinished+"left/a", p.to+"/"+unfinished+"left/b", p.to+"/"+unfinished+"left/c")
+	write(t, p.to+"/"+before+"a", p.to+"/"+before+"b", p.to+"/"+before+"c")
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -991,8 +1086,8 @@ func TestStoppedWhileRemoving(t *testing.T) {
 		t.Errorf("error = %v, want context.Canceled", err)
 	}
 
-	if left := names(t, p.to); len(left) != 3 {
-		t.Errorf("there is %q, want a folder with two files", left)
+	if left := slices.DeleteFunc(names(t, p.to), func(name string) bool { return strings.HasSuffix(name, "/") }); len(left) != 2 {
+		t.Errorf("there is %q, want two files", left)
 	}
 }
 
@@ -1078,9 +1173,11 @@ func TestOldCacheOnAnotherDevice(t *testing.T) {
 		return deleting
 	}
 
-	// The first save meets it in what was left. The other has only the old cache to remove.
-	if _, err := c.Save(t.Context()); !errors.Is(err, errMounted) || !strings.Contains(err.Error(), "/"+contentName+`" could not be removed`) {
-		t.Errorf("error = %v, want errMounted", err)
+	saved, err := c.Save(t.Context())
+	must(t, err)
+
+	if !errors.Is(saved.Left, errMounted) || !strings.Contains(saved.Left.Error(), "womm saved the setup cache") || strings.Count(saved.Left.Error(), "/"+contentName+`" could not be removed`) != 2 {
+		t.Errorf("left = %v, want errMounted for both", saved.Left)
 	}
 
 	isKept := func(file string) {
@@ -1092,19 +1189,6 @@ func TestOldCacheOnAnotherDevice(t *testing.T) {
 	}
 
 	isKept("file")
-
-	for _, name := range names(t, p.to) {
-		if strings.Count(name, "/") == 1 && strings.HasPrefix(name, unfinished) {
-			must(t, os.RemoveAll(p.to+"/"+name))
-		}
-	}
-
-	saved, err := c.Save(t.Context())
-	must(t, err)
-
-	if !errors.Is(saved.Left, errMounted) || !strings.Contains(saved.Left.Error(), "womm saved the setup cache") {
-		t.Errorf("left = %v, want errMounted", saved.Left)
-	}
 
 	isKept("node_modules/old")
 

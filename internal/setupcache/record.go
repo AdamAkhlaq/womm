@@ -16,8 +16,9 @@ const (
 	layoutVersion = 1
 )
 
-// record is what a whole cache says of itself. Paths are bytes, because JSON text
-// cannot hold every name.
+// record is what a whole cache says of itself. The time at which its file was changed
+// is when the cache was last used. Paths are bytes, because JSON text cannot hold every
+// name.
 type record struct {
 	Version int
 	// Key is the name of the folder.
