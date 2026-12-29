@@ -108,16 +108,17 @@ func interrupted(ctx context.Context, stopNow <-chan struct{}, err error) error 
 		return err
 	}
 
-	if errors.Is(err, git.ErrStopped) {
-		return err
+	stopped, noticed := git.ErrStopped, errors.Is(err, git.ErrStopped)
+	if noticed {
+		stopped = err
 	}
 
-	stopped := git.ErrStopped
-	if cause := context.Cause(ctx); cause != nil {
+	// The step does not know the cause if the channel was closed first.
+	if cause := context.Cause(ctx); cause != nil && !errors.Is(stopped, cause) {
 		stopped = fmt.Errorf("%w (%w)", stopped, cause)
 	}
 
-	if err == nil {
+	if err == nil || noticed {
 		return stopped
 	}
 

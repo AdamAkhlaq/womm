@@ -30,6 +30,7 @@ func TestChoose(t *testing.T) {
 	t.Run("an error", chooseError)
 	t.Run("HEAD moves", headMoves)
 	t.Run("the project moves", projectMoves)
+	t.Run("the fetch ends badly", fetchEndsBadly)
 	t.Run("stopped", stopped)
 	t.Run("not started", notStarted)
 }
@@ -182,6 +183,7 @@ func chooseError(t *testing.T) {
 
 	for name, test := range map[string]struct {
 		branch, base  string
+		version       string
 		change        func(p *project, t *testing.T)
 		want          func(error) bool
 		wantCode      int
@@ -194,6 +196,12 @@ func chooseError(t *testing.T) {
 		"a conflict":                 {branch: "conflict", want: is(snapshot.ErrConflict), wantCode: 4},
 		"no shared history":          {branch: "apart", want: is(snapshot.ErrNoSharedHistory), wantCode: 4},
 		"a broken file at HEAD":      {branch: "broken", want: isA[*base.FileError], wantCode: 2, wantUnchecked: true},
+		"a newer womm is needed at HEAD": {
+			branch: "feature", version: "v1.0.0", want: isA[*base.FileError], wantCode: 2, wantText: []string{"9.0.0"},
+		},
+		"a newer womm is needed": {
+			branch: "feature", base: "none", version: "v1.0.0", want: isA[*run.ConfigError], wantCode: 2, wantText: []string{"9.0.0"},
+		},
 		"a broken file": {
 			branch: "broken", base: "none", want: isA[*config.ParseError], wantCode: 2, wantUnchecked: true,
 			wantText: []string{"womm.yml in commit " + made.commits["broken"], "womm.yml:3:", "not from your working files"},
@@ -220,6 +228,10 @@ func chooseError(t *testing.T) {
 			p := copyAt(t, onBranch(test.branch))
 			if test.base != "" {
 				p.options.Base = &test.base
+			}
+
+			if test.version != "" {
+				p.options.Version = test.version
 			}
 
 			if test.change != nil {
@@ -321,6 +333,36 @@ func projectMoves(t *testing.T) {
 	p.assertLockFree(t)
 }
 
+// Processes that cannot be stopped would hold the test up for ten seconds, so the
+// errors are made here. Each base is otherwise good.
+func fetchEndsBadly(t *testing.T) {
+	t.Parallel()
+
+	for name, test := range map[string]struct {
+		stale, err, want error
+	}{
+		"something still runs":            {err: fmt.Errorf("fetching: %w", git.ErrStillRunning), want: git.ErrStillRunning},
+		"the project moved":               {err: fmt.Errorf("fetching: %w", git.ErrMoved), want: git.ErrMoved},
+		"the project moved, in the stale": {stale: fmt.Errorf("fetching: %w", git.ErrMoved), want: git.ErrMoved},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			p := copyAt(t, onBranch("feature"))
+			fetch := func(*snapshot.Store, context.Context, string) (snapshot.Base, error) {
+				return snapshot.Base{Commit: made.commits["main"], Stale: test.stale}, test.err
+			}
+
+			subject, err := run.ChooseFetching(t.Context(), &p.options, fetch)
+			if subject != nil || !errors.Is(err, test.want) || run.ExitCode(err) != 4 {
+				t.Errorf("Choose = %v, %v, with the exit code %d, want %v and 4", subject, err, run.ExitCode(err), test.want)
+			}
+
+			p.assertLockFree(t)
+		})
+	}
+}
+
 var errEnded = errors.New("ended by the test")
 
 func stopped(t *testing.T) {
@@ -341,9 +383,12 @@ func stopped(t *testing.T) {
 			" version ", " --is-bare-repository ", " worktree list ", " --show-object-format ", " init ", " fetch ",
 			" merge-tree ", " commit-tree ", " --batch-check=%(objectsize) ", " cat-file blob ", " --quiet --no-walk ",
 		} {
-			for _, byChannel := range []bool{true, false} {
-				p.stopAt(t, started, step, byChannel)
-			}
+			p.stopAt(t, started, step, true)
+		}
+
+		// The linter sees to it that every step gets the context.
+		for _, step := range []string{" worktree list ", " fetch ", " cat-file blob "} {
+			p.stopAt(t, started, step, false)
 		}
 
 		p.options.Environ = p.repo.Environ()

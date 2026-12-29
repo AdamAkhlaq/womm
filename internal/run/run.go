@@ -53,7 +53,9 @@ type Subject struct {
 	// Decision holds HEAD as it was read, once, and why the commit is tested
 	// exactly as it is, if so.
 	Decision *base.Decision
-	// Snapshot is what is tested. It names the base commit too.
+	// Snapshot is what is tested. It names the base commit too. Whatever marks a
+	// commit takes the snapshot again and never trusts OwnFiles, which is only for
+	// telling the user.
 	Snapshot snapshot.Snapshot
 	// StaleBase is why the base could not be fetched, in words that can be
 	// printed. The base is then the one that the project last fetched. It is nil
@@ -73,37 +75,45 @@ type Subject struct {
 // to stop before Choose returned, the error is git.ErrStopped, with the context's
 // cause if the context ended.
 func Choose(ctx context.Context, options *Options) (*Subject, error) {
+	return chooseFetching(ctx, options, (*snapshot.Store).FetchBase)
+}
+
+// fetcher fetches a base as snapshot.Store.FetchBase does.
+type fetcher func(store *snapshot.Store, ctx context.Context, name string) (snapshot.Base, error)
+
+func chooseFetching(ctx context.Context, options *Options, fetch fetcher) (*Subject, error) {
 	subject := &Subject{}
 
 	// Asked last of all, because some steps do not run git, and because a step can
 	// fail for its own reason in the moment when womm is told to stop.
-	err := interrupted(ctx, options.StopNow, subject.choose(ctx, options))
+	err := interrupted(ctx, options.StopNow, subject.choose(ctx, options, fetch))
 	if err == nil {
 		return subject, nil
 	}
 
-	if subject.lock != nil {
-		err = errors.Join(err, subject.Release())
-	}
-
-	return nil, err
+	return nil, errors.Join(err, subject.Release())
 }
 
 // Release ends the lock on the working folder. Call it when the clean copy is
-// gone. Further calls do nothing and return the same result.
+// gone. Further calls do nothing and return the same result. Without a lock, as
+// for a nil Subject, it does nothing.
 //
-// An error is no more than a warning: it says nothing about the checks, and the
-// lock ends with the process.
+// An error is no more than a warning: it says nothing about the checks. The lock
+// then counts as held until the process ends.
 func (s *Subject) Release() error {
+	if s == nil || s.lock == nil {
+		return nil
+	}
+
 	return s.lock.Release()
 }
 
-func (s *Subject) choose(ctx context.Context, options *Options) error {
+func (s *Subject) choose(ctx context.Context, options *Options, fetch fetcher) error {
 	if err := s.open(ctx, options); err != nil {
 		return err
 	}
 
-	if err := s.take(ctx, options); err != nil {
+	if err := s.take(ctx, options, fetch); err != nil {
 		return err
 	}
 
@@ -149,7 +159,7 @@ func (s *Subject) open(ctx context.Context, options *Options) error {
 
 // take reads HEAD, decides between the commit there and its merge result, and
 // records the snapshot in womm's own storage.
-func (s *Subject) take(ctx context.Context, options *Options) error {
+func (s *Subject) take(ctx context.Context, options *Options, fetch fetcher) error {
 	var err error
 
 	if s.Decision, err = base.Resolve(ctx, s.Project, options.Base, options.Version); err != nil {
@@ -169,7 +179,7 @@ func (s *Subject) take(ctx context.Context, options *Options) error {
 		return err
 	}
 
-	tip, err := s.Store.FetchBase(ctx, s.Decision.Base)
+	tip, err := fetch(s.Store, ctx, s.Decision.Base)
 	if err != nil {
 		return err
 	}
