@@ -1,6 +1,8 @@
 package cleancopy
 
 import (
+	"bytes"
+	"compress/zlib"
 	"context"
 	"errors"
 	"fmt"
@@ -179,7 +181,7 @@ func TestUndoingIsExact(t *testing.T) {
 		for i, content := range []string{
 			"", "a", "\n", "\r", "\r\n", "\n\n", "a\n", "a\nb", "a\r\n", "a\r\nb\n", "a\r\r\n", "a\r\r\nb\n", "a\rb\n", "a\n\r", "\n\r\n", "a\x00b\n", "a\x01\n", strings.Repeat("a", 127) + "\x01\n",
 			strings.Repeat("a", 128) + "\x01\n", strings.Repeat("a", 127) + "\x7f\n", strings.Repeat("a", 128) + "\x7f\n", strings.Repeat("a", 127) + "\u00e9\n", strings.Repeat("a", 300) + "\rb\n", strings.Repeat("a", 300) + "\x00\n", "a\n\x1a", "a\n\x1a\x1a", "\b\t\x1b\f\n", "a\v\n",
-			"$Id$", "$Id$\n", "$Id$Id$", "a$Id$Id$Id$$Id$Id$\n", "a $Id$ b $Id$\nc\n", "$Id$Id$\n", "$Id$Id$Id$\n", "$$Id$$\n", "$I$Id$\n", "$Id$$Id$\n", "$Id\n$\n", "$id$\n", "$Id$\r\n", "$Id$\r\nb\n", "$Id: x $\n", "$Id: x y $\n", "$Id: x\n$\n", "$Id:$\n", "$Id: \n", "$Id$\x00\n",
+			"$Id$", "$Id$\n", "$Id$Id$", "a$Id$Id$Id$$Id$Id$\n", "$Id$Id$\r\n$Id$$Id$\n$Id$Id$$I$I", "a $Id$ b $Id$\nc\n", "$Id$Id$\n", "$Id$Id$Id$\n", "$$Id$$\n", "$I$Id$\n", "$Id$$Id$\n", "$Id\n$\n", "$id$\n", "$Id$\r\n", "$Id$\r\nb\n", "$Id: x $\n", "$Id: x y $\n", "$Id: x\n$\n", "$Id:$\n", "$Id: \n", "$Id$\x00\n",
 			strings.Repeat("a", 997) + "\n$Id$\n" + strings.Repeat("line\n", 9), strings.Repeat("a\n", 600), strings.Repeat("$Id$\n", 300),
 		} {
 			// With text=auto, git reads past the end of its memory here, and can crash.
@@ -227,18 +229,18 @@ func TestUndoingIsExact(t *testing.T) {
 
 			stored := files[entry.Path]
 
-			gives := func(content string) bool {
-				return isRight(carried.undoing(commit, entry.Hash, strconv.Itoa(len(stored)), &rules), content)
+			gives := func(content string) int {
+				return timesRight(func() *undoing { return carried.undoing(commit, entry.Hash, strconv.Itoa(len(stored)), &rules) }, content)
 			}
 
-			if gives(string(written)) {
+			if gives(string(written)) == 2 {
 				proved++
 			} else if !uncertain[entry.Path] {
 				t.Errorf("%s: %.60q became %.60q, which womm does not accept", entry.Path, stored, written)
 			}
 
 			for _, other := range append(changedOnce(string(written), entry.Hash), stored) {
-				if other != string(written) && (other != stored || !uncertain[entry.Path]) && gives(other) {
+				if other != string(written) && (other != stored || !uncertain[entry.Path]) && gives(other) > 0 {
 					t.Errorf("%s: %.60q became %.60q, and womm also accepts %.60q", entry.Path, stored, written, other)
 				}
 			}
@@ -250,23 +252,25 @@ func TestUndoingIsExact(t *testing.T) {
 	}
 }
 
-// isRight passes content on as womm does when it reads a file. Everything comes in
-// two parts somewhere.
-func isRight(u *undoing, content string) bool {
-	size := 1
-	if len(content) > 100 {
-		size = 1000
+// timesRight passes content on as womm does when it reads a file, once in single
+// bytes and once in large parts.
+func timesRight(newUndoing func() *undoing, content string) int {
+	times := 0
+
+	for _, size := range []int{1, 1000} {
+		u := newUndoing()
+		_, _ = fmt.Fprintf(u, "blob %d\x00", len(content))
+
+		for part := range slices.Chunk([]byte(content), size) {
+			_, _ = u.Write(part)
+		}
+
+		if _ = u.Sum(nil); u.right {
+			times++
+		}
 	}
 
-	_, _ = fmt.Fprintf(u, "blob %d\x00", len(content))
-
-	for part := range slices.Chunk([]byte(content), size) {
-		_, _ = u.Write(part)
-	}
-
-	_ = u.Sum(nil)
-
-	return u.right
+	return times
 }
 
 // changedOnce returns content with one change each, in one place or everywhere.
@@ -360,6 +364,10 @@ func TestGitIsKilled(t *testing.T) {
 	tested := exact(t, source, commit)
 
 	for start := 1; ; start++ {
+		if start > 100 {
+			t.Fatal("Create still failed after 100 starts of git, so git itself must be broken")
+		}
+
 		write(t, folder+"/left", strconv.Itoa(start)+"\n")
 
 		made, err := Create(t.Context(), source, tested)
@@ -382,5 +390,119 @@ func TestGitIsKilled(t *testing.T) {
 		}
 
 		assertNothingLeft(t, source)
+	}
+}
+
+// Git shows these like the forms without a value, and does something else for them.
+func TestWordsForAttributes(t *testing.T) {
+	t.Parallel()
+
+	// For these womm expects what git writes.
+	harmless := []string{
+		"text", "-text", "ident", "crlf", "-crlf", "filter", "text ident -filter", "text=other", "text=unspecified crlf", "crlf=unspecified", "ident=unset", "ident=unspecified",
+		"eol=set", "eol=unset", "text filter=set", "working-tree-encoding=set", "working-tree-encoding=unset", "working-tree-encoding=unspecified",
+	}
+	files := map[string]string{"a.i": "a\nb\n", "deep/b.i": "$Id$\n", "rules": "* text=set\n"}
+
+	var rules strings.Builder
+
+	for i, rule := range harmless {
+		name := strconv.Itoa(i)
+		files[name] = "a\n$Id$\n"
+		rules.WriteString(name + " " + rule + "\n")
+	}
+
+	files[".gitattributes"] = "[attr]mine text=set\n" + rules.String()
+
+	repo, commit := committed(t, files)
+	// The checkout does not go by the rules in the commit, which are not on the disk
+	// when it begins.
+	configure(t, repo, "[core]\n\teol = crlf\n\tattributesFile = rules\n")
+	must(t, created(t, sourceOf(t, repo), commit).Remove(t.Context()))
+
+	configure(t, repo, "[filter \"unset\"]\n\trequired = true\n")
+
+	// With one of the first of these, the pathspecs would match nothing.
+	source := sourceIn(t, repo, t.TempDir(), "GIT_LITERAL_PATHSPECS=1", "GIT_NOGLOB_PATHSPECS=1", "GIT_ICASE_PATHSPECS=1", "GIT_ATTR_SOURCE="+commit+"^{tree}")
+	tested := exact(t, source, commit)
+
+	repo.Git("read-tree", commit)
+
+	entries, err := source.Project.Tree(t.Context(), commit)
+	must(t, err)
+
+	for rule, test := range map[string]struct{ filter, says string }{
+		"text=set": {"", "`text`"}, "text=unset": {"", "`-text`"}, "crlf=set": {"", "`crlf`"}, "crlf=unset": {"", "`-crlf`"}, "ident=set": {"", "`ident`"}, "mine": {"", "`text`"},
+		"filter=set": {"filter.set.smudge", "another name"}, "filter=unset": {"filter.unset.required", "another name"}, "filter=unspecified": {"filter.unspecified.process", "another name"},
+	} {
+		// Rules that are written another way do not hide this one.
+		for _, others := range []string{"* -text -crlf -ident -filter\n", "* !text !crlf !ident !filter\n"} {
+			write(t, repo.Dir()+"/.git/info/attributes", others+"*.i "+rule+"\n")
+
+			given, err := attributesOf(t.Context(), source.Project, entries)
+			must(t, err)
+
+			carried := &conversion{values: map[string]string{test.filter: ""}}
+			err = carried.refuseWords(t.Context(), source.Project, given)
+			assertSays(t, err, `"a.i", "deep/b.i", with`, "`"+strings.Replace(rule, "mine", "text=set", 1)+"`", test.says)
+
+			// Git converts no link, and womm does not ask for the attributes of one.
+			delete(given, "a.i")
+			delete(given, "deep/b.i")
+
+			given["0"] = attributes{text: "set"}
+			must(t, carried.refuseWords(t.Context(), source.Project, given))
+		}
+
+		// Nothing else would refuse these.
+		if rule == "text=set" || rule == "filter=unset" {
+			assertSays(t, refused(t, source, tested, ErrAttribute), `"a.i", "deep/b.i", with`)
+		}
+	}
+}
+
+// An object that was made by hand can already hold what git would write, and git
+// then writes the right bytes.
+func TestObjectHoldsConvertedFile(t *testing.T) {
+	t.Parallel()
+
+	for rule, contents := range map[string][2]string{
+		"a.i text eol=crlf\n": {"a\nb\n", "a\r\nb\r\n"},
+		"a.i ident\n":         {"$Id$ x\n", "$Id: old $ x\n"},
+	} {
+		repo, commit := committed(t, map[string]string{".gitattributes": rule, "a.i": contents[0]})
+		source := sourceOf(t, repo)
+		tested := exact(t, source, commit)
+
+		var packed bytes.Buffer
+
+		writer := zlib.NewWriter(&packed)
+		_, err := fmt.Fprintf(writer, "blob %d\x00%s", len(contents[0]), contents[1])
+		must(t, err, writer.Close())
+
+		object := objectFile(repo, commit+":a.i")
+		must(t, os.Remove(object))
+		write(t, object, packed.String())
+
+		assertSays(t, refused(t, source, tested, ErrDamaged), `"a.i"`)
+	}
+}
+
+// Only a signal means that git crashed.
+func TestCrashIsTold(t *testing.T) {
+	t.Parallel()
+
+	failed := &git.CommandError{Args: []string{"some-command"}, ExitCode: 1, Stderr: "the reason"}
+	if err := stopped(t.Context(), failed); errors.Is(err, ErrCrashed) || !errors.Is(err, error(failed)) {
+		t.Errorf("error = %v, want %v", err, failed)
+	}
+
+	killed := &git.CommandError{Args: []string{"some-command"}, ExitCode: -1, Stderr: "the reason"}
+	err := stopped(t.Context(), fmt.Errorf("advice about the disk: %w", killed))
+	assertSays(t, err, "git some-command: ", "a newer one may work", "the reason")
+
+	found, ok := errors.AsType[*git.CommandError](err)
+	if !ok || found != killed || !errors.Is(err, ErrCrashed) || strings.Contains(err.Error(), "disk") || strings.Contains(err.Error(), "Correct the problem") {
+		t.Errorf("error = %v, want only the advice of %v", err, ErrCrashed)
 	}
 }

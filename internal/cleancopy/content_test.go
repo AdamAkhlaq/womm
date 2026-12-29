@@ -208,10 +208,11 @@ func TestContentChangesLate(t *testing.T) {
 
 		// With this, git may convert any file, but never a link.
 		carried := &conversion{values: map[string]string{"core.autocrlf": "true"}}
+		given := map[string]attributes{"run.sh": {}, "src/deep/b": {}}
 		before := &observation{disk: abilities{modes: true, links: true}}
 		repository := source.Git.Bare(filepath.Join(made.Path(), ".git"))
 
-		_, err := before.confirmContent(t.Context(), plain.commit, repository, topOf(t, made.Path()), entries, carried)
+		_, err := before.confirmContent(t.Context(), plain.commit, repository, topOf(t, made.Path()), entries, carried, given)
 		if !errors.Is(err, ErrAltered) {
 			t.Errorf("error = %v, want %v", err, ErrAltered)
 		}

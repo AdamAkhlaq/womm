@@ -245,7 +245,7 @@ func different(want, found map[string]string) string {
 // checkFilters looks for a file whose filter is required and has no command at
 // all. Git leaves such a file as it is stored and reports success. It fails by
 // itself when a command does not work, or when there is only one for clean.
-func (c *conversion) checkFilters(ctx context.Context, repository *git.Repository, entries []git.TreeEntry) error {
+func (c *conversion) checkFilters(ctx context.Context, repository *git.Repository, entries []git.TreeEntry, given map[string]attributes) error {
 	unusable := make(map[string]bool)
 
 	for name := range c.values {
@@ -260,15 +260,6 @@ func (c *conversion) checkFilters(ctx context.Context, repository *git.Repositor
 		}
 
 		unusable[strings.TrimPrefix(filter, "filter.")] = required
-	}
-
-	if len(unusable) == 0 {
-		return nil
-	}
-
-	given, err := attributesOf(ctx, repository, entries)
-	if err != nil {
-		return err
 	}
 
 	for _, entry := range entries {
@@ -339,8 +330,78 @@ func attributesOf(ctx context.Context, repository *git.Repository, entries []git
 	return given, nil
 }
 
-// isValue says whether an attribute has a value of its own. Git shows one of the
-// other words also when that is the value, which nobody uses.
+// refuseWords refuses a rule such as `text=set`. Git knows no such value, and does
+// something else than for a plain `text`, but check-attr shows both as "set". Only
+// a pathspec tells them apart.
+func (c *conversion) refuseWords(ctx context.Context, repository *git.Repository, given map[string]attributes) error {
+	rules := []string{"text=set", "text=unset", "crlf=set", "crlf=unset", "ident=set"}
+	possible := false
+
+	for _, word := range []string{"set", "unset", "unspecified"} {
+		// Without a filter of that name, git does nothing for either form.
+		if c.has("filter."+word+".smudge") || c.has("filter."+word+".process") || c.has("filter."+word+".required") {
+			rules = append(rules, "filter="+word)
+			possible = true
+		}
+	}
+
+	for _, shown := range given {
+		possible = possible || shown.ident == "set" || slices.Contains([]string{"set", "unset"}, shown.text) || slices.Contains([]string{"set", "unset"}, shown.crlf)
+	}
+
+	if !possible {
+		return nil
+	}
+
+	found, err := withRules(ctx, repository, given, rules)
+	if err != nil || len(found) == 0 {
+		return err
+	}
+
+	// Only now does it matter which rule it is.
+	for _, rule := range rules {
+		some, err := withRules(ctx, repository, given, []string{rule})
+		if err != nil {
+			return err
+		}
+
+		if len(some) > 0 {
+			name, word, _ := strings.Cut(rule, "=")
+			instead := "write `" + map[string]string{"set": "", "unset": "-"}[word] + name + "`"
+
+			if name == "filter" {
+				instead = "give the filter another name"
+			}
+
+			return fmt.Errorf("%s, with the attribute `%s`: %w. For this one, %s", listed(some), rule, ErrAttribute, instead)
+		}
+	}
+
+	return fmt.Errorf("%s: %w", listed(found), ErrAttribute)
+}
+
+// withRules lists the files with one of these attributes and values written out. It
+// goes by the same attributes as attributesOf.
+func withRules(ctx context.Context, repository *git.Repository, given map[string]attributes, rules []string) ([]string, error) {
+	args := []string{"ls-files", "--cached", "-z", "--"}
+	for _, rule := range rules {
+		args = append(args, ":(attr:"+rule+")")
+	}
+
+	outside := *repository
+	outside.Root = ""
+
+	output, err := outside.Run(ctx, &git.Command{Args: args})
+
+	// Git converts no link.
+	return slices.DeleteFunc(strings.Split(string(output), "\x00"), func(path string) bool {
+		_, isFile := given[path]
+
+		return !isFile
+	}), err
+}
+
+// isValue says whether an attribute has a value of its own.
 func isValue(attribute string) bool {
 	return !slices.Contains([]string{"", "unspecified", "unset", "set"}, attribute)
 }

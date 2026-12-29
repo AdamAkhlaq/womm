@@ -43,12 +43,7 @@ type state struct {
 // confirmContent compares the bytes of every file and link with the commit. It
 // returns what is on the disk, by path. Only a file that git converts in a way that
 // womm cannot undo may differ, and then what git stores for it has to be right.
-func (o *observation) confirmContent(ctx context.Context, commit string, repository *git.Repository, top *os.Root, entries []git.TreeEntry, carried *conversion) (map[string]state, error) {
-	given, err := attributesOf(ctx, repository, entries)
-	if err != nil {
-		return nil, err
-	}
-
+func (o *observation) confirmContent(ctx context.Context, commit string, repository *git.Repository, top *os.Root, entries []git.TreeEntry, carried *conversion, given map[string]attributes) (map[string]state, error) {
 	// Unlike the content, the size comes from the header of the object.
 	stored, err := repository.Run(ctx, &git.Command{Args: []string{"ls-tree", "-r", "-t", "-l", "-z", commit}})
 	if err != nil {
@@ -79,8 +74,8 @@ func (o *observation) confirmContent(ctx context.Context, commit string, reposit
 	}
 
 	var (
-		altered   []string
-		different []git.TreeEntry
+		altered            []string
+		different, objects []git.TreeEntry
 	)
 
 	written := make(map[string]state, len(entries))
@@ -104,10 +99,16 @@ func (o *observation) confirmContent(ctx context.Context, commit string, reposit
 		} else if !right {
 			different = append(different, entry)
 		}
+
+		// Git may have read an object that was damaged on purpose, which already
+		// held what git would write. It reads this one from start to end.
+		if rules := given[entry.Path]; !right || states[i].hash != entry.Hash && (rules.ident == "set" || !isAuto(&rules)) {
+			objects = append(objects, entry)
+		}
 	}
 
 	// A wrong object explains a wrong file, so it comes first.
-	if damageErr := confirmObjects(ctx, commit, repository, string(stored), entries, different, written); damageErr != nil {
+	if damageErr := confirmObjects(ctx, commit, repository, string(stored), entries, objects, written); damageErr != nil {
 		return nil, damageErr
 	}
 

@@ -31,6 +31,8 @@ var (
 	ErrSnapshot = errors.New("this snapshot does not agree with itself, so womm does not test it. This is a mistake in womm. Please report it")
 	// ErrSetting means that womm cannot give the copy a setting of the project's.
 	ErrSetting = errors.New("womm's clean copy has to be checked out with the same git settings as the project, and with this one it cannot be. Correct the setting in the project's or your own git configuration and try again. To name a file that only the project's folder holds, write its absolute path")
+	// ErrAttribute means that womm cannot tell how git converts a file.
+	ErrAttribute = errors.New("git shows this attribute like one without a value and treats it in another way, so womm cannot tell which bytes a checkout writes. Correct the rule in `.gitattributes`, in the project's `info/attributes` or in your own attributes file, and try again")
 	// ErrFilter means that a file needs a filter that has no command.
 	ErrFilter = errors.New("this filter is required and has no command, so git left the file as it is stored. Set the filter up as the tool that it belongs to describes, or turn its `required` setting off, and try again")
 	// ErrMalformedCommit means that git read other files from the commit than the
