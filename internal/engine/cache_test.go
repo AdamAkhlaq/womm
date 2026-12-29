@@ -146,11 +146,11 @@ func TestCache(t *testing.T) {
 		},
 		{
 			name: "restored and not verified", restored: Restored{Done: true}, answers: []answer{{err: errCache}},
-			verdict: CouldNotRun, states: "versions 1 passed, setup not started" + blocked, calls: untilSetup + "verify",
+			verdict: CouldNotRun, states: "versions 1 passed, setup not started" + blocked, calls: untilSetup + "verify", want: CacheRecord{Unusable: true},
 		},
 		{
 			name: "restored and the verification panics", restored: Restored{Done: true}, answers: []answer{{panics: true}},
-			verdict: CouldNotRun, states: "versions 1 passed, setup not started" + blocked, calls: untilSetup + "verify",
+			verdict: CouldNotRun, states: "versions 1 passed, setup not started" + blocked, calls: untilSetup + "verify", want: CacheRecord{Unusable: true},
 		},
 		{
 			name: "before changes files after a restore", restored: Restored{Done: true}, answers: []answer{{}, {changed: []string{"x"}}},
@@ -332,13 +332,16 @@ func TestCacheThatPanics(t *testing.T) {
 	}
 }
 
-// stopIn stops the run in a step, which goes on when the context has ended.
-func (f *fixture) stopIn(ctx context.Context, step string, cache *standIn, stop func()) {
-	reached := func(name string) {
+// stopIn stops the run in a step, which goes on when the context that it was given
+// has ended.
+func (f *fixture) stopIn(t *testing.T, step string, cache *standIn, stop func()) {
+	t.Helper()
+
+	reached := func(ctx context.Context, name string) {
 		if name == step {
 			go stop()
 
-			<-ctx.Done()
+			receive(t, ctx.Done())
 		}
 	}
 
@@ -347,25 +350,25 @@ func (f *fixture) stopIn(ctx context.Context, step string, cache *standIn, stop 
 		result := execute(ctx, c)
 		name, _, _ := strings.Cut(strings.TrimSuffix(filepath.Base(c.LogPath), ".log"), "-")
 
-		reached(name)
+		reached(ctx, name)
 
 		return result
 	}
 	f.Verify = func(ctx context.Context) ([]string, error) {
 		changed, err := verify(ctx)
 
-		reached("verify")
+		reached(ctx, "verify")
 
 		// The answer can come as if nothing had happened.
 		return changed, err
 	}
 	cache.restore = func(ctx context.Context, versions []Result) (Restored, error) {
-		reached("restore")
+		reached(ctx, "restore")
 
 		return restore(ctx, versions)
 	}
 	cache.save = func(ctx context.Context) (string, error) {
-		reached("save")
+		reached(ctx, "save")
 
 		return "", context.Cause(ctx)
 	}
@@ -381,18 +384,21 @@ func TestInterruptionWithACache(t *testing.T) {
 		restored Restored
 		err      error
 		unusable bool
+		// halted means that Verify says that it was stopped.
+		halted bool
 	}{
 		{step: "versions", calls: "versions-1"},
 		{step: "restore", calls: untilSetup + "setup"},
 		{step: "restore", calls: "versions-1 restore", restored: Restored{Done: true}},
 		{step: "restore", calls: "versions-1 restore", err: errCache, unusable: true},
 		{step: "verify", calls: untilSetup + "verify", restored: Restored{Done: true}},
+		{step: "verify", calls: untilSetup + "verify", restored: Restored{Done: true}, halted: true},
 		{step: "setup", calls: untilSetup + "setup"},
 		{step: "verify", calls: untilSetup + "setup verify"},
 		{step: "save", calls: untilSetup + "setup verify save"},
 	} {
 		for _, atOnce := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s after %s, at once %t", test.step, test.calls, atOnce), func(t *testing.T) {
+			t.Run(fmt.Sprintf("%s after %s, at once %t, halted %t", test.step, test.calls, atOnce, test.halted), func(t *testing.T) {
 				t.Parallel()
 
 				f, cache, calls := withCache(t, "true")
@@ -400,13 +406,21 @@ func TestInterruptionWithACache(t *testing.T) {
 				defer cancel()
 
 				cache.restore = func(context.Context, []Result) (Restored, error) { return test.restored, test.err }
-				f.stopIn(ctx, test.step, cache, func() {
+				f.stopIn(t, test.step, cache, func() {
 					cancel()
 
 					if atOnce {
 						f.stop()
 					}
 				})
+
+				if verify := f.Verify; test.halted {
+					f.Verify = func(ctx context.Context) ([]string, error) {
+						_, err := verify(ctx)
+
+						return nil, errors.Join(err, context.Cause(ctx))
+					}
+				}
 
 				record := f.run(ctx)
 
@@ -441,7 +455,14 @@ func TestProgressWithACache(t *testing.T) {
 		"restoring restored":              {Done: true},
 	} {
 		f, cache, _ := withCache(t, "true")
-		cache.restore = func(context.Context, []Result) (Restored, error) { return answer, nil }
+
+		var told, asked time.Time
+
+		cache.restore = func(context.Context, []Result) (Restored, error) {
+			asked = time.Now()
+
+			return answer, nil
+		}
 		progress := make(chan Result, 12)
 		f.Progress = progress
 		record := f.run(t.Context())
@@ -454,6 +475,10 @@ func TestProgressWithACache(t *testing.T) {
 				continue
 			}
 
+			if result.State == Restoring {
+				told = result.Started
+			}
+
 			got = append(got, string(result.State))
 			last := result.State.good()
 
@@ -464,6 +489,10 @@ func TestProgressWithACache(t *testing.T) {
 
 		if strings.Join(got, " ") != want {
 			t.Errorf("progress of setup = %q, want %q", got, want)
+		}
+
+		if told.After(asked) || answer.Done && !record.Setup[0].Started.Equal(told) {
+			t.Errorf("the restore began at %v, was told at %v, and is in the record at %v", asked, told, record.Setup[0].Started)
 		}
 	}
 }

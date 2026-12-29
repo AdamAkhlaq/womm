@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"strings"
 
@@ -40,8 +41,9 @@ type TestOptions struct {
 //
 // To stop a run, cancel the context, and close Options.StopNow to stop it at once.
 // The context comes first, because the comparison of the files hears nothing else.
-// After either one alone the clean copy is still removed. After both, what is left
-// of it stays until the next run in the same working folder.
+// After either one alone the clean copy is still removed, and so is one that an
+// earlier run left. After both, what is left of it stays until the next run in the
+// same working folder.
 func (s *Subject) Test(ctx context.Context, options *TestOptions) *Outcome {
 	outcome := &Outcome{}
 	outcome.warn(s.StaleBase)
@@ -61,7 +63,7 @@ func (s *Subject) test(ctx context.Context, options *TestOptions, outcome *Outco
 
 	// Create claims the folder too, but only after it has read the project. What an
 	// earlier run left there holds secrets, and has to go even if that fails.
-	claimed, err := cleancopy.Claim(ctx, s.Storage)
+	claimed, err := s.claim(ctx, outcome)
 	if err != nil {
 		return err
 	}
@@ -69,10 +71,11 @@ func (s *Subject) test(ctx context.Context, options *TestOptions, outcome *Outco
 	outcome.copyPath = claimed.Path()
 
 	defer func() {
-		if options.Keep && outcome.Record != nil {
-			outcome.KeptCopy = claimed.Path()
-		} else {
+		switch {
+		case !options.Keep || outcome.Record == nil:
 			outcome.warn(s.remove(ctx, claimed))
+		case isThere(claimed.Path()):
+			outcome.KeptCopy = claimed.Path()
 		}
 	}()
 
@@ -147,6 +150,33 @@ func (s *Subject) startLogs(outcome *Outcome) (runlog.Run, error) {
 	return logs, err
 }
 
+// claim makes the folder of the copy, and removes what an earlier run left there
+// even if womm is told to stop meanwhile. What stays after a second stop is a warning
+// too, because the caller need not show why a run was interrupted.
+func (s *Subject) claim(ctx context.Context, outcome *Outcome) (*cleancopy.Copy, error) {
+	path, err := s.Storage.CopyPath()
+	if err != nil {
+		return nil, err
+	}
+
+	removal, cancel := untilSecondStop(ctx, s.stopNow)
+	defer cancel(nil)
+
+	claimed, err := cleancopy.Claim(removal, s.Storage)
+	if err != nil && removal.Err() != nil && isThere(path) {
+		outcome.warn(leftWithSecrets(err))
+	}
+
+	return claimed, err
+}
+
+// isThere reports whether anything is at the path, and is true if that is unknown.
+func isThere(path string) bool {
+	_, err := os.Lstat(path)
+
+	return !errors.Is(err, fs.ErrNotExist)
+}
+
 // remove deletes the copy, also after the stop that ended the run.
 func (s *Subject) remove(ctx context.Context, folder *cleancopy.Copy) error {
 	removal, cancel := untilSecondStop(ctx, s.stopNow)
@@ -154,10 +184,14 @@ func (s *Subject) remove(ctx context.Context, folder *cleancopy.Copy) error {
 
 	err := folder.Remove(removal)
 	if err != nil && len(s.Config.Copy) > 0 {
-		err = fmt.Errorf("%w. What is left can include the `copy` files and any secrets in them", err)
+		err = leftWithSecrets(err)
 	}
 
 	return err
+}
+
+func leftWithSecrets(err error) error {
+	return fmt.Errorf("%w. What is left can include the `copy` files and any secrets in them", err)
 }
 
 // untilSecondStop returns a context that ends once ctx has ended and the channel
@@ -229,5 +263,5 @@ func hideFromGit(root string, files []string) error {
 }
 
 func cannotHide(err error) error {
-	return fmt.Errorf("womm could not list the `copy` files in the exclude file of its clean copy: %w. Make sure that the disk is not full and try again", err)
+	return fmt.Errorf("womm could not list the `copy` files in the exclude file of its clean copy: %w. Make sure that the disk is not full and that nothing in the project, such as a filter, keeps womm from changing its copy, then try again", err)
 }
