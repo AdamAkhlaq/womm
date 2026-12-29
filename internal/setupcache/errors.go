@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"strings"
+	"syscall"
 )
 
 var (
@@ -69,6 +70,10 @@ func (c *Cache) cannotSave(ctx context.Context, err error) error {
 
 	if failed, ok := errors.AsType[*failure](err); ok && !failed.writing {
 		return fmt.Errorf(start+". In its clean copy, %w. Make sure that setup leaves nothing running that writes there, and that womm may read what \"cache\" names, or exclude that path with a \"!\" entry", err)
+	}
+
+	if errors.Is(err, syscall.ENOSYS) {
+		return fmt.Errorf(start+": %w. This system or container lacks a call that womm needs to write a cache safely. Allow it, or remove \"cache\" from the setup in the config", err)
 	}
 
 	return fmt.Errorf(start+". In its folder %q: %w. Make sure that the disk is not full, that no other womm runs in this working folder, and that this is a real folder in which you may write. Unmount what is mounted in it. If that does not help, remove the folder, and womm makes it again", c.Folder, reason(err))

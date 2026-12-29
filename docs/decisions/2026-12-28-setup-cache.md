@@ -105,6 +105,26 @@ Added on 29 December 2026, with everything below.
 - **Two saves at the same time** are prevented by the lock of the working folder. If a caller does not hold it, nothing incomplete ever has a key as its name, and caches with other keys stay as they are. One save may remove what the other is building, which then fails, and the one that fails may have removed the fresh cache of the other. Then there is none with that key.
 - **A mount** in the clean copy or among the caches means that nothing is saved, because its content would be copied or deleted. On Linux, womm looks through `/proc/self/mountinfo` first. That also shows a folder of the same file system that is mounted a second time. Without `/proc` nothing is saved, with an error that says so. On both systems, a folder on another device than the top of its tree is an error while copying and while deleting. On macOS this is the only protection. Something that is mounted after the look at the list, from the same file system, is not noticed.
 
+## A power loss
+
+A restored cache with silently wrong content is worse than none. Without a flush, the record could reach the disk before the files that it stands for. So a save writes the content, waits until it is on the disk, writes the record, waits for that, and only then gives the cache its name.
+
+- **On Linux, `syncfs` flushes the file system that holds the caches,** and no other. The folder is opened for it before anything is copied, so that an error in writing during the save is reported to it. Any error, also that the system has no such call, means that there is no cache. Linux before 5.8 does not report errors in writing here.
+- **What it costs,** for a copy of 50,000 files in 5,000 folders with 3,000 links, 279 MB in all, on ext4 and an idle machine, three times each:
+
+  | Flush | Whole save | Flush alone |
+  | --- | --- | --- |
+  | none | 1.40 to 1.42 s | - |
+  | `syncfs` | 1.71 to 1.75 s | 0.33 to 0.35 s |
+  | `sync`, for the whole system | 1.67 to 1.76 s | 0.29 to 0.33 s |
+  | `fsync` for each file and folder | 15.5 to 27.7 s | part of the copy |
+
+- **Not `sync`,** although it measured the same here. It waits for every file system of the machine, so a network share that does not answer or a slow removable disk could hold up a save without limit, and it slows down everything else. `syncfs` also writes what other programs have waiting, but only on the disk that holds the caches.
+- **Not a flush for each file on Linux,** because a save would take 10 to 20 times as long.
+- **On macOS** there is no such call for one file system. Each file and folder is handed to the disk with `fsync`, and the sync of the record, which Go does with `F_FULLFSYNC`, then makes the disk keep everything. That this covers the earlier files is how Apple describes the call, and was not tried. On a disk that cannot do it, such as some network shares, Go uses `fsync` there too, which promises less. What it costs is known only from the tests in CI, which save small trees.
+- **What a reader can notice:** a record that is missing or cannot be read, and a number of files, links, folders or bytes that differs. **What it cannot notice** is a file that has its length but other content, or a wrong mode or time. Only the order above protects against that, as far as the disk keeps what it says it has kept.
+- **The number of the system call** is written down for amd64 in one file, because the table in Go's `syscall` package is frozen and lacks it there. Linux never changes such a number. A test makes the real call on every Linux system that the tests run on. For other architectures the package has the number or womm does not build: `arm64`, `riscv64` and `arm` build, and `386` does not. `golang.org/x/sys` has all of them, but one number is not worth a dependency. It is looked at again when cloning is written.
+
 ## Removing
 
 - **A name is taken away first.** What is to be deleted is renamed to `unfinished-` and a new random part, and then deleted. So a cache of which a part is gone never has a key as its name, even when womm is killed in the middle.

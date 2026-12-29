@@ -45,7 +45,7 @@ type Cache struct {
 	// which has none.
 	mounts string
 	// sync returns when what was written among the caches is on the disk.
-	sync func(caches *os.Root) error
+	sync func(caches *os.File) error
 	// create opens the record that is to be written.
 	create func(caches *os.Root, path string) (*os.File, error)
 	// transfer makes what copies and deletes trees.
@@ -86,18 +86,12 @@ func New(options *Options) (*Cache, error) {
 		return nil, fmt.Errorf("womm accepted a malformed \"cache\" in its config: %w. "+fault, err)
 	}
 
-	c := &Cache{Options: *options, sync: syncAll, create: create, transfer: newTransfer, reached: func(string) {}}
+	c := &Cache{Options: *options, sync: syncDisk, create: create, transfer: newTransfer, reached: func(string) {}}
 	if runtime.GOOS == "linux" {
 		c.mounts = "/proc/self/mountinfo"
 	}
 
 	return c, nil
-}
-
-func syncAll(*os.Root) error {
-	syscall.Sync()
-
-	return nil
 }
 
 func isWithin(path, folder string) bool {
@@ -196,10 +190,16 @@ func (c *Cache) build(ctx context.Context, caches *os.Root, name string) (Saved,
 	}
 	defer func() { _ = to.Close() }()
 
+	// It is opened before anything is copied, so that it learns of every write that fails.
+	disk, err := caches.Open(".")
+	if err != nil {
+		return Saved{}, err
+	}
+	defer func() { _ = disk.Close() }()
+
 	t := c.transfer(chosen)
 	if runtime.GOOS == "darwin" {
-		// There, sync does not wait. This hands each file to the disk, and writing the
-		// record makes the disk keep them all.
+		// There, no call waits for one whole file system. See syncDisk.
 		t.flush = func(handle *os.File) error { return syscall.Fsync(int(handle.Fd())) }
 	}
 
@@ -215,7 +215,7 @@ func (c *Cache) build(ctx context.Context, caches *os.Root, name string) (Saved,
 	c.reached("content written")
 
 	// Without this, the record could survive a power loss that the content does not.
-	if err := c.sync(caches); err != nil {
+	if err := c.sync(disk); err != nil {
 		return Saved{}, err
 	}
 

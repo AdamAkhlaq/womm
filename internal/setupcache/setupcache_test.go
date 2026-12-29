@@ -35,7 +35,7 @@ func caching(t *testing.T) (*Cache, places) {
 	must(t, err)
 
 	// It takes long on a busy machine.
-	c.sync = func(*os.Root) error { return nil }
+	c.sync = func(*os.File) error { return nil }
 
 	return c, p
 }
@@ -146,7 +146,7 @@ func TestSave(t *testing.T) {
 	write(t, p.from+"/src/made", p.from+"/src/deep/tracked", p.from+"/other/file", p.from+"/.git/HEAD")
 
 	synced := false
-	c.sync = func(*os.Root) error {
+	c.sync = func(*os.File) error {
 		if synced {
 			return nil
 		}
@@ -235,6 +235,13 @@ func TestSaveWithTheRealSystem(t *testing.T) {
 
 	if (used.flush != nil) != (runtime.GOOS == "darwin") {
 		t.Errorf("each file is flushed: %t, on %s", used.flush != nil, runtime.GOOS)
+	}
+
+	closed, err := os.Open(p.to)
+	must(t, err, closed.Close())
+
+	if err := c.sync(closed); (err != nil) != (runtime.GOOS == "linux") {
+		t.Errorf("error = %v for a closed folder: only on Linux is there a call that can fail", err)
 	}
 
 	if (c.mounts != "") != (runtime.GOOS == "linux") {
@@ -528,7 +535,7 @@ func TestSaveNotOnTheDisk(t *testing.T) {
 
 	for name, change := range map[string]func(c *Cache) error{
 		"content": func(c *Cache) error {
-			c.sync = func(*os.Root) error { return syscall.EIO }
+			c.sync = func(*os.File) error { return syscall.EIO }
 
 			return syscall.EIO
 		},
@@ -543,7 +550,7 @@ func TestSaveNotOnTheDisk(t *testing.T) {
 
 			return syscall.EBADF
 		},
-		// It takes what is written, and the system refuses to sync it.
+		// It takes what is written, and cannot be synced. The error depends on the system.
 		"record not synced": func(c *Cache) error {
 			c.create = func(*os.Root, string) (*os.File, error) {
 				reader, writer, err := os.Pipe()
@@ -552,17 +559,17 @@ func TestSaveNotOnTheDisk(t *testing.T) {
 				return writer, err
 			}
 
-			return syscall.EINVAL
+			return nil
 		},
 		// Another program was there first.
 		"record in the way": func(c *Cache) error {
-			c.sync = func(caches *os.Root) error {
-				left, err := newTransfer(nil).list(caches)
+			c.sync = func(caches *os.File) error {
+				left, err := caches.Readdirnames(-1)
 				must(t, err)
 
 				for _, name := range left {
 					if strings.HasPrefix(name, unfinished) {
-						must(t, caches.WriteFile(name+"/"+recordName, []byte("{}"), 0o600))
+						write(t, c.Folder+"/"+name+"/"+recordName)
 					}
 				}
 
@@ -579,7 +586,7 @@ func TestSaveNotOnTheDisk(t *testing.T) {
 			before := tree(t, p.to+"/"+key)
 			want := change(c)
 
-			if _, err := c.Save(t.Context()); !errors.Is(err, want) || !strings.Contains(err.Error(), "womm saved no setup cache") {
+			if _, err := c.Save(t.Context()); err == nil || want != nil && !errors.Is(err, want) || !strings.Contains(err.Error(), "womm saved no setup cache") {
 				t.Errorf("error = %v, want %v", err, want)
 			}
 
@@ -587,6 +594,19 @@ func TestSaveNotOnTheDisk(t *testing.T) {
 			assertSame(t, "the old cache", tree(t, p.to+"/"+key), before)
 		})
 	}
+}
+
+func TestSaveOnAnOldSystem(t *testing.T) {
+	t.Parallel()
+
+	c, p := caching(t)
+	c.sync = func(*os.File) error { return os.NewSyscallError("syncfs", syscall.ENOSYS) }
+
+	if _, err := c.Save(t.Context()); !errors.Is(err, syscall.ENOSYS) || !strings.Contains(err.Error(), "lacks a call") {
+		t.Errorf("error = %v, want one about the system", err)
+	}
+
+	assertKeys(t, p.to)
 }
 
 func TestUnknownLeftovers(t *testing.T) {
