@@ -47,6 +47,12 @@ func (s *Source) conversion(ctx context.Context, entries []git.TreeEntry) (*conv
 		return nil, fmt.Errorf("attr.tree is %q, which can name something else in womm's clean copy than in the project. Put its rules in `.gitattributes` or in the project's `info/attributes`, and turn attr.tree off for this project with `git config --local attr.tree \"\"`: %w", shorten(tree), ErrSetting)
 	}
 
+	// From womm's copy this leads to another place than from the project.
+	path := strings.TrimPrefix(values[attributesFile], ":(optional)")
+	if path != "" && path[0] != '~' && !filepath.IsAbs(path) && !filepath.IsLocal(path) {
+		return nil, fmt.Errorf("core.attributesFile is %q, which leads out of the project's folder: %w", shorten(path), ErrSetting)
+	}
+
 	if values[attributesFile] != "" {
 		if fileErr := s.checkAttributesFile(ctx, entries); fileErr != nil {
 			return nil, fileErr
@@ -54,7 +60,7 @@ func (s *Source) conversion(ctx context.Context, entries []git.TreeEntry) (*conv
 	}
 
 	// Git reads this in the common directory, for a linked worktree too.
-	path := filepath.Join(s.Project.CommonDir, "info", "attributes")
+	path = filepath.Join(s.Project.CommonDir, "info", "attributes")
 
 	file, err := openAttributes(os.OpenFile, path)
 	if err != nil {
@@ -263,7 +269,7 @@ func (c *conversion) checkFilters(ctx context.Context, repository *git.Repositor
 	}
 
 	for _, entry := range entries {
-		if filter := given[entry.Path].filter; isFile(entry) && unusable[filter] {
+		if filter := given[entry.Path].filter; isFile(entry) && isValue(filter) && unusable[filter] {
 			return fmt.Errorf("%q has the filter %q: %w", entry.Path, filter, ErrFilter)
 		}
 	}
@@ -292,13 +298,7 @@ func attributesOf(ctx context.Context, repository *git.Repository, entries []git
 		return given, nil
 	}
 
-	// The commit's own files were not on the disk yet when the checkout began. So
-	// git must not find one now that core.attributesFile names, and runs outside
-	// the working tree.
-	outside := *repository
-	outside.Root = ""
-
-	output, err := outside.Run(ctx, &git.Command{
+	output, err := outside(repository).Run(ctx, &git.Command{
 		Args:  []string{"check-attr", "--cached", "--stdin", "-z", "filter", "working-tree-encoding", "ident", "text", "crlf", "eol"},
 		Stdin: []byte(paths.String()),
 	})
@@ -316,13 +316,29 @@ func attributesOf(ctx context.Context, repository *git.Repository, entries []git
 	return given, nil
 }
 
-// converts says whether git may write a file with other bytes than it stores.
+// outside is the same repository for commands that must not see its files. Those
+// of the commit were not on the disk yet when the checkout began, so git must not
+// find one now that core.attributesFile names.
+func outside(repository *git.Repository) *git.Repository {
+	bare := *repository
+	bare.Root = ""
+
+	return &bare
+}
+
+// isValue says whether an attribute has a value of its own. Git shows one of the
+// other words also when that is the value, which nobody uses.
+func isValue(attribute string) bool {
+	return !slices.Contains([]string{"", "unspecified", "unset", "set"}, attribute)
+}
+
+// converts says whether git may write a file with other bytes than it stores. It
+// leaves encodings out.
 func (c *conversion) converts(given *attributes) bool {
 	filter := "filter." + given.filter
-	hasFilter := c.values[filter+".smudge"] != "" || c.values[filter+".process"] != ""
-	hasEncoding := !slices.Contains([]string{"", "unspecified", "unset", "set"}, given.encoding)
+	hasFilter := isValue(given.filter) && (c.values[filter+".smudge"] != "" || c.values[filter+".process"] != "")
 
-	return hasFilter || hasEncoding || given.ident == "set" || c.writesCRLF(given)
+	return hasFilter || given.ident == "set" || c.writesCRLF(given)
 }
 
 // writesCRLF says whether git may change line endings, by the rules of git's

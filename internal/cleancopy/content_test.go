@@ -5,6 +5,7 @@ import (
 	"compress/zlib"
 	"context"
 	"errors"
+	"fmt"
 	"hash"
 	"io/fs"
 	"os"
@@ -89,54 +90,70 @@ func TestObjectWithOtherContent(t *testing.T) {
 				object, other := objectFile(repo, test.object), objectFile(repo, test.other)
 				must(t, os.Remove(object), os.Link(other, object))
 
-				assertSays(t, refused(t, source, tested, test.want), test.says)
+				err := refused(t, source, tested, test.want)
+				assertSays(t, err, test.says, "hash mismatch")
 			})
 		}
 	}
 }
 
-// Git writes the right bytes for these, whatever size it reads first.
+// Git checks these files out with the right bytes, but `git archive` in a check
+// would go by the size.
 func TestObjectWithWrongSize(t *testing.T) {
 	t.Parallel()
 
-	for _, size := range []string{"3", "99999999999"} {
-		for _, converted := range []bool{false, true} {
-			t.Run(size+" "+strconv.FormatBool(converted), func(t *testing.T) {
-				t.Parallel()
+	for size, attributes := range map[string]string{"3": "", "5": "", "99999999999": "b text eol=crlf\n"} {
+		t.Run(size, func(t *testing.T) {
+			t.Parallel()
 
-				repo, commit := inTwoVersions(t, "sha1")
-				source := sourceOf(t, repo)
-				tested := exact(t, source, commit)
+			repo, commit := inTwoVersions(t, "sha1")
+			write(t, repo.Dir()+"/.git/info/attributes", attributes)
 
-				var packed bytes.Buffer
+			source := sourceOf(t, repo)
+			tested := exact(t, source, commit)
 
-				writer := zlib.NewWriter(&packed)
-				_, err := writer.Write([]byte("blob " + size + "\x00two\n"))
-				must(t, err, writer.Close())
+			var packed bytes.Buffer
 
-				object := objectFile(repo, "HEAD:src/deep/b")
-				must(t, os.Remove(object))
-				write(t, object, packed.String())
+			writer := zlib.NewWriter(&packed)
+			_, err := writer.Write([]byte("blob " + size + "\x00two\n"))
+			must(t, err, writer.Close())
 
-				if converted {
-					write(t, repo.Dir()+"/.git/info/attributes", "b text eol=crlf\n")
-					assertSays(t, refused(t, source, tested, ErrDamaged), `"src/deep/b"`)
+			object := objectFile(repo, "HEAD:src/deep/b")
+			must(t, os.Remove(object))
+			write(t, object, packed.String())
 
-					return
-				}
-
-				made, err := Create(t.Context(), source, tested)
-				must(t, err)
-
-				content, err := os.ReadFile(made.Path() + "/src/deep/b")
-				must(t, err)
-
-				if string(content) != "two\n" {
-					t.Errorf("the file holds %q", content)
-				}
-			})
-		}
+			assertSays(t, refused(t, source, tested, ErrDamaged), `"src/deep/b"`)
+		})
 	}
+}
+
+// The list of files comes from womm's store, and the checkout goes by the project.
+func TestStoreHidesFile(t *testing.T) {
+	t.Parallel()
+
+	repo, commit := inTwoVersions(t, "sha1")
+	source := sourceOf(t, repo)
+	tested := exact(t, source, commit)
+
+	store, err := source.Storage.SnapshotsPath()
+	must(t, err)
+
+	folder := repo.Git("rev-parse", "HEAD:src/deep")
+	other := repo.GitInput([]byte("100644 blob "+repo.Git("rev-parse", "HEAD:a")+"\tc\n"), "mktree")
+	content, err := os.ReadFile(objectFile(repo, other))
+	must(t, err)
+	write(t, filepath.Join(store, "objects", folder[:2], folder[2:]), string(content))
+
+	assertSays(t, refused(t, source, tested, ErrDamaged), `"src/deep/b", "src/deep/c": womm's own storage and the project disagree`)
+
+	// These are only in the list.
+	var entries []git.TreeEntry
+	for _, path := range []string{"5", "3", "1", "2", "4"} {
+		entries = append(entries, git.TreeEntry{Path: path})
+	}
+
+	err = confirmObjects(t.Context(), commit, source.Project, entries, nil, nil)
+	assertSays(t, err, `"1", "2", "3", "4", "5", "a", "link", "src/deep/b", "src/deep/c": womm's`)
 }
 
 func TestFilterThatChangesAnotherFile(t *testing.T) {
@@ -214,7 +231,7 @@ func TestWhatWasWritten(t *testing.T) {
 		t.Errorf("%d paths are recorded, want %d", len(made.written), len(paths))
 	}
 
-	link := state{fs.ModeSymlink, repo.Git("rev-parse", commit+":link")}
+	link := state{fs.ModeSymlink, repo.Git("rev-parse", commit+":link"), int64(len("src/deep"))}
 	if got := made.written["link"]; got != link {
 		t.Errorf("the link is recorded as %v, want %v", got, link)
 	}
@@ -228,7 +245,7 @@ func TestWhatWasWritten(t *testing.T) {
 		info, err := os.Lstat(filepath.Join(made.Path(), paths[i]))
 		must(t, err)
 
-		if got := made.written[paths[i]]; got != (state{info.Mode() & 0o100, want}) {
+		if got := made.written[paths[i]]; got != (state{info.Mode() & 0o100, want, info.Size()}) {
 			t.Errorf("%s is recorded as %v, want %s and %v", paths[i], got, want, info.Mode())
 		}
 	}
@@ -306,6 +323,18 @@ func (h *actingHash) Write(content []byte) (int, error) {
 	return h.Hash.Write(content)
 }
 
+// growingHash does something before womm reads each part of a file.
+type growingHash struct {
+	hash.Hash
+	act func()
+}
+
+func (h *growingHash) Write(content []byte) (int, error) {
+	h.act()
+
+	return h.Hash.Write(content)
+}
+
 func TestFileChangesWhileItIsRead(t *testing.T) {
 	t.Parallel()
 
@@ -329,6 +358,19 @@ func TestFileChangesWhileItIsRead(t *testing.T) {
 		if !errors.Is(err, test.want) {
 			t.Errorf("%s: error = %v, want %v", name, err, test.want)
 		}
+	}
+
+	// This one grows as fast as womm reads it.
+	written := 0
+	growing := &growingHash{hashFor("")(), func() {
+		written++
+		if written < 100 {
+			write(t, path, strings.Repeat("content", written+1))
+		}
+	}}
+
+	if _, err := readFile(ctx, top, "file", growing, make([]byte, len("content"))); !errors.Is(err, errReplaced) || written > 5 {
+		t.Errorf("error = %v after %d reads, want %v at once", err, written, errReplaced)
 	}
 
 	_, err := readFile(ctx, top, "file", &actingHash{hashFor("")(), func() { cancel(cause) }}, make([]byte, len("content")))
@@ -363,6 +405,69 @@ func TestCannotReadFile(t *testing.T) {
 
 		assertSays(t, err, `"file"`, "ry again", "ulimit -n")
 	}
+
+	if err := cannotRead("file", syscall.EACCES); !errors.Is(err, ErrAltered) {
+		t.Errorf("error = %v, want %v", err, ErrAltered)
+	}
+
+	// This can be opened, and reading its first byte is such a failure.
+	if _, err := os.Lstat("/proc/self/mem"); err == nil {
+		_, err = readFiles(t.Context(), topOf(t, "/proc/self"), []git.TreeEntry{{Path: "mem"}}, hashFor(""))
+		if !errors.Is(err, syscall.EIO) || errors.Is(err, ErrAltered) {
+			t.Errorf("error = %v, want %v alone", err, syscall.EIO)
+		}
+	}
+}
+
+// womm runs git again to look for the object, and that would hide the first error.
+func TestStopWhileObjectsAreCompared(t *testing.T) {
+	t.Parallel()
+
+	for _, first := range []error{git.ErrStillRunning, errors.Join(git.ErrStopped, git.ErrStillRunning), fmt.Errorf("%w %w", git.ErrStillRunning, &git.CommandError{ExitCode: 1})} {
+		calls := 0
+
+		err := findDamaged([]object{{"a", "a"}, {"b", "b"}}, func([]object) error {
+			calls++
+			if calls == 1 {
+				return first
+			}
+
+			return git.ErrStopped
+		})
+		if !errors.Is(err, first) || calls != 1 {
+			t.Errorf("findDamaged = %v after %d calls, want %v at once", err, calls, first)
+		}
+	}
+}
+
+func TestSubmoduleInCommit(t *testing.T) {
+	t.Parallel()
+
+	repo := sample(t)
+	repo.Git("update-index", "--add", "--cacheinfo", "160000,"+plain.commit+",module")
+	repo.Git("commit", "--quiet", "--message", "submodule")
+
+	made := created(t, sourceOf(t, repo), repo.Git("rev-parse", "HEAD"))
+	assertHolds(t, made.Path()+"/module")
+
+	if _, found := made.written["module"]; found {
+		t.Error("the folder of a submodule is recorded as a file")
+	}
+}
+
+// Git leaves these files as they are stored, so nothing else may change them.
+func TestAttributesThatConvertNothing(t *testing.T) {
+	t.Parallel()
+
+	repo, _ := inTwoVersions(t, "sha1")
+	repo.Write("z", "last\n")
+	head := repo.Commit("z")
+	configure(t, repo, "[filter \"changing\"]\n\tsmudge = \"{ for i in a src/deep/b src/deep/c; do echo x >$i; done; } >&2; cat\"\n"+
+		"[filter \"empty\"]\n\tsmudge =\n[filter \"unspecified\"]\n\tsmudge = tr a-z A-Z\n")
+	write(t, repo.Dir()+"/.git/info/attributes", "z filter=changing\na working-tree-encoding=UTF-9\nb working-tree-encoding=utf-8\nc filter=empty\n")
+
+	source := sourceOf(t, repo)
+	assertSays(t, refused(t, source, exact(t, source, head), ErrAltered), `"a", "src/deep/b", "src/deep/c": this is not`)
 }
 
 // Git can fail for a reason that has nothing to do with an object.
@@ -398,7 +503,7 @@ func TestObjectsCannotBeCompared(t *testing.T) {
 
 	close(stop)
 
-	if err := confirmObjects(t.Context(), plain.commit, source.Project, nil); !errors.Is(err, git.ErrStopped) {
+	if err := confirmObjects(t.Context(), plain.commit, source.Project, nil, nil, nil); !errors.Is(err, git.ErrStopped) {
 		t.Errorf("confirmObjects = %v, want %v", err, git.ErrStopped)
 	}
 

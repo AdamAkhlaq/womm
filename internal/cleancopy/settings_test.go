@@ -401,6 +401,11 @@ func TestFilesAreAsInWorktree(t *testing.T) {
 
 	for _, autocrlf := range []string{"true", "input", "false"} {
 		for _, eol := range []string{"lf", "crlf", "native"} {
+			// Git goes by the second setting only if the first is false.
+			if autocrlf != "false" && eol != "crlf" {
+				continue
+			}
+
 			cases["autocrlf "+autocrlf+", eol "+eol] = func(t *testing.T, repo *gittest.Repo) {
 				t.Helper()
 				configure(t, repo, "[core]\n\tautocrlf = "+autocrlf+"\n\teol = "+eol+"\n")
@@ -804,6 +809,12 @@ func TestSettingsThatCannotBeCarried(t *testing.T) {
 		}, "info/attributes"},
 		"attributes file is not in the commit": {inProject("untracked"), `"untracked"`},
 		"attributes file is in the git folder": {inProject(".git/attributes"), `".git/attributes"`},
+		"attributes file is outside": {func(_ *testing.T, repo *gittest.Repo) {
+			configure(t, repo, "[core]\n\tattributesFile = ../rules\n")
+		}, `"../rules"`},
+		"optional attributes file is outside": {func(_ *testing.T, repo *gittest.Repo) {
+			configure(t, repo, "[core]\n\tattributesFile = :(optional)src/../../rules\n")
+		}, `"src/../../rules"`},
 		"attributes file is a link to nothing": {func(t *testing.T, repo *gittest.Repo) {
 			t.Helper()
 			must(t, os.Symlink("nowhere", repo.Dir()+"/untracked"))
@@ -971,7 +982,7 @@ func TestUnusableFilterThatNothingUses(t *testing.T) {
 	head := repo.Commit("a link is never filtered")
 	// Only the attributes of the commit count.
 	configure(t, repo, "[filter \"changing\"]\n\tsmudge = \"mkdir -p src; echo '* filter=missing' >src/.gitattributes; cat\"\n")
-	configure(t, repo, "[filter \"missing\"]\n\trequired = true\n[filter \"\"]\n\trequired = true\n")
+	configure(t, repo, "[filter \"missing\"]\n\trequired = true\n[filter \"\"]\n\trequired = true\n[filter \"unspecified\"]\n\trequired = true\n")
 
 	_ = created(t, sourceOf(t, repo), head)
 }
