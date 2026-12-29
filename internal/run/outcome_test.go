@@ -9,10 +9,13 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 
+	"github.com/AdamAkhlaq/womm/internal/config"
 	"github.com/AdamAkhlaq/womm/internal/engine"
 	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/runlog"
+	"github.com/AdamAkhlaq/womm/internal/storage"
 )
 
 // A process that womm cannot stop takes many seconds to be given up, so what
@@ -117,6 +120,52 @@ func TestUntilSecondStop(t *testing.T) {
 		}
 
 		stop()
+	}
+}
+
+// synctest fails if a goroutine that waits for a second stop is left behind.
+func TestWaitingEnds(t *testing.T) {
+	t.Parallel()
+
+	project := t.TempDir()
+	if err := os.Mkdir(filepath.Join(project, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	place, err := storage.Open(t.TempDir(), &git.Repository{Root: project, CommonDir: filepath.Join(project, ".git")})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		s := &Subject{Storage: place, Config: &config.Config{}, stopNow: make(chan struct{})}
+
+		claimed, err := s.claim(t.Context(), &Outcome{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if err := s.remove(t.Context(), claimed); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+func TestIsThere(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	link := filepath.Join(dir, "link")
+
+	if err := errors.Join(os.Symlink("link", link), os.Symlink("none", filepath.Join(dir, "dangling"))); err != nil {
+		t.Fatal(err)
+	}
+
+	// What is behind a link that leads to itself cannot be known.
+	for path, want := range map[string]bool{dir: true, link: true, filepath.Join(dir, "dangling"): true, filepath.Join(link, "x"): true, filepath.Join(dir, "none"): false} {
+		if got := isThere(path); got != want {
+			t.Errorf("isThere(%q) = %t, want %t", path, got, want)
+		}
 	}
 }
 
