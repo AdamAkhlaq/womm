@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 
@@ -30,8 +31,8 @@ type opening struct {
 	beforeRename func()
 }
 
-func prepare(ctx context.Context, environ []string, cacheDir, folder string) (*opening, error) {
-	found, err := git.Find(ctx, environ)
+func prepare(ctx context.Context, environ []string, cacheDir, folder string, options ...git.Option) (*opening, error) {
+	found, err := git.Find(ctx, environ, options...)
 	if err != nil {
 		return nil, err
 	}
@@ -86,14 +87,65 @@ func opened(t *testing.T, repo *gittest.Repo) *Store {
 	return prepared(t, repo, t.TempDir()).opened(t)
 }
 
+// template is a repository that is made once and copied for each test that wants
+// one like it. Most of the time that these tests take goes into starting git,
+// and a copy starts none.
+type template struct {
+	make   func(repo *gittest.Repo)
+	once   sync.Once
+	dir    string
+	commit string
+}
+
+// templates is the folder of all templates. TestMain makes and removes it.
+var templates string
+
+func (m *template) copy(t *testing.T) (repo *gittest.Repo, commit string) {
+	t.Helper()
+
+	m.once.Do(func() {
+		dir, err := os.MkdirTemp(templates, "*") //nolint:usetesting // It outlives the test that makes it.
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		original := gittest.NewIn(t, dir)
+		m.make(original)
+		m.commit = original.Git("rev-parse", "HEAD")
+		m.dir = dir
+	})
+
+	if m.dir == "" {
+		t.Fatal("the repository to copy could not be made, as another test says")
+	}
+
+	dir := filepath.Join(gittest.TempDir(t), "project")
+	if err := os.CopyFS(dir, os.DirFS(m.dir)); err != nil {
+		t.Fatal(err)
+	}
+
+	return gittest.Open(t, dir), m.commit
+}
+
+func firstCommit(repo *gittest.Repo) {
+	repo.Write("womm.yml", "version: 1\n")
+	repo.Write("src/deep/a.txt", "one\n")
+	repo.Commit("first")
+}
+
+var oneCommit = &template{make: firstCommit}
+
 func committed(t *testing.T, initArgs ...string) (repo *gittest.Repo, commit string) {
 	t.Helper()
 
-	repo = gittest.New(t, initArgs...)
-	repo.Write("womm.yml", "version: 1\n")
-	repo.Write("src/deep/a.txt", "one\n")
+	if len(initArgs) == 0 {
+		return oneCommit.copy(t)
+	}
 
-	commit = repo.Commit("first")
+	repo = gittest.New(t, initArgs...)
+	firstCommit(repo)
+
+	commit = repo.Git("rev-parse", "HEAD")
 
 	return repo, commit
 }
@@ -104,6 +156,16 @@ func assertExact(t *testing.T, store *Store, repo *gittest.Repo, commit string) 
 	got, err := store.Exact(t.Context(), commit)
 	if want := (Snapshot{Kind: Exact, Commit: commit, Tree: repo.Git("rev-parse", commit+"^{tree}"), OwnFiles: true}); err != nil || got != want {
 		t.Errorf("Exact = %+v, %v, want %+v", got, err, want)
+	}
+}
+
+// assertUsable checks that a commit and all of its folders and files are there.
+// It asks once, and does not rely on Exact.
+func assertUsable(t *testing.T, store *Store, commit string) {
+	t.Helper()
+
+	if _, err := store.Run(t.Context(), &git.Command{Args: []string{"rev-list", "--objects", "--no-walk", "--quiet", commit}}); err != nil {
+		t.Errorf("the store cannot use %s: %v", commit, err)
 	}
 }
 
@@ -121,7 +183,7 @@ func gitOutput(t *testing.T, store *Store, command *git.Command) string {
 func write(t *testing.T, path, content string) {
 	t.Helper()
 
-	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil { //nolint:gosec // The test chose this path.
 		t.Fatal(err)
 	}
 }
@@ -176,13 +238,26 @@ const (
 // TestMain lets the test binary be another womm that opens a store.
 func TestMain(m *testing.M) {
 	if os.Getenv(helperVariable) == "" {
-		os.Exit(m.Run())
+		os.Exit(runTests(m))
 	}
 
 	if err := openInHelper(); err != nil {
 		fmt.Println(err)
 		os.Exit(1)
 	}
+}
+
+func runTests(m *testing.M) int {
+	var err error
+	if templates, err = os.MkdirTemp("", "womm-templates-*"); err != nil {
+		fmt.Println(err)
+
+		return 1
+	}
+
+	defer func() { _ = os.RemoveAll(templates) }()
+
+	return m.Run()
 }
 
 type order struct {

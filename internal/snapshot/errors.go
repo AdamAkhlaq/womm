@@ -23,6 +23,9 @@ var (
 	ErrNotBranchName = errors.New(`a base must be the name of a branch, without anything before it, such as "main". It cannot be a commit hash or a tag. Correct it and try again`)
 	// ErrNoSuchBranch means that origin does not have the base branch.
 	ErrNoSuchBranch = errors.New("origin has no branch of this name. It may have been renamed or deleted, or never pushed. Set the base to a branch that origin has, or use --base none to test the commit exactly as it is")
+	// ErrBranchNotCommit means that the base branch exists on origin and leads to a
+	// folder or a file.
+	ErrBranchNotCommit = errors.New("the branch on origin does not lead to a commit, so there is nothing to merge into. Correct the branch there, set the base to another one, or use --base none to test the commit exactly as it is")
 	// ErrNoBase means that the base branch could not be fetched and the project
 	// has no copy of it.
 	ErrNoBase = errors.New("womm could not fetch this base from origin, and the project has no usable copy of it from an earlier fetch. Correct the problem below and try again, or use --base none to test the commit exactly as it is")
@@ -34,6 +37,8 @@ var (
 	ErrNoSharedHistory = errors.New("git cannot find the history that both have in common, so it cannot merge them. If the project is a shallow clone, made with --depth, run `git fetch --unshallow origin` in it and try again. Otherwise check that the base is the right one, or use --base none to test the commit exactly as it is")
 
 	errNoOrigin       = errors.New("the project has no remote called origin with an address. Add one with `git remote add origin` and the address")
+	errNoFolder       = errors.New("womm could not make the folder that it fetches in. Make sure that you may write where it lies and that the disk is not full, then try again")
+	errShallow        = errors.New("the project is a shallow clone, made with --depth, and lacks history that origin takes it to have. Run `git fetch --unshallow origin` in it and try again")
 	errNothingFetched = errors.New("git fetched nothing and reported no error. That happens when origin is itself a shallow clone, in which case run `git fetch --unshallow` there")
 	errIncompleteTip  = errors.New("the project lacks some files of the commit, so origin did not send them. If the project is a partial clone, made with --filter, run `git fetch --refetch --no-filter origin` in it. If it is not, run `git fetch origin` in it. Then try again")
 )

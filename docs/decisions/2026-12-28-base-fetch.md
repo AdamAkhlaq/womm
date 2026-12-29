@@ -10,9 +10,11 @@ These choices add to section 7 of the [build plan](../plan.md). None of them cha
 - **Stale:** the project's own `refs/remotes/origin/<name>`, with the reason why the fetch failed. The run must show it. Running `git fetch origin` in the project then either shows the same problem or brings the project's copy up to date. A partial clone may lack files of this commit.
 - **`ErrNoBase`:** the fetch failed and the project has no such copy.
 - **`ErrNoSuchBranch`:** `origin` answered and does not have the branch. The project may still have an old copy, but the branch was renamed or deleted, so testing against it would be wrong however good the network is. Git gives this failure the same exit code as any other, so after a failed fetch womm asks again with `git ls-remote` and looks for the exact name. If this second question fails, womm cannot tell, and the user gets the stale copy with git's words, which may be that the branch was not found.
+- **`ErrBranchNotCommit`:** `origin` has the branch and it leads to a folder or a file. Git makes no such branch by itself, but a reference written by hand can be one. A branch that holds a tag object stands for the commit that the tag leads to, as in a merge.
+- **`git.ErrStopped`:** womm was told to stop, by the context or by the channel of `git.StopNow`. That is no failure of the fetch, so there is no stale base. See below.
 - **No remote called `origin`,** or one without an address, is a failed fetch like any other.
 - **An `origin` that is a shallow clone** makes git skip the branch and still succeed. womm notices that nothing arrived and treats it as a failed fetch.
-- **Only branch names are accepted.** A hash, a tag and a full reference are not names of base branches. `HEAD`, a name that starts with `-` or `refs/`, a full hash, and whatever `git check-ref-format` refuses give `ErrNotBranchName` before anything is contacted.
+- **Only branch names are accepted.** `HEAD`, a name that starts with `-` or `refs/`, a full hash, and whatever `git check-ref-format` refuses give `ErrNotBranchName` before anything is contacted. The name of a tag looks like that of a branch, so it is asked for as one, and gives `ErrNoSuchBranch` unless `origin` has a branch of that name too. A short hash is treated in the same way.
 - **Only a branch is fetched.** When there is no `refs/heads/main`, git also tries `refs/refs/heads/main`, `refs/tags/refs/heads/main`, `refs/heads/refs/heads/main` and the same under `refs/remotes/`, and would take a tag with that odd name. The fetch excludes those four places.
 
 ## Reaching origin as the project does
@@ -39,6 +41,22 @@ The settings travel in the environment, in `GIT_CONFIG_COUNT` and its companions
 
 `internal/git` already gives git no terminal and no way to ask. The fetch, with every command that belongs to it, may take one minute altogether. That is as long as the plan retries calls to GitHub, and enough for the few new commits that a fetch normally brings. Ending early is safe, because the project's own copy is then used. Git and everything it started are stopped as for any command. When the caller's context ends first, that is an error and not a stale base.
 
+## Stopped is not failed
+
+A fetch that came to its own limit gives the older base. One that was stopped must not, or womm would go on with an older base after the user had told it to stop. Git's error is the same for both, so womm asks in this order:
+
+| What happened | What the caller gets |
+|---|---|
+| Something that git started may still be running | `git.ErrStillRunning`, whatever else happened |
+| The outer context has ended | `git.ErrStopped` and the context's cause |
+| Git was stopped and the limit has not passed | `git.ErrStopped` |
+| The limit has passed | The older base, stale because of the limit |
+| Anything else failed | The older base, stale with the reason |
+
+- **Before it returns an older base,** womm asks the project for it again. If the channel was closed at the moment when the fetch failed or came to its limit, that command does not start, and the error is `git.ErrStopped`.
+- **A stop just after the fetch,** while womm checks what arrived or moves its reference, is `git.ErrStopped` too, although the commit is in the store.
+- **After `git.ErrStillRunning`** the caller records no pass and goes no further. womm removes the `git.new-` folder that the fetch ran in, but what is still running can write there again, so a part of it can stay, and so can unfinished files in the store. Nothing reads either. The error keeps its identity everywhere in this package, and only secrets are taken out of its text.
+
 ## What is downloaded
 
 - **The project's commits are named to the server.** The store has no history of its own, so git would download all of it. With `core.alternateRefsCommand` womm names two commits that git can read from the project: its copy of the base, and HEAD. Git tells the server that it has them, and also uses them to check that what arrives is complete without walking the whole history.
@@ -51,7 +69,7 @@ The settings travel in the environment, in `GIT_CONFIG_COUNT` and its companions
 - **Each fetch runs in an empty repository of its own,** a folder called `git.new-` and a random number next to the store, which is removed afterwards. Its objects go straight into the store through `GIT_OBJECT_DIRECTORY`, and its only reference tells womm the tip. Then one `git update-ref` moves the base's reference in the store.
 - **Why not fetch in the store:** after a fetch, git lists every reference of the repository and then opens each. An earlier form gave each run a temporary reference in the store. When one run removed its own between those two steps of another run, the other failed with "bad object", although `origin` was fine. Now no git that lists all references runs in the store: the check of a commit's files names the commit, and `update-ref` and `rev-parse` name one reference. The merge must keep to that, or bear that a reference changes. A lock around the fetch was the other choice. It would make runs wait for each other's network.
 - **If the base's reference cannot be moved,** for example because another run or a crash has left a lock, the commit is in the store all the same and nothing prunes it. Only the next fetch is larger. When two runs finish in the other order the reference goes back to the older commit, with the same effect.
-- **Growth:** a killed run can leave its small `git.new-` folder behind, and a failed fetch can leave objects. `womm clean` will remove them with the store.
+- **Growth:** a run that is killed can leave its `git.new-` folder behind. A fetch that is killed, stopped or comes to its limit can leave its unfinished pack, a `tmp_pack_` file in `objects/pack` of the store with all that had arrived. Nothing reads either and nothing removes them yet, so they pile up. `womm clean` owes their removal, with the store or without it.
 
 ## What the project prunes, and damage
 
@@ -59,8 +77,9 @@ What the project already had is not copied into the store, and the project can p
 
 - **The tip itself is gone:** git cannot read the base's reference in the store, so womm does not name that commit. References to other bases play no part in the fetch.
 - **The tip is there and some of its files are not,** for example when a merge was fetched and the merged branch then pruned in the project. Git takes the commit to be complete. womm therefore checks each fetched commit as it does for an exact snapshot, which takes 0.1 to 0.2 seconds for 100,000 files. If `origin` has moved on first, git itself can fail, because it lacks what the new files are described against.
-- **A second attempt** follows in both cases, and after any other failure when `origin` answers and has the branch. It does not name the commit that the store remembers, so git asks for what is missing. Both attempts share the one minute.
+- **A second attempt** follows in both cases, and after most other failures when `origin` answers and has the branch. It does not name the commit that the store remembers, so git asks for what is missing. Both attempts share the one minute. There is none after a stop, for a branch that leads to no commit, or when womm cannot make the folder to fetch in: that says to look at the disk and the permissions, and nothing about a damaged store.
 - **An empty or damaged reference file,** as a power loss can leave, counts as no reference. Git refuses to replace it, so womm removes it, and the fetch after that writes it anew.
+- **A damaged `packed-refs` in the store** is found when the store is opened, and is `ErrUnusableStore`, which names the store. womm never writes that file, but git reads it for almost everything, and would then seem to complain about the project.
 - **What is not healed:** a damaged object. Only removing the store cures it. The reason says so after two failed attempts, and asks the user to try `git fetch origin` in the project first. A lock file left by a crash does no harm.
 - **History is not checked,** only the files of the tip. A missing older commit shows when the merge looks for a common ancestor.
 
@@ -70,12 +89,12 @@ A reason holds git's words, and git can repeat a setting: when a program is not 
 
 - **Values are replaced** by the setting's name in brackets, such as `[core.sshcommand]`. This covers `core.sshCommand`, `core.gitProxy`, `credential.*`, `http.extraHeader`, `http.proxy`, and `proxy`, `uploadpack` and `serverOption` of `remote.origin`, from whichever file they come. The whole value is replaced, each of its lines, each word of 8 characters or more, and for a header also what follows the colon and the last word. A part shorter than 4 characters, and `true` and `false`, are left.
 - **The environment** can hold the same. `GIT_SSH_COMMAND`, `GIT_SSH`, `GIT_PROXY_COMMAND` and the proxy variables, such as `HTTPS_PROXY`, are replaced in the same way. `GIT_ASKPASS` cannot reach git's words, because womm sets it to nothing.
-- **The name of a program alone is left,** as `credential.helper`, `core.sshCommand`, `core.gitProxy`, `uploadpack` or one of the first three variables: a value without a space, such as `cache`, `osxkeychain` or a path. It is no secret, and without it git's message says little. A value with arguments is replaced, because they can hold one.
+- **The name of a program alone is left,** as `credential.helper`, `core.sshCommand`, `core.gitProxy`, `uploadpack` or one of the first three variables. It is no secret, and without it git's message says little. A value counts as one only if it holds nothing but letters, digits and `/ . _ ~ + -`, such as `cache`, `osxkeychain` or a path. With anything else in it, a space or a semicolon for example, it can be a command that holds a secret, and is replaced.
 - **Addresses:** the user name and password are removed by `internal/git`. The part after a question mark in `remote.origin.url` and `url.*` is replaced as above.
 - **A text that was cut** can start in the middle of a value, and of a letter. That end is replaced too.
 - **Escape sequences and control characters** are removed, except line breaks.
 
-Not covered: a password of fewer than 8 characters that a program prints apart from the rest of its setting, a value that a program or the server prints in another form, a secret in the path of an address, and secrets that a helper, ssh or a server has from elsewhere.
+Not covered: a password of fewer than 8 characters that a program prints apart from the rest of its setting, a value that a program or the server prints in another form, a secret in the path of an address or of a program, and secrets that a helper, ssh or a server has from elsewhere.
 
 ## Nothing in the project changes
 
@@ -89,6 +108,7 @@ Every setting that git 2.56.1 documents under the names that are carried over wa
 
 - **The fetch works** when the server sends what the clone lacks, and changes nothing in the project.
 - **It can fail** when the server uses pack bitmaps and a new commit brings back old content. The server takes the clone to have everything before its last commit and leaves that content out. Git notices that objects are missing and records nothing, womm falls back, and the store stays usable. After `git fetch origin` in a shallow project the base is fresh again. A partial clone needs `git fetch --refetch --no-filter origin`, which the reason says. Tested with `--depth=1`, `--filter=blob:none` and `--filter=tree:0` on the three versions above.
+- **A clone made with `--depth=1`** holds one branch only. When the base has a commit that this branch lacks, the fetch fails in the same way, and `git fetch origin` does not help. For a shallow project the reason therefore says to run `git fetch --unshallow origin`. womm goes by what git said when it found the project, so it needs no look at the `shallow` file.
 - **Naming no commits would avoid that,** at the price of the whole history, which the owner of such a clone has chosen not to download.
 - **A shallow clone's history** cannot be walked in the store, and a stale base may lack files. The merge must check for both.
 

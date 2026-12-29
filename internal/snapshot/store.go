@@ -160,7 +160,10 @@ func (s *Store) inspect(ctx context.Context, format string) error {
 	}
 
 	// Git answers the first from the store's own file, whatever the settings say.
-	facts, err := s.Run(ctx, &git.Command{Args: []string{"rev-parse", "--is-bare-repository", "--show-object-format"}})
+	// The third prints nothing, because the store has no branches. It makes git read
+	// packed-refs, which if damaged would make a later command fail as if the
+	// project were damaged.
+	facts, err := s.Run(ctx, &git.Command{Args: []string{"rev-parse", "--is-bare-repository", "--show-object-format", "--branches=none"}})
 	if failure, ok := errors.AsType[*git.CommandError](err); ok {
 		return unusable(path, "is not a sound repository. Git printed: "+failure.Stderr)
 	}
