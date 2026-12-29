@@ -172,7 +172,7 @@ func openAttributes(open opener, path string) (*os.File, error) {
 // apply gives the copy the same settings. They all go into the copy's own
 // configuration, so that git commands of a check see the files as the checkout
 // did, also without womm's environment.
-func (c *conversion) apply(ctx context.Context, repository *git.Repository) error {
+func (c *conversion) apply(ctx context.Context, repository *git.Repository, top *os.Root) error {
 	for _, name := range slices.Sorted(maps.Keys(c.values)) {
 		value := c.values[name]
 		if len(value) > maxValue {
@@ -213,9 +213,7 @@ func (c *conversion) apply(ctx context.Context, repository *git.Repository) erro
 		return nil
 	}
 
-	info := filepath.Join(repository.GitDir, "info")
-
-	return errors.Join(os.MkdirAll(info, folderMode), writeNew(filepath.Join(info, "attributes"), c.attributes))
+	return errors.Join(top.MkdirAll(".git/info", folderMode), writeNew(top.OpenFile, ".git/info/attributes", c.attributes))
 }
 
 // different names a setting that is not the same in both, if there is one.

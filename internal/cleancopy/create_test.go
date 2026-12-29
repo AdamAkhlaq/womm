@@ -278,6 +278,17 @@ func TestCannotInitialise(t *testing.T) {
 	assertNothingLeft(t, source)
 }
 
+// topOf opens a folder as womm opens a copy.
+func topOf(t *testing.T, path string) *os.Root {
+	t.Helper()
+
+	top, err := openTop(path)
+	must(t, err)
+	t.Cleanup(func() { _ = top.Close() })
+
+	return top
+}
+
 // Git would run with a configuration that a filter wrote.
 func TestOwnFilesComeBeforeGit(t *testing.T) {
 	t.Parallel()
@@ -288,7 +299,7 @@ func TestOwnFilesComeBeforeGit(t *testing.T) {
 	before := &observation{files: map[string][]byte{".git/config": []byte("content")}}
 
 	// This has no git to run.
-	err := before.confirm(t.Context(), plain.commit, &git.Repository{Root: top}, nil)
+	err := before.confirm(t.Context(), plain.commit, &git.Repository{Root: top}, topOf(t, top), nil)
 	if !errors.Is(err, ErrAltered) {
 		t.Errorf("error = %v, want %v", err, ErrAltered)
 	}

@@ -1032,7 +1032,7 @@ func TestSettingCannotBeWritten(t *testing.T) {
 	carried := &conversion{values: map[string]string{"filter.a.clean": "secret"}}
 	copied := source.Git.Bare(filepath.Join(place.Dir(), ".git"))
 
-	err := carried.apply(t.Context(), copied)
+	err := carried.apply(t.Context(), copied, nil)
 	assertSays(t, err, "filter.a.clean")
 
 	if _, ok := errors.AsType[*git.CommandError](err); !ok || strings.Contains(err.Error(), "secret") {

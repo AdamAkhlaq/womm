@@ -8,7 +8,6 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/gittest"
 )
 
@@ -52,6 +51,50 @@ func TestReadRegular(t *testing.T) {
 	}
 }
 
+// opening returns an opener that opens the path with these flags instead. The
+// file is what it opened last.
+func opening(path string, flags int, file **os.File) opener {
+	return func(string, int, fs.FileMode) (opened *os.File, err error) {
+		opened, err = os.OpenFile(path, flags, 0) //nolint:gosec // The test made it.
+		*file = opened
+
+		return opened, err
+	}
+}
+
+func TestReadError(t *testing.T) {
+	t.Parallel()
+
+	var file *os.File
+
+	path := filepath.Join(t.TempDir(), "file")
+	write(t, path, "content")
+
+	if content, err := readRegular(opening(path, os.O_WRONLY, &file), path, nil, 8); !errors.Is(err, syscall.EBADF) {
+		t.Errorf("readRegular = %q, %v, want %v", content, err, syscall.EBADF)
+	}
+}
+
+func TestRefusedFileIsClosed(t *testing.T) {
+	t.Parallel()
+
+	var file *os.File
+
+	path := filepath.Join(t.TempDir(), "file")
+	write(t, path, "content")
+
+	other, err := os.Lstat(filepath.Dir(path))
+	must(t, err)
+
+	if _, _, openErr := openNow(opening(path, os.O_RDONLY, &file), path, other); !errors.Is(openErr, errReplaced) {
+		t.Errorf("openNow = %v, want %v", openErr, errReplaced)
+	}
+
+	if _, statErr := file.Stat(); !errors.Is(statErr, os.ErrClosed) {
+		t.Errorf("Stat = %v, want %v", statErr, os.ErrClosed)
+	}
+}
+
 func TestWriteNew(t *testing.T) {
 	t.Parallel()
 
@@ -64,8 +107,56 @@ func TestWriteNew(t *testing.T) {
 
 	defer func() { _ = reader.Close() }()
 
-	if err = writeNew(fifo, nil); !errors.Is(err, fs.ErrExist) {
+	if err = writeNew(os.OpenFile, fifo, nil); !errors.Is(err, fs.ErrExist) {
 		t.Errorf("error = %v, want %v", err, fs.ErrExist)
+	}
+
+	var file *os.File
+
+	path := filepath.Join(t.TempDir(), "file")
+	write(t, path, "")
+
+	if err = writeNew(opening(path, os.O_RDONLY, &file), path, []byte("content")); !errors.Is(err, syscall.EBADF) {
+		t.Errorf("error = %v, want %v", err, syscall.EBADF)
+	}
+
+	if _, err = file.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Errorf("Stat = %v, want %v", err, os.ErrClosed)
+	}
+}
+
+// Another program can put a link where womm is about to write.
+func TestWritesStayInTheCopy(t *testing.T) {
+	t.Parallel()
+
+	repo := sample(t)
+	source := sourceOf(t, repo)
+	write(t, repo.Dir()+"/.git/shallow", "")
+
+	carried := &conversion{attributes: []byte("a text\n")}
+
+	for _, path := range []string{".git/objects/info", ".git/objects/info/alternates", ".git/shallow", ".git/info", ".git/info/attributes"} {
+		outside := gittest.TempDir(t)
+
+		folder, err := Claim(t.Context(), source.Storage)
+		must(t, err)
+
+		planted := filepath.Join(folder.path, path)
+		must(t, os.MkdirAll(filepath.Dir(planted), 0o700))
+
+		target := outside
+		if filepath.Base(path) != "info" {
+			target += "/file"
+		}
+
+		must(t, os.Symlink(target, planted))
+
+		if err := source.fill(t.Context(), plain.commit, nil, carried, folder); err == nil {
+			t.Errorf("%s: no error", path)
+		}
+
+		assertHolds(t, outside)
+		must(t, folder.Remove(t.Context()))
 	}
 }
 
@@ -77,14 +168,11 @@ func TestPipeInTheCopy(t *testing.T) {
 	must(t, os.MkdirAll(repo.Dir()+"/.git/info", 0o700))
 	pipe(t, repo.Dir()+"/.git/info/attributes")
 
-	if _, err := observe(t.Context(), source.Project); !errors.Is(err, errNotRegular) {
+	top := topOf(t, repo.Dir())
+
+	if _, err := observe(t.Context(), source.Project, top); !errors.Is(err, errNotRegular) {
 		t.Errorf("observe = %v, want %v", err, errNotRegular)
 	}
-
-	top, err := os.OpenRoot(repo.Dir())
-	must(t, err)
-
-	defer func() { _ = top.Close() }()
 
 	// Everything else is as it was, and this file was empty.
 	own := &observation{files: map[string][]byte{".git/info/attributes": nil}}
@@ -108,5 +196,6 @@ func TestPipeInTheCopy(t *testing.T) {
 	pipe(t, fifo)
 
 	// The dot is what keeps the opening from waiting.
-	assertSays(t, own.confirm(t.Context(), "", &git.Repository{Root: fifo}, nil), fifo+"/.")
+	_, err := openTop(fifo)
+	assertSays(t, err, fifo+"/.")
 }
