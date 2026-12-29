@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 
 	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/snapshot"
@@ -82,17 +81,21 @@ func Create(ctx context.Context, source *Source, tested snapshot.Snapshot) (*Cop
 	}
 
 	if err := source.fill(ctx, tested.Commit, entries, carried, folder); err != nil {
-		err = stopped(ctx, err)
-
-		// The context may be what stopped the checkout.
-		if removeErr := folder.Remove(context.WithoutCancel(ctx)); removeErr != nil {
-			err = fmt.Errorf("%w\nwomm then could not remove the unfinished copy: %w", err, removeErr)
-		}
-
-		return nil, err
+		return nil, folder.discard(ctx, stopped(ctx, err))
 	}
 
 	return folder, nil
+}
+
+// discard removes an unfinished copy, whatever stopped it, and returns that
+// error. Something may still be writing there, which is no reason to keep it.
+func (c *Copy) discard(ctx context.Context, err error) error {
+	// The context may be what stopped the checkout.
+	if removeErr := c.Remove(context.WithoutCancel(ctx)); removeErr != nil {
+		err = fmt.Errorf("%w\nwomm then could not remove the unfinished copy: %w", err, removeErr)
+	}
+
+	return err
 }
 
 // stopped replaces an error that came after the context had ended. It would name
@@ -226,7 +229,7 @@ func (s *Source) initialise(ctx context.Context, commit string, repository *git.
 
 	info := filepath.Join(repository.GitDir, "objects", "info")
 
-	err = errors.Join(os.MkdirAll(info, folderMode), os.WriteFile(filepath.Join(info, "alternates"), []byte(borrowed), fileMode))
+	err = errors.Join(os.MkdirAll(info, folderMode), writeNew(filepath.Join(info, "alternates"), []byte(borrowed)))
 	if err != nil {
 		return err
 	}
@@ -234,35 +237,20 @@ func (s *Source) initialise(ctx context.Context, commit string, repository *git.
 	// Without this git cannot walk the history of a shallow clone.
 	path := filepath.Join(s.Project.CommonDir, "shallow")
 
-	file, err := os.Open(path) //nolint:gosec // The path is in the project's .git.
+	shallow, err := readRegular(os.OpenFile, path, nil, maxFile)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
 
-	if err != nil {
-		return err
-	}
-	defer func() { _ = file.Close() }()
-
-	facts, err := file.Stat()
-	if err != nil {
-		return err
-	}
-
-	var shallow []byte
-	if facts.Size() < maxFile {
-		shallow, err = io.ReadAll(io.LimitReader(file, maxFile))
-	}
-
-	if err != nil {
-		return err
-	}
-
-	if facts.Size() >= maxFile || len(shallow) == maxFile {
+	if errors.Is(err, errTooLarge) {
 		return fmt.Errorf("%q has 100 MiB or more, and womm reads less. `git fetch --unshallow` in the project does away with it", path)
 	}
 
-	return os.WriteFile(filepath.Join(repository.GitDir, "shallow"), shallow, fileMode)
+	if err != nil {
+		return err
+	}
+
+	return writeNew(filepath.Join(repository.GitDir, "shallow"), shallow)
 }
 
 // alternatesLine writes an absolute path as git reads it from an alternates
@@ -306,7 +294,7 @@ func observe(ctx context.Context, repository *git.Repository) (*observation, err
 	o := &observation{disk: abilities{modes: modes, links: links}, files: make(map[string][]byte)}
 
 	for _, name := range ownFiles {
-		content, readErr := os.ReadFile(filepath.Join(repository.Root, name)) //nolint:gosec // The names are constant.
+		content, readErr := readRegular(os.OpenFile, filepath.Join(repository.Root, name), nil, maxFile)
 		if readErr == nil {
 			o.files[name] = content
 		} else if !errors.Is(readErr, fs.ErrNotExist) {
@@ -320,7 +308,8 @@ func observe(ctx context.Context, repository *git.Repository) (*observation, err
 // confirm makes sure that the copy is what the checkout should have left, since
 // git reports success for more than that.
 func (o *observation) confirm(ctx context.Context, commit string, repository *git.Repository, entries []git.TreeEntry) error {
-	top, err := os.OpenRoot(repository.Root)
+	// The dot makes this fail, and not wait, for a named pipe.
+	top, err := os.OpenRoot(repository.Root + "/.")
 	if err != nil {
 		return fmt.Errorf("womm could not look at its clean copy: %w. Try again", err)
 	}
@@ -345,14 +334,24 @@ func (o *observation) confirm(ctx context.Context, commit string, repository *gi
 // confirmPlain refuses everything in the copy's .git but files and real folders.
 // Git would wait for ever on a named pipe, and could write through a link.
 func confirmPlain(ctx context.Context, top *os.Root, most, deepest int) error {
-	if err := confirmFolders(top, ".git/", make(map[string]bool)); err != nil {
+	info, err := look(top, ".git")
+	if err != nil {
 		return err
+	}
+
+	if !info.IsDir() {
+		return fmt.Errorf("%q: %w", ".git", ErrAltered)
+	}
+
+	type found struct {
+		path string
+		info fs.FileInfo
 	}
 
 	seen := 0
 
-	for folders := []string{".git"}; len(folders) > 0; {
-		folder := folders[len(folders)-1]
+	for folders := []found{{".git", info}}; len(folders) > 0; {
+		folder, info := folders[len(folders)-1].path, folders[len(folders)-1].info
 		folders = folders[:len(folders)-1]
 
 		if ctx.Err() != nil {
@@ -363,7 +362,11 @@ func confirmPlain(ctx context.Context, top *os.Root, most, deepest int) error {
 			return fmt.Errorf("%q is in more than %d folders: %w", shorten(folder), deepest, ErrAltered)
 		}
 
-		names, err := namesIn(top, folder, most-seen+1)
+		names, err := namesIn(top, folder, info, most-seen+1)
+		if errors.Is(err, errReplaced) {
+			return fmt.Errorf("%q: %w", shorten(folder), ErrAltered)
+		}
+
 		if err != nil {
 			return fmt.Errorf("womm could not look into %q in its clean copy: %w. Try again", shorten(folder), reason(err))
 		}
@@ -381,7 +384,7 @@ func confirmPlain(ctx context.Context, top *os.Root, most, deepest int) error {
 			}
 
 			if info.IsDir() {
-				folders = append(folders, path)
+				folders = append(folders, found{path, info})
 			} else if !info.Mode().IsRegular() {
 				return fmt.Errorf("%q: %w", shorten(path), ErrAltered)
 			}
@@ -391,11 +394,10 @@ func confirmPlain(ctx context.Context, top *os.Root, most, deepest int) error {
 	return nil
 }
 
-// namesIn lists a folder, but not more than the given number of names.
-func namesIn(top *os.Root, folder string, most int) ([]string, error) {
-	// Something else can be there by now. Without these flags a named pipe would
-	// make womm wait.
-	opened, err := top.OpenFile(folder, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NONBLOCK, 0)
+// namesIn lists the folder that seen describes, but not more than the given
+// number of names.
+func namesIn(top *os.Root, folder string, seen fs.FileInfo, most int) ([]string, error) {
+	opened, _, err := openNow(top.OpenFile, folder, seen)
 	if err != nil {
 		return nil, err
 	}
@@ -410,7 +412,7 @@ func namesIn(top *os.Root, folder string, most int) ([]string, error) {
 }
 
 // confirmOwn compares the files that womm and git wrote into .git before the
-// checkout. It comes after confirmPlain, so there is nothing to wait for.
+// checkout.
 func (o *observation) confirmOwn(top *os.Root) error {
 	for _, name := range ownFiles {
 		want, made := o.files[name]
@@ -420,9 +422,9 @@ func (o *observation) confirmOwn(top *os.Root) error {
 			continue
 		}
 
-		same := err == nil && made && info.Size() == int64(len(want))
+		same := err == nil && made
 		if same {
-			content, readErr := top.ReadFile(name)
+			content, readErr := readRegular(top.OpenFile, name, info, int64(len(want))+1)
 			same = readErr == nil && bytes.Equal(content, want)
 		}
 

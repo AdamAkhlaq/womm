@@ -56,7 +56,7 @@ No other setting was found that changes where attributes come from. The variable
 
 A filter can change the copy while git writes it. After the checkout's git has ended, and before git runs in the copy again, womm looks at the copy's `.git`:
 
-- **Everything in it must be a file or a real folder.** git would wait for ever on a named pipe, in more than a dozen places, and a check's git would write through a link, for example out of the copy through `.git/logs` or `.git/objects/00`. Something that womm cannot look at stops it too. So do more than 500,000 entries, or folders more than 1,024 deep, so that a filter cannot keep womm busy without end. womm stops between two folders when the context ends.
+- **Everything in it must be a file or a real folder.** git would wait for ever on a named pipe, in more than a dozen places, and a check's git would write through a link, for example out of the copy through `.git/logs` or `.git/objects/00`. Something that womm cannot look at stops it too. So do more than 500,000 entries, or folders more than 1,024 deep, so that a filter cannot keep womm busy without end. womm stops between two folders when the context ends, so it first finishes one that is very large, which took up to 0.7 seconds. A folder that is replaced while womm looks counts as changed.
 - **womm's own files must be as they were:** HEAD, the configuration, the attributes, the list of borrowed objects and the list for a shallow clone. One that is gone or new counts as changed. A filter could otherwise use `core.worktree` to send what a check's git writes to another place.
 - **`config.worktree` must not be there.** git ignores it at first, but a check that runs `git sparse-checkout` turns it on, with whatever a filter wrote into it.
 

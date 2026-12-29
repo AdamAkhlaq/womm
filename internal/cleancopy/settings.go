@@ -25,9 +25,6 @@ const (
 
 	// maxValue keeps a value below what a system takes as one argument.
 	maxValue = 64 << 10
-	// maxFile limits what womm reads of a file. Since 2.43 git passes over a file
-	// of attributes from this size on.
-	maxFile = 100 << 20
 )
 
 // conversion is what a project says about how its files are written.
@@ -145,9 +142,8 @@ func (s *Source) checkAttributesFile(ctx context.Context, entries []git.TreeEntr
 
 // openAttributes opens a file that git reads attributes from. It returns nothing
 // where git finds none: git passes over a file that is missing, and a folder.
-func openAttributes(open func(string, int, fs.FileMode) (*os.File, error), path string) (*os.File, error) {
-	// Without this flag a named pipe would make womm wait.
-	file, err := open(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+func openAttributes(open opener, path string) (*os.File, error) {
+	file, info, err := openNow(open, path, nil)
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 		return nil, nil //nolint:nilnil // The comment above says what this means.
 	}
@@ -156,18 +152,17 @@ func openAttributes(open func(string, int, fs.FileMode) (*os.File, error), path 
 		return nil, fmt.Errorf("womm could not open %q, which git reads attributes from: %w. Make sure that you may read it, or remove the setting that names it, and try again", path, reason(err))
 	}
 
-	info, err := file.Stat()
-	if err == nil && (info.Mode().IsRegular() && info.Size() < maxFile || path == os.DevNull) {
+	if info.Mode().IsRegular() && info.Size() < maxFile || path == os.DevNull {
 		return file, nil
 	}
 
 	_ = file.Close()
 
-	if err == nil && info.Mode().IsRegular() {
+	if info.Mode().IsRegular() {
 		return nil, fmt.Errorf("%q, which git reads attributes from, has 100 MiB or more, and only some versions of git read such a file: %w", path, ErrSetting)
 	}
 
-	if err == nil && info.IsDir() {
+	if info.IsDir() {
 		return nil, nil //nolint:nilnil // The comment above says what this means.
 	}
 
@@ -220,7 +215,7 @@ func (c *conversion) apply(ctx context.Context, repository *git.Repository) erro
 
 	info := filepath.Join(repository.GitDir, "info")
 
-	return errors.Join(os.MkdirAll(info, folderMode), os.WriteFile(filepath.Join(info, "attributes"), c.attributes, fileMode))
+	return errors.Join(os.MkdirAll(info, folderMode), writeNew(filepath.Join(info, "attributes"), c.attributes))
 }
 
 // different names a setting that is not the same in both, if there is one.
