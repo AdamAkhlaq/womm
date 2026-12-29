@@ -257,6 +257,11 @@ func TestOpenRefusesWhatIsNotItsStore(t *testing.T) {
 			gittest.NewIn(t, path, "--bare")
 			write(t, filepath.Join(path, "config"), "[core")
 		}},
+		"a repository with damaged references": {"is not a sound repository", func(t *testing.T, _ *gittest.Repo, path string) {
+			t.Helper()
+			gittest.NewIn(t, path, "--bare")
+			write(t, filepath.Join(path, "packed-refs"), "damaged\n")
+		}},
 		"a repository with a working tree": {"has no real folder objects", func(t *testing.T, _ *gittest.Repo, path string) {
 			t.Helper()
 			gittest.NewIn(t, path)
