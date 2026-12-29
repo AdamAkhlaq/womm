@@ -9,6 +9,10 @@ import (
 	"time"
 )
 
+// maxPipe is more than a pipe holds. That is 64 KiB unless a program asks for
+// more, and Linux grants an ordinary user no more than this by default.
+const maxPipe = 1 << 20
+
 // output collects what a program writes to a pipe, up to the moment the program
 // has exited. Waiting for the end of the pipe instead would mean waiting for any
 // background process that inherited it, such as a credential cache.
@@ -17,6 +21,8 @@ type output struct {
 	buffer         bytes.Buffer
 	done           chan struct{}
 	err            error
+	// read is syscall.Read, for what is left in the pipe.
+	read func(descriptor int, into []byte) (int, error)
 }
 
 func newOutput() (*output, error) {
@@ -25,7 +31,7 @@ func newOutput() (*output, error) {
 		return nil, fmt.Errorf("could not make a pipe: %w", err)
 	}
 
-	return &output{reader: reader, writer: writer, done: make(chan struct{})}, nil
+	return &output{reader: reader, writer: writer, done: make(chan struct{}), read: syscall.Read}, nil
 }
 
 // start begins reading. The program must have started, because this closes
@@ -40,8 +46,9 @@ func (o *output) start() {
 	}()
 }
 
-// finish returns everything that was written before it was called. The program
-// must have exited.
+// finish returns everything that was written before it was called, and perhaps
+// some of what a background process writes meanwhile. The program must have
+// exited.
 func (o *output) finish() ([]byte, error) {
 	defer o.close()
 
@@ -58,7 +65,8 @@ func (o *output) finish() ([]byte, error) {
 	return o.buffer.Bytes(), o.err
 }
 
-// drain reads what is already in the pipe, without waiting for more.
+// drain reads what is already in the pipe, without waiting for more. A background
+// process can fill the pipe as fast as this empties it, so there is a limit.
 func (o *output) drain() error {
 	if err := o.reader.SetReadDeadline(time.Time{}); err != nil {
 		return fmt.Errorf("could not read the rest: %w", err)
@@ -73,8 +81,8 @@ func (o *output) drain() error {
 
 	chunk := make([]byte, 64<<10)
 	err = pipe.Read(func(descriptor uintptr) bool {
-		for {
-			count, problem := syscall.Read(int(descriptor), chunk)
+		for taken := 0; taken < maxPipe; {
+			count, problem := o.read(int(descriptor), chunk)
 
 			switch {
 			case errors.Is(problem, syscall.EINTR):
@@ -86,8 +94,11 @@ func (o *output) drain() error {
 				return true
 			default:
 				o.buffer.Write(chunk[:count])
+				taken += count
 			}
 		}
+
+		return true
 	})
 
 	return errors.Join(err, readErr)

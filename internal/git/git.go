@@ -3,11 +3,12 @@
 package git
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -21,7 +22,8 @@ const (
 	// defaultStopDelay is how long git and what it started may take to clean up
 	// after being asked to stop.
 	defaultStopDelay = 5 * time.Second
-	groupPoll        = 10 * time.Millisecond
+	// killLimit is how long to wait for them to be gone once they are killed.
+	killLimit = 5 * time.Second
 
 	maxStderr = 1024
 )
@@ -33,18 +35,48 @@ type Git struct {
 	config      []string
 	version     string
 	stopDelay   time.Duration
+	stopNow     <-chan struct{}
+	group       grouper
+	feed        feeder
+}
+
+// Option is a choice for every command that a Git runs.
+type Option func(*Git)
+
+// StopNow gives a channel that, once closed, stops git without any grace period:
+// a git that runs is killed, one that is already being stopped is killed without
+// waiting any longer, and one that has not started never does. It holds for
+// everything that comes from the Git, repositories included. Nil means never.
+//
+// The channel must be closed and never sent on, because a value reaches only one
+// command. The Done channel of a context is a good one, if that context is made
+// from context.Background(). One made from the run's own context ends with it, so
+// the first signal would already stop everything at once.
+func StopNow(channel <-chan struct{}) Option {
+	return func(g *Git) { g.stopNow = channel }
 }
 
 // Find returns the git on the PATH in environ, which is normally os.Environ().
 // It returns ErrNotInstalled or a TooOldError when there is none that womm can
 // use.
-func Find(ctx context.Context, environ []string) (*Git, error) {
+func Find(ctx context.Context, environ []string, options ...Option) (*Git, error) {
 	path, err := lookUp(environ)
 	if err != nil {
 		return nil, err
 	}
 
-	git := &Git{path: path, environment: baseEnvironment(environ), config: fixedConfig, stopDelay: defaultStopDelay}
+	git := &Git{
+		path:        path,
+		environment: baseEnvironment(environ),
+		config:      fixedConfig,
+		stopDelay:   defaultStopDelay,
+		group:       grouper{kill: syscall.Kill, limit: killLimit},
+		feed:        feed,
+	}
+
+	for _, option := range options {
+		option(git)
+	}
 
 	git.version, err = git.readVersion(ctx)
 	if err != nil {
@@ -99,13 +131,26 @@ type Command struct {
 	// Network allows git to contact a remote. Without it every transport is
 	// refused, which also stops git from fetching objects that a partial clone
 	// lacks into the project.
+	//
+	// What such a command leaves in the background is left alone when it exits by
+	// itself, because it can be the developer's credential cache or part of a
+	// shared ssh connection. So it must not also check out files, which runs
+	// filters.
 	Network bool
 }
 
 // Run runs git and returns its standard output. When git exits with a code other
-// than zero the error is a CommandError, and the output is returned with it. When
-// the context ends first, git and everything it started are stopped, and the
-// error wraps the context's cause.
+// than zero the error is a CommandError, and the output is returned with it.
+//
+// When the context ends or the StopNow channel is closed before womm has seen git
+// end, git and everything in its process group are stopped, and the error is
+// ErrStopped, whatever git's exit code. It also wraps the context's cause if the
+// context ended.
+//
+// Without Network, or when something else killed git, whatever git leaves in its
+// process group is stopped too, and that does not change the result. In every
+// case, an ErrStillRunning means that womm could not see the group empty. It is
+// never a CommandError as well, so nobody takes the exit code for an answer.
 //
 // Git looks for the repository from Dir. To run a command in a repository that
 // Discover returned, use Repository.Run.
@@ -116,83 +161,200 @@ func (g *Git) Run(ctx context.Context, command *Command) ([]byte, error) {
 	}
 
 	name := "git " + strings.Join(args, " ")
+	ran := g.start(ctx, command)
 
-	stdout, stderr, err := g.start(ctx, command)
-
-	if ctx.Err() != nil && err != nil {
-		return stdout, fmt.Errorf("%s was stopped before it finished: %w", name, context.Cause(ctx))
+	if ran.stopped != nil {
+		return ran.stdout, fmt.Errorf("%s: %w", name, errors.Join(ran.stopped, ran.left))
 	}
 
+	err := ran.err
 	if exit, ok := errors.AsType[*exec.ExitError](err); ok {
-		return stdout, &CommandError{Args: args, ExitCode: exit.ExitCode(), Stderr: ending(stderr)}
+		err = &CommandError{Args: args, ExitCode: exit.ExitCode(), Stderr: ending(ran.stderr)}
+	} else if err != nil {
+		err = fmt.Errorf("could not run %s: %w. Check that the folder exists and that git works there, then try again", name, err)
 	}
 
-	if err != nil {
-		return stdout, fmt.Errorf("could not run %s: %w. Check that the folder exists and that git works there, then try again", name, err)
+	switch {
+	case ran.left != nil && err != nil:
+		return ran.stdout, fmt.Errorf("%s: %w\n%s", name, ran.left, err.Error())
+	case ran.left != nil:
+		return ran.stdout, fmt.Errorf("%s: %w", name, ran.left)
+	default:
+		return ran.stdout, err
 	}
-
-	return stdout, nil
 }
 
-// start runs git until it exits and returns what it printed.
-func (g *Git) start(ctx context.Context, command *Command) (printed, complaints []byte, err error) {
-	stdout, err := newOutput()
-	if err != nil {
-		return nil, nil, err
+// outcome is what came of one run of git.
+type outcome struct {
+	stdout, stderr []byte
+	// stopped is set when womm stopped git, and says why.
+	stopped error
+	// left is set when something git started may still be running.
+	left error
+	// err says how git failed, or why it did not start.
+	err error
+}
+
+// start runs git until it has ended or was stopped.
+func (g *Git) start(ctx context.Context, command *Command) (ran outcome) {
+	if _, ran.stopped = g.interruption(ctx, false); ran.stopped != nil {
+		return ran
+	}
+
+	var stdout, stderr *output
+	if stdout, ran.err = newOutput(); ran.err != nil {
+		return ran
 	}
 	defer stdout.close()
 
-	stderr, err := newOutput()
-	if err != nil {
-		return nil, nil, err
+	if stderr, ran.err = newOutput(); ran.err != nil {
+		return ran
 	}
 	defer stderr.close()
 
-	cmd := g.prepare(ctx, command)
+	cmd := g.prepare(command)
 	cmd.Stdout = stdout.writer
 	cmd.Stderr = stderr.writer
 
-	// Set by Cancel, which has returned by the time Wait does.
-	var stopBy time.Time
-
-	cmd.Cancel = func() error {
-		stopBy = time.Now().Add(g.stopDelay)
-
-		return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+	var stdin io.WriteCloser
+	if command.Stdin != nil {
+		if stdin, ran.err = cmd.StdinPipe(); ran.err != nil {
+			return ran
+		}
 	}
 
-	if startErr := cmd.Start(); startErr != nil {
-		return nil, nil, startErr
+	if ran.err = cmd.Start(); ran.err != nil {
+		return ran
 	}
 
 	stdout.start()
 	stderr.start()
 
-	err = cmd.Wait()
-	// Git succeeded, and only the feeding of its input had not finished.
-	if errors.Is(err, exec.ErrWaitDelay) {
-		err = nil
+	fed := g.feed(stdin, command.Stdin)
+
+	collect := func() {
+		var printedErr, complaintsErr error
+
+		ran.stdout, printedErr = stdout.finish()
+		ran.stderr, complaintsErr = stderr.finish()
+		ran.err = cmp.Or(ran.err, fed(), printedErr, complaintsErr)
 	}
 
-	if !stopBy.IsZero() {
-		stopGroup(cmd.Process.Pid, stopBy)
+	ended := make(chan error, 1)
+	go func() { ended <- cmd.Wait() }()
+
+	running, atOnce := true, false
+	select {
+	case ran.err = <-ended:
+		running = false
+	case <-ctx.Done():
+	case <-g.stopNow:
+		atOnce = true
 	}
 
-	printed, printedErr := stdout.finish()
-	complaints, complaintsErr := stderr.finish()
+	// Asked even when git has ended, so that success never hides a request to stop
+	// that came first.
+	atOnce, ran.stopped = g.interruption(ctx, atOnce)
 
-	return printed, complaints, cmp.Or(err, printedErr, complaintsErr)
+	// Before anything is stopped, so that nothing is added while that goes on.
+	if !running {
+		collect()
+	}
+
+	// A git that something else killed could not stop what it had started.
+	exit, _ := errors.AsType[*exec.ExitError](ran.err)
+	killed := exit != nil && !exit.Exited()
+
+	if ran.stopped != nil || killed || !command.Network {
+		grace := g.stopDelay
+		if atOnce {
+			grace = 0
+		}
+
+		ran.left = g.group.stop(cmd.Process.Pid, grace, g.stopNow)
+	}
+
+	if running {
+		// Git is in the group until it has been waited for. If the group is not
+		// empty, git may be what no signal can end.
+		if ran.left == nil {
+			ran.err = <-ended
+		}
+
+		collect()
+	}
+
+	return ran
 }
 
-func (g *Git) prepare(ctx context.Context, command *Command) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, g.path, slices.Concat(g.config, command.Args)...) //nolint:gosec // The program is git, and no shell reads the arguments.
+// interruption says whether womm was told to stop, and whether to stop at once,
+// which stays true if it was already known.
+func (g *Git) interruption(ctx context.Context, known bool) (atOnce bool, err error) {
+	ended := ctx.Err() != nil
+	atOnce = known || received(g.stopNow)
+
+	// A caller ends the context before it closes the channel, and may have done
+	// both since the first look.
+	if atOnce {
+		ended = ctx.Err() != nil
+	}
+
+	switch {
+	case ended:
+		return atOnce, fmt.Errorf("%w (%w)", ErrStopped, context.Cause(ctx))
+	case atOnce:
+		return true, ErrStopped
+	default:
+		return false, nil
+	}
+}
+
+// received reports whether a channel is closed or had a value waiting, which it
+// takes.
+func received(channel <-chan struct{}) bool {
+	select {
+	case <-channel:
+		return true
+	default:
+		return false
+	}
+}
+
+// feeder writes git's input while git runs. The function it returns ends the
+// writing and says what went wrong.
+type feeder func(pipe io.WriteCloser, input []byte) (finish func() error)
+
+// feed is the feeder of every Git. Git need not read everything.
+func feed(pipe io.WriteCloser, input []byte) (finish func() error) {
+	if pipe == nil {
+		return func() error { return nil }
+	}
+
+	done := make(chan error, 1)
+
+	go func() {
+		_, err := pipe.Write(input)
+		_ = pipe.Close()
+		done <- err
+	}()
+
+	return func() error {
+		_ = pipe.Close()
+
+		err := <-done
+		if errors.Is(err, syscall.EPIPE) || errors.Is(err, os.ErrClosed) {
+			return nil
+		}
+
+		return err
+	}
+}
+
+func (g *Git) prepare(command *Command) *exec.Cmd {
+	// A context would let the exec package stop git alone and not its group.
+	cmd := exec.Command(g.path, slices.Concat(g.config, command.Args)...) //nolint:gosec,noctx // The program is git, no shell reads the arguments, and start honours the context.
 	cmd.Dir = command.Dir
 	cmd.Env = slices.Clone(g.environment)
-	cmd.WaitDelay = g.stopDelay
-
-	if command.Stdin != nil {
-		cmd.Stdin = bytes.NewReader(command.Stdin)
-	}
 
 	if !command.Network {
 		cmd.Env = append(cmd.Env, "GIT_ALLOW_PROTOCOL=none")
@@ -206,24 +368,6 @@ func (g *Git) prepare(ctx context.Context, command *Command) *exec.Cmd {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 
 	return cmd
-}
-
-// stopGroup waits for a process group that was asked to terminate, and kills
-// what is left of it at the deadline. Its leader has already exited, and the
-// system does not say when the others do, so this has to look.
-func stopGroup(group int, deadline time.Time) {
-	ticker := time.NewTicker(groupPoll)
-	defer ticker.Stop()
-
-	for syscall.Kill(-group, 0) == nil {
-		if !time.Now().Before(deadline) {
-			_ = syscall.Kill(-group, syscall.SIGKILL)
-
-			return
-		}
-
-		<-ticker.C
-	}
 }
 
 // ending returns the last part of what git printed, where it says why it failed.
