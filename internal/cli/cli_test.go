@@ -74,6 +74,8 @@ func TestUsageErrors(t *testing.T) {
 		{"invalid flag value", []string{"--version=nope"}, "nope", "`womm --help`"},
 		{"unknown flag of a command", []string{"logs", "--nope"}, "-nope", "`womm logs --help`"},
 		{"unknown flag after a name", []string{"logs", "unit", "--nope"}, "-nope", "`womm logs --help`"},
+		{"no flag after --", []string{"logs", "--", "unit", "--raw"}, `unexpected argument "--raw"`, "`womm logs --help`"},
+		{"dashes after --", []string{"logs", "--", "-x", "-y"}, `unexpected argument "-y"`, "`womm logs --help`"},
 		{"two names", []string{"logs", "unit", "lint"}, `unexpected argument "lint"`, "`womm logs --help`"},
 	}
 	for _, tt := range tests {

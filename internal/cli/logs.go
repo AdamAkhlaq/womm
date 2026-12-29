@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/AdamAkhlaq/womm/internal/git"
@@ -27,12 +28,22 @@ Usage:
 A run that is still going is shown as far as it has got.
 
 The output may hold secrets: nothing is removed from it. In a file or a pipe it
-is exactly what the commands wrote. On a terminal, colours and cursor movements
-are left out, and other control characters are shown and not obeyed. With --raw
-a terminal gets exactly what the commands wrote too.
+is exactly what the commands wrote, also if the pipe leads to a terminal. On a
+terminal, colours and cursor movements are left out, and other control
+characters are shown and not obeyed. With --raw a terminal gets exactly what the
+commands wrote too.
 `
 
-var errNothingLogged = errors.New("the last run has no logs. If it is still going, wait for its first command to start and try again. Otherwise it ended before that, so run womm again")
+const (
+	// longestName is in characters. No check can have a longer name.
+	longestName = 64
+	mostNames   = 20
+)
+
+var (
+	errRemoved       = errors.New("the logs of the last run were removed while womm was showing them, so what is above may not be all of it. Run `womm logs` again. If that finds no logs, run womm again")
+	errNothingLogged = errors.New("the last run has no logs. If it is still going, wait for its first command to start and try again. Otherwise it ended before that, so run womm again")
+)
 
 func logs(ctx context.Context, args []string, process *Process) int {
 	flags := flag.NewFlagSet("womm logs", flag.ContinueOnError)
@@ -48,20 +59,37 @@ func logs(ctx context.Context, args []string, process *Process) int {
 		return usageError(process.Stderr, "womm logs", fmt.Sprintf("unexpected argument %q after the name %q", names[1], names[0]))
 	}
 
-	out := &output{to: process.Stdout}
-
-	run, err := lastRun(ctx, process)
-	if err == nil {
-		err = showRun(out, run, names, process.Terminal && !*raw)
+	run, interrupted, err := lastRun(ctx, process)
+	if interrupted || err != nil {
+		return notFound(process, interrupted, err)
 	}
+
+	return showLogs(process, run, names, *raw)
+}
+
+// notFound says why there is nothing to show. An interruption needs no message,
+// unless git left something running.
+func notFound(process *Process, interrupted bool, err error) int {
+	if !interrupted || errors.Is(err, git.ErrStillRunning) {
+		report(process.Stderr, "could not show the logs: %v.\n", err)
+	}
+
+	if interrupted {
+		return exitInterrupted
+	}
+
+	return exitCouldNotRun
+}
+
+func showLogs(process *Process, run runlog.Run, names []string, raw bool) int {
+	out := &output{to: process.Stdout}
+	err := showRun(out, run, names, process.Terminal && !raw)
 
 	switch {
 	case out.err != nil:
 		return outputError(process.Stderr, out.err)
-	case errors.Is(err, context.Canceled):
-		return exitInterrupted
 	case err != nil:
-		_, _ = fmt.Fprintf(process.Stderr, "womm: could not show the logs: %v.\n", err)
+		report(process.Stderr, "could not show the logs: %v.\n", err)
 
 		return exitCouldNotRun
 	}
@@ -69,19 +97,22 @@ func logs(ctx context.Context, args []string, process *Process) int {
 	return exitOK
 }
 
-// lastRun returns the most recent run of the working folder. The error is
-// context.Canceled if womm was told to stop meanwhile. Afterwards a signal ends
-// womm at once again, which matters when it waits for a reader that is slow.
-func lastRun(ctx context.Context, process *Process) (runlog.Run, error) {
-	// Git does not get the signals of a terminal, so it has to be stopped.
-	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGHUP, syscall.SIGTERM)
-	defer stop()
+// lastRun returns the most recent run of the working folder, and whether womm
+// was told to stop meanwhile.
+func lastRun(ctx context.Context, process *Process) (run runlog.Run, interrupted bool, err error) {
+	interrupted, err = untilSignal(ctx, signal.Stop, func(ctx context.Context) error {
+		var findErr error
 
+		run, findErr = findLastRun(ctx, process)
+
+		return findErr
+	})
+
+	return run, interrupted, err
+}
+
+func findLastRun(ctx context.Context, process *Process) (runlog.Run, error) {
 	store, err := openStorage(ctx, process)
-	if ctx.Err() != nil {
-		return runlog.Run{}, ctx.Err()
-	}
-
 	if err != nil {
 		return runlog.Run{}, err
 	}
@@ -97,6 +128,39 @@ func lastRun(ctx context.Context, process *Process) (runlog.Run, error) {
 	}
 
 	return runs[0], nil
+}
+
+// untilSignal does work that has to clean up when womm is told to stop, such as
+// stopping git, which does not get the signals of a terminal. It says whether a
+// signal came or the context ended. Before and after it a signal ends womm at
+// once. None gets lost in between: once stop has returned, a signal has either
+// reached the channel or ends womm.
+func untilSignal(ctx context.Context, stop func(chan<- os.Signal), work func(context.Context) error) (interrupted bool, err error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, os.Interrupt, syscall.SIGHUP, syscall.SIGTERM)
+
+	done := make(chan struct{})
+
+	var watch sync.WaitGroup
+
+	watch.Go(func() {
+		select {
+		case <-signals:
+			cancel()
+		case <-done:
+		}
+	})
+
+	err = work(ctx)
+
+	stop(signals)
+	close(done)
+	watch.Wait()
+
+	return ctx.Err() != nil || len(signals) > 0, err
 }
 
 // openStorage opens the storage of the working folder that womm was started in.
@@ -120,31 +184,45 @@ func openStorage(ctx context.Context, process *Process) (*storage.Storage, error
 }
 
 func showRun(out *output, run runlog.Run, names []string, forTerminal bool) error {
-	commands, err := choose(run, names)
+	found, err := run.Commands()
+	if err != nil {
+		return ifRemoved(err)
+	}
+
+	commands, err := choose(found, names)
 	if err != nil {
 		return err
 	}
 
-	headings := len(names) == 0 || len(commands) > 1
+	// Without a heading only if what is shown is just what the name says.
+	headings := len(names) == 0 || len(commands) > 1 || !isNamed(commands[0], names[0])
 
 	for _, command := range commands {
 		if err := showLog(out, run, command, headings, forTerminal); err != nil {
-			return err
+			return ifRemoved(err)
 		}
 	}
 
 	return nil
 }
 
+// ifRemoved replaces the errors that mean that a log is gone which was there
+// before. They give advice for someone who asked for a log that never was.
+func ifRemoved(err error) error {
+	_, removed := errors.AsType[*runlog.RemovedError](err)
+	_, missing := errors.AsType[*runlog.NoLogError](err)
+
+	if removed || missing {
+		return errRemoved
+	}
+
+	return err
+}
+
 // choose returns the commands to show. A name is that of a check, or what womm
 // calls a command elsewhere, such as "setup" and "before command 1", where the
 // number can be left out to get them all.
-func choose(run runlog.Run, names []string) ([]runlog.Command, error) {
-	found, err := run.Commands()
-	if err != nil {
-		return nil, err
-	}
-
+func choose(found []runlog.Command, names []string) ([]runlog.Command, error) {
 	if len(found) == 0 {
 		return nil, errNothingLogged
 	}
@@ -153,16 +231,43 @@ func choose(run runlog.Run, names []string) ([]runlog.Command, error) {
 		return found, nil
 	}
 
-	check := runlog.Check(names[0])
 	chosen := slices.DeleteFunc(slices.Clone(found), func(command runlog.Command) bool {
-		return command != check && command.String() != names[0] && !strings.HasPrefix(command.String(), names[0]+" command ")
+		return !isNamed(command, names[0]) && !strings.HasPrefix(command.String(), names[0]+" command ")
 	})
 
 	if len(chosen) == 0 {
-		return nil, &runlog.NoLogError{Command: check, Found: found}
+		return nil, unknownName(found, names[0])
 	}
 
 	return chosen, nil
+}
+
+func isNamed(command runlog.Command, name string) bool {
+	return command == runlog.Check(name) || command.String() == name
+}
+
+func unknownName(found []runlog.Command, name string) error {
+	if chars := []rune(name); len(chars) > longestName {
+		name = string(chars[:longestName]) + "..."
+	}
+
+	var list strings.Builder
+
+	for i, command := range found {
+		if i == mostNames {
+			_, _ = fmt.Fprintf(&list, " and %d more", len(found)-i)
+
+			break
+		}
+
+		if i > 0 {
+			list.WriteString(", ")
+		}
+
+		list.WriteString(command.String())
+	}
+
+	return fmt.Errorf("the run has no log called %q. No command of that name started, its result was reused, or the logs of the run are being removed. Ask for one that has a log: %s", name, list.String())
 }
 
 func showLog(out *output, run runlog.Run, command runlog.Command, heading, forTerminal bool) error {

@@ -51,6 +51,33 @@ func TestCopyForTerminal(t *testing.T) {
 	}
 }
 
+// Each text is at an edge of what is left out or made visible.
+func TestCopyForTerminalAtTheEdges(t *testing.T) {
+	t.Parallel()
+
+	parameters := func(n int) string { return "\x1b[" + strings.Repeat("1", n) + "m" }
+
+	for text, want := range map[string]string{
+		"\x1b[0?m":                "",
+		"\x1b[ m\x1b[/m\x1b[1 /m": "",
+		"\x1b[@\x1b[~":            "",
+		"\x1b[\x7f":               "^[[^?",
+		"\x1b[1/1m \x1b[@1m":      "^[[1/1m 1m",
+		"\x1b[1\x1fm":             "^[[1^_m",
+		"\x1b[ 1m":                "^[[ 1m",
+		// The longest sequence has 128 bytes after the escape character.
+		parameters(126):           "",
+		parameters(127):           "^[" + parameters(127)[1:],
+		"~\x7f\u0080\u009f\u00a0": "~^?<U+0080><U+009F>\u00a0",
+		"\x1f ":                   "^_ ",
+	} {
+		var got strings.Builder
+		if err := copyForTerminal(&got, strings.NewReader(text)); err != nil || got.String() != want {
+			t.Errorf("%q gave %q and the error %v, want %q", text, got.String(), err, want)
+		}
+	}
+}
+
 func TestCopyForTerminalPassesOnErrors(t *testing.T) {
 	t.Parallel()
 

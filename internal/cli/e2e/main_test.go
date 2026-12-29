@@ -4,16 +4,16 @@ package e2e
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
-	// Go keeps the results of tests, and does not know that these depend on womm.
-	_ "github.com/AdamAkhlaq/womm/internal/cli"
 	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/gittest"
 	"github.com/AdamAkhlaq/womm/internal/runlog"
@@ -53,30 +53,50 @@ func buildAndRun(m *testing.M) int {
 func womm(t *testing.T, repo *gittest.Repo, args ...string) *exec.Cmd {
 	t.Helper()
 
+	if err := readSource(); err != nil {
+		t.Fatal(err)
+	}
+
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	t.Cleanup(cancel)
 
 	cmd := exec.CommandContext(ctx, program, args...) //nolint:gosec // The program is the one built above.
 	cmd.Dir = repo.Dir()
 	cmd.Env = repo.Environ()
+	// For something womm left behind that holds its output open.
+	cmd.WaitDelay = 5 * time.Second
 
 	return cmd
 }
+
+// readSource reads the source of womm once, because Go keeps the results of tests
+// and runs them again only after a change to something that they are known to
+// depend on, such as a file they read. An import would not do: the linker drops
+// what no test calls, and a change to that goes unnoticed.
+var readSource = sync.OnceValue(func() error {
+	for _, folder := range []string{"../../../cmd", "../../../internal"} {
+		err := filepath.WalkDir(folder, func(path string, _ fs.DirEntry, err error) error {
+			if err == nil && strings.HasSuffix(path, ".go") && !strings.HasSuffix(path, "_test.go") {
+				_, err = os.ReadFile(path) //nolint:gosec // It is a file of this repository.
+			}
+
+			return err
+		})
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+})
 
 // addLog adds a run with a log of the check unit to the storage that womm finds
 // from the repository's environment.
 func addLog(t *testing.T, repo *gittest.Repo, content string) {
 	t.Helper()
 
-	found, err := git.Find(t.Context(), repo.Environ())
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	repository, err := found.Discover(t.Context(), repo.Dir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	// What git reports, worked out here to save the time to ask.
+	repository := &git.Repository{Root: repo.Dir(), CommonDir: filepath.Join(repo.Dir(), ".git")}
 
 	store, err := storage.Open(cacheDir(t, repo.Environ()), repository)
 	if err != nil {

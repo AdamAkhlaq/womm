@@ -1,8 +1,10 @@
 package e2e
 
 import (
+	"bufio"
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -66,13 +68,36 @@ func TestUsageErrorGoesToStandardError(t *testing.T) {
 	}
 }
 
-// The program script gives womm a real terminal.
+// The program script gives womm a real terminal. Linux and macOS both have it, so
+// a test without it is a failure: nothing else shows that womm finds a terminal.
 func TestLogsOnATerminal(t *testing.T) {
 	t.Parallel()
 
+	repo := gittest.New(t)
+	addLog(t, repo, "\x1b[31mred\x1b[0m \x1b]0;title\a end\n")
+
+	// Not /dev/null, which womm takes for a terminal.
+	file := filepath.Join(t.TempDir(), "stderr")
+
+	for name, redirection := range map[string]string{"all": "", "standard error in a file": " 2>'" + file + "'"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			output, err := onATerminal(t, repo, "'"+program+"' logs unit"+redirection)
+			if err != nil || !strings.Contains(output, "red ^[]0;title^G end\r\n") {
+				t.Errorf("%v, with the output %q", err, output)
+			}
+		})
+	}
+}
+
+// onATerminal runs a shell command whose standard output is a terminal.
+func onATerminal(t *testing.T, repo *gittest.Repo, command string) (string, error) {
+	t.Helper()
+
 	script, err := exec.LookPath("script")
 	if err != nil {
-		t.Skip("script is not installed")
+		t.Fatal(err)
 	}
 
 	// Never closed before script ends, or script would send an end of file.
@@ -83,23 +108,19 @@ func TestLogsOnATerminal(t *testing.T) {
 	defer stdin.Close()  //nolint:errcheck // nothing goes through it
 	defer unused.Close() //nolint:errcheck // nothing goes through it
 
-	repo := gittest.New(t)
-	addLog(t, repo, "\x1b[31mred\x1b[0m \x1b]0;title\a end\n")
-
-	cmd := womm(t, repo, "logs", "unit")
-	if runtime.GOOS == "darwin" {
-		cmd.Args = []string{script, "-q", os.DevNull, program, "logs", "unit"}
-	} else {
-		cmd.Args = []string{script, "--quiet", "--return", "--command", "'" + program + "' logs unit", os.DevNull}
-	}
+	cmd := womm(t, repo)
 
 	cmd.Path = script
+	cmd.Args = []string{script, "--quiet", "--return", "--command", command, os.DevNull}
 	cmd.Stdin = stdin
 
-	output, err := cmd.CombinedOutput()
-	if err != nil || !strings.Contains(string(output), "red ^[]0;title^G end\r\n") {
-		t.Errorf("%v, with the output %q", err, output)
+	if runtime.GOOS == "darwin" {
+		cmd.Args = []string{script, "-q", os.DevNull, "/bin/sh", "-c", command}
 	}
+
+	output, err := cmd.CombinedOutput()
+
+	return string(output), err
 }
 
 func TestReaderGoesAway(t *testing.T) {
@@ -170,32 +191,54 @@ func TestInterruptedWhileTheReaderIsSlow(t *testing.T) {
 func TestInterruptedWhileGitRuns(t *testing.T) {
 	t.Parallel()
 
-	for _, sent := range []syscall.Signal{syscall.SIGINT, syscall.SIGHUP, syscall.SIGTERM} {
-		t.Run(sent.String(), func(t *testing.T) {
+	for _, tt := range []struct {
+		command string
+		sent    syscall.Signal
+	}{
+		{"version", syscall.SIGINT},
+		{"version", syscall.SIGHUP},
+		{"version", syscall.SIGTERM},
+		{"rev-parse", syscall.SIGINT},
+	} {
+		t.Run(tt.command+" "+tt.sent.String(), func(t *testing.T) {
 			t.Parallel()
-			interruptWhileGitRuns(t, sent)
+			interruptWhileGitRuns(t, tt.command, tt.sent)
 		})
 	}
 }
 
-func interruptWhileGitRuns(t *testing.T, sent syscall.Signal) {
+// interruptWhileGitRuns sends womm a signal while a stand-in for git is busy with
+// a command. It fails if womm ends before that, and does not wait for ever.
+func interruptWhileGitRuns(t *testing.T, command string, sent syscall.Signal) {
 	t.Helper()
 
-	repo := gittest.New(t)
 	folder := gittest.TempDir(t)
-	started := filepath.Join(folder, "started")
+	path := filepath.Join(folder, "events")
 
-	if err := syscall.Mkfifo(started, 0o600); err != nil {
+	if err := syscall.Mkfifo(path, 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	// Says that it runs, then waits to be stopped. It leaves no process behind.
-	script := "#!/bin/sh\necho started > '" + started + "'\nexec tail -f /dev/null\n"
+	// Open for both, so that neither side waits for the other to open it.
+	events, openErr := os.OpenFile(path, os.O_RDWR, 0) //nolint:gosec // The path is in the test's own folder.
+	if openErr != nil {
+		t.Fatal(openErr)
+	}
+	defer events.Close() //nolint:errcheck // nothing is kept in it
+
+	// It ends by itself soon after womm would be killed, even if this test is
+	// killed too.
+	script := `#!/bin/sh
+case " $* " in
+*" ` + command + ` "*) echo "started $$" > '` + path + `'; exec sleep 40 ;;
+*" version "*) echo "git version 2.38.0" ;;
+esac
+`
 	if err := os.WriteFile(filepath.Join(folder, "git"), []byte(script), 0o700); err != nil { //nolint:gosec // It has to be executable.
 		t.Fatal(err)
 	}
 
-	cmd := womm(t, repo, "logs")
+	cmd := womm(t, gittest.Open(t, folder), "logs")
 	cmd.Env = append(cmd.Env, "PATH="+folder+":/usr/bin:/bin")
 
 	var output bytes.Buffer
@@ -206,18 +249,31 @@ func interruptWhileGitRuns(t *testing.T, sent syscall.Signal) {
 		t.Fatal(err)
 	}
 
-	// Waits until the stand-in for git writes to it.
-	if _, err := os.ReadFile(started); err != nil { //nolint:gosec // The path is in the test's own folder.
-		t.Error(err)
+	ended := make(chan error, 1)
+
+	go func() {
+		ended <- cmd.Wait()
+
+		_, _ = events.WriteString("ended\n")
+	}()
+
+	event, readErr := bufio.NewReader(events).ReadString('\n')
+
+	var group int
+	if _, scanErr := fmt.Sscanf(event, "started %d", &group); readErr != nil || scanErr != nil {
+		t.Fatalf("womm did not start git: %v, %q, it ended with %v and the output %q", readErr, event, <-ended, output.String())
 	}
 
 	if err := cmd.Process.Signal(sent); err != nil {
 		t.Error(err)
 	}
 
-	err := cmd.Wait()
+	err := <-ended
 	if exit, ok := errors.AsType[*exec.ExitError](err); !ok || exit.ExitCode() != 130 || output.Len() > 0 {
 		t.Errorf("womm ended with %v and the output %q, want exit code 130 and nothing", err, output.String())
+
+		// A womm that was killed has not stopped git, which leads its own group.
+		_ = syscall.Kill(-group, syscall.SIGKILL)
 	}
 }
 

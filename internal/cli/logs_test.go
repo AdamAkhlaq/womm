@@ -3,14 +3,17 @@ package cli
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"syscall"
 	"testing"
 	"testing/iotest"
+	"unicode"
 
 	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/gittest"
@@ -55,8 +58,7 @@ stopped
 func TestLogsByName(t *testing.T) {
 	t.Parallel()
 
-	project := newProject(t)
-	run := project.startRun(t, project.repo.Dir(), firstID)
+	run := newRun(t)
 	writeLog(t, run, runlog.Versions(1), "v1\n")
 	writeLog(t, run, runlog.Versions(2), "v2\n")
 	writeLog(t, run, runlog.Setup(), "installed\n")
@@ -64,35 +66,48 @@ func TestLogsByName(t *testing.T) {
 	writeLog(t, run, runlog.Check("unit"), "\x1b[31mred\x1b[0m")
 	writeLog(t, run, runlog.Check("versions"), "a check\n")
 
-	tests := []struct {
-		args string
-		want string
-	}{
-		{"unit", "\x1b[31mred\x1b[0m"},
-		{"setup", "installed\n"},
-		{"before", "b1\n"},
-		{"versions command 2", "v2\n"},
-		{"versions", "==> versions command 1 <==\nv1\n==> versions command 2 <==\nv2\n==> check \"versions\" <==\na check\n"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.args, func(t *testing.T) {
-			t.Parallel()
-			execute(t, project.process(project.repo.Dir()), "logs", tt.args).assertShown(t, tt.want)
-		})
+	for name, want := range map[string]string{
+		"unit":               "\x1b[31mred\x1b[0m",
+		"setup":              "installed\n",
+		"before":             "==> before command 1 <==\nb1\n",
+		"versions command 2": "v2\n",
+		"versions":           "==> versions command 1 <==\nv1\n==> versions command 2 <==\nv2\n==> check \"versions\" <==\na check\n",
+	} {
+		show(&Process{}, run, name).assertShown(t, want)
 	}
 
-	for _, name := range []string{"nope", "after", "../setup", "version", ""} {
-		t.Run("unknown "+name, func(t *testing.T) {
-			t.Parallel()
+	for _, name := range []string{"nope", "after", "../setup", "version", "check", ""} {
+		got := show(&Process{}, run, name)
+		got.assertFailed(t, "the run has no log called \""+name+"\"",
+			`Ask for one that has a log: versions command 1, versions command 2, setup, before command 1, check "unit", check "versions".`)
 
-			got := execute(t, project.process(project.repo.Dir()), "logs", name)
-			got.assertFailed(t, `no log of check "`+name+`"`,
-				`versions command 1, versions command 2, setup, before command 1, check "unit", check "versions"`)
+		if got.stdout != "" {
+			t.Errorf("%q: unexpected standard output: %q", name, got.stdout)
+		}
+	}
+}
 
-			if got.stdout != "" {
-				t.Errorf("unexpected standard output: %q", got.stdout)
-			}
-		})
+func TestVersionsWithoutTheCheckOfThatName(t *testing.T) {
+	t.Parallel()
+
+	run := newRun(t)
+	writeLog(t, run, runlog.Versions(1), "v1\n")
+	show(&Process{}, run, "versions").assertShown(t, "==> versions command 1 <==\nv1\n")
+}
+
+func TestUnknownNameHasAShortError(t *testing.T) {
+	t.Parallel()
+
+	run := newRun(t)
+	for i := range 23 {
+		writeLog(t, run, runlog.Check(fmt.Sprintf("c%02d", i)), "")
+	}
+
+	got := show(&Process{}, run, strings.Repeat("\u202e", 10_000))
+	got.assertFailed(t, `..."`, `check "c00", check "c01"`, `check "c19" and 3 more.`)
+
+	if len(got.stderr) > 1200 {
+		t.Errorf("the message has %d bytes", len(got.stderr))
 	}
 }
 
@@ -101,6 +116,7 @@ func TestLogsBelongToTheWorkingFolder(t *testing.T) {
 
 	project := newProject(t)
 	project.repo.Write("sub/folder/file", "")
+	project.repo.Commit("first")
 
 	worktree := project.repo.AddWorktree("feature")
 	worktree.Write("sub/file", "")
@@ -178,13 +194,11 @@ func TestNewestRunHasNoLogs(t *testing.T) {
 	writeLog(t, project.startRun(t, project.repo.Dir(), firstID), runlog.Check("unit"), "of an older run\n")
 	project.startRun(t, project.repo.Dir(), secondID)
 
-	for _, args := range [][]string{{"logs"}, {"logs", "unit"}} {
-		got := execute(t, project.process(project.repo.Dir()), args...)
-		got.assertFailed(t, "wait", "run womm again")
+	got := execute(t, project.process(project.repo.Dir()), "logs", "unit")
+	got.assertFailed(t, "wait", "run womm again")
 
-		if got.stdout != "" {
-			t.Errorf("%v showed %q", args, got.stdout)
-		}
+	if got.stdout != "" {
+		t.Errorf("womm showed %q", got.stdout)
 	}
 }
 
@@ -207,41 +221,42 @@ func (h *hook) Write(block []byte) (int, error) {
 func TestRunIsRemovedWhileItIsShown(t *testing.T) {
 	t.Parallel()
 
-	project := newProject(t)
-	older := project.startRun(t, project.repo.Dir(), firstID)
-	writeLog(t, older, runlog.Check("lint"), "of an older run\n")
+	// The files of a run go before its folder does.
+	for name, remove := range map[string]func(path string) error{
+		"file":   os.Remove,
+		"folder": func(path string) error { return os.RemoveAll(filepath.Dir(path)) },
+	} {
+		run := newRun(t)
+		writeLog(t, run, runlog.Setup(), "installed\n")
+		writeLog(t, run, runlog.Check("unit"), "ok\n")
 
-	run := project.startRun(t, project.repo.Dir(), secondID)
-	writeLog(t, run, runlog.Setup(), "installed\n")
-	writeLog(t, run, runlog.Check("unit"), "ok\n")
+		stdout := &hook{before: func() {
+			if err := remove(logPath(t, run, runlog.Check("unit"))); err != nil {
+				t.Error(err)
+			}
+		}}
 
-	process := project.process(project.repo.Dir())
-	stdout := &hook{before: func() {
-		if err := os.RemoveAll(filepath.Dir(logPath(t, run, runlog.Setup()))); err != nil {
-			t.Error(err)
+		show(&Process{Stdout: stdout}, run).assertFailed(t, errRemoved.Error())
+
+		if got, want := stdout.String(), "==> setup <==\ninstalled\n"; got != want {
+			t.Errorf("%s: standard output %q, want %q", name, got, want)
 		}
-	}}
-	process.Stdout = stdout
 
-	execute(t, process, "logs").assertFailed(t, secondID, "have been removed")
-
-	if got, want := stdout.String(), "==> setup <==\ninstalled\n"; got != want {
-		t.Errorf("standard output %q, want %q", got, want)
+		if name == "folder" {
+			show(&Process{}, run).assertFailed(t, errRemoved.Error())
+		}
 	}
 }
 
 func TestLogGrowsWhileItIsShown(t *testing.T) {
 	t.Parallel()
 
-	project := newProject(t)
-	run := project.startRun(t, project.repo.Dir(), firstID)
+	run := newRun(t)
 	writeLog(t, run, runlog.Check("unit"), "so far\n")
 
-	process := project.process(project.repo.Dir())
 	stdout := &hook{before: func() { writeLog(t, run, runlog.Check("unit"), "so far\nand more\n") }}
-	process.Stdout = stdout
 
-	if got := execute(t, process, "logs"); got.code != exitOK || got.stderr != "" {
+	if got := show(&Process{Stdout: stdout}, run); got.code != exitOK || got.stderr != "" {
 		t.Errorf("exit code %d and standard error %q", got.code, got.stderr)
 	}
 
@@ -253,10 +268,10 @@ func TestLogGrowsWhileItIsShown(t *testing.T) {
 func TestLogsCannotBeWritten(t *testing.T) {
 	t.Parallel()
 
-	project := newProject(t)
-	writeLog(t, project.startRun(t, project.repo.Dir(), firstID), runlog.Check("unit"), "ok\n")
+	run := newRun(t)
+	writeLog(t, run, runlog.Check("unit"), "ok\n")
 
-	tests := []struct {
+	for _, tt := range []struct {
 		name    string
 		failure error
 		code    int
@@ -264,18 +279,19 @@ func TestLogsCannotBeWritten(t *testing.T) {
 	}{
 		{"full disk", syscall.ENOSPC, exitCouldNotRun, "womm: could not write the output: no space left on device\nCheck where the output is being sent, then try again.\n"},
 		{"reader gone", &os.PathError{Op: "write", Path: "stdout", Err: syscall.EPIPE}, 141, ""},
-	}
-	for _, tt := range tests {
-		for _, terminal := range []bool{false, true} {
-			for _, args := range [][]string{{"logs"}, {"logs", "unit"}, {"logs", "--help"}} {
-				process := project.process(project.repo.Dir())
-				process.Stdout = failingWriter{tt.failure}
-				process.Terminal = terminal
+	} {
+		process := func(terminal bool) *Process {
+			return &Process{Stdout: failingWriter{tt.failure}, Terminal: terminal}
+		}
 
-				got := execute(t, process, args...)
-				if got.code != tt.code || got.stderr != tt.stderr {
-					t.Errorf("%s, %v: exit code %d and standard error %q, want %d and %q", tt.name, args, got.code, got.stderr, tt.code, tt.stderr)
-				}
+		for name, got := range map[string]result{
+			"every log":         show(process(false), run),
+			"one log":           show(process(false), run, "unit"),
+			"one on a terminal": show(process(true), run, "unit"),
+			"help":              execute(t, process(false), "logs", "--help"),
+		} {
+			if got.code != tt.code || got.stderr != tt.stderr {
+				t.Errorf("%s, %s: exit code %d and standard error %q, want %d and %q", tt.name, name, got.code, got.stderr, tt.code, tt.stderr)
 			}
 		}
 	}
@@ -318,16 +334,28 @@ func (w *failingOnce) Write(block []byte) (int, error) {
 func TestNothingFollowsAGapInTheOutput(t *testing.T) {
 	t.Parallel()
 
-	project := newProject(t)
-	writeLog(t, project.startRun(t, project.repo.Dir(), firstID), runlog.Check("unit"), "ok\n")
+	run := newRun(t)
+	writeLog(t, run, runlog.Check("unit"), "ok\n")
 
 	stdout := &failingOnce{}
-	process := project.process(project.repo.Dir())
-	process.Stdout = stdout
-
-	if got := execute(t, process, "logs"); got.code != exitCouldNotRun || stdout.Len() > 0 {
+	if got := show(&Process{Stdout: stdout}, run); got.code != exitCouldNotRun || stdout.Len() > 0 {
 		t.Errorf("exit code %d and standard output %q, want 4 and nothing", got.code, stdout.String())
 	}
+}
+
+// full has room for one more character.
+type full struct{}
+
+func (full) Write([]byte) (int, error) {
+	return 1, syscall.ENOSPC
+}
+
+func TestOnlyAPartCouldBeWritten(t *testing.T) {
+	t.Parallel()
+
+	run := newRun(t)
+	writeLog(t, run, runlog.Check("unit"), "ok\n")
+	show(&Process{Stdout: full{}}, run, "unit").assertCode(t, exitCouldNotRun, "could not write the output: no space left")
 }
 
 func TestInterruptedBeforeAnythingIsShown(t *testing.T) {
@@ -336,34 +364,57 @@ func TestInterruptedBeforeAnythingIsShown(t *testing.T) {
 	project := newProject(t)
 	writeLog(t, project.startRun(t, project.repo.Dir(), firstID), runlog.Check("unit"), "ok\n")
 
-	for _, afterGit := range []bool{false, true} {
-		ctx, cancel := context.WithCancel(t.Context())
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 
-		var stdout, stderr strings.Builder
-
-		process := project.process(project.repo.Dir())
-		process.Stdout, process.Stderr = &stdout, &stderr
-
-		if afterGit {
-			process.CacheDir = func() (string, error) {
-				cancel()
-
-				return project.cache, nil
-			}
-		} else {
-			cancel()
-		}
-
-		if code := Main(ctx, []string{"logs"}, process); code != exitInterrupted {
-			t.Errorf("after git %t: exit code %d, want 130", afterGit, code)
-		}
-
-		if stdout.Len()+stderr.Len() > 0 {
-			t.Errorf("after git %t: unexpected output %q and %q", afterGit, stdout.String(), stderr.String())
-		}
-
+	process := project.process(project.repo.Dir())
+	process.CacheDir = func() (string, error) {
 		cancel()
+
+		return project.cache, nil
 	}
+
+	got := capture(process, func() int { return Main(ctx, []string{"logs"}, process) })
+	if want := (result{code: exitInterrupted}); got != want {
+		t.Errorf("got %+v, want %+v", got, want)
+	}
+}
+
+func TestSignalAtTheLastMomentCounts(t *testing.T) {
+	t.Parallel()
+
+	// Either of two paths may see the signal, so each is likely to be taken.
+	for range 200 {
+		interrupted, err := untilSignal(t.Context(), func(signals chan<- os.Signal) {
+			signals <- os.Interrupt
+
+			signal.Stop(signals)
+		}, func(context.Context) error { return nil })
+		if !interrupted || err != nil {
+			t.Fatalf("interrupted is %t with the error %v, want true and none", interrupted, err)
+		}
+	}
+
+	interrupted, err := untilSignal(t.Context(), signal.Stop, func(context.Context) error { return errNothingLogged })
+	if interrupted || !errors.Is(err, errNothingLogged) {
+		t.Errorf("without a signal: interrupted is %t with the error %v", interrupted, err)
+	}
+}
+
+func TestInterruptedButGitLeftSomething(t *testing.T) {
+	t.Parallel()
+
+	left := fmt.Errorf("%w: %w", git.ErrStopped, git.ErrStillRunning)
+
+	interrupted, err := untilSignal(t.Context(), func(signals chan<- os.Signal) {
+		signals <- os.Interrupt
+
+		signal.Stop(signals)
+	}, func(context.Context) error { return left })
+
+	process := &Process{}
+	got := capture(process, func() int { return notFound(process, interrupted, err) })
+	got.assertCode(t, exitInterrupted, git.ErrStillRunning.Error())
 }
 
 func TestTerminalAndRaw(t *testing.T) {
@@ -375,29 +426,75 @@ func TestTerminalAndRaw(t *testing.T) {
 	)
 
 	project := newProject(t)
-	writeLog(t, project.startRun(t, project.repo.Dir(), firstID), runlog.Check("unit"), logged)
+	run := project.startRun(t, project.repo.Dir(), firstID)
+	writeLog(t, run, runlog.Check("unit"), logged)
 
-	tests := []struct {
-		name     string
-		terminal bool
-		args     []string
-		want     string
-	}{
-		{"pipe", false, []string{"logs", "unit"}, logged},
-		{"pipe, raw", false, []string{"logs", "--raw", "unit"}, logged},
-		{"terminal", true, []string{"logs", "unit"}, safe},
-		{"terminal, with a heading", true, []string{"logs"}, "==> check \"unit\" <==\n" + safe},
-		{"terminal, raw", true, []string{"logs", "--raw", "unit"}, logged},
-		{"terminal, raw after the name", true, []string{"logs", "unit", "--raw"}, logged},
+	show(&Process{}, run, "unit").assertShown(t, logged)
+	show(&Process{Terminal: true}, run, "unit").assertShown(t, safe)
+	show(&Process{Terminal: true}, run).assertShown(t, "==> check \"unit\" <==\n"+safe)
+
+	process := project.process(project.repo.Dir())
+	process.Terminal = true
+	execute(t, process, "logs", "unit", "--raw").assertShown(t, logged)
+}
+
+// evil could set a title, clear the screen and turn text round.
+const evil = "evil\x1b]0;pwn\a\u009b2J\u202ex"
+
+func TestMessagesCannotDriveATerminal(t *testing.T) {
+	t.Parallel()
+
+	plain := newProject(t)
+
+	// Git says that it cannot follow the .git, and names it as it is.
+	folder := filepath.Join(gittest.TempDir(t), evil)
+	broken := gittest.Open(t, gittest.TempDir(t))
+	broken.Write(".git", "gitdir: "+folder+"\n")
+
+	home := gittest.Open(t, gittest.TempDir(t))
+	home.Write(filepath.Join(evil, ".cache"), "a file, so womm can make no folder there")
+
+	stand := func(script string) []string {
+		path := t.TempDir()
+		if err := os.WriteFile(filepath.Join(path, "git"), []byte("#!/bin/sh\n"+script), 0o700); err != nil { //nolint:gosec // It has to be executable.
+			t.Fatal(err)
+		}
+
+		return []string{"PATH=" + path}
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
 
-			process := project.process(project.repo.Dir())
-			process.Terminal = tt.terminal
-			execute(t, process, tt.args...).assertShown(t, tt.want)
-		})
+	for name, process := range map[string]*Process{
+		"message of git": {Dir: broken.Dir(), Environ: broken.Environ()},
+		"path": {Dir: plain.repo.Dir(), Environ: plain.repo.Environ(), CacheDir: func() (string, error) {
+			return filepath.Join(home.Dir(), evil, ".cache"), nil
+		}},
+		"failure of a stand-in": {Dir: ".", Environ: stand("echo '" + evil + "' >&2\nexit 1\n")},
+		"version":               {Dir: ".", Environ: stand("echo 'git version 2.1 " + evil + "'\n")},
+	} {
+		got := execute(t, process, "logs")
+		got.assertFailed(t, "2J<U+202E>x")
+		assertPlain(t, name, got.stderr)
+	}
+
+	for _, args := range [][]string{{evil}, {"--" + evil}, {"logs", "--" + evil}, {"logs", "unit", evil}} {
+		got := execute(t, &Process{}, args...)
+		got.assertCode(t, exitUsage, "pwn")
+		assertPlain(t, strings.Join(args, " "), got.stderr)
+	}
+
+	process := &Process{Stdout: failingWriter{errors.New(evil)}}
+	assertPlain(t, "output", execute(t, process, "--version").stderr)
+}
+
+func assertPlain(t *testing.T, name, text string) {
+	t.Helper()
+
+	for _, char := range text {
+		if char != '\n' && (unicode.IsControl(char) || unicode.Is(unicode.Cf, char)) {
+			t.Errorf("%q: the message %q holds %U", name, text, char)
+
+			return
+		}
 	}
 }
 
@@ -418,8 +515,7 @@ func (c *counter) Write(block []byte) (int, error) {
 func TestLongLogTakesLittleMemory(t *testing.T) {
 	const most = 4 << 20
 
-	project := newProject(t)
-	run := project.startRun(t, project.repo.Dir(), firstID)
+	run := newRun(t)
 
 	for _, tt := range []struct {
 		name     string
@@ -439,14 +535,12 @@ func TestLongLogTakesLittleMemory(t *testing.T) {
 		}
 
 		stdout := &counter{}
-		process := project.process(project.repo.Dir())
-		process.Stdout, process.Terminal = stdout, tt.terminal
 
 		var before, after runtime.MemStats
 
 		runtime.ReadMemStats(&before)
 
-		got := execute(t, process, "logs", "unit")
+		got := show(&Process{Stdout: stdout, Terminal: tt.terminal}, run, "unit")
 
 		runtime.ReadMemStats(&after)
 

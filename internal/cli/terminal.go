@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"strings"
 	"unicode"
 )
 
@@ -38,29 +39,53 @@ func copyForTerminal(to io.Writer, from io.Reader) error {
 			return errors.Join(err, writer.Flush())
 		}
 
-		if err := writeVisible(writer, char, reader); err != nil {
+		if err := writeForTerminal(writer, char, reader); err != nil {
 			return err
 		}
 	}
 }
 
-// writeVisible writes what to show for a character, and reads the rest of a
-// control sequence that the character starts.
-func writeVisible(to *bufio.Writer, char rune, rest *bufio.Reader) error {
+// visible returns text with every character that could drive a terminal made
+// visible, apart from line breaks and tabs.
+func visible(text string) string {
+	var shown strings.Builder
+
+	writer := bufio.NewWriter(&shown)
+	for _, char := range text {
+		_ = writeVisible(writer, char) // a strings.Builder never fails
+	}
+
+	_ = writer.Flush()
+
+	return shown.String()
+}
+
+// writeForTerminal writes what to show for a character of a log, and reads the
+// rest of a control sequence that the character starts.
+func writeForTerminal(to *bufio.Writer, char rune, rest *bufio.Reader) error {
+	switch char {
+	case '\r':
+		if next, _ := rest.Peek(1); string(next) == "\n" {
+			return nil
+		}
+
+		return to.WriteByte('\n')
+	case '\x1b':
+		next, _ := rest.Peek(longestSequence)
+		if sequence := controlSequence.Find(next); sequence != nil {
+			_, err := rest.Discard(len(sequence))
+
+			return err
+		}
+	}
+
+	return writeVisible(to, char)
+}
+
+func writeVisible(to *bufio.Writer, char rune) error {
 	var err error
 
 	switch {
-	case char == '\r':
-		if next, _ := rest.Peek(1); string(next) != "\n" {
-			err = to.WriteByte('\n')
-		}
-	case char == '\x1b':
-		next, _ := rest.Peek(longestSequence)
-		if sequence := controlSequence.Find(next); sequence != nil {
-			_, err = rest.Discard(len(sequence))
-		} else {
-			_, err = to.WriteString("^[")
-		}
 	case char <= '\x7f' && unicode.IsControl(char) && char != '\n' && char != '\t':
 		// The writer keeps its first error, and the next write returns it too.
 		_ = to.WriteByte('^')

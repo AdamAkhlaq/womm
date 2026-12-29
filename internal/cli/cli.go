@@ -66,15 +66,25 @@ func Main(ctx context.Context, args []string, process *Process) int {
 }
 
 // parse returns the arguments that are not flags. Unlike the flag package alone,
-// it also accepts flags after them.
+// it also accepts flags after them, up to an argument "--".
 func parse(flags *flag.FlagSet, args []string) (names []string, err error) {
 	flags.SetOutput(io.Discard)
 
-	for err = flags.Parse(args); err == nil && flags.NArg() > 0; err = flags.Parse(flags.Args()[1:]) {
-		names = append(names, flags.Arg(0))
-	}
+	for {
+		if err := flags.Parse(args); err != nil {
+			return nil, err
+		}
 
-	return names, err
+		rest := flags.Args()
+
+		last := len(args) - len(rest) - 1
+		if len(rest) == 0 || last >= 0 && args[last] == "--" {
+			return append(names, rest...), nil
+		}
+
+		names = append(names, rest[0])
+		args = rest[1:]
+	}
 }
 
 func printResult(stdout, stderr io.Writer, text string) int {
@@ -92,13 +102,20 @@ func outputError(stderr io.Writer, err error) int {
 		return exitReaderGone
 	}
 
-	_, _ = fmt.Fprintf(stderr, "womm: could not write the output: %v\nCheck where the output is being sent, then try again.\n", err)
+	report(stderr, "could not write the output: %v\nCheck where the output is being sent, then try again.\n", err)
 
 	return exitCouldNotRun
 }
 
 func usageError(stderr io.Writer, command, problem string) int {
-	_, _ = fmt.Fprintf(stderr, "womm: %s\nRun `%s --help` to see what %[2]s accepts.\n", problem, command)
+	report(stderr, "%s\nRun `%s --help` to see what %[2]s accepts.\n", problem, command)
 
 	return exitUsage
+}
+
+// report prints a message on standard error. Every message goes through it,
+// because one can hold what git printed, a path or an argument, and none of them
+// may drive a terminal.
+func report(stderr io.Writer, format string, args ...any) {
+	_, _ = io.WriteString(stderr, visible("womm: "+fmt.Sprintf(format, args...)))
 }
