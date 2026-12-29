@@ -64,7 +64,7 @@ func TestExactOfUnusualCommits(t *testing.T) {
 	assertExact(t, store, repo, empty)
 	// A submodule's commit is not in the project, and refusing it is not decided
 	// here.
-	assertExact(t, store, repo, repo.Git("rev-parse", "HEAD"))
+	assertExact(t, store, repo, tip(repo, "HEAD"))
 }
 
 func TestExactInShallowClone(t *testing.T) {
@@ -212,7 +212,7 @@ func TestExactAfterProjectWasRepackedAndPruned(t *testing.T) {
 		t.Errorf("error = %v for a commit that was pruned, want ErrUnknownCommit", err)
 	}
 
-	assertExact(t, store, repo, repo.Git("rev-parse", "HEAD"))
+	assertExact(t, store, repo, tip(repo, "HEAD"))
 }
 
 // objectPath returns the file of a loose object, which can then be written.
@@ -390,9 +390,9 @@ func TestExactWithGlobalPromisorRemote(t *testing.T) {
 	clone := repo.Clone("--filter=blob:none")
 	run := prepared(t, clone, t.TempDir())
 
-	clone.Git("config", "--global", "remote.test.url", "file://"+repo.Dir())
-	clone.Git("config", "--global", "remote.test.promisor", "true")
-	clone.Git("config", "--global", "remote.test.partialCloneFilter", "blob:none")
+	setGlobal(clone, "remote.test.url", "file://"+repo.Dir())
+	setGlobal(clone, "remote.test.promisor", "true")
+	setGlobal(clone, "remote.test.partialCloneFilter", "blob:none")
 
 	gittest.AssertUnchanged(t, clone.Dir(), func() {
 		if _, err := run.opened(t).Exact(t.Context(), first); !errors.Is(err, ErrIncompleteCommit) {
@@ -464,7 +464,7 @@ func TestExactWhenGitMisbehaves(t *testing.T) {
 
 			fake := script(t, "git", "case \"$*\" in *'"+test.command+"'*) "+test.answer+" ;; esac\nexec '"+installed+"' \"$@\"\n")
 			repo, commit := committed(t)
-			store := prepared(t, repo, t.TempDir(), "PATH="+filepath.Dir(fake)).opened(t)
+			store := prepared(t, repo, t.TempDir(), "PATH="+filepath.Dir(fake)).ready(t)
 
 			if test.unknown {
 				commit = strings.Repeat("1", len(commit))

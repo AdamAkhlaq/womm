@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"syscall"
@@ -32,8 +34,43 @@ type opening struct {
 	beforeRename func()
 }
 
+// gits holds what git.Find gave without options, by the environment. A test that
+// prepares a repository again does not have to ask git for its version again.
+var gits = struct {
+	sync.Mutex
+
+	found map[string]*git.Git
+}{found: map[string]*git.Git{}}
+
+func find(ctx context.Context, environ []string, options ...git.Option) (*git.Git, error) {
+	if len(options) > 0 {
+		return git.Find(ctx, environ, options...)
+	}
+
+	key := strings.Join(environ, "\x00")
+
+	gits.Lock()
+	known := gits.found[key]
+	gits.Unlock()
+
+	if known != nil {
+		return known, nil
+	}
+
+	found, err := git.Find(ctx, environ)
+	if err != nil {
+		return nil, err
+	}
+
+	gits.Lock()
+	gits.found[key] = found
+	gits.Unlock()
+
+	return found, nil
+}
+
 func prepare(ctx context.Context, environ []string, cacheDir, folder string, options ...git.Option) (*opening, error) {
-	found, err := git.Find(ctx, environ, options...)
+	found, err := find(ctx, environ, options...)
 	if err != nil {
 		return nil, err
 	}
@@ -81,21 +118,128 @@ func (o *opening) opened(t *testing.T) *Store {
 	return store
 }
 
-// opened returns the store of a repository in a cache folder of its own.
+// opened returns the store of a repository in a cache folder of its own. See
+// ready.
 func opened(t *testing.T, repo *gittest.Repo) *Store {
 	t.Helper()
 
-	return prepared(t, repo, t.TempDir()).opened(t)
+	return prepared(t, repo, t.TempDir()).ready(t)
+}
+
+// ready is opened for a test that is not about opening. The store is a copy of one
+// that Open made for another project, and what Open does for a store that is there
+// is done here without starting git. TestReadyIsWhatOpenGives compares the two.
+func (o *opening) ready(t *testing.T) *Store {
+	t.Helper()
+
+	config, err := os.ReadFile(filepath.Join(o.project.CommonDir, "config"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if strings.Contains(string(config), "sha256") {
+		return o.opened(t)
+	}
+
+	if !exists(o.snapshots) {
+		must(os.CopyFS(o.snapshots, os.DirFS(emptyStore(t))))
+	}
+
+	write(t, filepath.Join(o.snapshots, "objects", "info", "alternates"), alternatesLine(filepath.Join(o.project.CommonDir, "objects")))
+
+	return &Store{
+		git: o.git, repository: o.git.Bare(o.snapshots, settings...), project: o.project,
+		format: "sha1", hashLength: sha1Length, fetchLimit: fetchLimit,
+	}
+}
+
+func TestReadyIsWhatOpenGives(t *testing.T) {
+	t.Parallel()
+
+	repo, _ := committed(t)
+	copied, made := prepared(t, repo, t.TempDir()), prepared(t, repo, t.TempDir())
+	ready, want := copied.ready(t), made.opened(t)
+
+	if ready.repository.GitDir != copied.snapshots || !reflect.DeepEqual(contents(t, copied), contents(t, made)) {
+		t.Errorf("the copy at %s holds %v, want %v", ready.repository.GitDir, contents(t, copied), contents(t, made))
+	}
+
+	// Opening it again gives the same but for the repository, whose folder is above.
+	again := *copied.opened(t)
+	got := *ready
+	got.repository, again.repository = nil, nil
+
+	if got != again {
+		t.Errorf("the store is %+v, want %+v", got, again)
+	}
+
+	if ready.repository.Root != want.repository.Root {
+		t.Errorf("the working tree is %q, want %q", ready.repository.Root, want.repository.Root)
+	}
+}
+
+// contents returns the files and folders of a store, with what the files hold.
+func contents(t *testing.T, run *opening) map[string]string {
+	t.Helper()
+
+	found := map[string]string{}
+
+	must(filepath.WalkDir(run.snapshots, func(path string, entry fs.DirEntry, err error) error {
+		content := ""
+
+		if err == nil && entry.Type().IsRegular() {
+			var read []byte
+			read, err = os.ReadFile(path) //nolint:gosec // The path is in the test's own folder.
+			content = string(read)
+		}
+
+		found[strings.TrimPrefix(path, run.snapshots)] = content
+
+		return err
+	}))
+
+	return found
+}
+
+// emptyStore returns a store that is made once and copied.
+func emptyStore(t *testing.T) string {
+	t.Helper()
+
+	storeTemplate.once.Do(func() {
+		dir, err := os.MkdirTemp(templates, "*") //nolint:usetesting // It outlives the test that makes it.
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		repo, _ := committed(t)
+		run := prepared(t, repo, dir)
+		run.opened(t)
+
+		storeTemplate.dir = run.snapshots
+	})
+
+	if storeTemplate.dir == "" {
+		t.Fatal("the store to copy could not be made, as another test says")
+	}
+
+	return storeTemplate.dir
+}
+
+var storeTemplate struct {
+	once sync.Once
+	dir  string
 }
 
 // template is a repository that is made once and copied for each test that wants
 // one like it. Most of the time that these tests take goes into starting git,
 // and a copy starts none.
 type template struct {
-	make   func(repo *gittest.Repo)
-	once   sync.Once
-	dir    string
-	commit string
+	// make is what is done in the new repository. Without it there is no commit.
+	make     func(repo *gittest.Repo)
+	initArgs []string
+	once     sync.Once
+	dir      string
+	commit   string
 }
 
 // templates is the folder of all templates. TestMain makes and removes it.
@@ -110,9 +254,12 @@ func (m *template) copy(t *testing.T) (repo *gittest.Repo, commit string) {
 			t.Fatal(err)
 		}
 
-		original := gittest.NewIn(t, dir)
-		m.make(original)
-		m.commit = original.Git("rev-parse", "HEAD")
+		original := gittest.NewIn(t, dir, m.initArgs...)
+		if m.make != nil {
+			m.make(original)
+			m.commit = tip(original, "HEAD")
+		}
+
 		m.dir = dir
 	})
 
@@ -146,16 +293,31 @@ func committed(t *testing.T, initArgs ...string) (repo *gittest.Repo, commit str
 	repo = gittest.New(t, initArgs...)
 	firstCommit(repo)
 
-	commit = repo.Git("rev-parse", "HEAD")
+	commit = tip(repo, "HEAD")
 
 	return repo, commit
 }
+
+// treeOf returns the top folder of a commit, given by its full hash. It asks once
+// for each hash, whose folder is the same in every repository.
+func treeOf(repo *gittest.Repo, commit string) string {
+	if known, found := treesOfCommits.Load(commit); found {
+		return fmt.Sprint(known)
+	}
+
+	tree := repo.Git("rev-parse", commit+"^{tree}")
+	treesOfCommits.Store(commit, tree)
+
+	return tree
+}
+
+var treesOfCommits sync.Map
 
 func assertExact(t *testing.T, store *Store, repo *gittest.Repo, commit string) {
 	t.Helper()
 
 	got, err := store.Exact(t.Context(), commit)
-	if want := (Snapshot{Kind: Exact, Commit: commit, Tree: repo.Git("rev-parse", commit+"^{tree}"), OwnFiles: true}); err != nil || got != want {
+	if want := (Snapshot{Kind: Exact, Commit: commit, Tree: treeOf(repo, commit), OwnFiles: true}); err != nil || got != want {
 		t.Errorf("Exact = %+v, %v, want %+v", got, err, want)
 	}
 }

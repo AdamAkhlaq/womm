@@ -61,7 +61,7 @@ func withSilentOrigin(t *testing.T) (project *gittest.Repo, address string, conn
 	})
 
 	_, project = cloned(t)
-	project.Git("config", "http.proxy", "")
+	set(project, "http.proxy", "")
 
 	return project, listener.Addr().String(), accepted
 }
@@ -117,7 +117,7 @@ func include(project *gittest.Repo, condition, content string) {
 		return char
 	}, condition)
 	project.Write("../"+name, content)
-	project.Git("config", "--global", "--add", "includeIf."+condition+".path", filepath.Join(filepath.Dir(project.Dir()), name))
+	setGlobal(project, "includeIf."+condition+".path", filepath.Join(filepath.Dir(project.Dir()), name))
 }
 
 func TestFetchBaseReachesOriginAsProjectDoes(t *testing.T) {
@@ -127,17 +127,17 @@ func TestFetchBaseReachesOriginAsProjectDoes(t *testing.T) {
 
 	for name, configure := range map[string]func(project *gittest.Repo, address string) []string{
 		"header": func(project *gittest.Repo, address string) []string {
-			project.Git("config", "http."+address+".extraHeader", header)
+			set(project, "http."+address+".extraHeader", header)
 
 			return nil
 		},
 		"header for all projects": func(project *gittest.Repo, _ string) []string {
-			project.Git("config", "--global", "http.extraHeader", header)
+			setGlobal(project, "http.extraHeader", header)
 
 			return nil
 		},
 		"header in the environment": func(project *gittest.Repo, _ string) []string {
-			project.Git("config", "http.userAgent", "test")
+			set(project, "http.userAgent", "test")
 
 			return []string{"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=http.extraHeader", "GIT_CONFIG_VALUE_0=" + header}
 		},
@@ -156,18 +156,18 @@ func TestFetchBaseReachesOriginAsProjectDoes(t *testing.T) {
 		},
 		"credential helper after a file that clears it": func(project *gittest.Repo, _ string) []string {
 			include(project, "gitdir:"+project.Dir()+"/.git", "[credential]\n\thelper =\n")
-			project.Git("config", "--global", "credential.helper", "!printf 'username=me\\npassword=open\\n'; :")
+			setGlobal(project, "credential.helper", "!printf 'username=me\\npassword=open\\n'; :")
 
 			return nil
 		},
 		"credential helper that reads the settings": func(project *gittest.Repo, _ string) []string {
-			project.Git("config", "--global", "credential.wommTest", "open")
-			project.Git("config", "credential.helper", `!echo username=me; echo "password=$(git config credential.wommTest)"; :`)
+			setGlobal(project, "credential.wommTest", "open")
+			set(project, "credential.helper", `!echo username=me; echo "password=$(git config credential.wommTest)"; :`)
 
 			return nil
 		},
 		"header in the settings of one worktree": func(project *gittest.Repo, _ string) []string {
-			project.Git("config", "extensions.worktreeConfig", "true")
+			set(project, "extensions.worktreeConfig", "true")
 			project.Git("config", "--worktree", "http.extraHeader", header)
 
 			return nil
@@ -176,16 +176,16 @@ func TestFetchBaseReachesOriginAsProjectDoes(t *testing.T) {
 			// It answers only when git tells it the path, which the included file asks
 			// for by a name without a value.
 			project.Write(".git/helper", "#!/bin/sh\nwhile read -r line; do case $line in path=*) printf 'username=me\\npassword=open\\n';; esac; done\n")
-			project.Git("config", "credential.helper", "!sh .git/helper")
+			set(project, "credential.helper", "!sh .git/helper")
 			project.Write(".git/more", "[credential]\n\tuseHttpPath\n")
-			project.Git("config", "include.path", "more")
+			set(project, "include.path", "more")
 
 			return nil
 		},
 		"other address": func(project *gittest.Repo, address string) []string {
-			project.Git("config", "http.extraHeader", header)
-			project.Git("config", "url."+address+".insteadOf", "work:project")
-			project.Git("config", "remote.origin.url", "work:project")
+			set(project, "http.extraHeader", header)
+			set(project, "url."+address+".insteadOf", "work:project")
+			set(project, "remote.origin.url", "work:project")
 
 			return nil
 		},
@@ -197,10 +197,10 @@ func TestFetchBaseReachesOriginAsProjectDoes(t *testing.T) {
 			address := serve(t, origin)
 			next := addFile(origin, "next")
 
-			project.Git("config", "remote.origin.url", address)
+			set(project, "remote.origin.url", address)
 
 			environ := configure(project, address)
-			assertFresh(t, prepared(t, project, t.TempDir(), append(environ, noProxy)...).opened(t), "main", next)
+			assertFresh(t, prepared(t, project, t.TempDir(), append(environ, noProxy)...).ready(t), "main", next)
 		})
 	}
 }
@@ -216,7 +216,7 @@ func TestFetchBaseReachesOriginFromLinkedFolder(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	project.Git("config", "remote.origin.url", serve(t, origin))
+	set(project, "remote.origin.url", serve(t, origin))
 	include(project, "gitdir:"+link+"/.git", "[http]\n\textraHeader = \"Authorization: "+wantedHeader+"\"\n")
 
 	next := addFile(origin, "next")
@@ -236,21 +236,21 @@ func TestFetchBaseReachesOriginThroughProgramsAndPathsOfProject(t *testing.T) {
 		"ssh command": func(origin, project *gittest.Repo) {
 			// It is given the host and the command to run there.
 			project.Write("ssh", "#!/bin/sh\neval \"$2\"\n")
-			project.Git("config", "core.sshCommand", "sh ./ssh")
-			project.Git("config", "ssh.variant", "simple")
-			project.Git("config", "remote.origin.url", "ssh://host.invalid"+origin.Dir())
+			set(project, "core.sshCommand", "sh ./ssh")
+			set(project, "ssh.variant", "simple")
+			set(project, "remote.origin.url", "ssh://host.invalid"+origin.Dir())
 		},
 		"relative address": func(origin, project *gittest.Repo) {
 			if err := os.Symlink(origin.Dir(), filepath.Join(project.Dir(), "link")); err != nil {
 				panic(err)
 			}
 
-			project.Git("config", "remote.origin.url", "./link")
+			set(project, "remote.origin.url", "./link")
 		},
 		"upload-pack": func(origin, project *gittest.Repo) {
 			project.Write("upload-pack", "#!/bin/sh\nexec git upload-pack '"+origin.Dir()+"'\n")
-			project.Git("config", "remote.origin.url", project.Dir())
-			project.Git("config", "remote.origin.uploadpack", "sh ./upload-pack")
+			set(project, "remote.origin.url", project.Dir())
+			set(project, "remote.origin.uploadpack", "sh ./upload-pack")
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -300,7 +300,7 @@ func TestFetchBaseCarriesOnlyWhatReachesOrigin(t *testing.T) {
 
 	for _, settings := range []map[string]string{carried, left} {
 		for name, value := range settings {
-			project.Git("config", name, value)
+			set(project, name, value)
 		}
 	}
 
@@ -314,7 +314,7 @@ func TestFetchBaseCarriesOnlyWhatReachesOrigin(t *testing.T) {
 		t.Errorf("the project's settings brought more references into the store: %s", got)
 	}
 
-	project.Git("config", "remote.origin.vcs", "")
+	set(project, "remote.origin.vcs", "")
 
 	way, err := store.wayToOrigin(t.Context())
 	if err != nil {
@@ -343,23 +343,23 @@ func TestFetchBaseNeverAsks(t *testing.T) {
 	t.Parallel()
 
 	origin, project := cloned(t)
-	last := origin.Git("rev-parse", "HEAD")
+	last := tip(origin, "HEAD")
 	marker := filepath.Join(t.TempDir(), "marker")
 	program := script(t, "askpass", "echo ran >'"+marker+"'\necho open\n")
 
-	project.Git("config", "core.askPass", program)
-	project.Git("config", "credential.username", "me")
+	set(project, "core.askPass", program)
+	set(project, "credential.username", "me")
 
-	store := prepared(t, project, t.TempDir(), noProxy, "SSH_ASKPASS="+program, "GIT_ASKPASS="+program).opened(t)
+	store := prepared(t, project, t.TempDir(), noProxy, "SSH_ASKPASS="+program, "GIT_ASKPASS="+program).ready(t)
 
-	project.Git("config", "remote.origin.url", serve(t, origin))
+	set(project, "remote.origin.url", serve(t, origin))
 	assertStale(t, store, last)
 
 	// An ssh that wants a password asks through this variable or on the terminal.
 	project.Write("ssh", "#!/bin/sh\n\"$SSH_ASKPASS\" >/dev/null || (: </dev/tty) || exit 255\neval \"$2\"\n")
-	project.Git("config", "core.sshCommand", "sh ./ssh")
-	project.Git("config", "ssh.variant", "simple")
-	project.Git("config", "remote.origin.url", "ssh://host.invalid"+origin.Dir())
+	set(project, "core.sshCommand", "sh ./ssh")
+	set(project, "ssh.variant", "simple")
+	set(project, "remote.origin.url", "ssh://host.invalid"+origin.Dir())
 	assertStale(t, store, last)
 
 	assertMissing(t, marker, "git asked for a password")
@@ -391,17 +391,17 @@ func TestFetchBaseSendsWhatProjectSends(t *testing.T) {
 	}
 
 	project.Checkout("work")
-	project.Git("config", "remote.origin.url", "test:project")
-	project.Git("config", "--global", "url."+address+".insteadOf", "test:project")
+	set(project, "remote.origin.url", "test:project")
+	setGlobal(project, "url."+address+".insteadOf", "test:project")
 	include(project, "gitdir:"+project.Dir()+"/.git", header("folder"))
 	include(project, "onbranch:main", header("wrong branch"))
 	include(project, "onbranch:work", header("branch"))
 	include(project, "hasconfig:remote.*.url:test:*", header("address"))
-	project.Git("config", "--global", "--add", "http.extraHeader", "X-Test: global")
-	project.Git("config", "http.extraHeader", "X-Test: project")
+	setGlobal(project, "http.extraHeader", "X-Test: global")
+	set(project, "http.extraHeader", "X-Test: project")
 
 	next := addFile(origin, "next")
-	assertFresh(t, prepared(t, project, t.TempDir(), noProxy).opened(t), "main", next)
+	assertFresh(t, prepared(t, project, t.TempDir(), noProxy).ready(t), "main", next)
 
 	fetched := received()
 
@@ -424,12 +424,12 @@ func TestFetchBaseKeepsNoCookies(t *testing.T) {
 		return true
 	})
 
-	project.Git("config", "remote.origin.url", address)
-	project.Git("config", "http.cookieFile", ".git/cookies")
-	project.Git("config", "--global", "http.saveCookies", "true")
-	project.Git("config", "http."+address+".saveCookies", "true")
+	set(project, "remote.origin.url", address)
+	set(project, "http.cookieFile", ".git/cookies")
+	setGlobal(project, "http.saveCookies", "true")
+	set(project, "http."+address+".saveCookies", "true")
 
-	store := prepared(t, project, t.TempDir(), noProxy).opened(t)
+	store := prepared(t, project, t.TempDir(), noProxy).ready(t)
 	next := addFile(origin, "next")
 
 	assertOnlyObjectTimesChange(t, project.Dir(), func() { assertFresh(t, store, "main", next) })
@@ -448,49 +448,49 @@ func TestReasonShowsNoSecrets(t *testing.T) {
 
 	for name, configure := range map[string]func(project *gittest.Repo, address string) []string{
 		"ssh command in the environment": func(project *gittest.Repo, _ string) []string {
-			project.Git("config", "remote.origin.url", "ssh://host.invalid/project")
+			set(project, "remote.origin.url", "ssh://host.invalid/project")
 
 			return []string{"GIT_SSH_COMMAND=" + leaking}
 		},
 		"git proxy in the environment": func(project *gittest.Repo, _ string) []string {
-			project.Git("config", "remote.origin.url", "git://host.invalid/project")
+			set(project, "remote.origin.url", "git://host.invalid/project")
 
 			return []string{"GIT_PROXY_COMMAND=" + leaking}
 		},
 		"ssh program in the environment": func(project *gittest.Repo, _ string) []string {
-			project.Git("config", "remote.origin.url", "ssh://host.invalid/project")
+			set(project, "remote.origin.url", "ssh://host.invalid/project")
 
 			return []string{"GIT_SSH=/missing/hunter2secret with a space"}
 		},
 		"ssh command": func(project *gittest.Repo, _ string) []string {
-			project.Git("config", "core.sshCommand", leaking)
-			project.Git("config", "remote.origin.url", "ssh://host.invalid/project")
+			set(project, "core.sshCommand", leaking)
+			set(project, "remote.origin.url", "ssh://host.invalid/project")
 
 			return nil
 		},
 		"helper that is not sound": func(project *gittest.Repo, _ string) []string {
-			project.Git("config", "credential.helper", "!f() { echo password=hunter2secret; (; f")
+			set(project, "credential.helper", "!f() { echo password=hunter2secret; (; f")
 
 			return nil
 		},
 		"long helper": func(project *gittest.Repo, _ string) []string {
-			project.Git("config", "credential.helper", "!f() { echo "+strings.Repeat("hunter2secret", 100)+"; (; f")
+			set(project, "credential.helper", "!f() { echo "+strings.Repeat("hunter2secret", 100)+"; (; f")
 
 			return nil
 		},
 		"address": func(project *gittest.Repo, address string) []string {
-			project.Git("config", "remote.origin.url", strings.Replace(address, "http://", "http://me:hunter2secret@", 1)+"?token=hunter2secret")
+			set(project, "remote.origin.url", strings.Replace(address, "http://", "http://me:hunter2secret@", 1)+"?token=hunter2secret")
 
 			return nil
 		},
 		"address that another stands for": func(project *gittest.Repo, address string) []string {
-			project.Git("config", "url."+address+"?token=hunter2secret&project=.insteadOf", "test:")
-			project.Git("config", "remote.origin.url", "test:project")
+			set(project, "url."+address+"?token=hunter2secret&project=.insteadOf", "test:")
+			set(project, "remote.origin.url", "test:project")
 
 			return nil
 		},
 		"answer of the server": func(project *gittest.Repo, _ string) []string {
-			project.Git("config", "http.extraHeader", "X-Test: Token hunter2secret")
+			set(project, "http.extraHeader", "X-Test: Token hunter2secret")
 
 			return nil
 		},
@@ -499,7 +499,7 @@ func TestReasonShowsNoSecrets(t *testing.T) {
 			t.Parallel()
 
 			origin, project := cloned(t)
-			last := origin.Git("rev-parse", "HEAD")
+			last := tip(origin, "HEAD")
 			address := serveIf(t, origin, func(writer http.ResponseWriter, request *http.Request) bool {
 				writer.Header().Set("Content-Type", "text/plain")
 
@@ -517,10 +517,10 @@ func TestReasonShowsNoSecrets(t *testing.T) {
 				return false
 			})
 
-			project.Git("config", "remote.origin.url", address)
+			set(project, "remote.origin.url", address)
 			environ := append(configure(project, address), noProxy)
 
-			reason := assertStale(t, prepared(t, project, t.TempDir(), environ...).opened(t), last).Stale.Error()
+			reason := assertStale(t, prepared(t, project, t.TempDir(), environ...).ready(t), last).Stale.Error()
 			t.Log(reason)
 
 			if strings.Contains(reason, "secret") || strings.ContainsFunc(reason, func(char rune) bool { return char != '\n' && unicode.IsControl(char) }) {
@@ -618,9 +618,9 @@ func TestFetchBaseReadsNoOtherConfiguration(t *testing.T) {
 	program := script(t, "git", "PATH='"+os.Getenv("PATH")+"'\nexport PATH\n"+
 		"case \"$*\" in *' fetch '*|*' ls-remote '*) env | grep '^GIT_CONFIG_[GSN]' >>'"+record+"';; esac\nexec git \"$@\"\n")
 
-	store := prepared(t, project, t.TempDir(), noProxy, "PATH="+filepath.Dir(program), "GIT_CONFIG_SYSTEM="+system, "GIT_CONFIG_NOSYSTEM=0").opened(t)
+	store := prepared(t, project, t.TempDir(), noProxy, "PATH="+filepath.Dir(program), "GIT_CONFIG_SYSTEM="+system, "GIT_CONFIG_NOSYSTEM=0").ready(t)
 
-	project.Git("config", "remote.origin.url", serve(t, origin))
+	set(project, "remote.origin.url", serve(t, origin))
 	assertFresh(t, store, "main", addFile(origin, "next"))
 
 	if _, err := store.FetchBase(t.Context(), "missing"); !errors.Is(err, ErrNoSuchBranch) {

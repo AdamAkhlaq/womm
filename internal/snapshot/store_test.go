@@ -97,6 +97,18 @@ func TestStoreReadsBorrowedObjects(t *testing.T) {
 	}
 }
 
+// renamed gives a folder another name and returns its new path.
+func renamed(t *testing.T, path, name string) string {
+	t.Helper()
+
+	to := filepath.Join(filepath.Dir(path), name)
+	if err := os.Rename(path, to); err != nil {
+		t.Fatal(err)
+	}
+
+	return to
+}
+
 func TestStoreOfProjectWithUnusualPath(t *testing.T) {
 	t.Parallel()
 
@@ -106,11 +118,9 @@ func TestStoreOfProjectWithUnusualPath(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			repo := gittest.NewIn(t, filepath.Join(gittest.TempDir(t), name))
-			repo.Write("a.txt", "one\n")
-
-			commit := repo.Commit("first")
-			assertExact(t, opened(t, repo), repo, commit)
+			made, commit := committed(t)
+			repo := gittest.Open(t, renamed(t, made.Dir(), name))
+			assertExact(t, prepared(t, repo, t.TempDir()).opened(t), repo, commit)
 		})
 	}
 }
@@ -298,17 +308,17 @@ func TestOpenRefusesWhatIsNotItsStore(t *testing.T) {
 		}},
 		"a half-made repository": {"is not a sound repository", func(t *testing.T, _ *gittest.Repo, path string) {
 			t.Helper()
-			gittest.NewIn(t, path, "--bare")
+			copyBare(t, path)
 			remove(t, filepath.Join(path, "refs"))
 		}},
 		"a repository with a broken setting": {"is not a sound repository", func(t *testing.T, _ *gittest.Repo, path string) {
 			t.Helper()
-			gittest.NewIn(t, path, "--bare")
+			copyBare(t, path)
 			write(t, filepath.Join(path, "config"), "[core")
 		}},
 		"a repository with damaged references": {"is not a sound repository", func(t *testing.T, _ *gittest.Repo, path string) {
 			t.Helper()
-			gittest.NewIn(t, path, "--bare")
+			copyBare(t, path)
 			write(t, filepath.Join(path, "packed-refs"), "damaged\n")
 		}},
 		"a repository with a working tree": {"has no real folder objects", func(t *testing.T, _ *gittest.Repo, path string) {
@@ -324,14 +334,14 @@ func TestOpenRefusesWhatIsNotItsStore(t *testing.T) {
 		}},
 		"a named pipe for alternates": {"has something other than a file at", func(t *testing.T, _ *gittest.Repo, path string) {
 			t.Helper()
-			gittest.NewIn(t, path, "--bare")
+			copyBare(t, path)
 
 			// With a writer, a git that opens the pipe ends when this process does.
 			openPipe(t, filepath.Join(path, "objects", "info", "alternates"))
 		}},
 		"a folder for alternates": {"has something other than a file at", func(t *testing.T, _ *gittest.Repo, path string) {
 			t.Helper()
-			gittest.NewIn(t, path, "--bare")
+			copyBare(t, path)
 
 			if err := os.Mkdir(filepath.Join(path, "objects", "info", "alternates"), 0o700); err != nil {
 				t.Fatal(err)
@@ -339,7 +349,7 @@ func TestOpenRefusesWhatIsNotItsStore(t *testing.T) {
 		}},
 		"a repository that does not say what it is": {"is not a bare repository", func(t *testing.T, _ *gittest.Repo, path string) {
 			t.Helper()
-			gittest.NewIn(t, path, "--bare")
+			copyBare(t, path)
 			write(t, filepath.Join(path, "config"), "")
 		}},
 		"other objects": {"holds sha256 objects", func(t *testing.T, _ *gittest.Repo, path string) {
@@ -352,13 +362,13 @@ func TestOpenRefusesWhatIsNotItsStore(t *testing.T) {
 		}},
 		"a link to the project's objects/info": {"has no real folder objects/info", func(t *testing.T, repo *gittest.Repo, path string) {
 			t.Helper()
-			gittest.NewIn(t, path, "--bare")
+			copyBare(t, path)
 			remove(t, filepath.Join(path, "objects", "info"))
 			link(t, filepath.Join(repo.Dir(), ".git", "objects", "info"), filepath.Join(path, "objects", "info"))
 		}},
 		"a link to the project's objects": {"has no real folder objects", func(t *testing.T, repo *gittest.Repo, path string) {
 			t.Helper()
-			gittest.NewIn(t, path, "--bare")
+			copyBare(t, path)
 			remove(t, filepath.Join(path, "objects"))
 			link(t, filepath.Join(repo.Dir(), ".git", "objects"), filepath.Join(path, "objects"))
 		}},
@@ -383,6 +393,17 @@ func TestOpenRefusesWhatIsNotItsStore(t *testing.T) {
 			remove(t, run.snapshots)
 			run.opened(t)
 		})
+	}
+}
+
+var bareProject = &template{initArgs: []string{"--bare"}}
+
+func copyBare(t *testing.T, path string) {
+	t.Helper()
+
+	repo, _ := bareProject.copy(t)
+	if err := os.Rename(repo.Dir(), path); err != nil {
+		t.Fatal(err)
 	}
 }
 
