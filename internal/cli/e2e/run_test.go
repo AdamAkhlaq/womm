@@ -19,7 +19,12 @@ import (
 // durations matches what womm prints for the time that something took.
 var durations = regexp.MustCompile(`\b(\d+m )?\d+s\b`)
 
-const notMarked = "Not marked: --no-mark was given\n"
+const (
+	notMarked = "Not marked: --no-mark was given\n"
+	// unverified is what the output has for the only check, if the copy changed.
+	unverified = "  unit started\n  unit ended: 0s, " + changed + "\n\n  ✗ unit   0s, " + changed + "\n"
+	changed    = "does not count, because files changed or could not be compared"
+)
 
 // result is what a user gets from womm.
 type result struct {
@@ -79,41 +84,71 @@ func TestRun(t *testing.T) {
 	t.Parallel()
 
 	repo := gittest.New(t)
+	moved := filepath.Join(gittest.TempDir(t), "moved")
+	// Git ignores it, so that every run can copy it.
+	repo.Write(".gitignore", "secret\n")
+	repo.Write("secret", "hush\n")
 
-	// All but the first are tested with --base none.
+	const mismatch = "\nThe clean copy no longer matched the commit during the checks, so no check that was running counts:\n"
+
+	// All but the first are tested with --base none. The header is left out here.
 	for _, tt := range []struct {
 		name, config   string
 		code           int
 		stdout, stderr string
 	}{
 		{
-			"pass", "checks: [{name: unit, run: 'echo \"$WOMM_ROOT\"; cat file'}]", 0,
-			"LGTM  1 check passed in 0s\n" + notMarked, "",
+			"pass", "parallel: 1\nchecks: [{name: unit, run: 'echo \"$WOMM_ROOT\"; cat file'}, {name: review, run: exit 3, advisory: true}]", 0,
+			"  unit started\n  unit ended: 0s\n  review started\n  review ended: advisory, exit 3\n" +
+				"\n  ✓ unit     0s\n  ~ review   advisory, exit 3\n" +
+				"\nLGTM  1 check passed in 0s\nAdvisory only: review did not pass\n" + notMarked, "",
 		},
 		{
-			"fail", "checks: [{name: unit, run: 'echo first; yes | head -n 40; exit 3'}]", 1,
-			"1 of 1 check did not pass, after 0s\n" + notMarked, "",
+			// The second check goes on until its time is over.
+			"fail", "parallel: 1\nchecks: [{name: unit, run: 'echo first; yes | head -n 40; exit 3'}, {name: slow, run: exec sleep 40, timeout: 1s}]", 1,
+			"  unit started\n  unit ended: 0s, exit 3\n  slow started\n  slow ended: 0s, timed out\n" +
+				"\n  ✗ unit   0s, exit 3\n  ✗ slow   0s, timed out\n" +
+				"\nunit, last 40 of 41 lines:\n" + strings.Repeat("  y\n", 40) + "  full log: womm logs unit\n\nslow printed nothing.\n" +
+				"\n2 of 2 checks did not pass, after 0s: unit, slow\n" + notMarked, "",
 		},
 		{
 			"edit", "checks: [{name: unit, run: echo >> file}]", 1,
-			"1 of 1 check did not pass, after 0s\n" + notMarked, "",
+			unverified + mismatch + "  \"file\" has other content\n" +
+				"\n1 of 1 check did not pass, after 0s: unit\n" + notMarked, "",
+		},
+		{
+			"move", "copy: [secret]\nchecks: [{name: unit, run: 'mv \"$WOMM_ROOT\" \"" + moved + "\"'}]", 1,
+			unverified + mismatch + "  the clean copy itself was removed or replaced\n" +
+				"If a command moved the copy, it still holds the `copy` files where it is now, and womm does not remove it. Look for it and delete it.\n" +
+				"\n1 of 1 check did not pass, after 0s: unit\n" + notMarked, "",
+		},
+		{
+			"versions", "versions: [echo no tool; exit 1]\nchecks: [{name: unit, run: 'true'}]", 4,
+			"  versions command 1 started\n  versions command 1 ended: 0s, exit 1\n" +
+				"\n  ✗ versions command 1   0s, exit 1\n  - unit                 not started, because versions command 1 did not pass\n" +
+				"\nversions command 1, all of its output:\n  no tool\n  full log: womm logs \"versions command 1\"\n" +
+				"\nversions command 1 did not pass, so no check was started, after 0s\n" + notMarked, "",
 		},
 		{"missing copy file", "copy: [.env]\nchecks: [{name: unit, run: 'true'}]", 4, "", ".env"},
 		{"invalid", "checks: []", 2, "", "womm cannot use womm.yml in commit "},
 	} {
 		repo.Write("womm.yml", "version: 1\nbase: main\n"+tt.config+"\n")
 		repo.Write("file", "committed\n")
-		repo.Commit(tt.name)
+		commit := repo.Commit(tt.name)
 		repo.Write("file", "not committed\n")
 
-		args := []string{"--no-mark"}
+		args, header := []string{"--no-mark"}, "womm  main @ "+commit[:7]+"\n\n"
 		if tt.name != "pass" {
-			args = append(args, "--base", "none")
+			args, header = append(args, "--base", "none"), "womm  main @ "+commit[:7]+"  (the base is none)\n\n"
+		}
+
+		if tt.code == 2 {
+			header = ""
 		}
 
 		gittest.AssertUnchanged(t, repo.Dir(), func() {
 			t.Log(tt.name)
-			finish(t, womm(t, repo, args...)).assert(t, tt.code, tt.stdout, tt.stderr)
+			finish(t, womm(t, repo, args...)).assert(t, tt.code, header+tt.stdout, tt.stderr)
 		})
 
 		switch tt.name {
@@ -140,13 +175,14 @@ func TestRunOnABranch(t *testing.T) {
 	project := origin.Clone()
 	project.Checkout("feature")
 	project.Write("b.txt", "from the branch\n")
-	project.Commit("feature")
+	commit := project.Commit("feature")[:7]
 
 	origin.Write("a.txt", "from the base\n")
-	origin.Commit("behind")
+	tip := origin.Commit("behind")[:7]
 
 	finish(t, womm(t, project, "--no-mark")).assert(t, 0,
-		"LGTM  1 check passed in 0s, for the merge result\n"+notMarked, "")
+		"womm  feature @ "+commit+", merged with main @ "+tip+"\n\n"+"  unit started\n  unit ended: 0s\n\n  ✓ unit   0s\n"+
+			"\nLGTM  1 check passed in 0s, for the merge result\n"+notMarked, "")
 	finish(t, womm(t, project, "logs", "unit")).assert(t, 0, "from the base\nfrom the branch\n", "")
 
 	origin.Write("b.txt", "from the base\n")
@@ -250,13 +286,13 @@ func TestStoppedRun(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	commit := func(check, after string) {
+	commit := func(check, after string) string {
 		repo.Write("check", check)
 		repo.Write("after", after)
 		repo.Write("womm.yml", "version: 1\nbase: main\nenv: {set: {EVENTS: '"+events+"', RELEASE: '"+release+"'}}\n"+
 			"after: [sh after]\nchecks: [{name: unit, run: exec sh check}]\n")
 
-		repo.Commit("checks")
+		return repo.Commit("checks")[:7]
 	}
 
 	const (
@@ -265,7 +301,7 @@ func TestStoppedRun(t *testing.T) {
 		last    = ", so no result counts. Run womm again to start over.\n"
 	)
 
-	commit(started+"exec sleep 40\n", `echo cleared > "$EVENTS"`)
+	hash := commit(started+"exec sleep 40\n", `echo cleared > "$EVENTS"`)
 
 	t.Log("a second womm, and one signal")
 
@@ -273,7 +309,9 @@ func TestStoppedRun(t *testing.T) {
 	finish(t, womm(t, repo, "--no-mark")).assert(t, 4, "", "is in use, most likely by another womm run")
 	h.signal(t, syscall.SIGINT)
 	h.next(t, "cleared")
-	h.finish(t).assert(t, 130, "Stopped after 0s, so no result counts\n"+notMarked, first+"womm: stopped (interrupt signal)"+last)
+	h.finish(t).assert(t, 130, "womm  main @ "+hash+"\n\n  unit started\n  unit ended: 0s, interrupted\n"+
+		"  after command 1 started\n  after command 1 ended: 0s\n"+
+		"\n  ✗ unit              0s, interrupted\n  ✓ after command 1   0s\n\nStopped after 0s, so no result counts\n"+notMarked, first+"womm: stopped (interrupt signal)"+last)
 	assertGone(t, h.folder)
 
 	// Without the second signal, after would go on for longer than the test allows.

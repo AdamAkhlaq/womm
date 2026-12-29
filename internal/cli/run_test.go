@@ -94,7 +94,7 @@ func TestStoppedRun(t *testing.T) {
 		"before":  {stops(true, false, false), "", "womm: stopping: waiting for what is running to end. Press Ctrl-C again to stop it at once.\n" + stopped},
 		"at once": {stops(true, false, true), "", "again to stop it at once.\nwomm: stopping at once. If womm does not end, "},
 		"at the last moment": {
-			stops(false, true, false), "Stopped after 0s, so no result counts\nNot marked: --no-mark was given\n",
+			stops(false, true, false), "\n  ✓ unit   0s\n\nStopped after 0s, so no result counts\nNot marked: --no-mark was given\n",
 			"with `requires`, which this development build cannot check. Use a released womm if something in the file is not understood.\n" + stopped,
 		},
 	} {
@@ -340,21 +340,39 @@ func TestVerdict(t *testing.T) {
 		ownFiles bool
 		want     string
 	}{
-		{engine.Record{Checks: []engine.Result{lint, advisory}, Duration: 9 * time.Second}, 0, true, "LGTM  1 check passed in 9s\n"},
-		{engine.Record{Checks: []engine.Result{lint, lint}}, 0, false, "LGTM  2 checks passed in 0s, for the merge result\n"},
-		{engine.Record{Checks: []engine.Result{lint, unit, advisory}, After: []engine.Result{unit}}, 1, true, "1 of 2 checks did not pass, after 0s\n"},
 		{
-			engine.Record{Setup: []engine.Result{ended(runlog.Setup(), engine.TimedOut)}, Checks: []engine.Result{unit}},
+			engine.Record{Setup: []engine.Result{ended(runlog.Setup(), engine.SetupRestored)}, Checks: []engine.Result{lint, advisory}, Duration: 90 * time.Second},
+			0, true,
+			"LGTM  1 check passed in 1m 30s\nAdvisory only: review did not pass\n",
+		},
+		{engine.Record{Checks: []engine.Result{lint, lint}}, 0, false, "LGTM  2 checks passed in 0s, for the merge result\n"},
+		{
+			engine.Record{Checks: []engine.Result{lint, unit, {Command: runlog.Check("e2e"), State: engine.Blocked}, advisory}, After: []engine.Result{unit}},
 			1, true,
-			"setup failed after 0s, so no check was started\n",
+			"2 of 3 checks did not pass, after 0s: unit, e2e\nAdvisory only: review did not pass\n",
+		},
+		{
+			engine.Record{Setup: []engine.Result{ended(runlog.Setup(), engine.Unverified)}, Before: []engine.Result{unit}, Checks: []engine.Result{unit}},
+			1, true,
+			"setup did not pass, so no check was started, after 0s\n",
 		},
 		{
 			engine.Record{Setup: []engine.Result{lint}, Before: []engine.Result{ended(runlog.Before(1), engine.Failed)}},
 			1, true,
-			"before command 1 failed after 0s, so no check was started\n",
+			"before command 1 did not pass, so no check was started, after 0s\n",
+		},
+		{
+			engine.Record{Versions: []engine.Result{ended(runlog.Versions(1), engine.Passed), ended(runlog.Versions(2), engine.Failed)}, Checks: []engine.Result{lint}},
+			4, true,
+			"versions command 2 did not pass, so no check was started, after 0s\n",
+		},
+		{
+			engine.Record{Setup: []engine.Result{ended(runlog.Setup(), engine.SetupRestored)}, Checks: []engine.Result{unit}},
+			1, true,
+			"1 of 1 check did not pass, after 0s: unit\n",
 		},
 		{engine.Record{Checks: []engine.Result{lint}}, 4, true, "womm could not find out whether the checks pass\n"},
-		{engine.Record{Checks: []engine.Result{lint}}, 130, true, "Stopped after 0s, so no result counts\n"},
+		{engine.Record{Versions: []engine.Result{unit}, Checks: []engine.Result{lint, advisory}}, 130, true, "Stopped after 0s, so no result counts\n"},
 	} {
 		var out strings.Builder
 
@@ -384,7 +402,7 @@ func TestWarnings(t *testing.T) {
 		Warnings: []error{stale, errors.New("other")},
 		Record: &engine.Record{
 			Setup: []engine.Result{setup}, Checks: []engine.Result{lost}, After: []engine.Result{ended(runlog.After(2), engine.Failed)},
-			Err: errors.New("broken"), Warning: errors.New("odd"), ChangedAtEnd: []string{"x", "y"},
+			Cache: engine.CacheRecord{Warnings: []error{errors.New("old cache")}}, Err: errors.New("broken"), Warning: errors.New("odd"), ChangedAtEnd: []string{"x", "y"},
 		},
 	})
 
@@ -392,7 +410,7 @@ func TestWarnings(t *testing.T) {
 		"womm: warning: the base \"main\" could not be fetched, so womm used what the project last fetched of it: no network.\n" +
 		"womm: warning: other.\nwomm: setup: so does this.\nwomm: gone: something still runs.\n" +
 		"womm: warning: after command 2 failed, so something may be left to clear up by hand. It changes no result.\n" +
-		"womm: broken.\nwomm: warning: odd.\nwomm: warning: files that are in git changed after the last check had passed. " +
+		"womm: warning: old cache.\nwomm: broken.\nwomm: warning: odd.\nwomm: warning: files that are in git changed after the last check had passed. " +
 		"It changes no result, but look at what the `after` commands and anything left running do:\n  x\n  y\n"
 	if out.String() != want {
 		t.Errorf("%q, want %q", out.String(), want)

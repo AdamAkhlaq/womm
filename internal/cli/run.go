@@ -9,6 +9,7 @@ import (
 	"sync"
 	"syscall"
 
+	"github.com/AdamAkhlaq/womm/internal/engine"
 	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/run"
 )
@@ -87,7 +88,20 @@ func runChecks(ctx context.Context, flags *runFlags, process *Process) int {
 	outcome := &run.Outcome{Err: err}
 	if err == nil {
 		summary.subject = subject
-		outcome = test(ctx, subject)
+		// With this much room the engine never drops a result.
+		progress := make(chan engine.Result, 2*countCommands(subject.Config)+2)
+
+		printing.Go(func() {
+			summary.header()
+
+			for result := range progress {
+				summary.progress(&result)
+			}
+		})
+
+		outcome = test(ctx, subject, progress)
+
+		close(progress)
 	}
 
 	// From here on nothing has to be put away, and a signal may end womm.
@@ -98,6 +112,10 @@ func runChecks(ctx context.Context, flags *runFlags, process *Process) int {
 	code := outcome.ExitCode()
 	if ctx.Err() != nil {
 		code = exitInterrupted
+	}
+
+	if outcome.Record != nil {
+		summary.commands(outcome)
 	}
 
 	warn(process.Stderr, subject, outcome)
@@ -117,10 +135,10 @@ func runChecks(ctx context.Context, flags *runFlags, process *Process) int {
 }
 
 // test tests the subject and gives up its lock, also after a panic.
-func test(ctx context.Context, subject *run.Subject) (outcome *run.Outcome) {
+func test(ctx context.Context, subject *run.Subject, progress chan<- engine.Result) (outcome *run.Outcome) {
 	defer func() { release(subject, outcome) }()
 
-	return subject.Test(ctx, &run.TestOptions{})
+	return subject.Test(ctx, &run.TestOptions{Progress: progress})
 }
 
 // release gives up a lock. The outcome is nil after a panic.

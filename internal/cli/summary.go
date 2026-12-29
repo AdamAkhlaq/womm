@@ -27,15 +27,20 @@ func (s *summary) print(format string, args ...any) {
 // verdict prints the last lines, which say what the exit code says.
 func (s *summary) verdict(record *engine.Record, code int) {
 	took := duration(record.Duration)
-	total, missing := 0, 0
+	total, missing, advisory := 0, names{}, names{}
 
 	for i := range record.Checks {
-		if !record.Checks[i].Advisory {
+		result := &record.Checks[i]
+		if !result.Advisory {
 			total++
+		}
 
-			if record.Checks[i].State != engine.Passed {
-				missing++
-			}
+		switch {
+		case result.State == engine.Passed:
+		case result.Advisory:
+			advisory = append(advisory, label(result.Command))
+		default:
+			missing = append(missing, label(result.Command))
 		}
 	}
 
@@ -44,7 +49,11 @@ func (s *summary) verdict(record *engine.Record, code int) {
 		checks = "1 check"
 	}
 
-	stopper := slices.IndexFunc(slices.Concat(record.Setup, record.Before), func(result engine.Result) bool { return failed(&result) })
+	// These run in order, so the first that did not pass is why the rest did not run.
+	first := slices.Concat(record.Versions, record.Setup, record.Before)
+	stopper := slices.IndexFunc(first, func(result engine.Result) bool {
+		return result.State != engine.Passed && result.State != engine.SetupRestored
+	})
 
 	switch {
 	case code == exitInterrupted:
@@ -53,16 +62,24 @@ func (s *summary) verdict(record *engine.Record, code int) {
 		s.print("LGTM  %s passed in %s, for the merge result\n", checks, took)
 	case code == run.ExitPassed:
 		s.print("LGTM  %s passed in %s\n", checks, took)
+	case stopper >= 0:
+		s.print("%s did not pass, so no check was started, after %s\n", label(first[stopper].Command), took)
 	case code != run.ExitFailed:
 		s.print("womm could not find out whether the checks pass\n")
-	case stopper >= 0:
-		s.print("%s failed after %s, so no check was started\n", label(slices.Concat(record.Setup, record.Before)[stopper].Command), took)
 	default:
-		s.print("%d of %s did not pass, after %s\n", missing, checks, took)
+		s.print("%d of %s did not pass, after %s: %s\n", len(missing), checks, took, missing)
+	}
+
+	if len(advisory) > 0 && code != exitInterrupted {
+		s.print("Advisory only: %s did not pass\n", advisory)
 	}
 
 	s.print("Not marked: --no-mark was given\n")
 }
+
+type names []string
+
+func (n names) String() string { return strings.Join(n, ", ") }
 
 // warn prints what the user has to know beside the results.
 func warn(stderr io.Writer, subject *run.Subject, outcome *run.Outcome) {
@@ -94,6 +111,10 @@ func warn(stderr io.Writer, subject *run.Subject, outcome *run.Outcome) {
 		if result := &record.After[i]; failed(result) {
 			report(stderr, "warning: %s failed, so something may be left to clear up by hand. It changes no result.\n", label(result.Command))
 		}
+	}
+
+	for _, warning := range record.Cache.Warnings {
+		report(stderr, "warning: %s\n", sentence(warning))
 	}
 
 	if record.Err != nil {
