@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 
@@ -206,7 +207,7 @@ func openPipe(t *testing.T, path string) *os.File {
 
 // whenStarted makes a named pipe and calls tell once a script has written a line
 // to it. After over, which the test calls when no script can come any more, it
-// never does.
+// never does. A test that ends before it calls over is over too.
 //
 // The test holds both ends for all that time. Opening one alone waits for the
 // other, and where a signal interrupts that on macOS just when the script comes,
@@ -226,6 +227,8 @@ func whenStarted(t *testing.T, tell func()) (path string, over func()) {
 		line, err := bufio.NewReader(pipe).ReadString('\n')
 		if err != nil {
 			t.Error(err)
+
+			return
 		}
 
 		if line != end {
@@ -233,13 +236,18 @@ func whenStarted(t *testing.T, tell func()) (path string, over func()) {
 		}
 	}()
 
-	return path, func() {
+	over = sync.OnceFunc(func() {
 		if _, err := pipe.WriteString(end); err != nil {
 			t.Error(err)
 		}
 
 		<-done
-	}
+	})
+
+	// This runs before the pipe is closed, so the reader never outlives the test.
+	t.Cleanup(over)
+
+	return path, over
 }
 
 // Opening the first pipe in the ordinary way would wait for a writer, and

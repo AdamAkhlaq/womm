@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -551,6 +552,33 @@ func TestFetchBaseWhenStorageCannotBeUsed(t *testing.T) {
 				assertMissing(t, fetched, "womm asked origin all the same")
 			}
 		})
+	}
+}
+
+// Git is started in the store, which is gone by then. That says nothing about
+// origin, so the project's copy of the base is no answer.
+func TestFetchBaseWhenGitCannotStart(t *testing.T) {
+	t.Parallel()
+
+	installed, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, project := cloned(t)
+
+	// The store is opened before this file says where it is.
+	place := filepath.Join(t.TempDir(), "place")
+	fake := script(t, "git", "PATH='"+os.Getenv("PATH")+"'\nexport PATH\nfolder=$(cat '"+place+"' 2>/dev/null) && case \" $* \" in\n"+
+		"*' config --null --list '*) mv \"$folder\" \"$folder-moved\" ;;\nesac\nexec '"+installed+"' \"$@\"\n")
+	run := prepared(t, project, t.TempDir(), "PATH="+filepath.Dir(fake))
+	store := run.opened(t)
+
+	write(t, place, filepath.Dir(run.snapshots))
+
+	base, err := store.FetchBase(t.Context(), "main")
+	if !errors.Is(err, fs.ErrNotExist) || !strings.Contains(err.Error(), "could not run git") || errors.Is(err, ErrNoBase) || base != (Base{}) {
+		t.Errorf("FetchBase = %+v, %v, want only that git could not run, and no base", base, err)
 	}
 }
 

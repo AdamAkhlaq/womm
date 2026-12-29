@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -261,15 +262,12 @@ func TestFetchBaseAfterWhichSomethingStillRuns(t *testing.T) {
 	held := filepath.Join(t.TempDir(), "held")
 	openPipe(t, held)
 
-	started := filepath.Join(t.TempDir(), "started")
-	makePipe(t, started)
-
 	// This happens once in each fetch, so a second attempt would succeed. The
 	// helper has left the group when the reading ends. Git never stops what a
 	// fetch leaves behind, so the command that asks origin has to be stopped.
 	fake := script(t, "git", `case " $* " in *"$WOMM_TEST_AT"*) if mkdir "$WOMM_TEST_ONCE" 2>/dev/null; then
 	(`+leaveVariable+`='`+held+`' '`+self+`' </dev/null 2>/dev/null &) | read -r left || exit 1
-	case " $* " in *" ls-remote "*) echo started >'`+started+`'; exec /bin/sleep 30 ;; esac
+	case " $* " in *" ls-remote "*) echo started 1<>"$WOMM_TEST_STARTED"; exec /bin/sleep 30 ;; esac
 fi ;; esac
 exec '`+installed+`' "$@"
 `)
@@ -286,19 +284,16 @@ exec '`+installed+`' "$@"
 		" ls-remote ":                "missing",
 	} {
 		stop := make(chan struct{})
-		_, store := openedToStop(t, project, t.TempDir(), stop,
-			"PATH="+filepath.Dir(fake)+":/usr/bin:/bin", "WOMM_TEST_AT="+at, "WOMM_TEST_ONCE="+filepath.Join(t.TempDir(), "once"))
-
-		if at == " ls-remote " {
-			go func() {
-				if content, err := os.ReadFile(started); err == nil && string(content) == "started\n" { //nolint:gosec // The test chose this path.
-					close(stop)
-				}
-			}()
-		}
+		started, over := whenStarted(t, func() { close(stop) })
+		_, store := openedToStop(t, project, t.TempDir(), stop, "PATH="+filepath.Dir(fake)+":/usr/bin:/bin",
+			"WOMM_TEST_AT="+at, "WOMM_TEST_ONCE="+filepath.Join(t.TempDir(), "once"), "WOMM_TEST_STARTED="+started)
 
 		group.Go(func() {
-			if base, err := store.FetchBase(t.Context(), name); !errors.Is(err, git.ErrStillRunning) || base != (Base{}) {
+			base, err := store.FetchBase(t.Context(), name)
+
+			over()
+
+			if !errors.Is(err, git.ErrStillRunning) || base != (Base{}) {
 				t.Errorf("at %q: FetchBase = %+v, %v, want git.ErrStillRunning and no base", at, base, err)
 			}
 		})
