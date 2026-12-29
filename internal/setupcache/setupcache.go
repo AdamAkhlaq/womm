@@ -1,5 +1,5 @@
 // Package setupcache keeps what a project's setup made, such as node_modules, for
-// the next run. So far it saves a cache and removes old ones. Restoring one follows.
+// the next run. It saves and restores a cache, and removes old ones.
 //
 // What an entry of setup.cache selects, how a cache lies on the disk and what the
 // caller owes is in docs/decisions/2026-12-28-setup-cache.md.
@@ -17,6 +17,8 @@ import (
 	"syscall"
 	"time"
 )
+
+const noEntries = `"cache" lists nothing`
 
 var validKey = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
@@ -129,7 +131,7 @@ func isWithin(path, folder string) bool {
 // the run can go on after one, with a warning.
 func (c *Cache) Save(ctx context.Context) (Saved, error) {
 	if len(c.Entries) == 0 {
-		return Saved{Why: `"cache" lists nothing`}, nil
+		return Saved{Why: noEntries}, nil
 	}
 
 	folder, copied, err := c.checkPlaces()

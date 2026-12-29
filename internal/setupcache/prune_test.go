@@ -644,7 +644,7 @@ func TestTwoFaultsAtOnce(t *testing.T) {
 	c.transfer = func(chosen *choice) *transfer {
 		failing := newTransfer(chosen)
 		if chosen != nil {
-			failing.copyContent = func(*os.File, *os.File) (int64, error) { return 0, syscall.ENOSPC }
+			failing.copyContent = func(context.Context, *os.File, *os.File) (int64, error) { return 0, syscall.ENOSPC }
 
 			return failing
 		}

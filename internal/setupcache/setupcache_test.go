@@ -537,7 +537,7 @@ func TestSaveFails(t *testing.T) {
 		says   []string
 	}{
 		"full disk": {func(t *transfer, _ places) error {
-			t.copyContent = func(*os.File, *os.File) (int64, error) { return 0, syscall.ENOSPC }
+			t.copyContent = func(context.Context, *os.File, *os.File) (int64, error) { return 0, syscall.ENOSPC }
 
 			return nil
 		}, syscall.ENOSPC, []string{"In its folder ", `writing "node_modules/`, "disk is not full"}},

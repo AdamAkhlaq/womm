@@ -21,7 +21,7 @@ var (
 )
 
 // Used marks the cache as the one used last. Then it removes all but this one and the
-// one used last before it, and what killed saves left. Save does the same by itself.
+// one used last before it, and what killed saves left. Save and Restore do the same.
 //
 // Hold the lock of the working folder, because a run may be using what this removes. An
 // error does not mean that this cache cannot be used, so the engine shows it as a

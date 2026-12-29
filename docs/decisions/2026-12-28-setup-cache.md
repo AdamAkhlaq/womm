@@ -2,7 +2,7 @@
 
 28 December 2026
 
-These choices add to sections 6 and 7 of the [build plan](../plan.md) and settle what the notes on [files patterns](2026-12-24-files-patterns.md) and [patterns in the config](2026-12-28-config-patterns.md) leave open for `setup.cache`. None of them changes a decision in the plan. They describe `internal/setupcache`, which so far copies the folders that a cache holds, saves a cache as a whole and removes old ones. Saving and removing were added on 29 December 2026, from "How a cache lies on the disk" on. Restoring one follows, and adds to this note.
+These choices add to sections 6 and 7 of the [build plan](../plan.md) and settle what the notes on [files patterns](2026-12-24-files-patterns.md) and [patterns in the config](2026-12-28-config-patterns.md) leave open for `setup.cache`. None of them changes a decision in the plan. They describe `internal/setupcache`, which saves and restores a cache and removes old ones. Saving, removing and restoring were added on 29 December 2026, from "How a cache lies on the disk" on.
 
 Everything was tried on Linux. The tests also run on macOS in CI, and what only that job shows is said below.
 
@@ -46,7 +46,7 @@ An empty list means that the project wants no cache. The caller does not copy an
 - **What changes while it is copied is an error,** because processes can outlive setup, such as a build daemon that writes in `node_modules/.cache`. The copy could hold half of an old file and half of a new one, or lack what was added late, and every later run would use it. So womm compares the size and time of each file before and after it is copied, and the time of each folder before and after everything in it.
   - **Not noticed:** a change within one step of the file system's clock, a file that is rewritten with the same length and gets its old time back, a file that is rewritten in place after it was copied, a mode that changes, and a file that is added to, removed from or replaced in a folder that is finished, while womm copies the rest of the folder above it. Walking everything a second time is not worth its cost.
   - **What follows:** a cache holds what each folder held at some moment, and not all of them at the same one. Nothing verifies a cache later. So saving relies on the rule below that nothing else writes in the clean copy at that time.
-- **A context** is checked before each entry, so a very large file is finished before womm stops. After an error or a stop, what was copied stays, and the caller deals with it.
+- **A context** is checked before each entry, and after every 16 MiB of a large file. After an error or a stop, what was copied stays, and the caller deals with it.
 - **At most 1,000 folders inside each other** are copied, because each level needs two open files. Beyond that there is an error.
 - **An error names the path and the side:** reading or writing. The clean copy and the cache are different places, so the advice differs. A long path is shortened in it, because a deep tree can have paths of 200 kB. A caller must shorten the other paths that it prints. With such paths a copy also needs some hundred megabytes of memory, which was not changed.
 
@@ -74,7 +74,7 @@ A restored copy must hold nothing that a fresh copy after `setup.run` could not 
 
 - **A folder with one of the project's files beneath it belongs to the snapshot.** Those that were copied are listed, whether an entry selects them or they are only on the way. Each must be in the copy already, as a real folder. Otherwise there is no cache, and the reason names the folder. A restore never makes one. Without this, `packages/a` would come back after that package was removed, and a check that lists folders could pass because of it.
 - **Every other folder was made by setup,** and a restore may make it. That includes a folder that is only on the way, such as `dist` for the entry `dist/*.js`.
-- **The project's files that an entry selects and that were left out** must all be among the project's files again. Otherwise the cache lacks them.
+- **The project's files that an entry selects and that were left out** must all be among the project's files again. Otherwise the cache lacks them. `Restore` is stricter, see "What a reader must verify" below.
 - **Setup may have put a folder where the project has a file or a link.** The cache then holds that folder. In a fresh copy the restore finds the file or link in its place, and there is no cache.
 - **Anything else that is in the way** also means that there is no cache.
 
@@ -143,7 +143,7 @@ A restored cache with silently wrong content is worse than none. Without a flush
 
 The plan keeps the 2 most recently used caches of a working folder. So going back and forth between two branches with different dependencies needs no setup.
 
-- **`Save` removes the others** after the new cache has its name. A cache that was restored was used too, so `Used` does the same without a save, for the pull request that adds `Restore`.
+- **`Save` removes the others** after the new cache has its name. A cache that was restored was used too, so `Restore` does the same at its end, by calling `Used`.
 - **"Used" is the modification time of `record.json`.** `Save` and `Used` set it. The record is written once and never changed, so its time has no other meaning. It needs no file of its own that could be damaged, and setting it is one step that cannot be left half done.
 - **A time is good enough here,** because no result depends on it. A wrong one only decides which cache is dropped, and that costs one setup. Whether a cache may be used is decided by its key and by what a reader verifies.
 - **A clock that goes back does no harm.** The time that is set is the present one, or one second after that of the cache used last when the present one is not later by whole seconds, because some disks keep only those. So the order is right in the same second and when a cache has a time in the future. Times after April 2262 do not fit into what Go hands to the system, and the order may then be wrong. The cache that was just used is never removed, whatever its time. Of others with the same time, those with the lowest keys stay, so that the choice does not depend on the disk.
@@ -157,23 +157,36 @@ The plan keeps the 2 most recently used caches of a working folder. So going bac
 ## What the engine owes
 
 - **It passes only a folder from `internal/storage`.** That package makes the folder, and its mode and owner are decided there. `Save` does not look at them, and would write into a folder that everybody may change.
-- **It holds the lock of the working folder** while it calls `Save` or `Used`, and while a run uses a cache. That is how womm knows that no run is using what a save removes.
+- **It holds the lock of the working folder** while it calls `Save` or `Restore`. That is how womm knows that no run is using what they remove.
+- **It restores into a fresh copy, where setup would run,** and skips `setup.run` only when `Restore` returns no error and an empty `Why`. Otherwise setup runs, after the engine has shown `Why` or the error, and saves a new cache.
+- **After `ErrHalfRestored` it removes the clean copy.** Nothing else runs in it, setup included. It makes the copy again and runs setup there without a second `Restore`, or it ends the run. After a stop the run ends, and after a kill the next run must not use the copy that it finds.
 - **It saves after setup has succeeded and its processes are stopped, and before any check starts.** Nothing compares a cache with the copy again.
-- **An error of `Save` is a warning.** It says nothing about the setup. The run goes on, and setup runs again next time. `Left`, an error of `Used` and the names in `Unknown` are warnings too, and say nothing about the cache that was saved or used.
+- **An error of `Save` is a warning.** It says nothing about the setup. The run goes on, and setup runs again next time. `Left` and the names in `Unknown` are warnings too, and say nothing about the cache that was saved or restored.
 - **It passes every path that setup did not make,** spelled as on the disk. On a disk that ignores capitals, a tracked file that is found under another spelling would be saved. See "What copying leaves to its callers".
+
+## Restoring
+
+- **No cache is an ordinary answer.** `Restore` then returns no error, and says in `Why` what the reason is. That is so when there is none for this key, and when there is one that does not pass the checks below. Such a cache stays as it is. The save after setup replaces it.
+- **Everything is looked at before anything is written.** womm goes through the whole content of the cache, and beside it through the folders of the copy that are there already. For the 50,000 files above this took 0.3 to 0.4 s of 3.5 to 4.0 s for the whole restore, with 12 MB of memory, on a machine so busy that the save took 4.1 to 4.2 s.
+- **What is in the copy wins, and so does what belongs to the project.** A file, link or folder of the cache whose path is one of the project's files, or where the disk has anything but a folder for a folder, means that there is no cache. The list and the disk both count, because each can know of something that the other does not. Nothing is replaced, merged or followed, so a tracked link above a selected folder also means that there is no cache.
+- **Copying is the same code as in a save,** so the rules under "Writing" hold on both sides. What appears in the way after the look is an error, and it is not written over or through. Nothing is flushed to the disk, because after a power loss the next run makes a fresh copy.
+- **Once writing has begun, every error is `ErrHalfRestored`,** also one from the first write and a stop. Only the caller knows that a restore was cut short, because a copy with a part of `node_modules` looks like one that setup made. Setup on top of it may leave other files than setup in a fresh copy, since many tools keep what they find. So the caller has to remove the copy. Any other error, such as something mounted or a stop during the look, leaves the copy as it was.
+- **The cache is only read,** apart from the time of its use, which is set when everything is restored. A cache that cannot be read to its end, for example on a bad disk, is not removed. The save after setup replaces it.
+- **Paths never come from the record.** They come from going through `content`. The paths in the record are only compared with them.
 
 ## What a reader must verify
 
-`Restore` follows in a later pull request. Before it writes anything, it must make sure that all of this holds, and otherwise act as if there were no cache:
+`Restore` makes sure that all of this holds, and otherwise there is no cache:
 
 - The folder of the cache and `content` are real folders and `record.json` is a real file. None of them is a link.
-- The record can be read, nothing follows its JSON value, and each field is there once and spelled as womm writes it. Go accepts a field that is there twice or in other capitals, and turns `null` and `{}` into a record with version 0. None of these is a record.
+- The record is at most 64 MiB large and can be read, nothing follows its JSON value, and each field is there once and spelled as womm writes it. Go accepts a field that is there twice or in other capitals, and turns `null` and `{}` into a record with version 0. None of these is a record. So womm writes what it has read once more, and the two must be the same to the last byte.
 - The key in the record is the name of the folder.
-- The version is the one that this womm writes. That another version is refused is not tested until there is a reader.
-- The path of the clean copy is the same.
+- The version is the one that this womm writes.
+- The path of the clean copy is the same, as text. Files in the cache can hold that text, so another spelling of the same place is another path, and only costs one setup.
 - The number of files, links and folders and of bytes in `content` is what the record says.
-- Every path that was left out is still one of the project's files.
+- The project's files that the entries select are the ones that were left out. One that is new may change what setup does. One that was not there when the cache was saved may have been removed by setup, and a restore would not remove it. When setup always removes a tracked file from a cached folder, there is never a cache, and `Why` names the file.
 - Every folder that belongs to the snapshot is in the copy, as a real folder.
-- Nothing is in the way of what it writes.
+- Nothing is in the way of what it writes, and nothing is mounted there.
+- The content holds no named pipe, socket or device, and no `.git` at its top.
 
 The counts find a cache that is incomplete, not one that was changed on purpose or by another program. One file added and another of the same size removed gives the same counts. A cache is womm's own storage and is trusted like the rest of it.
