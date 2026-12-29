@@ -3,7 +3,6 @@ package config
 import (
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 
 	"go.yaml.in/yaml/v4"
@@ -181,7 +180,7 @@ func (g *needGraph) judgeNeeds(i int) {
 
 	for j, name := range entry.Needs {
 		node := entry.needsNode.Content[j]
-		if name == "" || !g.isNew(seen, node) {
+		if name == "" || !g.isNew(seen, node, name) {
 			continue
 		}
 
@@ -219,9 +218,7 @@ func (g *needGraph) reportUnknown(node *yaml.Node, entry *checkEntry) {
 	// The search is slow in a large file. These problems are found in file
 	// order, so any after the first maxProblems are never shown.
 	if g.unknown <= maxProblems {
-		if near := closest(node.Value, g.namesFor(entry)); near != "" {
-			advice = "Did you mean " + strconv.Quote(near) + "?"
-		}
+		advice = didYouMean(closest(node.Value, g.namesFor(entry)), isCheckName, advice)
 	}
 
 	g.report(node, "there is no check named %s. %s", quote(node.Value), advice)
