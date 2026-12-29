@@ -6,6 +6,8 @@ import (
 	"io/fs"
 	"strings"
 	"syscall"
+
+	"github.com/AdamAkhlaq/womm/internal/git"
 )
 
 var (
@@ -74,7 +76,17 @@ func (c *Copy) cannotRemove(path string, err error) error {
 	return fmt.Errorf("womm could not remove %q, which belongs to its clean copy: %w. Make sure that no program is still using the copy, and try again. If that does not help, make sure that nothing is mounted in %q, and remove that folder by hand, with sudo if a container or another user made files in it", shorten(path), reason(err), c.path)
 }
 
+// isStop says whether git was stopped, or could not be. That has nothing to do
+// with the project or the disk, and callers look for it.
+func isStop(err error) bool {
+	return errors.Is(err, git.ErrStopped) || errors.Is(err, git.ErrStillRunning)
+}
+
 func (c *Copy) cannotMake(err error) error {
+	if isStop(err) {
+		return err
+	}
+
 	if errors.Is(err, fs.ErrExist) {
 		return fmt.Errorf("another program made %q while womm was making its clean copy there. It is most likely left from an earlier run. Stop it and try again", c.path)
 	}
