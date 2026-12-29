@@ -9,6 +9,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/gittest"
@@ -38,8 +39,39 @@ var made struct {
 	commits map[string]string
 }
 
+const (
+	startedVariable  = "WOMM_TEST_STARTED"
+	finishedVariable = "WOMM_TEST_FINISHED"
+)
+
+// TestMain lets the test binary be a git that takes long.
 func TestMain(m *testing.M) {
+	if started := os.Getenv(startedVariable); started != "" {
+		takeLong(started, os.Getenv(finishedVariable))
+	}
+
 	os.Exit(runTests(m))
+}
+
+// takeLong writes to a pipe and then waits to be killed. If nobody does that, it
+// makes a file that lets the test fail. It ends by itself whatever the test does,
+// and starts no other program, because one that is left behind may stay in the
+// process table and look as if it still ran.
+func takeLong(started, finished string) {
+	// Open for reading too, so that this waits for nobody.
+	pipe, err := os.OpenFile(started, os.O_RDWR, 0) //nolint:gosec // The test chose this path.
+	if err == nil {
+		_, err = pipe.WriteString("started")
+	}
+
+	if err == nil {
+		<-time.After(10 * time.Second)
+
+		err = os.WriteFile(finished, nil, 0o600) //nolint:gosec // The test chose this path.
+	}
+
+	fmt.Fprintln(os.Stderr, "nobody stopped this git", err)
+	os.Exit(1)
 }
 
 func runTests(m *testing.M) int {

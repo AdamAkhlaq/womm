@@ -10,7 +10,6 @@ import (
 	"strings"
 	"syscall"
 	"testing"
-	"time"
 
 	"github.com/AdamAkhlaq/womm/internal/base"
 	"github.com/AdamAkhlaq/womm/internal/config"
@@ -211,7 +210,7 @@ func chooseError(t *testing.T) {
 		"a large file":        {branch: "large", base: "none", want: isA[*config.ParseError], wantCode: 2},
 		"a huge file":         {branch: "huge", base: "none", want: isA[*run.ConfigError], wantCode: 2, wantText: []string{"far too large"}},
 		"a submodule":         {branch: "modules", base: "none", want: isA[*unsupported.ContentError], wantCode: 4, wantText: []string{"library"}},
-		"a submodule of base": {branch: "feature", base: "modules", want: isA[*unsupported.ContentError], wantCode: 4, wantUnchecked: true},
+		"a submodule of base": {branch: "feature", base: "modules", want: isA[*unsupported.ContentError], wantCode: 4, wantUnchecked: true, wantText: []string{"library"}},
 		"a lost file":         {branch: "feature", base: "none", change: (*project).loseFile, want: is(snapshot.ErrIncompleteCommit), wantCode: 4},
 		"a damaged file":      {branch: "feature", base: "none", change: (*project).damageFile, want: isA[*git.CommandError], wantCode: 4},
 	} {
@@ -327,16 +326,10 @@ var errEnded = errors.New("ended by the test")
 func stopped(t *testing.T) {
 	t.Parallel()
 
-	started, goOn := makePipe(t, "started"), makePipe(t, "goOn")
-
-	// Open for reading too, so that this does not wait. When the test's process
-	// ends, so does whatever still reads from the pipe.
-	hold, err := os.OpenFile(goOn, os.O_RDWR, 0) //nolint:gosec // The test chose this path.
-	if err != nil {
+	started := filepath.Join(gittest.TempDir(t), "started")
+	if err := syscall.Mkfifo(started, 0o600); err != nil {
 		t.Fatal(err)
 	}
-
-	defer func() { _ = hold.Close() }()
 
 	// Every run uses the same storage, so that each trips over what an earlier one
 	// left behind.
@@ -349,7 +342,7 @@ func stopped(t *testing.T) {
 			" merge-tree ", " commit-tree ", " --batch-check=%(objectsize) ", " cat-file blob ", " --quiet --no-walk ",
 		} {
 			for _, byChannel := range []bool{true, false} {
-				p.stopAt(t, started, hold, step, byChannel)
+				p.stopAt(t, started, step, byChannel)
 			}
 		}
 
@@ -373,30 +366,30 @@ func stopped(t *testing.T) {
 	})
 }
 
-func makePipe(t *testing.T, name string) string {
-	t.Helper()
-
-	path := filepath.Join(gittest.TempDir(t), name)
-	if err := syscall.Mkfifo(path, 0o600); err != nil {
-		t.Fatal(err)
+// waitFor waits until something is written to a pipe.
+func waitFor(path string) error {
+	pipe, err := os.Open(path) //nolint:gosec // The test chose this path.
+	if err != nil {
+		return err
 	}
+	defer func() { _ = pipe.Close() }()
 
-	return path
+	_, err = pipe.Read(make([]byte, 1))
+
+	return err
 }
 
 // stopAt tells womm to stop while a git command runs.
-func (p *project) stopAt(t *testing.T, started string, hold *os.File, step string, byChannel bool) {
+func (p *project) stopAt(t *testing.T, started, step string, byChannel bool) {
 	t.Helper()
 
-	// This waits for the test to read the first pipe, and then to be stopped. It
-	// starts no other program, because one that is left behind may stay in the
-	// process table and look as if it still ran.
-	finished := filepath.Join(t.TempDir(), "finished")
-	p.useStandIn(t, step, fmt.Sprintf("echo >'%s'; read -r line <'%s'; echo >'%s'; exit 1", started, hold.Name(), finished))
+	program, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	// This passes only when nobody stops git, and then lets the test fail.
-	limit := time.AfterFunc(10*time.Second, func() { _, _ = hold.WriteString("go on\n") })
-	defer limit.Stop()
+	finished := filepath.Join(t.TempDir(), "finished")
+	p.useStandIn(t, step, fmt.Sprintf("%s='%s' %s='%s' exec '%s'", startedVariable, started, finishedVariable, finished, program))
 
 	stop := make(chan struct{})
 	p.options.StopNow = stop
@@ -406,7 +399,7 @@ func (p *project) stopAt(t *testing.T, started string, hold *os.File, step strin
 
 	go func() {
 		// If git never comes here, Choose succeeds and the test fails.
-		if _, err := os.ReadFile(started); err != nil { //nolint:gosec // The test chose this path.
+		if waitFor(started) != nil {
 			return
 		}
 
