@@ -79,6 +79,10 @@ func (c *Cache) cannotSave(ctx context.Context, err error) error {
 	return fmt.Errorf(start+". In its folder %q: %w. Make sure that the disk is not full, that no other womm runs in this working folder, and that this is a real folder in which you may write. Unmount what is mounted in it. If that does not help, remove the folder, and womm makes it again", c.Folder, reason(err))
 }
 
+func (c *Cache) cannotPrune(done string, err error) error {
+	return fmt.Errorf("womm %s the setup cache, but could not remove what is too old. In its folder %q: %w. The next save tries again. Make sure that nothing is mounted there and that you may write there", done, c.Folder, reason(err))
+}
+
 // reason drops the paths that errors of the os package carry.
 func reason(err error) error {
 	if failed, ok := errors.AsType[*fs.PathError](err); ok {

@@ -26,22 +26,23 @@ func unfinishedName() string {
 	return unfinished + rand.Text()
 }
 
-// sweep deletes what killed saves left.
+// sweep deletes what killed saves left, and what was taken away. It goes on after an
+// error.
 func (c *Cache) sweep(ctx context.Context, caches *os.Root) error {
 	names, err := c.transfer(nil).list(caches)
-	if err != nil {
-		return err
-	}
+	failed := []error{err}
 
 	for _, name := range names {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+
 		if strings.HasPrefix(name, unfinished) {
-			if err := c.discard(ctx, caches, name); err != nil {
-				return err
-			}
+			failed = append(failed, c.discard(ctx, caches, name))
 		}
 	}
 
-	return nil
+	return errors.Join(failed...)
 }
 
 // takeAway renames an entry of the folder of all caches, so that nobody finds a cache

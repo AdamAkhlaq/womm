@@ -2,7 +2,7 @@
 
 28 December 2026
 
-These choices add to sections 6 and 7 of the [build plan](../plan.md) and settle what the notes on [files patterns](2026-12-24-files-patterns.md) and [patterns in the config](2026-12-28-config-patterns.md) leave open for `setup.cache`. None of them changes a decision in the plan. They describe `internal/setupcache`, which so far copies the folders that a cache holds and saves a cache as a whole. Saving was added on 29 December 2026, from "How a cache lies on the disk" on. Removing old caches and restoring one follow, and add to this note.
+These choices add to sections 6 and 7 of the [build plan](../plan.md) and settle what the notes on [files patterns](2026-12-24-files-patterns.md) and [patterns in the config](2026-12-28-config-patterns.md) leave open for `setup.cache`. None of them changes a decision in the plan. They describe `internal/setupcache`, which so far copies the folders that a cache holds, saves a cache as a whole and removes old ones. Saving and removing were added on 29 December 2026, from "How a cache lies on the disk" on. Restoring one follows, and adds to this note.
 
 Everything was tried on Linux. The tests also run on macOS in CI, and what only that job shows is said below.
 
@@ -101,7 +101,7 @@ Added on 29 December 2026, with everything below.
 - **A save is all or nothing.** The cache is built under a name of its own, `unfinished-` and a random part, beside the others. Only when it is complete does one rename give it the key as its name. A save that fails or is stopped, or that finds that the clean copy changed, leaves the key as it was.
 - **No cache without a reason.** When a cache would lack something, `Save` gives the reason and no error. What was there before stays. With no entries it does nothing at all.
 - **An older cache with the same key is replaced.** Because a folder with something in it cannot be replaced in one step, the old cache is renamed to an `unfinished-` name first, then the new one gets the key, and only then is the old one deleted. So at every instant the key holds the whole old cache, the whole new one, or nothing. It holds nothing between the two renames, which took 7 to 8 microseconds in three tries. A kill there means that the next run runs setup again. A stop does not separate the two renames. When the second one fails, the old cache gets its name back. If that fails too, the key stays empty: `Save` returns an error, the old cache is still whole under its `unfinished-` name, and the next save removes it, which costs one more setup.
-- **Once the new cache has its name, the save has succeeded.** When the old one cannot be deleted, `Save` returns no error and says in `Left` what is in the way, because the cache can be used. After a stop it says nothing. The next save removes what is left.
+- **Once the new cache has its name, the save has succeeded.** When the old one or another cache cannot be deleted, `Save` returns no error and says in `Left` what is in the way, because the cache can be used. After a stop it says nothing. The next save removes what is left.
 - **What a killed save leaves** starts with `unfinished-`, which no key does. The next save in the same working folder removes it before it does anything else. When it cannot, it saves nothing and says why. A save that is stopped cleans nothing up, so that womm ends soon, and leaves that to the next one too. A save that fails removes what it wrote.
 - **Two saves at the same time** are prevented by the lock of the working folder. If a caller does not hold it, nothing incomplete ever has a key as its name, and caches with other keys stay as they are. One save may remove what the other is building, which then fails. In the tests, where a second save ran at every step of a first one, there was always a whole cache at the end. With other timing there may be none.
 - **A mount** in the clean copy or among the caches means that nothing is saved, because its content would be copied or deleted. On Linux, womm looks through `/proc/self/mountinfo` first. That also shows a folder of the same file system that is mounted a second time. Without `/proc`, with an empty list, or with a line in it that womm does not understand, nothing is saved, with an error that says so. On both systems, a folder on another device than the top of its tree is an error while copying and while deleting. On macOS this is the only protection. Something that is mounted after the look at the list, from the same file system, is not noticed.
@@ -137,15 +137,28 @@ A restored cache with silently wrong content is worse than none. Without a flush
 - **A name is taken away first.** What is to be deleted is renamed to `unfinished-` and a new random part, and then deleted. So a cache of which a part is gone never has a key as its name, even when womm is killed in the middle.
 - **Nothing outside is touched.** No link is followed, and each folder is opened from the one above it and compared with what womm had looked at. Deleting a file removes its name only, so a hard link elsewhere keeps its content, mode and time. A folder of all caches that is itself a link is refused.
 - **A folder without write permission** gets mode 0700 through the open folder before it is emptied.
-- **What is not womm's stays.** A name that is neither a key nor starts with `unfinished-` is never touched.
 - **The code resembles that in `internal/cleancopy`,** for the list of mounts and for deleting. Sharing it is a change of its own that comes later.
+
+## Which caches are kept
+
+The plan keeps the 2 most recently used caches of a working folder. So going back and forth between two branches with different dependencies needs no setup.
+
+- **`Save` removes the others** after the new cache has its name. A cache that was restored was used too, so `Used` does the same without a save, for the pull request that adds `Restore`.
+- **"Used" is the modification time of `record.json`.** `Save` and `Used` set it. The record is written once and never changed, so its time has no other meaning. It needs no file of its own that could be damaged, and setting it is one step that cannot be left half done.
+- **A time is good enough here,** because no result depends on it. A wrong one only decides which cache is dropped, and that costs one setup. Whether a cache may be used is decided by its key and by what a reader verifies.
+- **A clock that goes back does no harm.** The time that is set is the present one, or one second after that of the cache used last when the present one is not later. So the order is right even when a cache has a time in the future. The cache that was just used is never removed, whatever its time. Of others with the same time, those with the lowest keys stay, so that the choice does not depend on the disk.
+- **A cache counts by its form:** a real folder with a key as its name and a real file `record.json` in it. The record is not read. So a cache with a damaged record, or one of another version of the layout, is not left there for ever but goes when two others were used after it.
+- **First all names are taken away, then everything is deleted.** After a kill or a stop in between, the next save or `Used` deletes what is left. When one cannot be removed, the others still are, and the error names it.
+- **A link with a key as its name is removed as a link,** also when there are few caches. What it leads to is not touched and is not a cache.
+- **Everything else stays and is named in `Unknown`:** other names, and a file, or a folder without such a record, with a key as its name. It does not count as one of the two. womm did not make it, and a person has to decide. That includes a `.DS_Store` that the macOS Finder leaves, so the engine may want to pass over that name.
+- **When the use cannot be recorded,** nothing is removed, because the wrong cache could go. `Used` also refuses a cache that is not there.
 
 ## What the engine owes
 
 - **It passes only a folder from `internal/storage`.** That package makes the folder, and its mode and owner are decided there. `Save` does not look at them, and would write into a folder that everybody may change.
-- **It holds the lock of the working folder** while it calls `Save`, and while a run uses a cache. That is how womm knows that no run is using what a save removes.
+- **It holds the lock of the working folder** while it calls `Save` or `Used`, and while a run uses a cache. That is how womm knows that no run is using what a save removes.
 - **It saves after setup has succeeded and its processes are stopped, and before any check starts.** Nothing compares a cache with the copy again.
-- **An error of `Save` is a warning.** It says nothing about the setup. The run goes on, and setup runs again next time.
+- **An error of `Save` is a warning.** It says nothing about the setup. The run goes on, and setup runs again next time. `Left`, an error of `Used` and the names in `Unknown` are warnings too, and say nothing about the cache that was saved or used.
 - **It passes every path that setup did not make,** spelled as on the disk. On a disk that ignores capitals, a tracked file that is found under another spelling would be saved. See "What copying leaves to its callers".
 
 ## What a reader must verify
@@ -163,10 +176,3 @@ A restored cache with silently wrong content is worse than none. Without a flush
 - Nothing is in the way of what it writes.
 
 The counts find a cache that is incomplete, not one that was changed on purpose or by another program. One file added and another of the same size removed gives the same counts. A cache is womm's own storage and is trusted like the rest of it.
-
-## What removing old caches will add
-
-A pull request of its own adds this before `Restore`. Until then a working folder keeps one cache for each key.
-
-- **`Save` removes them,** after its rename, because only a save adds a cache. It keeps the new one and the one that was used last before it.
-- **"Used" is the modification time of `record.json`.** `Save` sets it, and later than that of every other cache, so that a clock that went back does no harm. `Restore` then only has to set it again. A cache without a record counts as the oldest.

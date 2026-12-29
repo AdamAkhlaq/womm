@@ -1,0 +1,159 @@
+package setupcache
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"slices"
+	"strings"
+	"time"
+)
+
+// kept is how many caches a working folder keeps.
+const kept = 2
+
+var (
+	errNoCache = errors.New("it is not a setup cache")
+	errLink    = errors.New("it is a link")
+)
+
+// Used marks the cache as the one used last. Then it removes all but this one and the
+// one used last before it, and what killed saves left. Save does the same by itself.
+//
+// Hold the lock of the working folder, because a run may be using what this removes. An
+// error does not mean that this cache cannot be used, so the engine shows it as a
+// warning.
+//
+// It returns the names of what is neither a cache nor a leftover. womm did not make
+// that, so it stays.
+func (c *Cache) Used(ctx context.Context) ([]string, error) {
+	folder, _, err := c.checkPlaces()
+	if err != nil {
+		return nil, fmt.Errorf("womm removed no old setup cache, because %w", err)
+	}
+
+	caches, err := openTop(folder)
+	if err != nil {
+		return nil, c.cannotPrune("used", err)
+	}
+	defer func() { _ = caches.Close() }()
+
+	unknown, err := c.prune(ctx, caches)
+
+	switch {
+	case ctx.Err() != nil:
+		return unknown, fmt.Errorf("womm was stopped before it had removed all old setup caches: %w. The next save removes them", context.Cause(ctx))
+	case err != nil:
+		return unknown, c.cannotPrune("used", err)
+	default:
+		return unknown, nil
+	}
+}
+
+func (c *Cache) prune(ctx context.Context, caches *os.Root) ([]string, error) {
+	others, doomed, unknown, err := c.others(caches)
+	if err == nil {
+		err = c.markUsed(caches, others)
+	}
+
+	if err != nil {
+		return unknown, err
+	}
+
+	c.reached("cache marked as used")
+
+	for _, old := range others[min(len(others), kept-1):] {
+		doomed = append(doomed, old.key)
+	}
+
+	var failed []error
+
+	for _, name := range doomed {
+		_, err := takeAway(caches, name)
+		failed = append(failed, err)
+
+		c.reached("old cache taken away")
+	}
+
+	return unknown, errors.Join(append(failed, c.sweep(ctx, caches))...)
+}
+
+type use struct {
+	key string
+	at  time.Time
+}
+
+// others sorts what is in the folder besides this cache and leftovers: caches, the one
+// used last first, links with the name of a cache, and everything else.
+func (c *Cache) others(caches *os.Root) (found []use, links, unknown []string, err error) {
+	names, err := c.transfer(nil).list(caches)
+
+	// Which of two caches used at the same time goes must not depend on the disk.
+	slices.Sort(names)
+
+	for _, name := range names {
+		if name == c.Key || strings.HasPrefix(name, unfinished) {
+			continue
+		}
+
+		at, formErr := usedAt(caches, name)
+
+		switch isKey := validKey.MatchString(name); {
+		case isKey && formErr == nil:
+			found = append(found, use{name, at})
+		case isKey && errors.Is(formErr, errLink):
+			links = append(links, name)
+		default:
+			unknown = append(unknown, name)
+		}
+	}
+
+	slices.SortStableFunc(found, func(a, b use) int { return b.at.Compare(a.at) })
+
+	return found, links, unknown, err
+}
+
+// usedAt fails unless the entry has the form of a cache. It does not read the record,
+// so that a cache with a damaged one, or of another version, grows old like any other.
+func usedAt(caches *os.Root, name string) (time.Time, error) {
+	folder, err := caches.Lstat(name)
+	if err != nil {
+		return time.Time{}, err
+	}
+
+	if folder.Mode().Type() == os.ModeSymlink {
+		return time.Time{}, errLink
+	}
+
+	file, err := caches.Lstat(name + "/" + recordName)
+	if err != nil {
+		return time.Time{}, err
+	}
+
+	if !file.Mode().IsRegular() {
+		return time.Time{}, errNoCache
+	}
+
+	return file.ModTime(), nil
+}
+
+// markUsed gives this cache a later time than every other has. A clock that went back
+// must not make the cache used last look like the oldest.
+func (c *Cache) markUsed(caches *os.Root, others []use) error {
+	if _, err := usedAt(caches, c.Key); err != nil {
+		return fmt.Errorf("%q could not be marked as used: %w", c.Key, reason(err))
+	}
+
+	now := c.now()
+	if len(others) > 0 && !now.After(others[0].at) {
+		// Some file systems keep whole seconds.
+		now = others[0].at.Add(time.Second)
+	}
+
+	if err := caches.Chtimes(c.Key+"/"+recordName, time.Time{}, now); err != nil {
+		return fmt.Errorf("%q could not be marked as used: %w", c.Key, reason(err))
+	}
+
+	return nil
+}
