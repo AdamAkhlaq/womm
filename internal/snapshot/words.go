@@ -3,6 +3,7 @@ package snapshot
 import (
 	"cmp"
 	"errors"
+	"net/url"
 	"regexp"
 	"slices"
 	"strings"
@@ -146,7 +147,7 @@ func secretsIn(settings []setting) []secret {
 			// The user name and password are gone from what git printed.
 			for _, address := range []string{rest, entry.value} {
 				if start := strings.IndexAny(address, "?#"); start >= 0 {
-					add(strings.TrimSuffix(strings.TrimSuffix(address[start+1:], ".insteadof"), ".pushinsteadof"), shortestSecret)
+					addQuery(strings.TrimSuffix(strings.TrimSuffix(address[start+1:], ".insteadof"), ".pushinsteadof"), add)
 				}
 			}
 		case last == "extraheader":
@@ -173,6 +174,17 @@ func secretsIn(settings []setting) []secret {
 
 func isUnusualInPath(char rune) bool {
 	return !unicode.IsLetter(char) && !unicode.IsDigit(char) && !strings.ContainsRune("/._~+-", char)
+}
+
+// addQuery adds the end of an address and each piece of it. Git prints them as
+// they are, and with percent signs when it asks for a password.
+func addQuery(query string, add func(text string, shortest int)) {
+	pieces := strings.FieldsFunc(query, func(char rune) bool { return strings.ContainsRune("?#&=", char) })
+
+	for _, text := range append(pieces, query) {
+		add(text, shortestSecret)
+		add(strings.NewReplacer("+", "%20", "%2F", "/").Replace(url.QueryEscape(text)), shortestSecret)
+	}
 }
 
 func addParts(value string, add func(text string, shortest int)) {

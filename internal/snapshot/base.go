@@ -139,11 +139,17 @@ func (s *Store) checkBranchName(ctx context.Context, name string) error {
 func commitAt(ctx context.Context, repository *git.Repository, name string) (string, error) {
 	output, err := repository.Run(ctx, &git.Command{Args: []string{"rev-parse", "--verify", "--quiet", name + "^{commit}"}})
 
-	switch err = explain(err, nil); {
-	case isNoAnswer(err):
-		return "", err
-	case err != nil:
-		return "", nil //nolint:nilerr // Having no such commit is an answer.
+	failure, answered := errors.AsType[*git.CommandError](err)
+
+	switch {
+	case err == nil:
+	case !answered:
+		return "", explain(err, nil)
+	case failure.ExitCode > 0:
+		return "", nil // Having no such commit is an answer.
+	default:
+		// A signal ended git, which says nothing about the commit.
+		return "", &shownError{error: err, text: printable(err.Error()) + ". Something else on this machine ended git. Try again"}
 	}
 
 	return strings.TrimSpace(string(output)), nil
