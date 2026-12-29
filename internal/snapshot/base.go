@@ -47,7 +47,8 @@ type Base struct {
 // and ErrNoBase when the fetch failed and the project has not fetched the branch
 // either. A fetch that womm was told to stop has not failed: the error is then
 // git.ErrStopped, with the context's cause if the context ended, and there is no
-// base. The same holds for git.ErrStillRunning.
+// base. The same holds for git.ErrStillRunning, git.ErrMoved and every other
+// error that is not an answer from git, such as when git cannot be started.
 func (s *Store) FetchBase(ctx context.Context, name string) (Base, error) {
 	if err := s.checkBranchName(ctx, name); err != nil {
 		return Base{}, err
@@ -59,7 +60,7 @@ func (s *Store) FetchBase(ctx context.Context, name string) (Base, error) {
 
 	last, err := commitAt(ctx, s.project, originPrefix+name)
 	if err != nil {
-		return Base{}, stopped(ctx, name, err)
+		return Base{}, ended(ctx, name, err)
 	}
 
 	commit, err := s.fetch(limited, name, last)
@@ -71,11 +72,13 @@ func (s *Store) FetchBase(ctx context.Context, name string) (Base, error) {
 }
 
 // fallBack returns what the project last fetched of a branch, after a fetch
-// that failed or came to its own limit. After any other end there is no base.
+// that failed or came to its own limit. After any other end there is no base. A
+// stop counts as the limit's when only the limit has passed.
 func (s *Store) fallBack(ctx, limited context.Context, name string, err error) (Base, error) {
 	switch {
-	case errors.Is(err, git.ErrStillRunning), ctx.Err() != nil, errors.Is(err, git.ErrStopped) && limited.Err() == nil:
-		return Base{}, stopped(ctx, name, err)
+	case errors.Is(err, git.ErrStillRunning), ctx.Err() != nil,
+		isNoAnswer(err) && (limited.Err() == nil || !errors.Is(err, git.ErrStopped)):
+		return Base{}, ended(ctx, name, err)
 	case errors.Is(err, ErrNoSuchBranch), errors.Is(err, ErrBranchNotCommit):
 		return Base{}, err
 	case limited.Err() != nil:
@@ -84,9 +87,9 @@ func (s *Store) fallBack(ctx, limited context.Context, name string, err error) (
 
 	// Asked again, because womm can also have been told to stop at the moment when
 	// the fetch failed or came to its limit. Git then does not start.
-	last, stopErr := commitAt(ctx, s.project, originPrefix+name)
-	if stopErr != nil {
-		return Base{}, stopped(ctx, name, stopErr)
+	last, askErr := commitAt(ctx, s.project, originPrefix+name)
+	if askErr != nil {
+		return Base{}, ended(ctx, name, askErr)
 	}
 
 	if last == "" {
@@ -96,25 +99,21 @@ func (s *Store) fallBack(ctx, limited context.Context, name string, err error) (
 	return Base{Commit: last, Stale: err}, nil
 }
 
-// stopped returns the error for a fetch that womm was told to stop, or after
-// which something may still be running. The first does not name a git command,
-// which would tell the user nothing.
-func stopped(ctx context.Context, name string, err error) error {
-	if !errors.Is(err, git.ErrStillRunning) {
+// ended returns the error for a fetch that ended without an answer. When womm was
+// told to stop, it does not name a git command, which would tell the user
+// nothing. An error such as git.ErrMoved stays as it is.
+func ended(ctx context.Context, name string, err error) error {
+	cause := context.Cause(ctx)
+
+	if !errors.Is(err, git.ErrStillRunning) && (cause != nil || errors.Is(err, git.ErrStopped)) {
 		err = git.ErrStopped
 	}
 
-	if cause := context.Cause(ctx); cause != nil && !errors.Is(err, cause) {
+	if cause != nil && !errors.Is(err, cause) {
 		err = fmt.Errorf("%w (%w)", err, cause)
 	}
 
 	return fmt.Errorf("fetching the base %q: %w", name, err)
-}
-
-// interrupted reports whether an error says that git was stopped, or that
-// something it started may still be running. Neither is an answer from git.
-func interrupted(err error) bool {
-	return errors.Is(err, git.ErrStopped) || errors.Is(err, git.ErrStillRunning)
 }
 
 func (s *Store) checkBranchName(ctx context.Context, name string) error {
@@ -136,12 +135,12 @@ func (s *Store) checkBranchName(ctx context.Context, name string) error {
 }
 
 // commitAt returns the commit that a name leads to, or nothing when there is no
-// such name or git cannot read it. An error means that git was interrupted.
+// such name or git cannot read it. An error means that git gave no answer.
 func commitAt(ctx context.Context, repository *git.Repository, name string) (string, error) {
 	output, err := repository.Run(ctx, &git.Command{Args: []string{"rev-parse", "--verify", "--quiet", name + "^{commit}"}})
 
-	switch {
-	case interrupted(err):
+	switch err = explain(err, nil); {
+	case isNoAnswer(err):
 		return "", err
 	case err != nil:
 		return "", nil //nolint:nilerr // Having no such commit is an answer.
@@ -196,7 +195,7 @@ func (s *Store) fetch(ctx context.Context, name, last string) (string, error) {
 
 // isFinal reports whether another attempt to fetch would end in the same way.
 func isFinal(err error) bool {
-	return interrupted(err) || errors.Is(err, errNoFolder) || errors.Is(err, ErrBranchNotCommit)
+	return isNoAnswer(err) || errors.Is(err, errNoFolder) || errors.Is(err, ErrBranchNotCommit)
 }
 
 // fetchTip fetches a branch once. The known commits are offered to origin, with
@@ -243,27 +242,33 @@ func (s *Store) fetchTip(ctx context.Context, way *wayToOrigin, name string, kno
 
 	output, err := repository.Run(ctx, &git.Command{Env: s.objects(), Args: []string{"rev-parse", "--verify", tipRef + "^{commit}"}})
 	if err != nil {
-		return "", s.explainTip(ctx, repository, err)
+		return "", s.explainTip(ctx, repository, name, explain(err, nil))
 	}
 
 	tip := strings.TrimSpace(string(output))
 
 	if err := s.checkComplete(ctx, tip); errors.Is(err, ErrIncompleteCommit) {
 		return "", errIncompleteTip
-	} else if err != nil {
+	} else if errors.Is(err, ErrUnreadable) {
 		return "", err
+	} else if err != nil {
+		return "", explain(err, nil)
 	}
 
 	return tip, nil
 }
 
 // explainTip says why no commit was found where a fetch puts its answer.
-func (s *Store) explainTip(ctx context.Context, repository *git.Repository, missing error) error {
-	if interrupted(missing) {
+func (s *Store) explainTip(ctx context.Context, repository *git.Repository, name string, missing error) error {
+	if isNoAnswer(missing) {
 		return missing
 	}
 
 	kind, err := repository.Run(ctx, &git.Command{Env: s.objects(), Args: []string{"for-each-ref", "--format=%(objecttype)", tipRef}})
+	if string(kind) == "tag\n" && err == nil {
+		// A tag can lead to another one. This follows them to the end.
+		kind, err = repository.Run(ctx, &git.Command{Env: s.objects(), Args: []string{"cat-file", "-t", tipRef + "^{}"}})
+	}
 
 	switch found := strings.TrimSpace(string(kind)); {
 	case err != nil:
@@ -271,9 +276,9 @@ func (s *Store) explainTip(ctx context.Context, repository *git.Repository, miss
 	case found == "":
 		return errNothingFetched
 	case found == "commit":
-		return explain(missing, nil)
+		return missing
 	default:
-		return fmt.Errorf("it leads to a %s: %w", found, ErrBranchNotCommit)
+		return fmt.Errorf("%q: it leads to a %s: %w", name, found, ErrBranchNotCommit)
 	}
 }
 
@@ -284,7 +289,7 @@ func (s *Store) askOrigin(ctx context.Context, way *wayToOrigin, name string, er
 	output, askErr := s.atOrigin(ctx, s.repository, way, "ls-remote", "origin", branchPrefix+name)
 
 	switch {
-	case interrupted(askErr):
+	case isNoAnswer(askErr):
 		return askErr
 	case askErr != nil:
 		return err
@@ -302,7 +307,7 @@ func (s *Store) askOrigin(ctx context.Context, way *wayToOrigin, name string, er
 // all the same, and only the next fetch gets larger.
 func (s *Store) keep(ctx context.Context, name, commit string) error {
 	_, err := s.Run(ctx, &git.Command{Args: []string{"update-ref", name, commit}})
-	if err == nil || interrupted(err) {
+	if err = explain(err, nil); err == nil || isNoAnswer(err) {
 		return err
 	}
 
