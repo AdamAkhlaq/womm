@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -189,14 +190,22 @@ func configure(t *testing.T, repo *gittest.Repo, lines string) {
 	must(t, err, file.Close())
 }
 
-func useFilters(t *testing.T, repo *gittest.Repo) {
+// processFilter is the command that runs this program as a filter. Without the
+// second variable the race detector would make it wait a second at its end.
+func processFilter(t *testing.T) string {
 	t.Helper()
 
 	program, err := os.Executable()
 	must(t, err)
 
+	return actAsFilter + "=1 GORACE=atexit_sleep_ms=0 '" + program + "'"
+}
+
+func useFilters(t *testing.T, repo *gittest.Repo) {
+	t.Helper()
+
 	configure(t, repo, "[filter \"upper\"]\n\tclean = tr A-Z a-z\n\tsmudge = tr a-z A-Z\n\trequired = true\n"+
-		"[filter \"process\"]\n\tprocess = "+actAsFilter+"=1 '"+program+"'\n\trequired = true\n")
+		"[filter \"process\"]\n\tprocess = "+processFilter(t)+"\n\trequired = true\n")
 }
 
 // contents describes every file outside .git by its mode and its bytes.
@@ -592,17 +601,41 @@ func TestValuesSurviveExactly(t *testing.T) {
 func TestStatusInCheck(t *testing.T) {
 	t.Parallel()
 
-	repo, commit := convertible(t)
-	useFilters(t, repo)
+	folder := t.TempDir()
+	write(t, filepath.Join(folder, "git", "config"), "[core]\n\tautocrlf = true\n")
 
-	// The setting is in the environment alone.
-	settings := []string{"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=core.autocrlf", "GIT_CONFIG_VALUE_0=true"}
-	made := created(t, sourceIn(t, repo, t.TempDir(), settings...), commit)
+	// A check gets none of these variables.
+	for name, settings := range map[string][]string{
+		"setting in the environment": {"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=core.autocrlf", "GIT_CONFIG_VALUE_0=true"},
+		"folder with a config file":  {"XDG_CONFIG_HOME=" + folder},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			repo, commit := convertible(t)
+			useFilters(t, repo)
+
+			// This names the only global file, so git would not look for another.
+			environ := slices.DeleteFunc(slices.Clone(repo.Environ()), func(variable string) bool {
+				return strings.HasPrefix(variable, "GIT_CONFIG_GLOBAL=")
+			})
+
+			assertStatusInCheck(t, repo, commit, append(environ, settings...))
+		})
+	}
+}
+
+// assertStatusInCheck compares git status in a check with that in a worktree.
+// The environment turns core.autocrlf on.
+func assertStatusInCheck(t *testing.T, repo *gittest.Repo, commit string, environ []string) {
+	t.Helper()
+
+	made := created(t, sourceWith(t, repo, t.TempDir(), environ), commit)
 
 	id, err := runenv.NewRunID()
 	must(t, err)
 
-	forCheck, err := runenv.New(append(repo.Environ(), settings...), config.Env{}, nil, runenv.Run{ID: id, Root: made.Path()})
+	forCheck, err := runenv.New(environ, config.Env{}, nil, runenv.Run{ID: id, Root: made.Path()})
 	must(t, err)
 
 	status := func(dir string, environ []string) string {
@@ -625,7 +658,7 @@ func TestStatusInCheck(t *testing.T) {
 	repo.Git("-c", "core.autocrlf=true", "worktree", "add", "--quiet", "--detach", dir, commit)
 	assertSameFiles(t, made.Path(), dir)
 
-	want := status(dir, append(repo.Environ(), settings...))
+	want := status(dir, environ)
 	if got := status(made.Path(), forCheck.Variables()); got != want {
 		t.Errorf("git status in a check says %q, and %q in a worktree", got, want)
 	}
@@ -800,8 +833,8 @@ func TestSettingsThatCannotBeCarried(t *testing.T) {
 			write(t, path, "")
 			must(t, os.Truncate(path, maxFile))
 		}, "100 MiB"},
-		"attributes from a tree":             {func(_ *testing.T, repo *gittest.Repo) { repo.Git("config", "attr.tree", "HEAD") }, "attr.tree"},
-		"attributes from a tree, everywhere": {func(_ *testing.T, repo *gittest.Repo) { repo.Git("config", "--global", "attr.tree", "main") }, "attr.tree"},
+		"attributes from a tree":             {func(_ *testing.T, repo *gittest.Repo) { repo.Git("config", "attr.tree", "HEAD") }, "git config --local attr.tree"},
+		"attributes from a tree, everywhere": {func(_ *testing.T, repo *gittest.Repo) { repo.Git("config", "--global", "attr.tree", "main") }, "git config --local attr.tree"},
 		"command has no value": {func(t *testing.T, repo *gittest.Repo) {
 			t.Helper()
 
@@ -947,6 +980,16 @@ func TestSettingsCannotBeRead(t *testing.T) {
 	write(t, repo.Dir()+"/.git/config", "[")
 
 	carried, err := source.conversion(t.Context(), nil)
+	if _, ok := errors.AsType[*git.CommandError](err); !ok {
+		t.Errorf("conversion = %v, %v, want git's error", carried, err)
+	}
+
+	// Git cannot tell which file this is.
+	unknown := sample(t)
+	source = sourceOf(t, unknown)
+	configure(t, unknown, "[core]\n\tattributesFile = ~womm-has-no-such-user/file\n")
+
+	carried, err = source.conversion(t.Context(), nil)
 	if _, ok := errors.AsType[*git.CommandError](err); !ok {
 		t.Errorf("conversion = %v, %v, want git's error", carried, err)
 	}

@@ -35,7 +35,13 @@ func sourceOf(t *testing.T, repo *gittest.Repo) *Source {
 func sourceIn(t *testing.T, repo *gittest.Repo, cacheDir string, environ ...string) *Source {
 	t.Helper()
 
-	found, err := git.Find(t.Context(), append(repo.Environ(), environ...))
+	return sourceWith(t, repo, cacheDir, append(repo.Environ(), environ...))
+}
+
+func sourceWith(t *testing.T, repo *gittest.Repo, cacheDir string, environ []string, options ...git.Option) *Source {
+	t.Helper()
+
+	found, err := git.Find(t.Context(), environ, options...)
 	must(t, err)
 
 	project, err := found.Discover(t.Context(), repo.Dir())
@@ -249,7 +255,15 @@ func TestCannotInitialise(t *testing.T) {
 	must(t, os.Mkdir(shallow, 0o700))
 
 	tested := exact(t, source, plain.commit)
-	assertSays(t, refused(t, source, tested, syscall.EISDIR), "could not make its clean copy", path, shallow, "try again")
+	assertSays(t, refused(t, source, tested, errNotRegular), "could not make its clean copy", path, shallow, "try again")
+
+	must(t, os.Remove(shallow))
+	pipe(t, shallow)
+	_ = refused(t, source, tested, errNotRegular)
+
+	// This leads to itself.
+	must(t, os.Remove(shallow), os.Symlink("shallow", shallow))
+	_ = refused(t, source, tested, syscall.ELOOP)
 
 	must(t, os.Remove(shallow))
 	write(t, shallow, "")
@@ -678,9 +692,7 @@ func TestFilterThatActsLast(t *testing.T) {
 	fifo := filepath.Join(t.TempDir(), "pipe")
 	opened := pipe(t, fifo)
 
-	program, err := os.Executable()
-	must(t, err)
-	repo.Git("config", "filter.process.process", actAsFilter+"=1 '"+program+"'; ln -f '"+fifo+"' .git/index")
+	repo.Git("config", "filter.process.process", processFilter(t)+"; ln -f '"+fifo+"' .git/index")
 
 	source := sourceOf(t, repo)
 	assertSays(t, refused(t, source, exact(t, source, commit), ErrAltered), `".git/index"`)
@@ -758,6 +770,13 @@ func TestLookAtGitFolder(t *testing.T) {
 		cases["link at "+name] = replace(name, func(path string) error { return os.Symlink(filepath.Join(path, "..", "..", "elsewhere"), path) })
 	}
 
+	// An ordinary user cannot make a socket this way on macOS.
+	if err := syscall.Mknod(filepath.Join(t.TempDir(), "socket"), syscall.S_IFSOCK|0o600, 0); err == nil {
+		cases["socket at info/socket"] = replace("info/socket", func(path string) error { return syscall.Mknod(path, syscall.S_IFSOCK|0o600, 0) })
+	} else if !errors.Is(err, syscall.EPERM) {
+		t.Error(err)
+	}
+
 	for name, test := range cases {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -782,7 +801,7 @@ func TestLookAtGitFolder(t *testing.T) {
 
 			defer func() { _ = top.Close() }()
 
-			err = confirmPlain(top, 14, 4)
+			err = confirmPlain(t.Context(), top, 14, 4)
 			if err == nil {
 				err = (&observation{files: own}).confirmOwn(top)
 			}
@@ -807,7 +826,8 @@ func TestGitFolderCannotBeRead(t *testing.T) {
 
 	root := gittest.TempDir(t)
 	closed := filepath.Join(root, ".git", "closed")
-	must(t, os.MkdirAll(closed, 0o700), chmod(closed, 0))
+	write(t, filepath.Join(closed, "file"), "")
+	must(t, chmod(closed, 0))
 	t.Cleanup(func() { must(t, chmod(closed, 0o700)) })
 
 	if ignoresPermissions(t) {
@@ -819,12 +839,84 @@ func TestGitFolderCannotBeRead(t *testing.T) {
 
 	defer func() { _ = top.Close() }()
 
-	err = confirmPlain(top, maxEntries, maxDepth)
-	if !errors.Is(err, fs.ErrPermission) {
-		t.Errorf("error = %v, want %v", err, fs.ErrPermission)
+	// In the second case womm can list the folder and look at nothing in it.
+	for name, mode := range map[string]fs.FileMode{`".git/closed"`: 0, `".git/closed/file"`: 0o400} {
+		must(t, chmod(closed, mode))
+
+		err = confirmPlain(t.Context(), top, maxEntries, maxDepth)
+		if !errors.Is(err, fs.ErrPermission) {
+			t.Errorf("error = %v, want %v", err, fs.ErrPermission)
+		}
+
+		assertSays(t, err, name, "Try again")
+	}
+}
+
+func TestLookThroughGitFolderEnds(t *testing.T) {
+	t.Parallel()
+
+	root := gittest.TempDir(t)
+	for _, name := range []string{"a", "b", "c"} {
+		write(t, filepath.Join(root, ".git", name), "")
 	}
 
-	assertSays(t, err, `".git/closed"`, "Try again")
+	must(t, os.Mkdir(root+"/.git/folder", 0o700))
+	pipe(t, filepath.Join(root, "pipe"))
+
+	top, err := os.OpenRoot(root)
+	must(t, err)
+
+	defer func() { _ = top.Close() }()
+
+	if lookErr := confirmPlain(t.Context(), top, 3, 4); !errors.Is(lookErr, ErrAltered) {
+		t.Errorf("error = %v, want %v for one file too many", lookErr, ErrAltered)
+	}
+
+	cause := errors.New("interrupted by the test")
+	ctx, cancel := context.WithCancelCause(t.Context())
+	cancel(cause)
+
+	if lookErr := confirmPlain(ctx, top, 4, 4); !errors.Is(lookErr, cause) {
+		t.Errorf("error = %v, want the cause", lookErr)
+	}
+
+	// Another program can put something else where a folder was a moment ago.
+	must(t, os.Symlink("../other", root+"/link"), os.Mkdir(root+"/other", 0o700))
+
+	for _, now := range []string{"pipe", "link"} {
+		looks := 0
+		swapping := &watchedContext{t.Context(), func() {
+			looks++
+			if looks == 2 {
+				must(t, os.Remove(root+"/.git/folder"), os.Rename(filepath.Join(root, now), root+"/.git/folder"))
+			}
+		}}
+
+		if lookErr := confirmPlain(swapping, top, 4, 4); !errors.Is(lookErr, ErrAltered) || looks != 2 {
+			t.Errorf("%s instead of a folder: error = %v after %d looks, want %v", now, lookErr, looks, ErrAltered)
+		}
+
+		must(t, os.Remove(root+"/.git/folder"), os.Mkdir(root+"/.git/folder", 0o700))
+	}
+
+	must(t, os.RemoveAll(filepath.Join(root, ".git")))
+	write(t, filepath.Join(root, ".git"), "")
+
+	if lookErr := confirmPlain(t.Context(), top, 4, 4); !errors.Is(lookErr, ErrAltered) {
+		t.Errorf("error = %v, want %v for a file", lookErr, ErrAltered)
+	}
+}
+
+// watchedContext does something each time that somebody asks whether it has ended.
+type watchedContext struct {
+	context.Context //nolint:containedctx // It is a context.
+	asked           func()
+}
+
+func (c *watchedContext) Err() error {
+	c.asked()
+
+	return c.Context.Err()
 }
 
 // Git checks such a commit out without a word.
@@ -977,8 +1069,80 @@ func TestCancelledBeforeCheckout(t *testing.T) {
 	assertNothingLeft(t, source)
 }
 
+// The context has not ended here, as with a second signal that comes at once.
+func TestGitStoppedDuringCheckout(t *testing.T) {
+	t.Parallel()
+
+	repo := sample(t)
+	stop := make(chan struct{})
+	source := sourceWith(t, repo, t.TempDir(), repo.Environ(), git.StopNow(stop))
+	tested := exact(t, source, plain.commit)
+
+	folder, err := Claim(t.Context(), source.Storage)
+	must(t, err)
+	folder.at("repository made", func() { close(stop) })
+
+	err = source.fill(t.Context(), tested.Commit, nil, &conversion{}, folder)
+	if !errors.Is(err, git.ErrStopped) || errors.Is(err, ErrCheckout) {
+		t.Errorf("error = %v, want %v alone", err, git.ErrStopped)
+	}
+
+	must(t, folder.Remove(t.Context()))
+	_ = refused(t, source, tested, git.ErrStopped)
+}
+
+// Callers look for these two errors, whatever else is wrong.
+func TestStopIsNotReplaced(t *testing.T) {
+	t.Parallel()
+
+	cause := errors.New("interrupted by the test")
+	ended, cancel := context.WithCancelCause(t.Context())
+	cancel(cause)
+
+	repo := sample(t)
+	source := sourceOf(t, repo)
+	folder := newCopy(t.TempDir())
+
+	if err := stopped(ended, errors.Join(git.ErrStopped, git.ErrStillRunning)); !errors.Is(err, git.ErrStillRunning) || !errors.Is(err, git.ErrStopped) {
+		t.Errorf("stopped = %v, want both", err)
+	}
+
+	unfinished := claimed(t)
+	if err := unfinished.discard(ended, git.ErrStillRunning); !errors.Is(err, git.ErrStillRunning) {
+		t.Errorf("discard = %v, want %v", err, git.ErrStillRunning)
+	}
+
+	if _, err := os.Lstat(unfinished.Path()); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the unfinished copy is still there: %v", err)
+	}
+
+	for _, want := range []error{git.ErrStopped, git.ErrStillRunning} {
+		given := fmt.Errorf("git: %w", want)
+
+		// The project has no such commit, which would be the error otherwise.
+		if err := source.explain(t.Context(), strings.Repeat("1", len(plain.commit)), given); !errors.Is(err, want) {
+			t.Errorf("explain = %v, want %v", err, want)
+		}
+
+		if err := folder.cannotMake(given); !errors.Is(err, want) || strings.Contains(err.Error(), "disk") {
+			t.Errorf("cannotMake = %v, want %v and nothing about the disk", err, want)
+		}
+
+		if err := stopped(ended, given); !errors.Is(err, want) || !errors.Is(err, cause) {
+			t.Errorf("stopped = %v, want %v and the cause", err, want)
+		}
+	}
+
+	assertSays(t, stopped(ended, git.ErrStillRunning), git.ErrStillRunning.Error())
+}
+
 func assertStopped(t *testing.T, err error) {
 	t.Helper()
+
+	if !errors.Is(err, git.ErrStopped) {
+		t.Errorf("error = %v, want %v too", err, git.ErrStopped)
+	}
+
 	assertSays(t, err, "womm was stopped", "The next run")
 
 	if strings.Contains(err.Error(), "git") || strings.Contains(err.Error(), "disk") {
