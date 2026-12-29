@@ -88,8 +88,23 @@ jobs:
       # before the job's own limit ends the job, which names nothing. It must stay
       # well above the slowest package on macOS (internal/snapshot, up to 334 s) and
       # well below timeout-minutes. See docs/decisions/2026-12-29-test-time-limit.md.
-      - name: Test
-        run: go test -race -shuffle=on -timeout 7m ./...
+      #
+      # There are three steps because the state of each step is all that is left of
+      # a job that stalls. Together they test every package once, which the tests in
+      # internal/tools/cigate check. See docs/decisions/2026-12-29-test-steps.md.
+      - name: Test setupcache
+        run: go test -race -shuffle=on -timeout 7m ./internal/setupcache
+      - name: Test snapshot and cleancopy
+        if: ${{ !cancelled() }}
+        run: go test -race -shuffle=on -timeout 7m ./internal/snapshot ./internal/cleancopy
+      - name: Test every other package
+        if: ${{ !cancelled() }}
+        # grep fails when it finds no package, so this never tests nothing.
+        run: |
+          set -euo pipefail
+          all=$(go list ./...)
+          others=$(grep -vxE '.*/internal/(setupcache|snapshot|cleancopy)' <<< "$all")
+          go test -race -shuffle=on -timeout 7m $others
 
   # The ruleset on main requires this job by name. Every other job must be in
   # its needs list, or that job's failure would not block a merge. The tests in
