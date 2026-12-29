@@ -55,15 +55,15 @@ type Source struct {
 //
 // Besides the errors of Claim it returns ErrSnapshot when the snapshot does not
 // agree with itself, ErrSetting or ErrFilter when the project's settings do not
-// work in the copy, ErrCheckout, ErrMalformedCommit, ErrIncomplete, ErrAltered or
-// ErrClash when the files are not all there as in the commit, and those of
-// snapshot.Store.Exact when the project has lost some of the commit. It then
-// removes what it had made, also when the context has ended or something that git
-// started is still running, which git.ErrStillRunning says. If womm is killed
+// work in the copy, ErrCheckout, ErrMalformedCommit, ErrIncomplete, ErrAltered,
+// ErrClash or ErrDamaged when the files are not all there as in the commit, and
+// those of snapshot.Store.Exact when the project has lost some of the commit. It
+// then removes what it had made, also when the context has ended or something that
+// git started is still running, which git.ErrStillRunning says. If womm is killed
 // instead, a later Create does that, but not while a git command of the killed
 // womm is still running.
 //
-// It does not notice an object whose content does not match its name.
+// It does not notice a path that is not in the commit.
 func Create(ctx context.Context, source *Source, tested snapshot.Snapshot) (*Copy, error) {
 	entries, err := source.read(ctx, tested)
 	if err != nil {
@@ -148,25 +148,31 @@ func (s *Source) fill(ctx context.Context, commit string, entries []git.TreeEntr
 	repository := s.Git.Bare(filepath.Join(folder.path, ".git"), settings...)
 	repository.Root = folder.path
 
-	if err := s.initialise(ctx, commit, repository); err != nil {
+	top, err := openTop(folder.path)
+	if err != nil {
 		return folder.cannotMake(err)
+	}
+	defer func() { _ = top.Close() }()
+
+	if initErr := s.initialise(ctx, commit, repository, top); initErr != nil {
+		return folder.cannotMake(initErr)
 	}
 
 	folder.reached("repository made")
 
 	// A setting can depend on the branch, and the copy will have none.
-	_, err := repository.Run(ctx, &git.Command{Args: []string{"update-ref", "--no-deref", "HEAD", commit}})
+	_, err = repository.Run(ctx, &git.Command{Args: []string{"update-ref", "--no-deref", "HEAD", commit}})
 	if err != nil {
 		return s.explain(ctx, commit, err)
 	}
 
-	if applyErr := carried.apply(ctx, repository); errors.Is(applyErr, ErrSetting) {
+	if applyErr := carried.apply(ctx, repository, top); errors.Is(applyErr, ErrSetting) {
 		return applyErr
 	} else if applyErr != nil {
 		return folder.cannotMake(applyErr)
 	}
 
-	before, err := observe(ctx, repository)
+	before, err := observe(ctx, repository, top)
 	if err != nil {
 		return folder.cannotMake(err)
 	}
@@ -180,11 +186,20 @@ func (s *Source) fill(ctx context.Context, commit string, entries []git.TreeEntr
 
 	folder.reached("checked out")
 
-	if err := before.confirm(ctx, commit, repository, entries); err != nil {
+	if confirmErr := before.confirm(ctx, commit, repository, top, entries); confirmErr != nil {
+		return s.explain(ctx, commit, confirmErr)
+	}
+
+	if filterErr := carried.checkFilters(ctx, repository, entries); filterErr != nil {
+		return filterErr
+	}
+
+	folder.written, err = before.confirmContent(ctx, commit, repository, top, entries, carried)
+	if err != nil {
 		return s.explain(ctx, commit, err)
 	}
 
-	return carried.checkFilters(ctx, repository, entries)
+	return nil
 }
 
 // confirmIndex makes sure that git read from the commit what it lists.
@@ -197,7 +212,7 @@ func confirmIndex(ctx context.Context, commit string, repository *git.Repository
 	return err
 }
 
-func (s *Source) initialise(ctx context.Context, commit string, repository *git.Repository) error {
+func (s *Source) initialise(ctx context.Context, commit string, repository *git.Repository, top *os.Root) error {
 	format := "sha1"
 	if len(commit) == sha256Length {
 		format = "sha256"
@@ -227,9 +242,7 @@ func (s *Source) initialise(ctx context.Context, commit string, repository *git.
 	// already have stopped following them.
 	borrowed := alternatesLine(filepath.Join(s.Project.CommonDir, "objects")) + alternatesLine(filepath.Join(store, "objects"))
 
-	info := filepath.Join(repository.GitDir, "objects", "info")
-
-	err = errors.Join(os.MkdirAll(info, folderMode), writeNew(filepath.Join(info, "alternates"), []byte(borrowed)))
+	err = errors.Join(top.MkdirAll(".git/objects/info", folderMode), writeNew(top.OpenFile, ".git/objects/info/alternates", []byte(borrowed)))
 	if err != nil {
 		return err
 	}
@@ -250,7 +263,7 @@ func (s *Source) initialise(ctx context.Context, commit string, repository *git.
 		return err
 	}
 
-	return writeNew(filepath.Join(repository.GitDir, "shallow"), shallow)
+	return writeNew(top.OpenFile, ".git/shallow", shallow)
 }
 
 // alternatesLine writes an absolute path as git reads it from an alternates
@@ -277,7 +290,7 @@ type observation struct {
 	files map[string][]byte
 }
 
-func observe(ctx context.Context, repository *git.Repository) (*observation, error) {
+func observe(ctx context.Context, repository *git.Repository, top *os.Root) (*observation, error) {
 	// Git writes modes whatever the developer has set, so only what it found out
 	// about the disk counts, which is in the copy's own file. For links it goes by
 	// the developer too.
@@ -294,7 +307,7 @@ func observe(ctx context.Context, repository *git.Repository) (*observation, err
 	o := &observation{disk: abilities{modes: modes, links: links}, files: make(map[string][]byte)}
 
 	for _, name := range ownFiles {
-		content, readErr := readRegular(os.OpenFile, filepath.Join(repository.Root, name), nil, maxFile)
+		content, readErr := readRegular(top.OpenFile, name, nil, maxFile)
 		if readErr == nil {
 			o.files[name] = content
 		} else if !errors.Is(readErr, fs.ErrNotExist) {
@@ -307,14 +320,7 @@ func observe(ctx context.Context, repository *git.Repository) (*observation, err
 
 // confirm makes sure that the copy is what the checkout should have left, since
 // git reports success for more than that.
-func (o *observation) confirm(ctx context.Context, commit string, repository *git.Repository, entries []git.TreeEntry) error {
-	// The dot makes this fail, and not wait, for a named pipe.
-	top, err := os.OpenRoot(repository.Root + "/.")
-	if err != nil {
-		return fmt.Errorf("womm could not look at its clean copy: %w. Try again", err)
-	}
-	defer func() { _ = top.Close() }()
-
+func (o *observation) confirm(ctx context.Context, commit string, repository *git.Repository, top *os.Root, entries []git.TreeEntry) error {
 	// These come before git runs again.
 	if err := confirmPlain(ctx, top, maxEntries, maxDepth); err != nil {
 		return err

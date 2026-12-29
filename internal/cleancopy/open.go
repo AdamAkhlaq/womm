@@ -69,10 +69,17 @@ func readRegular(open opener, name string, seen fs.FileInfo, limit int64) ([]byt
 	return content, err
 }
 
+// openTop opens the top folder of the copy. Nothing that is reached through it
+// lies outside, whatever a link in the copy says.
+func openTop(path string) (*os.Root, error) {
+	// The dot makes this fail, and not wait, for a named pipe.
+	return os.OpenRoot(path + "/.")
+}
+
 // writeNew writes a file that must not be there yet. If a named pipe is, this
 // fails and does not wait.
-func writeNew(path string, content []byte) error {
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, fileMode) //nolint:gosec // The path is in womm's own folder.
+func writeNew(open opener, name string, content []byte) error {
+	file, err := open(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, fileMode)
 	if err != nil {
 		return err
 	}

@@ -31,7 +31,7 @@ No other setting was found that changes where attributes come from. The variable
 
 - **It is written into the copy's own configuration,** by `git config`, every one of them, also when the same value is in force there already. That can be due to a variable such as `GIT_CONFIG_COUNT`, which a check does not get. With settings for womm's checkout alone, a check that runs `git status` or `git stash` in the copy would find every converted file modified.
 - **Every value arrives exactly or womm stops** with `ErrSetting`. After writing, womm compares two things with the project: what the copy's own file holds, and what is in force in the copy. The first catches git 2.38.0, which loses a carriage return at the end of a value, where the way out is a newer git. The second catches an `includeIf` in the developer's global file that applies only in the copy's folder. A value over 64 KiB is refused, because a system limits the length of one argument.
-- **`core.attributesFile`:** a relative path is read from the top folder, so in the copy it means the commit's own file. It is not on the disk yet when the checkout begins, there as in a new worktree, so it has no effect on the checkout itself. A relative path to something that is only in the project's folder is refused, since git would pass over it without a word. So is anything that is neither a file nor a folder, such as a named pipe, on which git would wait for ever. An optional path, `:(optional)/some/path`, works as in a worktree: 2.56.1 passes over a missing file, and 2.38.0 and 2.43.0 take the whole text for a relative path.
+- **`core.attributesFile`:** a relative path is read from the top folder, so in the copy it means the commit's own file. It is not on the disk yet when the checkout begins, there as in a new worktree, so it has no effect on the checkout itself. A relative path that leads out of the project's folder is refused, since it leads to another place from the copy. So is one to something that is only in the project's folder, since git would pass over it without a word. So is anything that is neither a file nor a folder, such as a named pipe, on which git would wait for ever. An optional path, `:(optional)/some/path`, works as in a worktree: 2.56.1 passes over a missing file, and 2.38.0 and 2.43.0 take the whole text for a relative path.
 - **A file of attributes with 100 MiB or more is refused.** 2.43.0 and later ignore one, and 2.38.0 reads it.
 - **`info/attributes` as a link to `/dev/null` is refused,** though git accepts it. `core.attributesFile` may be `/dev/null`.
 
@@ -64,8 +64,7 @@ So when `Create` returns there is no special file and no link anywhere in the co
 
 Whether modes count when womm looks at the files is what git found out about the disk, read from the copy's own configuration before the checkout. No setting of the developer's, in a file or in the environment, turns that off. For links the developer's `core.symlinks` counts, because git goes by it and writes files instead of links.
 
-What stays open until the content is compared with the commit, with `Create` succeeding:
+What stays open, with `Create` succeeding:
 
 - Other ordinary files in `.git`. Tools such as git-lfs keep some there. `http-alternates` is one that git reads only for a server that it fetches from, so it does no harm.
-- A changed file, another target for a link, and a file that is not in the commit.
-- A named pipe or a link at a path that is not in the commit. A pipe at `src/.gitattributes` made `git commit` in a check wait for ever.
+- Any path that is not in the commit, until the pull request that adds `Verify`. A pipe at `src/.gitattributes` made `git commit` in a check wait for ever.
