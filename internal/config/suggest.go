@@ -101,7 +101,7 @@ func keepQuotes(advice string, offered ...string) string {
 func needsQuotes(offered string) bool {
 	bare := offered[1 : len(offered)-1]
 
-	return slices.ContainsFunc([]string{"- " + bare, "[" + bare + "]"}, func(list string) bool {
+	return slices.ContainsFunc([]string{"[" + bare + "]", "- " + bare}, func(list string) bool {
 		root, src, problems := readDocument([]byte(list))
 		if len(problems) > 0 || len(root.Content) != 1 {
 			return true

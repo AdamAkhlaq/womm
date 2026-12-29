@@ -51,6 +51,7 @@ func TestSuggestionsWork(t *testing.T) {
 	t.Parallel()
 
 	long := strings.Repeat("l", 60)
+	inPaths := []string{"a", "/", ".", "!", `\`, "*", "**/", "[", "]", " ", "~", ".git", `"`, "\u0301", "\u00a0", "\t", "./", " #", ", ", ": ", "null", long}
 
 	for _, tt := range []struct {
 		settings  []string
@@ -58,9 +59,14 @@ func TestSuggestionsWork(t *testing.T) {
 		extra     []string
 	}{
 		{
-			[]string{"files", "setup.files", "copy", "dir"},
-			[]string{"a", "/", ".", "!", `\`, "*", "**/", "[", "]", " ", "~", ".git", `"`, "\u0301", "\u00a0", "\t", "./", " #", ", ", ": ", "null", long},
+			[]string{"setup.files", "copy"},
+			inPaths,
 			[]string{"", "/", "!", " "},
+		},
+		{
+			[]string{"files", "dir"},
+			inPaths,
+			[]string{"", "**/"},
 		},
 		{
 			[]string{"base", "repo", "ports", "inherit", "name", "requires"},
