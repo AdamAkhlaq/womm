@@ -169,6 +169,11 @@ func TestUndoingIsExact(t *testing.T) {
 			"$Id$", "$Id$\n", "a $Id$ b $Id$\nc\n", "$Id$Id$\n", "$Id$Id$Id$\n", "$$Id$$\n", "$I$Id$\n", "$Id$$Id$\n", "$Id\n$\n", "$id$\n", "$Id$\r\n", "$Id$\r\nb\n", "$Id: x $\n", "$Id: x y $\n", "$Id: x\n$\n", "$Id:$\n", "$Id: \n", "$Id$\x00\n",
 			strings.Repeat("a", 997) + "\n$Id$\n" + strings.Repeat("line\n", 9), strings.Repeat("a\n", 600), strings.Repeat("$Id$\n", 300),
 		} {
+			// With text=auto, git reads past the end of its memory here, and can crash.
+			if kind == "auto-id" && content == "$Id:$\n" {
+				continue
+			}
+
 			files[fmt.Sprintf("%02d.%s", i, kind)] = content
 		}
 	}
