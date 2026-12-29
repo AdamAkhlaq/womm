@@ -28,7 +28,8 @@ type ConfigError struct {
 	Head string
 	// Snapshot is where womm looked for the file.
 	Snapshot snapshot.Snapshot
-	// Err is a *config.ParseError, or says why there was nothing to parse.
+	// Err is a *config.ParseError or holds a *pattern.SelectError, or says why there
+	// was nothing to parse.
 	Err error
 }
 

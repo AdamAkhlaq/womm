@@ -129,6 +129,40 @@ func (e *Environment) VariablesWithCommit(commit string) ([]string, error) {
 	return list(variables), nil
 }
 
+// Variable is a variable that the config names. Its value can be a secret.
+type Variable struct {
+	Name string
+	// Value is what the commands get, and is empty if they do not get the variable.
+	Value string
+	// IsSet tells a variable that the shell does not have from an empty one.
+	IsSet bool
+}
+
+// Counted returns the variables of env.set and those of env.inherit, each sorted by
+// name, with the values that Variables gives to the commands. They are part of what a
+// result depends on. Those of env.inherit_untracked are not, and are left out.
+func (e *Environment) Counted() (set, inherited []Variable) {
+	merged := e.merged()
+
+	counted := func(names []string) []Variable {
+		variables := make([]Variable, 0, len(names))
+
+		for _, name := range slices.Sorted(slices.Values(names)) {
+			value, isSet := merged[name]
+			variables = append(variables, Variable{Name: name, Value: value, IsSet: isSet})
+		}
+
+		return variables
+	}
+
+	tracked := make([]string, len(e.tracked))
+	for i, variable := range e.tracked {
+		tracked[i] = variable.name
+	}
+
+	return counted(slices.Collect(maps.Keys(e.set))), counted(tracked)
+}
+
 func (e *Environment) merged() map[string]string {
 	variables := maps.Clone(e.always)
 	maps.Copy(variables, e.set)
