@@ -56,6 +56,16 @@ func onOff(flags *flag.FlagSet, name string, given *bool) {
 	})
 }
 
+// finished is how a run ended.
+type finished struct {
+	// subject is nil if womm did not get as far as to know what to test.
+	subject *run.Subject
+	outcome *run.Outcome
+	// cause is why womm was told to stop, or nil.
+	cause error
+	code  int
+}
+
 // runChecks tests the last commit and returns the exit code of the run.
 func runChecks(ctx context.Context, flags *runFlags, process *Process) int {
 	if !flags.noMark {
@@ -64,11 +74,16 @@ func runChecks(ctx context.Context, flags *runFlags, process *Process) int {
 		return exitUsage
 	}
 
+	return conduct(ctx, flags, process, process.Stdout).code
+}
+
+// conduct does a run, and tells the user about it as it goes on and at its end.
+func conduct(ctx context.Context, flags *runFlags, process *Process, text io.Writer) finished {
 	cacheDir, err := process.CacheDir()
 	if err != nil {
 		report(process.Stderr, "%s\n", sentence(err))
 
-		return exitCouldNotRun
+		return finished{outcome: &run.Outcome{Err: err}, code: exitCouldNotRun}
 	}
 
 	ctx, stopNow, end := process.Stops(ctx)
@@ -80,7 +95,7 @@ func runChecks(ctx context.Context, flags *runFlags, process *Process) int {
 
 	printing.Go(func() { sayStopping(ctx, stopNow, ended, process.Stderr) })
 
-	summary := &summary{out: &output{to: process.Stdout}}
+	summary := &summary{out: &output{to: text}}
 
 	subject, err := run.Choose(ctx, &run.Options{
 		Dir: process.Dir, Environ: process.Environ, CacheDir: cacheDir, Base: flags.base, Version: currentVersion(), StopNow: stopNow,
@@ -119,7 +134,9 @@ func runChecks(ctx context.Context, flags *runFlags, process *Process) int {
 		summary.commands(outcome)
 	}
 
-	warn(process.Stderr, subject, outcome)
+	for _, each := range notices(subject, outcome) {
+		each.report(process.Stderr)
+	}
 
 	reportEnd(process.Stderr, outcome.Err, context.Cause(ctx))
 
@@ -136,7 +153,7 @@ func runChecks(ctx context.Context, flags *runFlags, process *Process) int {
 		report(process.Stderr, "could not write all of the summary: %v. Check where the output is being sent. The exit code still says how the run ended.\n", summary.out.err)
 	}
 
-	return code
+	return finished{subject: subject, outcome: outcome, cause: context.Cause(ctx), code: code}
 }
 
 // test tests the subject and gives up its lock, also after a panic.

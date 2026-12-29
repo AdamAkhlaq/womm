@@ -137,54 +137,87 @@ type names []string
 
 func (n names) String() string { return strings.Join(n, ", ") }
 
-// warn prints what the user has to know beside the results.
-func warn(stderr io.Writer, subject *run.Subject, outcome *run.Outcome) {
-	if run.RequiresUnchecked(outcome.Err) || subject != nil && subject.Config.RequiresUnchecked {
-		report(stderr, "womm.yml asks for a version of womm with `requires`, which this development build cannot check. Use a released womm if something in the file is not understood.\n")
+type noticeKind int
+
+const (
+	warning noticeKind = iota
+	// remark is a warning that is not printed as one.
+	remark
+	// problem is part of the result.
+	problem
+)
+
+// notice is what the user has to know beside the summary.
+type notice struct {
+	kind noticeKind
+	text string
+}
+
+func (n *notice) report(stderr io.Writer) {
+	prefix := ""
+	if n.kind == warning {
+		prefix = "warning: "
 	}
 
-	for _, warning := range outcome.Warnings {
-		if subject != nil && errors.Is(warning, subject.StaleBase) {
-			warning = fmt.Errorf("the base %q could not be fetched, so womm used what the project last fetched of it: %w", subject.Decision.Base, warning)
+	report(stderr, "%s%s\n", prefix, n.text)
+}
+
+func notices(subject *run.Subject, outcome *run.Outcome) []notice {
+	var found []notice
+
+	add := func(kind noticeKind, format string, args ...any) {
+		found = append(found, notice{kind, fmt.Sprintf(format, args...)})
+	}
+
+	if run.RequiresUnchecked(outcome.Err) || subject != nil && subject.Config.RequiresUnchecked {
+		add(remark, "womm.yml asks for a version of womm with `requires`, which this development build cannot check. Use a released womm if something in the file is not understood.")
+	}
+
+	for _, each := range outcome.Warnings {
+		if subject != nil && errors.Is(each, subject.StaleBase) {
+			each = fmt.Errorf("the base %q could not be fetched, so womm used what the project last fetched of it: %w", subject.Decision.Base, each)
 		}
 
-		report(stderr, "warning: %s\n", sentence(warning))
+		add(warning, "%s", sentence(each))
 	}
 
 	record := outcome.Record
 	if record == nil {
-		return
+		return found
 	}
 
 	results := all(record)
 	for i := range results {
 		if result := &results[i]; result.Err != nil {
-			report(stderr, "%s: %s\n", label(result.Command), sentence(result.Err))
+			add(problem, "%s: %s", label(result.Command), sentence(result.Err))
 		}
 	}
 
 	for i := range record.After {
 		if result := &record.After[i]; failed(result) {
-			report(stderr, "warning: %s failed, so something may be left to clear up by hand. It changes no result.\n", label(result.Command))
+			add(warning, "%s failed, so something may be left to clear up by hand. It changes no result.", label(result.Command))
 		}
 	}
 
-	for _, warning := range record.Cache.Warnings {
-		report(stderr, "warning: %s\n", sentence(warning))
+	for _, each := range record.Cache.Warnings {
+		add(warning, "%s", sentence(each))
 	}
 
 	if record.Err != nil {
-		report(stderr, "%s\n", sentence(record.Err))
+		add(problem, "%s", sentence(record.Err))
 	}
 
 	if record.Warning != nil {
-		report(stderr, "warning: %s\n", sentence(record.Warning))
+		add(warning, "%s", sentence(record.Warning))
 	}
 
 	if len(record.ChangedAtEnd) > 0 {
-		report(stderr, "warning: the clean copy no longer matched the commit after the last check had passed. It changes no result, but look at what the `after` commands and anything left running do:\n  %s\n%s",
+		text := fmt.Sprintf("the clean copy no longer matched the commit after the last check had passed. It changes no result, but look at what the `after` commands and anything left running do:\n  %s\n%s",
 			strings.Join(record.ChangedAtEnd, "\n  "), adviceOnLoss(record.ChangedAtEnd, subject.Config))
+		add(warning, "%s", strings.TrimSuffix(text, "\n"))
 	}
+
+	return found
 }
 
 // all returns the results in the order of the config.
