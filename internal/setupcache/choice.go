@@ -1,9 +1,14 @@
 package setupcache
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
+	"maps"
+	"os"
 	"slices"
 	"strings"
+	"syscall"
 
 	"github.com/AdamAkhlaq/womm/internal/pattern"
 )
@@ -18,6 +23,8 @@ const (
 	projectOwned
 	special
 )
+
+const noCache = ", so womm saves no cache and setup runs every time. "
 
 // choice applies the entries of setup.cache to the paths of the clean copy.
 type choice struct {
@@ -172,11 +179,30 @@ func (c *choice) reaches(folder string) bool {
 	return false
 }
 
+// lost returns one of the project's files that the entries select and that is not in the
+// clean copy after setup, if there is one.
+func (c *choice) lost(from *os.Root) string {
+	for _, path := range slices.Sorted(maps.Keys(c.leaveOut)) {
+		if !c.list.Match(path) {
+			continue
+		}
+
+		info, err := from.Lstat(path)
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || err == nil && info.IsDir() {
+			return path
+		}
+	}
+
+	return ""
+}
+
+func whyLost(path string) string {
+	return fmt.Sprintf("%q belongs to the project, and setup removed or replaced it"+noCache+"Make sure that setup leaves it in its place", shorten(path))
+}
+
 // whyNothing says why what was copied must not become a cache, or returns "". A
 // cache that lacks what an entry names would later skip a setup that is needed.
 func (c *choice) whyNothing(found total) string {
-	const noCache = ", so womm saves no cache and setup runs every time. "
-
 	for _, entry := range c.entries {
 		switch {
 		case entry.exclude || entry.matched:

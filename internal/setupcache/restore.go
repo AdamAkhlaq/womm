@@ -13,9 +13,6 @@ import (
 	"slices"
 )
 
-// maxRecord bounds the memory that a damaged record can take.
-const maxRecord = 64 << 20
-
 // ErrHalfRestored means that the clean copy may hold a part of a cache. Nobody else can
 // tell that from what setup makes, and setup on top of it may not give what it gives in
 // a fresh copy. So the caller must remove the copy, and neither run setup nor a check in
@@ -98,7 +95,7 @@ func (c *Cache) restore(ctx context.Context, folder, copied string) (total, erro
 	}
 	defer func() { _ = cache.Close() }()
 
-	r, err := readRecord(cache)
+	r, err := readRecord(cache, c.maxRecord)
 	if err != nil {
 		return total{}, fmt.Errorf("%q: %w", recordName, reason(err))
 	}
@@ -137,7 +134,7 @@ func (c *Cache) restore(ctx context.Context, folder, copied string) (total, erro
 }
 
 // readRecord accepts only what womm itself writes, to the last byte.
-func readRecord(cache *os.Root) (*record, error) {
+func readRecord(cache *os.Root, limit int64) (*record, error) {
 	info, err := cache.Lstat(recordName)
 
 	switch {
@@ -145,7 +142,7 @@ func readRecord(cache *os.Root) (*record, error) {
 		return nil, err
 	case !info.Mode().IsRegular():
 		return nil, errors.New("it is not a file")
-	case info.Size() > maxRecord:
+	case info.Size() > limit:
 		return nil, errors.New("it is too large")
 	}
 
@@ -155,7 +152,7 @@ func readRecord(cache *os.Root) (*record, error) {
 	}
 	defer func() { _ = file.Close() }()
 
-	text, err := io.ReadAll(io.LimitReader(file, maxRecord))
+	text, err := io.ReadAll(io.LimitReader(file, limit))
 	if err != nil {
 		return nil, err
 	}
@@ -171,7 +168,7 @@ func readRecord(cache *os.Root) (*record, error) {
 
 	// Go also accepts a field that is there twice, is missing or is spelled in capitals.
 	again, err := json.Marshal(&r)
-	if err == nil && !bytes.Equal(again, text) {
+	if err == nil && (!bytes.Equal(again, text) || r.LeftOut == nil || r.Relied == nil) {
 		err = errors.New("it is damaged")
 	}
 
@@ -196,7 +193,7 @@ func (c *Cache) inspect(ctx context.Context, from, to *os.Root, r *record) error
 	}
 
 	if path, differs := ours.differs(r.LeftOut); differs {
-		return fmt.Errorf("%q is a file of the project now and was not there as one when it was saved, or the other way round", shorten(path))
+		return fmt.Errorf("%q is a file of the project now and was not there as one when it was saved, or the other way round. If this comes back at every run, make sure that setup leaves that file in its place", shorten(path))
 	}
 
 	source, sourceErr := from.Stat(".")
@@ -207,7 +204,7 @@ func (c *Cache) inspect(ctx context.Context, from, to *os.Root, r *record) error
 		return reason(err)
 	}
 
-	i := &inspection{transfer: c.transfer(nil), leaveOut: ours.leaveOut, relied: map[string]bool{}}
+	i := &inspection{transfer: c.transfer(nil), ours: ours, relied: map[string]bool{}}
 	i.onDevice, i.copyOn = i.device(source), i.device(target)
 
 	for _, path := range r.Relied {
@@ -249,7 +246,8 @@ func (c *choice) differs(leftOut [][]byte) (string, bool) {
 type inspection struct {
 	*transfer
 
-	leaveOut map[string]bool
+	// ours says what belongs to the project today.
+	ours *choice
 	// relied holds the folders of the snapshot that were not found yet.
 	relied map[string]bool
 	// copyOn is the device of the clean copy.
@@ -265,6 +263,10 @@ func (i *inspection) folder(ctx context.Context, from, to *os.Root, below string
 	return i.each(ctx, from, below, func(name string, info fs.FileInfo) error {
 		at := i.at
 		i.total.add(info)
+
+		if isLink := info.Mode().Type() == fs.ModeSymlink; at == ".git" || !info.Mode().IsRegular() && !info.IsDir() && !isLink {
+			return i.reading(errNotSaved)
+		}
 
 		exists, err := i.fits(to, name, info)
 		if err != nil {
@@ -301,11 +303,11 @@ func (i *inspection) fits(to *os.Root, name string, info fs.FileInfo) (bool, err
 	relied := i.relied[i.at]
 	delete(i.relied, i.at)
 
-	switch isLink := info.Mode().Type() == fs.ModeSymlink; {
-	case !info.Mode().IsRegular() && !info.IsDir() && !isLink, i.at == ".git":
-		return false, errNotSaved
-	case i.leaveOut[i.at]:
+	switch {
+	case i.ours.leaveOut[i.at]:
 		return false, errInTheWay
+	case i.ours.snapshot[i.at] && !relied:
+		return false, errors.New("this folder belongs to the project now and did not when the cache was saved")
 	}
 
 	var there fs.FileInfo

@@ -304,6 +304,81 @@ func TestNothingToSave(t *testing.T) {
 	}
 }
 
+// A restore would refuse each of these caches.
+func TestOwnFileIsLost(t *testing.T) {
+	t.Parallel()
+
+	for name, test := range map[string]struct {
+		lose func(p places, vendor string) error
+		// copies is set when only the copying can tell.
+		copies bool
+	}{
+		"removed":        {func(_ places, vendor string) error { return os.Remove(vendor + "/own") }, false},
+		"folder removed": {func(_ places, vendor string) error { return os.RemoveAll(vendor) }, false},
+		"now a folder": {func(_ places, vendor string) error {
+			return errors.Join(os.Remove(vendor+"/own"), os.Mkdir(vendor+"/own", 0o700))
+		}, false},
+		"folder now a file": {func(_ places, vendor string) error {
+			return errors.Join(os.RemoveAll(vendor), os.WriteFile(vendor, nil, 0o600))
+		}, false},
+		"folder now a link": {func(_ places, vendor string) error {
+			return errors.Join(os.Rename(vendor, vendor+"2"), os.Symlink("vendor2", vendor))
+		}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			c, p := caching(t)
+			c.Entries = []string{"node_modules", "vendor", "!vendor/other"}
+			c.LeaveOut = append(c.LeaveOut, "vendor/other", "vendor/own", "vendor/z")
+			write(t, p.from+"/vendor/own", p.from+"/vendor/made")
+
+			// The project's own links may lead nowhere, and what is not selected may be gone.
+			must(t, os.Symlink("nowhere", p.from+"/vendor/z"))
+			c.mustSave(t)
+			must(t, test.lose(p, p.from+"/vendor"))
+
+			copies := false
+			c.step(func(_ int, point string) { copies = copies || point == "entry copied" })
+
+			gittest.AssertUnchanged(t, p.to+"/"+key, func() {
+				saved, err := c.Save(t.Context())
+				if err != nil || !strings.Contains(saved.Why, `"vendor/own" belongs to the project`) || copies != test.copies {
+					t.Errorf("Save = %+v, %v, and it copied: %t", saved, err, copies)
+				}
+			})
+			assertKeys(t, p.to, key)
+		})
+	}
+}
+
+// No restore reads a larger record than a save writes.
+func TestRecordLimit(t *testing.T) {
+	t.Parallel()
+
+	c, p, _ := saved(t)
+	write(t, p.from+"/node_modules/made", p.from+"/packages/a/node_modules/made")
+	c.mustSave(t)
+
+	text, err := os.ReadFile(p.to + "/" + key + "/" + recordName) //nolint:gosec // The test made it.
+	must(t, err)
+
+	c.maxRecord = int64(len(text))
+	c.mustSave(t)
+	c.renew(t, p)
+	c.mustRestore(t)
+
+	c.maxRecord--
+
+	gittest.AssertUnchanged(t, p.to+"/"+key, func() {
+		saved, err := c.Save(t.Context())
+		if err != nil || !strings.Contains(saved.Why, "holds 4 files and folders of the project") {
+			t.Errorf("Save = %+v, %v, want that the record is too large", saved, err)
+		}
+	})
+	assertKeys(t, p.to, key)
+}
+
 // step calls an action at each point that a save reaches, with the number of the point.
 func (c *Cache) step(action func(nth int, point string)) {
 	nth := 0

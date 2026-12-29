@@ -95,7 +95,7 @@ func TestRestore(t *testing.T) {
 	in := func(name string) string { return p.from + "/node_modules/" + name }
 
 	fresh(t, p)
-	write(t, in(".bin/run"), in("read-only/below/file"), in("line\nbreak"), in("git/.git/HEAD"), p.from+"/packages/a/node_modules/made", p.from+"/dist/out.js")
+	write(t, in(".bin/run"), in("read-only/below/file"), in("line\nbreak"), in("git/.git/HEAD"), in("src"), in("a/packages"), p.from+"/packages/a/node_modules/made", p.from+"/dist/out.js")
 
 	if runtime.GOOS != "darwin" {
 		write(t, in("caf\xe9"))
@@ -225,7 +225,7 @@ func TestNoCacheToRestore(t *testing.T) {
 		"record a pipe": {func(_ *Cache, p places) error {
 			return errors.Join(os.Remove(p.to+"/"+key+"/"+recordName), syscall.Mkfifo(p.to+"/"+key+"/"+recordName, 0o600))
 		}, "it is not a file"},
-		"record too large": {func(_ *Cache, p places) error { return os.Truncate(p.to+"/"+key+"/"+recordName, maxRecord+1) }, "it is too large"},
+		"record too large": {func(c *Cache, p places) error { return os.Truncate(p.to+"/"+key+"/"+recordName, c.maxRecord+1) }, "it is too large"},
 		"record empty":     {func(_ *Cache, p places) error { return os.Truncate(p.to+"/"+key+"/"+recordName, 0) }, damaged},
 		"record null": {func(_ *Cache, p places) error {
 			return os.WriteFile(p.to+"/"+key+"/"+recordName, []byte("null"), 0o600)
@@ -256,6 +256,12 @@ func TestNoCacheToRestore(t *testing.T) {
 			return changeRecord(p, func(r *record) { r.Relied = append(r.Relied, []byte("../outside")) })
 		}, differs},
 
+		"relies on no folder": {func(_ *Cache, p places) error {
+			return changeRecord(p, func(r *record) { r.Relied = [][]byte{} })
+		}, `"packages": this folder belongs to the project now`},
+		"null for the folders": {func(_ *Cache, p places) error { return changeRecord(p, func(r *record) { r.Relied = nil }) }, damaged},
+		"null for the files":   {func(_ *Cache, p places) error { return changeRecord(p, func(r *record) { r.LeftOut = nil }) }, damaged},
+
 		"no content": {func(_ *Cache, p places) error { return os.Rename(p.to+"/"+key+"/content", p.to+"/moved") }, `"content": no such file`},
 		"content a link": {func(_ *Cache, p places) error {
 			return errors.Join(os.Rename(p.to+"/"+key+"/content", p.to+"/"+key+"/moved"), os.Symlink("moved", p.to+"/"+key+"/content"))
@@ -270,10 +276,10 @@ func TestNoCacheToRestore(t *testing.T) {
 		}, differs},
 		"pipe added": {func(_ *Cache, p places) error {
 			return syscall.Mkfifo(p.to+"/"+key+"/content/node_modules/pipe", 0o600)
-		}, `"node_modules/pipe": ` + differs},
+		}, `: reading "node_modules/pipe": ` + differs},
 		"a repository": {func(_ *Cache, p places) error {
 			return errors.Join(os.Mkdir(p.to+"/"+key+"/content/.git", 0o700), changeRecord(p, func(r *record) { r.Total.Folders++ }))
-		}, `".git": ` + differs},
+		}, `: reading ".git": ` + differs},
 
 		"file in the way": {func(_ *Cache, p places) error { return os.WriteFile(p.from+"/node_modules", nil, 0o600) }, `"node_modules": ` + inTheWay},
 		"file in the way of a file": {func(_ *Cache, p places) error {
@@ -299,7 +305,10 @@ func TestNoCacheToRestore(t *testing.T) {
 		"file of the project in the cache": {func(c *Cache, p places) error {
 			c.LeaveOut = append(c.LeaveOut, "node_modules/file")
 
-			return changeRecord(p, func(r *record) { r.LeftOut = append(r.LeftOut, []byte("node_modules/file")) })
+			return errors.Join(os.Mkdir(p.from+"/node_modules", 0o700), changeRecord(p, func(r *record) {
+				r.LeftOut = append(r.LeftOut, []byte("node_modules/file"))
+				r.Relied = append(r.Relied, []byte("node_modules"))
+			}))
 		}, `"node_modules/file": ` + inTheWay},
 
 		"content mounted": {func(c *Cache, _ places) error {
@@ -363,6 +372,8 @@ func TestCopyAndCachesOnTwoDevices(t *testing.T) {
 func TestRecordCutShort(t *testing.T) {
 	t.Parallel()
 
+	const limit = 1 << 20
+
 	_, p, _ := saved(t)
 
 	cache, err := os.OpenRoot(p.to + "/" + key)
@@ -370,7 +381,7 @@ func TestRecordCutShort(t *testing.T) {
 
 	defer func() { _ = cache.Close() }()
 
-	_, err = readRecord(cache)
+	_, err = readRecord(cache, limit)
 	must(t, err)
 
 	info, err := cache.Stat(recordName)
@@ -379,10 +390,61 @@ func TestRecordCutShort(t *testing.T) {
 	for size := info.Size() - 1; size >= 0; size-- {
 		must(t, os.Truncate(p.to+"/"+key+"/"+recordName, size))
 
-		if _, err := readRecord(cache); err == nil || !strings.Contains(err.Error(), "it is damaged") {
+		if _, err := readRecord(cache, limit); err == nil || !strings.Contains(err.Error(), "it is damaged") {
 			t.Fatalf("error = %v with %d bytes of the record", err, size)
 		}
 	}
+}
+
+func TestMountedBeforeARestore(t *testing.T) {
+	t.Parallel()
+
+	for name, point := range map[string]func(p places) string{
+		"in the copy":      func(p places) string { return p.from + "/data" },
+		"among the caches": func(p places) string { return p.to + "/" + key + "/content" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			c, p, _ := saved(t)
+			c.mounts = t.TempDir() + "/mountinfo"
+			must(t, os.WriteFile(c.mounts, []byte("1 1 1:1 / /"+mountRest+point(p)+" rw - ext4 /dev/vda rw\n"), 0o600))
+
+			gittest.AssertUnchanged(t, filepath.Dir(p.from), func() {
+				restored, err := c.Restore(t.Context())
+				if err == nil || errors.Is(err, ErrHalfRestored) || !strings.Contains(err.Error(), "Unmount it") {
+					t.Errorf("Restore = %+v, %v, want an error about the mount", restored, err)
+				}
+			})
+		})
+	}
+}
+
+func TestStoppedDuringTheLook(t *testing.T) {
+	t.Parallel()
+
+	c, p, _ := saved(t)
+	ctx, cancel := context.WithCancelCause(t.Context())
+	lists := 0
+	c.transfer = func(chosen *choice) *transfer {
+		looking := newTransfer(chosen)
+		readNames := looking.readNames
+		looking.readNames = func(folder *os.File) ([]string, error) {
+			lists++
+
+			cancel(errTest)
+
+			return readNames(folder)
+		}
+
+		return looking
+	}
+
+	gittest.AssertUnchanged(t, filepath.Dir(p.from), func() {
+		if _, err := c.Restore(ctx); !errors.Is(err, errTest) || errors.Is(err, ErrHalfRestored) || lists != 1 {
+			t.Errorf("error = %v after %d folders, want a stop after the first", err, lists)
+		}
+	})
 }
 
 func TestRestoreOutOfPlace(t *testing.T) {
@@ -756,7 +818,29 @@ func TestCannotLookIntoTheCopy(t *testing.T) {
 		t.Errorf("Restore = %+v, %v, want that the folder cannot be read", restored, err)
 	}
 
-	must(t, chmod(p.from+"/packages/a", 0o700), chmod(p.to+"/"+key+"/"+recordName, 0))
+	must(t, chmod(p.from+"/packages/a", 0o700))
+
+	// The copy is open by then, and nothing in it can be looked at.
+	c.transfer = func(chosen *choice) *transfer {
+		looking := newTransfer(chosen)
+		readNames := looking.readNames
+		looking.readNames = func(folder *os.File) ([]string, error) {
+			must(t, chmod(p.from, 0))
+
+			return readNames(folder)
+		}
+
+		return looking
+	}
+
+	restored, err = c.Restore(t.Context())
+	if err != nil || !strings.Contains(restored.Why, "in the clean copy, ") || !strings.Contains(restored.Why, "permission denied") {
+		t.Errorf("Restore = %+v, %v, want that nothing in the copy can be looked at", restored, err)
+	}
+
+	must(t, chmod(p.from, 0o700), chmod(p.to+"/"+key+"/"+recordName, 0))
+
+	c.transfer = newTransfer
 
 	restored, err = c.Restore(t.Context())
 	if err != nil || !strings.Contains(restored.Why, `"record.json": permission denied`) {
@@ -806,6 +890,10 @@ func TestStoppedInALargeFile(t *testing.T) {
 		}
 
 		must(t, to.Close())
+
+		if _, err := copyContent(t.Context(), to, from); !errors.Is(err, fs.ErrClosed) {
+			t.Errorf("error = %v for a closed file, want that it is closed", err)
+		}
 	}
 
 	ctx, cancel := context.WithCancelCause(t.Context())
