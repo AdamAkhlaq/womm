@@ -28,12 +28,12 @@ type Snapshot struct {
 	Commit string
 	// Tree is the full hash of the commit's top folder.
 	Tree string
-	// Base is the full hash of the base commit that Merge was given. Exact leaves
-	// it empty.
+	// Base is the full hash of the base commit that Merge was given. The others
+	// leave it empty.
 	Base string
-	// OwnFiles is true when the files are exactly those of the commit that Exact or
-	// Merge was given. It is for telling the user. Whatever marks a commit must
-	// compare the trees itself and not trust this.
+	// OwnFiles is true when the files are exactly those of the commit that Exact,
+	// Merge or WorkInProgress was given. It is for telling the user. Whatever marks
+	// a commit must compare the trees itself and not trust this.
 	OwnFiles bool
 }
 
