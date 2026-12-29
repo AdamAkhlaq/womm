@@ -44,7 +44,10 @@ type Cache struct {
 	// mounts is the file in which Linux lists what is mounted. It is empty on macOS,
 	// which has none.
 	mounts string
-	sync   func()
+	// sync returns when what was written among the caches is on the disk.
+	sync func(caches *os.Root) error
+	// create opens the record that is to be written.
+	create func(caches *os.Root, path string) (*os.File, error)
 	// transfer makes what copies and deletes trees.
 	transfer func(*choice) *transfer
 	// reached is called at each point where a test may stop womm, or do what another
@@ -83,12 +86,18 @@ func New(options *Options) (*Cache, error) {
 		return nil, fmt.Errorf("womm accepted a malformed \"cache\" in its config: %w. "+fault, err)
 	}
 
-	c := &Cache{Options: *options, sync: func() { syscall.Sync() }, transfer: newTransfer, reached: func(string) {}}
+	c := &Cache{Options: *options, sync: syncAll, create: create, transfer: newTransfer, reached: func(string) {}}
 	if runtime.GOOS == "linux" {
 		c.mounts = "/proc/self/mountinfo"
 	}
 
 	return c, nil
+}
+
+func syncAll(*os.Root) error {
+	syscall.Sync()
+
+	return nil
 }
 
 func isWithin(path, folder string) bool {
@@ -206,10 +215,13 @@ func (c *Cache) build(ctx context.Context, caches *os.Root, name string) (Saved,
 	c.reached("content written")
 
 	// Without this, the record could survive a power loss that the content does not.
-	c.sync()
+	if err := c.sync(caches); err != nil {
+		return Saved{}, err
+	}
+
 	c.reached("content on the disk")
 
-	return saved, writeRecord(caches, name, &record{
+	return saved, c.writeRecord(caches, name, &record{
 		Version: layoutVersion, Copy: []byte(c.Copy), Total: t.total, LeftOut: inBytes(chosen.leftOut), Relied: inBytes(chosen.relied),
 	})
 }

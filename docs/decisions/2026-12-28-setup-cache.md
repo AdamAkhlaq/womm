@@ -2,7 +2,7 @@
 
 28 December 2026
 
-These choices add to sections 6 and 7 of the [build plan](../plan.md) and settle what the notes on [files patterns](2026-12-24-files-patterns.md) and [patterns in the config](2026-12-28-config-patterns.md) leave open for `setup.cache`. None of them changes a decision in the plan. They describe `internal/setupcache`, which so far only copies the folders that a cache holds from one folder to another. Saving a cache as a whole, restoring it and removing old ones follow, and add to this note.
+These choices add to sections 6 and 7 of the [build plan](../plan.md) and settle what the notes on [files patterns](2026-12-24-files-patterns.md) and [patterns in the config](2026-12-28-config-patterns.md) leave open for `setup.cache`. None of them changes a decision in the plan. They describe `internal/setupcache`, which so far copies the folders that a cache holds and saves a cache as a whole. Saving was added on 29 December 2026, from "How a cache lies on the disk" on. Removing old caches and restoring one follow, and add to this note.
 
 Everything was tried on Linux. The tests also run on macOS in CI, and what only that job shows is said below.
 
@@ -80,10 +80,60 @@ A restored copy must hold nothing that a fresh copy after `setup.run` could not 
 
 All of this must be looked at before anything is written.
 
-## For the pull requests that follow
+## What copying leaves to its callers
 
-- **The errors here are only causes.** The caller adds what they mean for the run and what to do. An error while a cache is saved means that none is saved.
+- **The errors of a copy are only causes.** Its caller adds what they mean for the run and what to do. An error while a cache is saved means that none is saved.
 - **Nothing else may write in the clean copy while a cache is saved.** The engine calls it when setup has ended and its processes are stopped, and before any check starts. A process that left setup's group can still break this, and only what is noticed above protects against it.
 - **The copy must be the only one that writes to its target,** and the target of a save must be new and empty.
-- **Something mounted in the clean copy** is not looked for here, and would be copied like any folder. Saving has to look for it first and save nothing, as removing a clean copy does.
 - **Names on a disk that ignores capitals:** when a snapshot has `Vendor/a` and `vendor/b`, the disk shows one folder, for example `Vendor` with both files. `internal/cleancopy` refuses two files that become one, but not two folders. womm then finds `Vendor/b`, which is not among the paths of the snapshot, and would save a tracked file. A restore finds it in the way, so nothing is overwritten, but the cache is never used. Before a save, the caller should therefore pass each path as the disk spells it, or save nothing when a tracked file is found under another spelling. This was not tried.
+
+## How a cache lies on the disk
+
+Added on 29 December 2026, with everything below.
+
+- **Layout, version 1:** each working folder has one folder for all its setup caches, and a cache is a folder in it, named by its key. It holds `content`, with what was copied, and `record.json`. Both folders have mode 0700 and the record 0600.
+- **The key** is 64 lowercase hexadecimal characters, a SHA-256 that the caller makes. Any other form is refused before it becomes a path, as a fault in womm. So are a folder of all caches and a clean copy of which one is inside the other, or that are not absolute paths in their simplest form.
+- **The record** holds the version of the layout, the path of the clean copy, the number of files, links and folders and of bytes in `content`, the project's files that were left out, and the folders that belong to the snapshot. The last two are what "What a restore owes" needs. The path of the copy is in it because what setup makes often contains it, as Python's virtual environments do. Paths are stored as bytes in base64, because JSON text cannot hold every file name.
+- **The version** is raised when an older womm would misread a cache, or when older caches must not be used any more.
+
+## Saving
+
+- **A save is all or nothing.** The cache is built under a name of its own, `unfinished-` and a random part, beside the others. Only when it is complete does one rename give it the key as its name. A save that fails or is stopped, or that finds that the clean copy changed, leaves nothing under a key.
+- **No cache without a reason.** When a cache would lack something, `Save` gives the reason and no error. What was there before stays. With no entries it does nothing at all.
+- **An older cache with the same key is replaced.** It is removed just before the rename, because a folder with something in it cannot be replaced in one step. When womm is killed or stopped, or the rename fails, at that moment, there is no cache with that key, and the next run runs setup again.
+- **What a killed save leaves** starts with `unfinished-`, which no key does. The next save in the same working folder removes it before it does anything else. When it cannot, it saves nothing and says why. A save that is stopped cleans nothing up, so that womm ends soon, and leaves that to the next one too. A save that fails removes what it wrote.
+- **Two saves at the same time** are prevented by the lock of the working folder. If a caller does not hold it, nothing incomplete ever has a key as its name, and caches with other keys stay as they are. One save may remove what the other is building, which then fails, and the one that fails may have removed the fresh cache of the other. Then there is none with that key.
+- **A mount** in the clean copy or among the caches means that nothing is saved, because its content would be copied or deleted. On Linux, womm looks through `/proc/self/mountinfo` first. That also shows a folder of the same file system that is mounted a second time. Without `/proc` nothing is saved, with an error that says so. On both systems, a folder on another device than the top of its tree is an error while copying and while deleting. On macOS this is the only protection. Something that is mounted after the look at the list, from the same file system, is not noticed.
+
+## Removing
+
+- **A name is taken away first.** What is to be deleted is renamed to `unfinished-` and a new random part, and then deleted. So a cache of which a part is gone never has a key as its name, even when womm is killed in the middle.
+- **Nothing outside is touched.** No link is followed, and each folder is opened from the one above it and compared with what womm had looked at. Deleting a file removes its name only, so a hard link elsewhere keeps its content, mode and time. A folder of all caches that is itself a link is refused.
+- **A folder without write permission** gets mode 0700 through the open folder before it is emptied.
+- **What is not womm's stays.** A name that is neither a key nor starts with `unfinished-` is never touched.
+- **The code resembles that in `internal/cleancopy`,** for the list of mounts and for deleting. Sharing it is a change of its own that comes later.
+
+## What the engine owes
+
+- **It holds the lock of the working folder** while it calls `Save`, and while a run uses a cache. That is how womm knows that no run is using what a save removes.
+- **It saves after setup has succeeded and its processes are stopped, and before any check starts.** Nothing compares a cache with the copy again.
+- **An error of `Save` is a warning.** It says nothing about the setup. The run goes on, and setup runs again next time.
+- **It passes every path that setup did not make,** spelled as on the disk. On a disk that ignores capitals, a tracked file that is found under another spelling would be saved. See "What copying leaves to its callers".
+
+## What a reader must verify
+
+`Restore` follows in a later pull request. Before it writes anything, it must make sure that all of this holds, and otherwise act as if there were no cache:
+
+- The record can be read, and its version is the one that this womm writes. That another version is refused is not tested until there is a reader.
+- The path of the clean copy is the same.
+- The number of files, links and folders and of bytes in `content` is what the record says.
+- Every path that was left out is still one of the project's files.
+- Every folder that belongs to the snapshot is in the copy, as a real folder.
+- Nothing is in the way of what it writes.
+
+## What removing old caches will add
+
+A pull request of its own adds this before `Restore`. Until then a working folder keeps one cache for each key.
+
+- **`Save` removes them,** after its rename, because only a save adds a cache. It keeps the new one and the one that was used last before it.
+- **"Used" is the modification time of `record.json`.** `Save` sets it, and later than that of every other cache, so that a clock that went back does no harm. `Restore` then only has to set it again. A cache without a record counts as the oldest.

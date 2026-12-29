@@ -41,14 +41,18 @@ func inBytes(paths []string) [][]byte {
 	return found
 }
 
+func create(caches *os.Root, path string) (*os.File, error) {
+	return caches.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, fileMode)
+}
+
 // writeRecord makes a cache whole.
-func writeRecord(caches *os.Root, name string, r *record) error {
+func (c *Cache) writeRecord(caches *os.Root, name string, r *record) error {
 	text, err := json.Marshal(r)
 	if err != nil {
 		return err
 	}
 
-	file, err := caches.OpenFile(name+"/"+recordName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, fileMode)
+	file, err := c.create(caches, name+"/"+recordName)
 	if err != nil {
 		return err
 	}

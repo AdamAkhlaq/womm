@@ -26,7 +26,7 @@ func unfinishedName() string {
 
 // sweep deletes what killed saves left.
 func (c *Cache) sweep(ctx context.Context, caches *os.Root) error {
-	names, err := newTransfer(nil).list(caches)
+	names, err := c.transfer(nil).list(caches)
 	if err != nil {
 		return err
 	}

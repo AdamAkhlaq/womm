@@ -35,7 +35,7 @@ func caching(t *testing.T) (*Cache, places) {
 	must(t, err)
 
 	// It takes long on a busy machine.
-	c.sync = func() {}
+	c.sync = func(*os.Root) error { return nil }
 
 	return c, p
 }
@@ -146,9 +146,9 @@ func TestSave(t *testing.T) {
 	write(t, p.from+"/src/made", p.from+"/src/deep/tracked", p.from+"/other/file", p.from+"/.git/HEAD")
 
 	synced := false
-	c.sync = func() {
+	c.sync = func(*os.Root) error {
 		if synced {
-			return
+			return nil
 		}
 
 		synced = true
@@ -156,6 +156,8 @@ func TestSave(t *testing.T) {
 		if slices.ContainsFunc(names(t, p.to), func(name string) bool { return strings.HasSuffix(name, recordName) }) {
 			t.Error("the cache is whole before its content is on the disk")
 		}
+
+		return nil
 	}
 
 	if runtime.GOOS != "darwin" {
@@ -518,6 +520,112 @@ func TestSaveFails(t *testing.T) {
 			assertKeys(t, p.to, key, other)
 			assertSame(t, "the old cache", tree(t, p.to+"/"+key), before)
 		})
+	}
+}
+
+func TestSaveNotOnTheDisk(t *testing.T) {
+	t.Parallel()
+
+	for name, change := range map[string]func(c *Cache) error{
+		"content": func(c *Cache) error {
+			c.sync = func(*os.Root) error { return syscall.EIO }
+
+			return syscall.EIO
+		},
+		// Nothing can be written to it.
+		"record not written": func(c *Cache) error {
+			c.create = func(caches *os.Root, path string) (*os.File, error) {
+				file, err := create(caches, path)
+				must(t, err, file.Close())
+
+				return caches.Open(path)
+			}
+
+			return syscall.EBADF
+		},
+		// It takes what is written, and the system refuses to sync it.
+		"record not synced": func(c *Cache) error {
+			c.create = func(*os.Root, string) (*os.File, error) {
+				reader, writer, err := os.Pipe()
+				t.Cleanup(func() { _ = reader.Close() })
+
+				return writer, err
+			}
+
+			return syscall.EINVAL
+		},
+		// Another program was there first.
+		"record in the way": func(c *Cache) error {
+			c.sync = func(caches *os.Root) error {
+				left, err := newTransfer(nil).list(caches)
+				must(t, err)
+
+				for _, name := range left {
+					if strings.HasPrefix(name, unfinished) {
+						must(t, caches.WriteFile(name+"/"+recordName, []byte("{}"), 0o600))
+					}
+				}
+
+				return nil
+			}
+
+			return fs.ErrExist
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			c, p := prepareOld(t)
+			before := tree(t, p.to+"/"+key)
+			want := change(c)
+
+			if _, err := c.Save(t.Context()); !errors.Is(err, want) || !strings.Contains(err.Error(), "womm saved no setup cache") {
+				t.Errorf("error = %v, want %v", err, want)
+			}
+
+			assertKeys(t, p.to, key, other)
+			assertSame(t, "the old cache", tree(t, p.to+"/"+key), before)
+		})
+	}
+}
+
+func TestUnknownLeftovers(t *testing.T) {
+	t.Parallel()
+
+	c, p := caching(t)
+	c.transfer = func(chosen *choice) *transfer {
+		listing := newTransfer(chosen)
+		if chosen == nil {
+			listing.readNames = func(*os.File) ([]string, error) { return nil, syscall.EIO }
+		}
+
+		return listing
+	}
+
+	if _, err := c.Save(t.Context()); !errors.Is(err, syscall.EIO) || !strings.Contains(err.Error(), "In its folder") {
+		t.Errorf("error = %v, want one about the folder of all caches", err)
+	}
+
+	assertKeys(t, p.to)
+}
+
+func TestNameNotTakenAway(t *testing.T) {
+	t.Parallel()
+
+	c, p := prepareOld(t)
+
+	caches, err := os.OpenRoot(p.to)
+	must(t, err)
+
+	// The folder cannot be used any more when the rename comes.
+	c.transfer = func(chosen *choice) *transfer {
+		must(t, caches.Close())
+
+		return newTransfer(chosen)
+	}
+
+	if err := c.discard(t.Context(), caches, key); !errors.Is(err, os.ErrClosed) || !strings.Contains(err.Error(), "could not be removed") {
+		t.Errorf("error = %v, want that the cache could not be removed", err)
 	}
 }
 
