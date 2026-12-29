@@ -77,4 +77,4 @@ Entries are handled in the order of the file, and the first problem stops with a
   - A name with a line break cannot be written there, and git drops a carriage return at the end of a line. Reading `womm.yml` refuses both characters.
   - It must be the clean copy's own file. In a linked worktree, `info/exclude` is the one of the main repository.
 - **The check of tracked files** after each check must not count untracked files, or it would report the copied ones.
-- **Reading `womm.yml`** accepts a file listed twice under `copy`. `Copy` refuses it, but an error with a line number would be better.
+- **Reading `womm.yml`** refuses a file listed twice under `copy`, with the line of the second entry. `Copy` still checks for itself, and it alone can notice two names that only the disk takes for one.

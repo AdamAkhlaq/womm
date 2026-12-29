@@ -18,6 +18,7 @@ const (
 	typeText    = "!!str"
 	typeBoolean = "!!bool"
 	typeInteger = "!!int"
+	typeFloat   = "!!float"
 	typeList    = "!!seq"
 	typeGroup   = "!!map"
 	typeMerge   = "!!merge"
@@ -456,7 +457,8 @@ func (p *parser) timeout(label string, node *yaml.Node) time.Duration {
 func (p *parser) duration(label string, node *yaml.Node, zeroAllowed bool) time.Duration {
 	const want = "a whole number and one unit (s, m or h), such as 90s, 20m or 24h"
 
-	if !p.accept(label, node, want, typeText, typeInteger) {
+	// YAML reads a very large whole number as a float.
+	if !p.accept(label, node, want, typeText, typeInteger, typeFloat) {
 		return 0
 	}
 
@@ -471,7 +473,11 @@ func (p *parser) duration(label string, node *yaml.Node, zeroAllowed bool) time.
 		p.report(node, "%s cannot be %s. Write a time longer than zero, such as 90s, 20m or 24h", label, shorten(node.Value))
 
 		return 0
-	case digitsPattern.MatchString(node.Value) && fitsEveryUnit(node.Value):
+	case digitsPattern.MatchString(node.Value) && !fitsEveryUnit(node.Value):
+		p.report(node, "%s has no unit, and %s is too large a number for hours. Write %s", label, shorten(node.Value), want)
+
+		return 0
+	case digitsPattern.MatchString(node.Value):
 		p.report(node, "%s has no unit. Write %[2]ss for seconds, %[2]sm for minutes or %[2]sh for hours", label, node.Value)
 
 		return 0

@@ -177,7 +177,9 @@ func patternAdvice(problem pattern.Problem, item *yaml.Node) string {
 			return strings.NewReplacer("Write "+shown(every), `Remove the "/" at the end`, shown(below), `put "*/" after it`).Replace(message)
 		}
 
-		return keepQuotes(strings.NewReplacer(shown(every), strconv.Quote(every), shown(below), strconv.Quote(below)).Replace(message))
+		everyOffered, belowOffered := strconv.Quote(every), strconv.Quote(below)
+
+		return keepQuotes(strings.NewReplacer(shown(every), everyOffered, shown(below), belowOffered).Replace(message), everyOffered, belowOffered)
 	}
 
 	return twiceInDoubleQuotes(message, item)
@@ -314,7 +316,7 @@ func (p *parser) isInside(label string, node *yaml.Node, text string) bool {
 func (p *parser) reportSpelling(label string, node *yaml.Node, want string, isValid func(string) bool, otherwise string) {
 	advice := otherwise
 	if shown := offer(want, isValid); shown != "" {
-		advice = keepQuotes("Write it as " + shown)
+		advice = keepQuotes("Write it as "+shown, shown)
 	}
 
 	p.report(node, `%s has a "." or an extra "/" that is not needed. %s`, label, advice)

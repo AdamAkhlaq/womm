@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -68,7 +69,7 @@ func didYouMean(text string, isValid func(string) bool, otherwise string) string
 		return otherwise
 	}
 
-	return keepQuotes("Did you mean " + shown + "?")
+	return keepQuotes("Did you mean "+shown+"?", shown)
 }
 
 // offer returns the text as a value to copy into womm.yml: always whole and in
@@ -82,10 +83,9 @@ func offer(text string, isValid func(string) bool) string {
 	return strconv.Quote(text)
 }
 
-// keepQuotes finishes advice that offers a value. Without its double quotes, a
-// value with an escape in it would be read as other text.
-func keepQuotes(advice string) string {
-	if !strings.Contains(advice, `\`) {
+// keepQuotes finishes advice that offers values, each as offer returns it.
+func keepQuotes(advice string, offered ...string) string {
+	if !slices.ContainsFunc(offered, needsQuotes) {
 		return advice
 	}
 
@@ -93,7 +93,24 @@ func keepQuotes(advice string) string {
 		advice += "."
 	}
 
-	return advice + ` Copy the double quotes too, because YAML reads "\" as an escape only inside them`
+	return advice + " Copy the double quotes too, because YAML would not read the same text without them"
+}
+
+// needsQuotes reports whether an offered value means something else, or
+// nothing, once its quotes are gone. YAML itself decides, in both forms of list.
+func needsQuotes(offered string) bool {
+	bare := offered[1 : len(offered)-1]
+
+	return slices.ContainsFunc([]string{"- " + bare, "[" + bare + "]"}, func(list string) bool {
+		root, src, problems := readDocument([]byte(list))
+		if len(problems) > 0 || len(root.Content) != 1 {
+			return true
+		}
+
+		read := parser{source: src}
+
+		return strconv.Quote(read.text("", root.Content[0])) != offered
+	})
 }
 
 // accepts turns a method that reads a setting into a test of one value for it.

@@ -287,6 +287,7 @@ func TestValidateChecks(t *testing.T) {
 		},
 
 		{"misspelt need", check("build", "") + check("e2e", ", needs: [buld]"), []string{`3:33: there is no check named "buld". Did you mean "build"?`}},
+		{"misspelt need of a name that YAML does not read as text", check("'true'", "") + check("e2e", ", needs: ['tru']"), []string{`3:33: there is no check named "tru". Did you mean "true"? Copy the double quotes too, because YAML would not read the same text without them`}},
 		{"unknown need", check("build", "") + check("e2e", ", needs: [lint]"), []string{`3:33: there is no check named "lint". Add that check, or remove the name from this list`}},
 		{"very long unknown need", check("a", ", needs: ["+strings.Repeat("b", 100)+"]"), []string{`2:31: there is no check named "` + strings.Repeat("b", 40) + `..."`}},
 		{"need of itself", check("a", ", needs: [a]"), []string{`2:31: a check cannot need itself. Remove "a" from this list`}},
@@ -416,6 +417,7 @@ func TestValidateSettings(t *testing.T) {
 		}},
 		{"copied name that starts with a mark", "copy: [./!a]\n", []string{`1:8: an item in "copy" has a "." or an extra "/" that is not needed. Write it as "!a"`}},
 		{"no suggestion of a blank name", "copy: ['./ ']\n", []string{`1:8: an item in "copy" has a "." or an extra "/" that is not needed. Remove it`}},
+		{"copied name with a comment sign", "copy: ['./a #b']\n", []string{`1:8: an item in "copy" has a "." or an extra "/" that is not needed. Write it as "a #b". Copy the double quotes too, because YAML would not read the same text without them`}},
 		{"copied file twice", "copy:\n  - a\n  - b\n  - a\n  - 'a'\n", []string{`4:5: "a" is already in this list, on line 2. Keep only one of them`, `5:5: "a" is already in this list, on line 2`}},
 		{"copied file in another spelling", "copy:\n  - a/b\n  - ./a//b\n", []string{`3:5: "./a//b" names a file that is already in this list, on line 2. Keep only one of them`}},
 		{"copied file misspelt first", "copy:\n  - ./a\n  - a\n", []string{`2:5: an item in "copy" has a "." or an extra "/" that is not needed. Write it as "a"`, `3:5: "a" is already in this list, on line 2`}},
@@ -520,7 +522,7 @@ func TestValidateBase(t *testing.T) {
 		"refs/heads/refs/heads/a":  "Write only the name, such as main",
 		"refs/heads/none":          "Write only the name, such as main",
 		`"refs/heads/\u00a0"`:      "Write only the name, such as main",
-		`"refs/heads/a\u00a0b"`:    `Did you mean "a\u00a0b"? Copy the double quotes too, because YAML reads "\" as an escape only inside them`,
+		`"refs/heads/a\u00a0b"`:    `Did you mean "a\u00a0b"? Copy the double quotes too, because YAML would not read the same text without them`,
 	} {
 		t.Run("rejects "+input, func(t *testing.T) {
 			t.Parallel()

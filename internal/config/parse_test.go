@@ -324,7 +324,7 @@ func TestParseErrors(t *testing.T) {
 		{"indented settings and a broken second document", "  base: a\n---\n]\n", []string{"3:1: this is not valid YAML"}},
 		{"indented settings and text after the document end", "  base: a\n...\n]\n", []string{"3:1: this is not valid YAML"}},
 		{"long number is shortened", "base: " + strings.Repeat("1", 41) + "\n", []string{`1:7: "base" must be text, and YAML does not read ` + strings.Repeat("1", 40) + "... as text"}},
-		{"long duration is shortened", "max_age: " + strings.Repeat("1", 41) + "\n", []string{`1:10: "max_age" must be a whole number and one unit (s, m or h), such as 90s, 20m or 24h, not ` + strings.Repeat("1", 40) + "..."}},
+		{"long duration is shortened", "max_age: " + strings.Repeat("1", 41) + "\n", []string{`1:10: "max_age" has no unit, and ` + strings.Repeat("1", 40) + "... is too large a number for hours. Write a whole number and one unit (s, m or h), such as 90s, 20m or 24h"}},
 		{"long unknown name is shortened", strings.Repeat("a", 41) + ": b\n", []string{`1:1: unknown setting "` + strings.Repeat("a", 40) + `..." in womm.yml`}},
 
 		{"columns count characters", "copy: [é, !b]\n", []string{"1:11: " + tag}},
@@ -496,7 +496,7 @@ func TestParseDurations(t *testing.T) {
 	rejected := map[string]string{
 		"20":                    `1:10: "max_age" has no unit. Write 20s for seconds, 20m for minutes or 20h for hours`,
 		"2562047":               `1:10: "max_age" has no unit. Write 2562047s for`,
-		"2562048":               `1:10: "max_age" must be a whole number and one unit (s, m or h), such as 90s, 20m or 24h, not 2562048`,
+		"2562048":               `1:10: "max_age" has no unit, and 2562048 is too large a number for hours. Write a whole number and one unit (s, m or h), such as 90s, 20m or 24h`,
 		`"20"`:                  `1:10: "max_age" has no unit`,
 		"0s":                    `1:10: "max_age" cannot be 0s. ` + zero,
 		"00":                    `1:10: "max_age" cannot be 00. ` + zero,

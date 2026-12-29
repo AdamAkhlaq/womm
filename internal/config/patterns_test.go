@@ -34,7 +34,7 @@ func TestMalformedPatterns(t *testing.T) {
 		needless = `has a "." or an extra "/" that is not needed. Write it as `
 		// Following this makes a name that starts with "!", not an exclusion.
 		removeMark = remove + `, and write "\!" for the "!" that the name starts with` + twice
-		copyQuotes = `. Copy the double quotes too, because YAML reads "\" as an escape only inside them`
+		copyQuotes = `. Copy the double quotes too, because YAML would not read the same text without them`
 		dot        = invalid + `"." is not supported. Write the path from the repository root, as in "src/**", or "**" for every file`
 		root       = "is the repository root itself. Name something inside it, or remove it"
 		up         = invalid + `".." is not supported. Write the path from the repository root`
@@ -68,7 +68,7 @@ func TestMalformedPatterns(t *testing.T) {
 		{"/a", slash, absolute},
 		{"!/a", slash, absolute},
 		{"a//b", between, needless + `"a/b"`},
-		{"!a//b", between, needless + `"!a/b"`},
+		{"!a//b", between, needless + `"!a/b"` + copyQuotes},
 		{"./a", dot, needless + `"a"`},
 		{"./a/", dot, needless + `"a/"`},
 		{"a//", between, needless + `"a/"`},
@@ -234,11 +234,12 @@ func FuzzPatterns(f *testing.F) {
 			if config, err := Parse(fmt.Appendf(nil, input, fmt.Sprintf("%q", text)), runningVersion); err == nil {
 				assertPatternsCompile(t, config)
 			}
+		}
 
-			// Text that is not UTF-8 is not written into the file as it is.
-			if utf8.ValidString(text) {
-				assertSuggestionsWork(t, input, text)
-			}
+		// Text that is not UTF-8 is not written into the file as it is.
+		if utf8.ValidString(text) {
+			assertSuggestionsWork(t, "files", []string{text})
+			assertSuggestionsWork(t, "setup.files", []string{text})
 		}
 	})
 }
