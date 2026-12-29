@@ -339,18 +339,17 @@ func fetchEndsBadly(t *testing.T) {
 	t.Parallel()
 
 	for name, test := range map[string]struct {
-		stale, err, want error
+		err, want error
 	}{
-		"something still runs":            {err: fmt.Errorf("fetching: %w", git.ErrStillRunning), want: git.ErrStillRunning},
-		"the project moved":               {err: fmt.Errorf("fetching: %w", git.ErrMoved), want: git.ErrMoved},
-		"the project moved, in the stale": {stale: fmt.Errorf("fetching: %w", git.ErrMoved), want: git.ErrMoved},
+		"something still runs": {err: fmt.Errorf("fetching: %w", git.ErrStillRunning), want: git.ErrStillRunning},
+		"the project moved":    {err: fmt.Errorf("fetching: %w", git.ErrMoved), want: git.ErrMoved},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
 			p := copyAt(t, onBranch("feature"))
 			fetch := func(*snapshot.Store, context.Context, string) (snapshot.Base, error) {
-				return snapshot.Base{Commit: made.commits["main"], Stale: test.stale}, test.err
+				return snapshot.Base{Commit: made.commits["main"]}, test.err
 			}
 
 			subject, err := run.ChooseFetching(t.Context(), &p.options, fetch)
@@ -386,7 +385,8 @@ func stopped(t *testing.T) {
 			p.stopAt(t, started, step, true)
 		}
 
-		// The linter sees to it that every step gets the context.
+		// These are the steps in which the context is passed on by different code. The
+		// linter does not see one that is cut off from its cancellation.
 		for _, step := range []string{" worktree list ", " fetch ", " cat-file blob "} {
 			p.stopAt(t, started, step, false)
 		}
