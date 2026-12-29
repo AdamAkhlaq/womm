@@ -75,7 +75,7 @@ func warn(stderr io.Writer, subject *run.Subject, outcome *run.Outcome) {
 			warning = fmt.Errorf("the base %q could not be fetched, so womm used what the project last fetched of it: %w", subject.Decision.Base, warning)
 		}
 
-		report(stderr, "warning: %s.\n", sentence(warning))
+		report(stderr, "warning: %s\n", sentence(warning))
 	}
 
 	record := outcome.Record
@@ -86,7 +86,7 @@ func warn(stderr io.Writer, subject *run.Subject, outcome *run.Outcome) {
 	results := all(record)
 	for i := range results {
 		if result := &results[i]; result.Err != nil {
-			report(stderr, "%s: %s.\n", label(result.Command), sentence(result.Err))
+			report(stderr, "%s: %s\n", label(result.Command), sentence(result.Err))
 		}
 	}
 
@@ -97,11 +97,11 @@ func warn(stderr io.Writer, subject *run.Subject, outcome *run.Outcome) {
 	}
 
 	if record.Err != nil {
-		report(stderr, "%s.\n", sentence(record.Err))
+		report(stderr, "%s\n", sentence(record.Err))
 	}
 
 	if record.Warning != nil {
-		report(stderr, "warning: %s.\n", sentence(record.Warning))
+		report(stderr, "warning: %s\n", sentence(record.Warning))
 	}
 
 	if len(record.ChangedAtEnd) > 0 {
