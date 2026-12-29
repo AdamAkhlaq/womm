@@ -1,9 +1,6 @@
 // Package cleancopy makes the clean copy, in which every check runs, and removes
 // it with whatever checks left in it. The copy is a git repository of its own that
 // borrows objects from the project and from womm's store.
-//
-// It does not yet apply the settings and attributes that only the project has,
-// so its files can differ from those of a checkout in the project.
 package cleancopy
 
 import (

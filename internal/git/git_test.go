@@ -74,20 +74,20 @@ func TestRunReadsStdin(t *testing.T) {
 	git := find(t, repo.Environ())
 	command := &Command{Dir: repo.Dir(), Args: []string{"cat-file", "--batch-check=%(objecttype)"}, Stdin: []byte(commit + "\nHEAD^{tree}\n")}
 
-	if output, err := git.Run(t.Context(), command); err != nil || string(output) != "commit\ntree\n" {
+	if output, err := runOrStop(t, git, command); err != nil || string(output) != "commit\ntree\n" {
 		t.Errorf("output = %q, %v, want a commit and a tree", output, err)
 	}
 
 	command.Stdin = nil
 
-	if output, err := git.Run(t.Context(), command); err != nil || len(output) != 0 {
+	if output, err := runOrStop(t, git, command); err != nil || len(output) != 0 {
 		t.Errorf("without input: output = %q, %v, want nothing", output, err)
 	}
 
 	// Git exits without reading any of this, which is more than a pipe holds.
 	command = &Command{Dir: repo.Dir(), Args: []string{"rev-parse", "HEAD"}, Stdin: make([]byte, 4<<20)}
 
-	if output, err := git.Run(t.Context(), command); err != nil || withoutLineEnd(output) != commit {
+	if output, err := runOrStop(t, git, command); err != nil || withoutLineEnd(output) != commit {
 		t.Errorf("with unread input: output = %q, %v, want %s", output, err, commit)
 	}
 }
@@ -154,23 +154,27 @@ func TestRunStopsGitAndWhatItStarted(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			release, _ := fifo(t, "release")
+			release, releaseWriter := fifo(t, "release")
 			started, startedWriter, reader := scriptOutput(t, "started")
+			marker := filepath.Join(t.TempDir(), "marker")
 
 			// The script holds the second pipe open for as long as it lives, and
-			// nothing releases it from the first.
-			ssh := script(t, "ssh", test.trap+"exec 4<'"+release+"' 3>'"+started+"'\necho started >&3\nread -r line <&4\n")
+			// nothing releases it from the first unless womm does not stop it.
+			ssh := script(t, "ssh", test.trap+"exec 4<'"+release+"' 3>'"+started+"'\necho started >&3\nread -r line <&4\necho written >'"+marker+"'\n")
 			git := find(t, append(gittest.Environ(t), "GIT_SSH_COMMAND="+ssh, "GIT_SSH_VARIANT=ssh"))
 			git.stopDelay = test.delay
 
 			reason := errors.New("the test stopped it")
 			ctx, cancel := context.WithCancelCause(t.Context())
-			result := make(chan error, 1)
+			done := make(chan struct{})
 			dir := t.TempDir()
 
+			var runErr error
+
 			go func() {
-				_, err := git.Run(ctx, &Command{Dir: dir, Args: []string{"ls-remote", "ssh://user:secret@host.invalid/x"}, Network: true})
-				result <- err
+				defer close(done)
+
+				_, runErr = git.Run(ctx, &Command{Dir: dir, Args: []string{"ls-remote", "ssh://user:secret@host.invalid/x"}, Network: true})
 			}()
 
 			lines := bufio.NewReader(reader)
@@ -181,14 +185,18 @@ func TestRunStopsGitAndWhatItStarted(t *testing.T) {
 			closeFile(t, startedWriter)
 			cancel(reason)
 
-			if err := <-result; !errors.Is(err, reason) || strings.Contains(err.Error(), "secret") {
-				t.Errorf("error = %v, want it to wrap the cause and hold no password", err)
+			waitOrLetGo(done, func() { _ = releaseWriter.Close() })
+
+			if !errors.Is(runErr, reason) || strings.Contains(runErr.Error(), "secret") {
+				t.Errorf("error = %v, want it to wrap the cause and hold no password", runErr)
 			}
 
 			// The end of the pipe comes only once the script is gone.
 			if _, err := io.Copy(io.Discard, lines); err != nil {
 				t.Error(err)
 			}
+
+			assertMissing(t, marker, "the script was let go")
 		})
 	}
 }
@@ -243,12 +251,12 @@ func TestRunSucceedsWhenBackgroundProcessKeepsStdin(t *testing.T) {
 
 	start, letGo := background(t)
 	git := find(t, gittest.Environ(t))
-	git.stopDelay = 50 * time.Millisecond
+	git.stopDelay = time.Hour
 
 	// The input is more than a pipe holds, so womm is still writing it when git
-	// exits.
+	// exits. With Network the process is not stopped.
 	output, err := git.Run(t.Context(), &Command{
-		Dir: t.TempDir(), Args: []string{"-c", "alias.leave=!" + start + "echo left", "leave"}, Stdin: make([]byte, 4<<20),
+		Dir: t.TempDir(), Args: []string{"-c", "alias.leave=!" + start + "echo left", "leave"}, Stdin: make([]byte, 4<<20), Network: true,
 	})
 	if err != nil || string(output) != "left\n" {
 		t.Errorf("output = %q, %v, want success", output, err)
@@ -321,6 +329,40 @@ func TestOutputIsWholeWhenPipeStaysOpen(t *testing.T) {
 
 	if got, err := captured.finish(); err != nil || !bytes.Equal(got, want) {
 		t.Errorf("got %d bytes and %v, want %d", len(got), err, len(want))
+	}
+}
+
+// A background process can write as fast as womm reads. This one always does.
+func TestFinishStopsReadingPipeThatIsFilledAgain(t *testing.T) {
+	t.Parallel()
+
+	captured, err := newOutput()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	held, err := syscall.Dup(int(captured.writer.Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer func() { _ = syscall.Close(held) }()
+
+	reads := 0
+	captured.read = func(_ int, into []byte) (int, error) {
+		reads++
+		if reads > 1000 {
+			return 0, syscall.EAGAIN // Only a broken test comes here.
+		}
+
+		return len(into), nil
+	}
+
+	captured.start()
+
+	got, err := captured.finish()
+	if err != nil || len(got) < maxPipe || len(got) >= 2*maxPipe {
+		t.Errorf("got %d bytes after %d reads and %v, want what one pipe can hold", len(got), reads, err)
 	}
 }
 

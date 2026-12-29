@@ -30,7 +30,7 @@ func must(t *testing.T, errs ...error) {
 func write(t *testing.T, path, content string) {
 	t.Helper()
 
-	must(t, os.MkdirAll(filepath.Dir(path), 0o700), os.WriteFile(path, []byte(content), 0o600))
+	must(t, os.MkdirAll(filepath.Dir(path), 0o700), os.WriteFile(path, []byte(content), 0o600)) //nolint:gosec // Tests choose the paths.
 }
 
 func chmod(path string, mode fs.FileMode) error {
