@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 
@@ -67,10 +68,43 @@ func created(t *testing.T, source *Source, commit string) *Copy {
 	return made
 }
 
-func sample(t *testing.T, initArgs ...string) *gittest.Repo {
+// models holds one repository of each kind that many tests start from. TestMain
+// makes and removes it.
+var models string
+
+// model is made once and copied for each test, since starting git is slow on some
+// systems. Such a repository holds no path of its own, so a copy is as good.
+type model struct {
+	once   sync.Once
+	name   string
+	commit string
+}
+
+func (m *model) copied(t *testing.T, fill func(repo *gittest.Repo) string) *gittest.Repo {
 	t.Helper()
 
-	return filled(t, gittest.New(t, initArgs...))
+	made := filepath.Join(models, m.name)
+
+	m.once.Do(func() {
+		repo := gittest.NewIn(t, made)
+		m.commit = fill(repo)
+	})
+
+	dir := filepath.Join(gittest.TempDir(t), "project")
+	must(t, os.CopyFS(dir, os.DirFS(made)))
+
+	return gittest.Open(t, dir)
+}
+
+var (
+	plain    = model{name: "plain"}
+	filtered = model{name: "filtered"}
+)
+
+func sample(t *testing.T) *gittest.Repo {
+	t.Helper()
+
+	return plain.copied(t, func(repo *gittest.Repo) string { return filled(t, repo).Git("rev-parse", "HEAD") })
 }
 
 // filled commits two versions of a few files.
@@ -134,7 +168,7 @@ func TestCreate(t *testing.T) {
 		t.Run(format, func(t *testing.T) {
 			t.Parallel()
 
-			repo := sample(t, "--object-format="+format)
+			repo := filled(t, gittest.New(t, "--object-format="+format))
 			head := repo.Git("rev-parse", "HEAD")
 			made := created(t, sourceOf(t, repo), head)
 			check := inCopy(t, made)
@@ -180,7 +214,7 @@ func TestPathIsWhatGitReports(t *testing.T) {
 	linked := filepath.Join(t.TempDir(), "cache")
 	must(t, os.Symlink(cache, linked))
 
-	made := created(t, sourceIn(t, repo, linked), repo.Git("rev-parse", "HEAD"))
+	made := created(t, sourceIn(t, repo, linked), plain.commit)
 
 	below, err := filepath.Rel(cache, made.Path())
 	must(t, err)
@@ -197,7 +231,7 @@ func TestCreateNeedsRealFolder(t *testing.T) {
 	path, err := source.Storage.CopyPath()
 	must(t, err, os.Remove(filepath.Dir(path)), os.Symlink(outside, filepath.Dir(path)))
 
-	_ = refused(t, source, exact(t, source, repo.Git("rev-parse", "HEAD")), ErrLinkedFolder)
+	_ = refused(t, source, exact(t, source, plain.commit), ErrLinkedFolder)
 	assertHolds(t, outside)
 }
 
@@ -214,8 +248,36 @@ func TestCannotInitialise(t *testing.T) {
 	shallow := filepath.Join(source.Project.CommonDir, "shallow")
 	must(t, os.Mkdir(shallow, 0o700))
 
-	err = refused(t, source, exact(t, source, repo.Git("rev-parse", "HEAD")), syscall.EISDIR)
-	assertSays(t, err, "could not make its clean copy", path, shallow, "try again")
+	tested := exact(t, source, plain.commit)
+	assertSays(t, refused(t, source, tested, syscall.EISDIR), "could not make its clean copy", path, shallow, "try again")
+
+	must(t, os.Remove(shallow))
+	write(t, shallow, "")
+	must(t, os.Truncate(shallow, maxFile))
+
+	_, err = Create(t.Context(), source, tested)
+	if err == nil {
+		t.Fatal("no error")
+	}
+
+	assertSays(t, err, shallow, "100 MiB", "--unshallow")
+	assertNothingLeft(t, source)
+}
+
+// Git would run with a configuration that a filter wrote.
+func TestOwnFilesComeBeforeGit(t *testing.T) {
+	t.Parallel()
+
+	top := gittest.TempDir(t)
+	write(t, filepath.Join(top, ".git", "config"), "changed")
+
+	before := &observation{files: map[string][]byte{".git/config": []byte("content")}}
+
+	// This has no git to run.
+	err := before.confirm(t.Context(), plain.commit, &git.Repository{Root: top}, nil)
+	if !errors.Is(err, ErrAltered) {
+		t.Errorf("error = %v, want %v", err, ErrAltered)
+	}
 }
 
 func TestCreateLeavesNothingOpen(t *testing.T) { //nolint:paralleltest // Other tests open files too.
@@ -224,7 +286,7 @@ func TestCreateLeavesNothingOpen(t *testing.T) { //nolint:paralleltest // Other 
 
 	repo := sample(t)
 	source := sourceOf(t, repo)
-	head := repo.Git("rev-parse", "HEAD")
+	head := plain.commit
 
 	// Go opens files of its own the first time that it needs them.
 	_ = created(t, source, head)
@@ -242,7 +304,7 @@ func TestCreateReplacesLeftover(t *testing.T) {
 	repo := sample(t)
 	source := sourceOf(t, repo)
 
-	write(t, filepath.Join(created(t, source, repo.Git("rev-parse", "HEAD")).Path(), "left behind"), "")
+	write(t, filepath.Join(created(t, source, plain.commit).Path(), "left behind"), "")
 
 	made := created(t, source, repo.Git("rev-parse", "HEAD~1"))
 	assertHolds(t, made.Path(), ".git", "a")
@@ -255,7 +317,7 @@ func TestCreateNeedsFullHash(t *testing.T) {
 
 	repo := sample(t)
 	source := sourceOf(t, repo)
-	made := created(t, source, repo.Git("rev-parse", "HEAD"))
+	made := created(t, source, plain.commit)
 
 	gittest.AssertUnchanged(t, made.Path(), func() {
 		if _, err := Create(t.Context(), source, snapshot.Snapshot{}); !errors.Is(err, snapshot.ErrNotFullHash) {
@@ -283,7 +345,7 @@ func TestCreateFromBorrowingProject(t *testing.T) {
 	t.Parallel()
 
 	repo := sample(t)
-	head := repo.Git("rev-parse", "HEAD")
+	head := plain.commit
 
 	for range 5 {
 		dir := filepath.Join(gittest.TempDir(t), "clone")
@@ -358,7 +420,7 @@ func TestNothingOutsideChanges(t *testing.T) {
 			repo.MakeIndexStale("a")
 
 			source := sourceOf(t, repo)
-			commit := onlyInStore(t, source, repo.Git("rev-parse", "HEAD"))
+			commit := onlyInStore(t, source, plain.commit)
 
 			storePath, err := source.Storage.SnapshotsPath()
 			must(t, err)
@@ -433,7 +495,7 @@ func TestDeveloperSettings(t *testing.T) {
 	t.Parallel()
 
 	repo := sample(t)
-	head := repo.Git("rev-parse", "HEAD")
+	head := plain.commit
 	marker := filepath.Join(t.TempDir(), "marker")
 
 	hostile(t, repo, marker)
@@ -485,7 +547,7 @@ func TestNoHookFromSettingsRuns(t *testing.T) {
 	}
 
 	// Discovering the project and opening the store run no hook.
-	_ = created(t, source, repo.Git("rev-parse", "HEAD"))
+	_ = created(t, source, plain.commit)
 
 	if _, err := os.Lstat(marker); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("a hook from the developer's settings ran (%v)", err)
@@ -513,7 +575,7 @@ func TestObjectLostAfterSnapshot(t *testing.T) {
 
 			repo := sample(t)
 			source := sourceOf(t, repo)
-			head := repo.Git("rev-parse", "HEAD")
+			head := plain.commit
 
 			taken := exact(t, source, head)
 			hash := repo.Git("rev-parse", test.object)
@@ -550,7 +612,8 @@ func TestRequiredFilterThatFails(t *testing.T) {
 }
 
 // Git reports success for all of these. The filter belongs to the last file, so
-// the others are written by then.
+// the others are written by then. TestLookAtGitFolder and TestConfirmFiles have
+// more cases, without git.
 func TestCheckoutThatIsNotLikeTheCommit(t *testing.T) {
 	t.Parallel()
 
@@ -559,42 +622,26 @@ func TestCheckoutThatIsNotLikeTheCommit(t *testing.T) {
 		want   error
 		names  string
 	}{
-		"file gone":               {"rm a", ErrIncomplete, `"a"`},
-		"folder gone":             {"rm -r src", ErrIncomplete, `"src"`},
-		"file is a link":          {"rm run.sh; ln -s a run.sh", ErrAltered, `"run.sh"`},
-		"link is a file":          {"rm link; echo >link", ErrAltered, `"link"`},
-		"program is a file":       {"chmod a-x run.sh", ErrAltered, `"run.sh"`},
-		"file is a program":       {"chmod u+x a", ErrAltered, `"a"`},
-		"folder is a link":        {"mv src moved; ln -s moved src", ErrAltered, `"src"`},
-		"deep folder is a link":   {"mv src/deep moved; ln -s ../moved src/deep", ErrAltered, `"src/deep"`},
-		"folder leads outside":    {`rm -r src; ln -s "$OUTSIDE" src`, ErrAltered, `"src"`},
-		"git folder is a link":    {"mv .git moved; ln -s moved .git", ErrAltered, `".git"`},
-		"HEAD moved":              {"git update-ref --no-deref HEAD HEAD~1", ErrAltered, "HEAD"},
-		"HEAD is on a branch":     {"git update-ref refs/heads/new HEAD; git symbolic-ref HEAD refs/heads/new", ErrAltered, "HEAD"},
-		"mode ability is off":     {"git config core.fileMode false", ErrAltered, `".git/config"`},
-		"link ability is off":     {"git config core.symlinks false", ErrAltered, `".git/config"`},
-		"files lie elsewhere":     {`git config core.worktree "$OUTSIDE"`, ErrAltered, `".git/config"`},
-		"objects are a link":      {"mv .git/objects moved; ln -s ../moved .git/objects", ErrAltered, `".git/objects"`},
-		"packs are a link":        {"mv .git/objects/pack moved; ln -s ../../moved .git/objects/pack", ErrAltered, `".git/objects/pack"`},
-		"object lists a link":     {"mv .git/objects/info moved; ln -s ../../moved .git/objects/info", ErrAltered, `".git/objects/info"`},
-		"branches are a link":     {"mv .git/refs/heads moved; ln -s ../../moved .git/refs/heads", ErrAltered, `".git/refs/heads"`},
-		"tags are a link":         {"mv .git/refs/tags moved; ln -s ../../moved .git/refs/tags", ErrAltered, `".git/refs/tags"`},
-		"history is cut":          {"git rev-parse HEAD >.git/shallow", ErrAltered, `".git/shallow"`},
-		"other borrowed objects":  {`echo "$OUTSIDE" >>.git/objects/info/alternates`, ErrAltered, `".git/objects/info/alternates"`},
-		"attributes appear":       {"mkdir .git/info; : >.git/info/attributes", ErrAltered, `".git/info/attributes"`},
-		"common folder appears":   {"echo . >.git/commondir", ErrAltered, `".git/commondir"`},
-		"pipe for a file":         {`ln -f "$PIPE" .git/objects/info/alternates`, ErrAltered, `".git/objects/info/alternates"`},
-		"configuration is a link": {"cp .git/config moved; ln -sf ../moved .git/config", ErrAltered, `".git/config"`},
-		"configuration is wrong":  {"echo '[' >>.git/config", ErrAltered, `".git/config"`},
-		"object lost since then":  {`rm a "$OBJECT"`, snapshot.ErrIncompleteCommit, "object"},
+		"file gone":              {"rm a", ErrIncomplete, `"a"`},
+		"folder leads outside":   {`rm -r src; ln -s "$OUTSIDE" src`, ErrAltered, `"src"`},
+		"git folder is a link":   {"mv .git moved; ln -s moved .git", ErrAltered, `".git"`},
+		"HEAD is on a branch":    {"git update-ref refs/heads/new HEAD; git symbolic-ref HEAD refs/heads/new", ErrAltered, "HEAD"},
+		"files lie elsewhere":    {`git config core.worktree "$OUTSIDE"`, ErrAltered, `".git/config"`},
+		"pipe for packed refs":   {`ln "$PIPE" .git/packed-refs`, ErrAltered, `".git/packed-refs"`},
+		"pipe for a file":        {`ln -f "$PIPE" .git/objects/info/alternates`, ErrAltered, `".git/objects/info/alternates"`},
+		"logs lead outside":      {`rm -rf .git/logs; ln -s "$OUTSIDE" .git/logs`, ErrAltered, `".git/logs"`},
+		"object lost since then": {`rm a "$OBJECT"`, snapshot.ErrIncompleteCommit, "object"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			repo := sample(t)
-			repo.Write(".gitattributes", "z filter=changing\n")
-			repo.Write("z", "last\n")
-			head := repo.Commit("filter")
+			repo := filtered.copied(t, func(repo *gittest.Repo) string {
+				filled(t, repo)
+				repo.Write(".gitattributes", "z filter=changing\n")
+				repo.Write("z", "last\n")
+
+				return repo.Commit("filter")
+			})
 
 			outside := gittest.TempDir(t)
 			write(t, filepath.Join(outside, "deep", "b"), "two\n")
@@ -602,15 +649,18 @@ func TestCheckoutThatIsNotLikeTheCommit(t *testing.T) {
 			fifo := filepath.Join(t.TempDir(), "pipe")
 			opened := pipe(t, fifo)
 
-			hash := repo.Git("rev-parse", "HEAD:a")
-			object := filepath.Join(repo.Dir(), ".git", "objects", hash[:2], hash[2:])
-			filter := strings.NewReplacer("$OUTSIDE", outside, "$PIPE", fifo, "$OBJECT", object).Replace(test.filter)
+			filter := strings.NewReplacer("$OUTSIDE", outside, "$PIPE", fifo).Replace(test.filter)
+			if strings.Contains(filter, "$OBJECT") {
+				hash := repo.Git("rev-parse", "HEAD:a")
+				filter = strings.ReplaceAll(filter, "$OBJECT", filepath.Join(repo.Dir(), ".git", "objects", hash[:2], hash[2:]))
+			}
+
 			repo.Git("config", "--global", "filter.changing.smudge", "{ "+filter+"; } >&2; cat")
 
 			source := sourceOf(t, repo)
 
 			gittest.AssertUnchanged(t, outside, func() {
-				assertSays(t, refused(t, source, exact(t, source, head), test.want), test.names)
+				assertSays(t, refused(t, source, exact(t, source, filtered.commit), test.want), test.names)
 			})
 
 			if opened.Load() {
@@ -620,21 +670,178 @@ func TestCheckoutThatIsNotLikeTheCommit(t *testing.T) {
 	}
 }
 
-// Git checks such a commit out without a word.
-func TestCommitWithMalformedFolder(t *testing.T) {
+// This filter acts when git closes its input, after the index is in place.
+func TestFilterThatActsLast(t *testing.T) {
 	t.Parallel()
 
-	for name, entries := range map[string][]string{
+	repo, commit := convertible(t)
+	fifo := filepath.Join(t.TempDir(), "pipe")
+	opened := pipe(t, fifo)
+
+	program, err := os.Executable()
+	must(t, err)
+	repo.Git("config", "filter.process.process", actAsFilter+"=1 '"+program+"'; ln -f '"+fifo+"' .git/index")
+
+	source := sourceOf(t, repo)
+	assertSays(t, refused(t, source, exact(t, source, commit), ErrAltered), `".git/index"`)
+
+	if opened.Load() {
+		t.Error("git read the pipe, and would wait for ever without this test")
+	}
+}
+
+// Every case but the first three is refused. Git would wait for a pipe, or write
+// through a link.
+func TestLookAtGitFolder(t *testing.T) {
+	t.Parallel()
+
+	const hash = "1111111111111111111111111111111111111111"
+
+	type look struct {
+		disturb func(root string) error
+		names   string
+	}
+
+	put := func(name, content string) func(string) error {
+		return func(root string) error {
+			path := filepath.Join(root, ".git", name)
+
+			return errors.Join(os.MkdirAll(filepath.Dir(path), 0o700), os.WriteFile(path, []byte(content), 0o600))
+		}
+	}
+
+	cases := map[string]look{
+		"nothing":                {func(string) error { return nil }, ""},
+		"file of a tool":         {put("lfs/objects/ab/file", "content"), ""},
+		"hook of a tool":         {put("hooks/post-commit", "exit"), ""},
+		"HEAD moved":             {put("HEAD", strings.Repeat("2", 40)+"\n"), `".git/HEAD"`},
+		"configuration changed":  {put("config", "[core]\n\tfilemode = fals\n"), `".git/config"`},
+		"configuration grew":     {put("config", "[core]\n\tfilemode = true\n["), `".git/config"`},
+		"second configuration":   {put("config.worktree", ""), `".git/config.worktree"`},
+		"history is cut":         {put("shallow", hash+"\n"), `".git/shallow"`},
+		"other borrowed objects": {put("objects/info/alternates", "/objects\n/more\n"), `".git/objects/info/alternates"`},
+		"attributes appear":      {put("info/attributes", ""), `".git/info/attributes"`},
+		"common folder appears":  {put("commondir", "."), `".git/commondir"`},
+		"file for a folder": {func(root string) error {
+			return errors.Join(os.Remove(root+"/.git/config"), os.Mkdir(root+"/.git/config", 0o700))
+		}, `".git/config"`},
+		"too many entries": {func(root string) error {
+			return errors.Join(put("1/a", "")(root), put("1/b", "")(root), put("1/c", "")(root), put("1/d", "")(root), put("1/e", "")(root))
+		}, "more than 14 entries"},
+		"too many folders inside": {put("1/2/3/4/5", ""), "more than 4 folders"},
+	}
+
+	for _, name := range []string{"config", "HEAD", "objects/info/alternates"} {
+		cases["no "+name] = look{func(root string) error { return os.Remove(filepath.Join(root, ".git", name)) }, `".git/` + name + `"`}
+	}
+
+	// replace puts something else in the place of a file or folder.
+	replace := func(name string, with func(path string) error) look {
+		return look{func(root string) error {
+			path := filepath.Join(root, ".git", name)
+
+			return errors.Join(os.MkdirAll(filepath.Dir(path), 0o700), os.RemoveAll(path), with(path))
+		}, `".git/` + name + `"`}
+	}
+
+	for _, name := range []string{
+		"packed-refs", "info/exclude", "objects/info/commit-graph", "objects/info/commit-graphs/commit-graph-chain", "index",
+		"objects/pack/multi-pack-index", "objects/pack/pack-1.idx", hash, "refs/" + hash, "objects/info/alternates", "config",
+	} {
+		cases["pipe at "+name] = replace(name, func(path string) error { return syscall.Mkfifo(path, 0o600) })
+	}
+
+	for _, name := range []string{
+		"objects", "objects/pack", "objects/info", "refs/heads", "refs/tags", "logs", "objects/00", "objects/ff", "hooks",
+		"refs/heads/feature", "packed-refs", "index", "info", "config",
+	} {
+		cases["link at "+name] = replace(name, func(path string) error { return os.Symlink(filepath.Join(path, "..", "..", "elsewhere"), path) })
+	}
+
+	for name, test := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			root := gittest.TempDir(t)
+			own := map[string][]byte{
+				".git/HEAD": []byte(hash + "\n"), ".git/config": []byte("[core]\n\tfilemode = true\n"), ".git/objects/info/alternates": []byte("/objects\n"),
+			}
+
+			for path, content := range own {
+				write(t, filepath.Join(root, path), string(content))
+			}
+
+			for _, folder := range []string{"objects/pack", "refs/heads", "refs/tags"} {
+				must(t, os.MkdirAll(filepath.Join(root, ".git", folder), 0o700))
+			}
+
+			must(t, test.disturb(root))
+
+			top, err := os.OpenRoot(root)
+			must(t, err)
+
+			defer func() { _ = top.Close() }()
+
+			err = confirmPlain(top, 14, 4)
+			if err == nil {
+				err = (&observation{files: own}).confirmOwn(top)
+			}
+
+			if test.names == "" {
+				must(t, err)
+
+				return
+			}
+
+			if !errors.Is(err, ErrAltered) {
+				t.Fatalf("error = %v, want %v", err, ErrAltered)
+			}
+
+			assertSays(t, err, test.names)
+		})
+	}
+}
+
+func TestGitFolderCannotBeRead(t *testing.T) {
+	t.Parallel()
+
+	root := gittest.TempDir(t)
+	closed := filepath.Join(root, ".git", "closed")
+	must(t, os.MkdirAll(closed, 0o700), chmod(closed, 0))
+	t.Cleanup(func() { must(t, chmod(closed, 0o700)) })
+
+	if ignoresPermissions(t) {
+		t.Skip("this user can open every folder")
+	}
+
+	top, err := os.OpenRoot(root)
+	must(t, err)
+
+	defer func() { _ = top.Close() }()
+
+	err = confirmPlain(top, maxEntries, maxDepth)
+	if !errors.Is(err, fs.ErrPermission) {
+		t.Errorf("error = %v, want %v", err, fs.ErrPermission)
+	}
+
+	assertSays(t, err, `".git/closed"`, "Try again")
+}
+
+// Git checks such a commit out without a word.
+func TestCommitWithMalformedFolder(t *testing.T) { //nolint:tparallel // The cases share a project.
+	t.Parallel()
+
+	repo := gittest.New(t)
+	source := sourceOf(t, repo)
+	file := repo.GitInput([]byte("content"), "hash-object", "-w", "--stdin")
+	folder := repo.GitInput([]byte("100644 blob "+file+"\tfile\n"), "mktree")
+
+	for name, entries := range map[string][]string{ //nolint:paralleltest // The cases share a project.
 		"wrong order":  {"100644 b", "100644 a"},
 		"file twice":   {"100644 a", "100644 a"},
 		"folder twice": {"40000 folder", "40000 folder"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-
-			repo := gittest.New(t)
-			file := repo.GitInput([]byte("content"), "hash-object", "-w", "--stdin")
-			folder := repo.GitInput([]byte("100644 blob "+file+"\tfile\n"), "mktree")
 			content := ""
 
 			for _, entry := range entries {
@@ -650,7 +857,6 @@ func TestCommitWithMalformedFolder(t *testing.T) {
 			}
 
 			top := repo.GitInput([]byte(content), "hash-object", "-w", "--literally", "-t", "tree", "--stdin")
-			source := sourceOf(t, repo)
 
 			_ = refused(t, source, exact(t, source, repo.Git("commit-tree", "-m", "malformed", top)), ErrMalformedCommit)
 		})
@@ -675,7 +881,7 @@ func TestSnapshotThatDisagrees(t *testing.T) {
 
 	repo := sample(t)
 	source := sourceOf(t, repo)
-	right := exact(t, source, repo.Git("rev-parse", "HEAD"))
+	right := exact(t, source, plain.commit)
 	made := created(t, source, right.Commit)
 
 	noKind, otherTree, noTree := right, right, right
@@ -698,7 +904,7 @@ func TestDeveloperTurnedLinksOff(t *testing.T) {
 	repo := sample(t)
 	repo.Git("config", "--global", "core.symlinks", "false")
 
-	made := created(t, sourceOf(t, repo), repo.Git("rev-parse", "HEAD"))
+	made := created(t, sourceOf(t, repo), plain.commit)
 
 	info, err := os.Lstat(filepath.Join(made.Path(), "link"))
 	must(t, err)
@@ -714,7 +920,7 @@ func TestDeveloperTurnedLinksOn(t *testing.T) {
 
 	repo := sample(t)
 	repo.Git("config", "--global", "core.symlinks", "yes")
-	_ = created(t, sourceOf(t, repo), repo.Git("rev-parse", "HEAD"))
+	_ = created(t, sourceOf(t, repo), plain.commit)
 }
 
 // The setting says that modes do not count, but git writes them all the same.
@@ -742,16 +948,12 @@ func TestLongPath(t *testing.T) {
 	}
 
 	repo := gittest.New(t)
-	hash := repo.GitInput([]byte("content"), "hash-object", "-w", "--stdin")
-	name := strings.Repeat("d", 50)
-	folder := repo.GitInput([]byte("100644 blob "+hash+"\tfile\n"), "mktree")
-
-	for range (limit - 20) / (len(name) + 1) {
-		folder = repo.GitInput([]byte("040000 tree "+folder+"\t"+name+"\n"), "mktree")
-	}
+	name := strings.Repeat("d", 50) + "/"
+	path := strings.Repeat(name, (limit-20)/len(name)) + "file"
+	repo.GitInput([]byte("commit refs/heads/deep\ncommitter A <a@example.invalid> 1 +0000\ndata 0\nM 100644 inline "+path+"\ndata 7\ncontent\n"), "fast-import", "--quiet")
 
 	source := sourceOf(t, repo)
-	made := created(t, source, repo.Git("commit-tree", "-m", "deep", folder))
+	made := created(t, source, repo.Git("rev-parse", "deep"))
 	must(t, made.Remove(t.Context()))
 }
 
@@ -760,7 +962,7 @@ func TestCancelledBeforeCheckout(t *testing.T) {
 
 	repo := sample(t)
 	source := sourceOf(t, repo)
-	tested := exact(t, source, repo.Git("rev-parse", "HEAD"))
+	tested := exact(t, source, plain.commit)
 	cause := errors.New("interrupted by the test")
 	ctx, cancel := context.WithCancelCause(t.Context())
 
@@ -853,7 +1055,7 @@ func TestKilledDuringCheckout(t *testing.T) {
 
 	repo := sample(t)
 	source := sourceOf(t, repo)
-	head := repo.Git("rev-parse", "HEAD")
+	head := plain.commit
 
 	entries, err := source.Store.Tree(t.Context(), head)
 	must(t, err)
@@ -888,7 +1090,22 @@ func TestConfirmFiles(t *testing.T) {
 		want    error
 		names   []string
 	}{
-		"nothing": {func(string) error { return nil }, abilities{true, true}, nil, nil},
+		"nothing":           {func(string) error { return nil }, abilities{true, true}, nil, nil},
+		"folder gone":       {func(root string) error { return os.RemoveAll(root + "/folder") }, abilities{true, true}, ErrIncomplete, []string{`"folder"`}},
+		"program is a file": {func(root string) error { return chmod(root+"/run.sh", 0o600) }, abilities{true, true}, ErrAltered, []string{`"run.sh"`}},
+		"file is a program": {func(root string) error { return chmod(root+"/a", 0o700) }, abilities{true, true}, ErrAltered, []string{`"a"`}},
+		"file is a link": {func(root string) error {
+			return errors.Join(os.Remove(root+"/run.sh"), os.Symlink("a", root+"/run.sh"))
+		}, abilities{true, true}, ErrAltered, []string{`"run.sh"`}},
+		"link is a file": {func(root string) error {
+			return errors.Join(os.Remove(root+"/link"), os.WriteFile(root+"/link", nil, 0o600))
+		}, abilities{true, true}, ErrAltered, []string{`"link"`}},
+		"folder is a link": {func(root string) error {
+			return errors.Join(os.Rename(root+"/folder", root+"/moved"), os.Symlink("moved", root+"/folder"))
+		}, abilities{true, true}, ErrAltered, []string{`"folder"`}},
+		"deep folder is a link": {func(root string) error {
+			return errors.Join(os.Rename(root+"/folder/deep", root+"/moved"), os.Symlink("../moved", root+"/folder/deep"))
+		}, abilities{true, true}, ErrAltered, []string{`"folder/deep"`}},
 		"submodule is a file": {func(root string) error {
 			return errors.Join(os.Remove(root+"/module"), os.WriteFile(root+"/module", nil, 0o600))
 		}, abilities{true, true}, ErrAltered, []string{`"module"`}},
@@ -919,7 +1136,9 @@ func TestConfirmFiles(t *testing.T) {
 			root := gittest.TempDir(t)
 			write(t, filepath.Join(root, "a"), "")
 			write(t, filepath.Join(root, "folder", "b"), "")
-			must(t, os.Mkdir(root+"/.git", 0o700), os.Mkdir(root+"/module", 0o700), os.Symlink("nowhere", root+"/link"), test.disturb(root))
+			write(t, filepath.Join(root, "folder", "deep", "c"), "")
+			write(t, filepath.Join(root, "run.sh"), "")
+			must(t, chmod(root+"/run.sh", 0o700), os.Mkdir(root+"/.git", 0o700), os.Mkdir(root+"/module", 0o700), os.Symlink("nowhere", root+"/link"), test.disturb(root))
 
 			top, err := os.OpenRoot(root)
 			must(t, err)
@@ -931,6 +1150,8 @@ func TestConfirmFiles(t *testing.T) {
 				{Mode: "100644", Path: "folder/b"},
 				{Mode: "120000", Path: "link"},
 				{Mode: "160000", Path: "module"},
+				{Mode: "100644", Path: "folder/deep/c"},
+				{Mode: "100755", Path: "run.sh"},
 			}
 			if errors.Is(test.want, syscall.ENAMETOOLONG) {
 				entries[0].Path = strings.Repeat("a", 300)

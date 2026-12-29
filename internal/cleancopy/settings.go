@@ -18,12 +18,16 @@ import (
 
 const (
 	attributesFile = "core.attributesfile"
+	attributesTree = "attr.tree"
 	// carriedNames are the settings that decide which bytes a checkout writes.
 	// The decision note says why others stay behind.
-	carriedNames = `^(core\.(autocrlf|eol|attributesfile)|filter\..*\.(clean|smudge|process|required))$`
+	carriedNames = `^(core\.(autocrlf|eol|attributesfile)|attr\.tree|filter\..*\.(clean|smudge|process|required))$`
 
 	// maxValue keeps a value below what a system takes as one argument.
 	maxValue = 64 << 10
+	// maxFile limits what womm reads of a file. Since 2.43 git passes over a file
+	// of attributes from this size on.
+	maxFile = 100 << 20
 )
 
 // conversion is what a project says about how its files are written.
@@ -36,9 +40,14 @@ type conversion struct {
 
 // conversion reads what a checkout of these files in the project would go by.
 func (s *Source) conversion(ctx context.Context, entries []git.TreeEntry) (*conversion, error) {
-	values, err := effective(ctx, s.Project)
+	values, err := carriedIn(ctx, s.Project)
 	if err != nil {
 		return nil, err
+	}
+
+	// HEAD, for one, is another commit in the project than in a new checkout.
+	if tree := values[attributesTree]; tree != "" {
+		return nil, fmt.Errorf("attr.tree is %q, which can name something else in womm's clean copy than in the project. Put its rules in `.gitattributes` or in the project's `info/attributes`, and remove attr.tree or set it to nothing: %w", shorten(tree), ErrSetting)
 	}
 
 	if values[attributesFile] != "" {
@@ -51,12 +60,17 @@ func (s *Source) conversion(ctx context.Context, entries []git.TreeEntry) (*conv
 	path := filepath.Join(s.Project.CommonDir, "info", "attributes")
 
 	file, err := openAttributes(os.OpenFile, path)
-	if err != nil || file == nil {
-		return &conversion{values: values}, err
+	if err != nil {
+		return nil, err
+	}
+
+	if file == nil {
+		return &conversion{values: values}, nil
 	}
 	defer func() { _ = file.Close() }()
 
-	attributes, err := io.ReadAll(file)
+	// The file was not too large a moment ago.
+	attributes, err := io.ReadAll(io.LimitReader(file, maxFile))
 	if err != nil {
 		return nil, fmt.Errorf("womm could not read %q: %w. Make sure that it is a file that you may read, and try again", path, reason(err))
 	}
@@ -64,12 +78,13 @@ func (s *Source) conversion(ctx context.Context, entries []git.TreeEntry) (*conv
 	return &conversion{values: values, attributes: attributes}, nil
 }
 
-// effective returns the carried settings that are in force in a repository. Git
-// is asked there, so what it includes on a condition counts too.
-func effective(ctx context.Context, repository *git.Repository) (map[string]string, error) {
+// carriedIn returns the carried settings that are in force in a repository, or
+// with --local those that its own file holds. Git is asked there, so what it
+// includes on a condition counts too.
+func carriedIn(ctx context.Context, repository *git.Repository, where ...string) (map[string]string, error) {
 	values := make(map[string]string)
 
-	output, err := repository.Run(ctx, &git.Command{Args: []string{"config", "--null", "--get-regexp", carriedNames}})
+	output, err := repository.Run(ctx, &git.Command{Args: append(append([]string{"config"}, where...), "--null", "--get-regexp", carriedNames)})
 	if failure, ok := errors.AsType[*git.CommandError](err); ok && failure.ExitCode == 1 {
 		return values, nil
 	}
@@ -100,6 +115,11 @@ func effective(ctx context.Context, repository *git.Repository) (map[string]stri
 // that is only in the project and that git would not find from the copy.
 func (s *Source) checkAttributesFile(ctx context.Context, entries []git.TreeEntry) error {
 	output, err := s.Project.Run(ctx, &git.Command{Args: []string{"config", "--null", "--type=path", "--get", attributesFile}})
+	if failure, ok := errors.AsType[*git.CommandError](err); ok && failure.ExitCode == 1 {
+		// Newer versions know optional paths, and this one is not there.
+		return nil
+	}
+
 	if err != nil {
 		return err
 	}
@@ -137,11 +157,15 @@ func openAttributes(open func(string, int, fs.FileMode) (*os.File, error), path 
 	}
 
 	info, err := file.Stat()
-	if err == nil && (info.Mode().IsRegular() || path == os.DevNull) {
+	if err == nil && (info.Mode().IsRegular() && info.Size() < maxFile || path == os.DevNull) {
 		return file, nil
 	}
 
 	_ = file.Close()
+
+	if err == nil && info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%q, which git reads attributes from, has 100 MiB or more, and only some versions of git read such a file: %w", path, ErrSetting)
+	}
 
 	if err == nil && info.IsDir() {
 		return nil, nil //nolint:nilnil // The comment above says what this means.
@@ -150,26 +174,17 @@ func openAttributes(open func(string, int, fs.FileMode) (*os.File, error), path 
 	return nil, fmt.Errorf("%q, which git reads attributes from, is not a file: %w", path, ErrSetting)
 }
 
-// apply gives the copy the same settings. They go into the copy's own
+// apply gives the copy the same settings. They all go into the copy's own
 // configuration, so that git commands of a check see the files as the checkout
-// did.
+// did, also without womm's environment.
 func (c *conversion) apply(ctx context.Context, repository *git.Repository) error {
-	present, err := effective(ctx, repository)
-	if err != nil {
-		return err
-	}
-
 	for _, name := range slices.Sorted(maps.Keys(c.values)) {
 		value := c.values[name]
-		if found, ok := present[name]; ok && found == value {
-			continue
-		}
-
 		if len(value) > maxValue {
 			return fmt.Errorf("%s is longer than %d bytes: %w", name, maxValue, ErrSetting)
 		}
 
-		_, err = repository.Run(ctx, &git.Command{Args: []string{"config", "--local", name, value}})
+		_, err := repository.Run(ctx, &git.Command{Args: []string{"config", "--local", name, value}})
 		if failure, ok := errors.AsType[*git.CommandError](err); ok {
 			// The value can be long, and hold something private.
 			failure.Args = failure.Args[:3]
@@ -180,17 +195,23 @@ func (c *conversion) apply(ctx context.Context, repository *git.Repository) erro
 		}
 	}
 
-	// A value can come out otherwise: git before 2.43 loses a line's last carriage
-	// return. The developer's own files can also say more about the copy's folder.
-	present, err = effective(ctx, repository)
+	written, err := carriedIn(ctx, repository, "--local")
 	if err != nil {
 		return err
 	}
 
-	for name, found := range present {
-		if value, ok := c.values[name]; !ok || value != found {
-			return fmt.Errorf("%s is not the same in womm's clean copy as in the project: %w", name, ErrSetting)
-		}
+	if name := different(c.values, written); name != "" {
+		return fmt.Errorf("git did not write %s into womm's clean copy as it is in the project. Before 2.43 it loses a carriage return at the end of a value, so a newer git may be all that is needed: %w", name, ErrSetting)
+	}
+
+	// The developer's own files can say more about the copy's folder.
+	present, err := carriedIn(ctx, repository)
+	if err != nil {
+		return err
+	}
+
+	if name := different(c.values, present); name != "" {
+		return fmt.Errorf("%s is not the same in womm's clean copy as in the project: %w", name, ErrSetting)
 	}
 
 	if c.attributes == nil {
@@ -200,6 +221,23 @@ func (c *conversion) apply(ctx context.Context, repository *git.Repository) erro
 	info := filepath.Join(repository.GitDir, "info")
 
 	return errors.Join(os.MkdirAll(info, folderMode), os.WriteFile(filepath.Join(info, "attributes"), c.attributes, fileMode))
+}
+
+// different names a setting that is not the same in both, if there is one.
+func different(want, found map[string]string) string {
+	for _, name := range slices.Sorted(maps.Keys(want)) {
+		if value, ok := found[name]; !ok || value != want[name] {
+			return name
+		}
+	}
+
+	for _, name := range slices.Sorted(maps.Keys(found)) {
+		if _, ok := want[name]; !ok {
+			return name
+		}
+	}
+
+	return ""
 }
 
 // checkFilters looks for a file whose filter is required and has no command at

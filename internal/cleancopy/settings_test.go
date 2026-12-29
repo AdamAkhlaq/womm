@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -15,15 +17,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/AdamAkhlaq/womm/internal/config"
 	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/gittest"
+	"github.com/AdamAkhlaq/womm/internal/runenv"
 )
 
 const actAsFilter = "WOMM_TEST_ACT_AS_FILTER"
 
 func TestMain(m *testing.M) {
 	if os.Getenv(actAsFilter) == "" {
-		os.Exit(m.Run())
+		os.Exit(run(m))
 	}
 
 	// It ends when git closes its input. This is for a git that never does.
@@ -33,6 +37,20 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+func run(m *testing.M) int {
+	var err error
+
+	models, err = os.MkdirTemp("", "womm-cleancopy")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+
+		return 1
+	}
+	defer func() { _ = os.RemoveAll(models) }()
+
+	return m.Run()
 }
 
 // filterFiles speaks git's protocol for a filter that handles many files. It
@@ -120,14 +138,24 @@ const committedAttributes = `*.auto text=auto
 *.undefined filter=undefined
 `
 
+var manyKinds = model{name: "kinds"}
+
 // convertible commits files of every kind that git can convert, with exactly the
 // bytes given here.
 func convertible(t *testing.T) (repo *gittest.Repo, commit string) {
 	t.Helper()
 
-	repo = sample(t)
+	repo = manyKinds.copied(t, func(repo *gittest.Repo) string {
+		filled(t, repo)
+		commitKinds(repo)
 
-	// One command makes them all, since starting git is slow on some systems.
+		return repo.Git("rev-parse", "convertible")
+	})
+
+	return repo, manyKinds.commit
+}
+
+func commitKinds(repo *gittest.Repo) {
 	var stream strings.Builder
 
 	fmt.Fprintf(&stream, "commit refs/heads/convertible\ncommitter A <a@example.invalid> 1 +0000\ndata 0\nfrom %s\n", repo.Git("rev-parse", "HEAD"))
@@ -148,10 +176,17 @@ func convertible(t *testing.T) (repo *gittest.Repo, commit string) {
 	add("rules", "100644", "*.extra text eol=crlf\n")
 
 	repo.GitInput([]byte(stream.String()), "fast-import", "--quiet")
+}
 
-	commit = repo.Git("rev-parse", "convertible")
+// configure adds lines to the project's configuration, without starting git.
+func configure(t *testing.T, repo *gittest.Repo, lines string) {
+	t.Helper()
 
-	return repo, commit
+	file, err := os.OpenFile(filepath.Join(repo.Dir(), ".git", "config"), os.O_APPEND|os.O_WRONLY, 0)
+	must(t, err)
+
+	_, err = file.WriteString(lines)
+	must(t, err, file.Close())
 }
 
 func useFilters(t *testing.T, repo *gittest.Repo) {
@@ -160,15 +195,8 @@ func useFilters(t *testing.T, repo *gittest.Repo) {
 	program, err := os.Executable()
 	must(t, err)
 
-	for name, value := range map[string]string{
-		"filter.upper.clean":      "tr A-Z a-z",
-		"filter.upper.smudge":     "tr a-z A-Z",
-		"filter.upper.required":   "true",
-		"filter.process.process":  actAsFilter + "=1 '" + program + "'",
-		"filter.process.required": "true",
-	} {
-		repo.Git("config", name, value)
-	}
+	configure(t, repo, "[filter \"upper\"]\n\tclean = tr A-Z a-z\n\tsmudge = tr a-z A-Z\n\trequired = true\n"+
+		"[filter \"process\"]\n\tprocess = "+actAsFilter+"=1 '"+program+"'\n\trequired = true\n")
 }
 
 // contents describes every file outside .git by its mode and its bytes.
@@ -226,12 +254,26 @@ func assertSameFiles(t *testing.T, got, want string) {
 	}
 }
 
+// touched is the last time that freshStatus gave to files.
+var touched atomic.Int64
+
 // freshStatus makes git read every file again. Without that, what it reports
-// depends on when it last did, since a fresh index knows nothing of the disk.
+// depends on when it last did. No index can know the times that this gives.
 func freshStatus(t *testing.T, repo *gittest.Repo, dir string, args ...string) string {
 	t.Helper()
 
-	repo.Git("-C", dir, "read-tree", "HEAD")
+	next := time.Unix(touched.Add(1), 0)
+
+	for name := range contents(t, dir) {
+		path := filepath.Join(dir, name)
+
+		info, err := os.Lstat(path)
+		must(t, err)
+
+		if info.Mode().IsRegular() {
+			must(t, os.Chtimes(path, next, next))
+		}
+	}
 
 	return repo.Git(append(append([]string{"-C", dir}, args...), "status", "--porcelain")...)
 }
@@ -258,14 +300,14 @@ func TestFilesAreAsInWorktree(t *testing.T) {
 		"nothing set": func(*testing.T, *gittest.Repo) {},
 		"filters":     func(t *testing.T, repo *gittest.Repo) { t.Helper(); useFilters(t, repo) },
 		"filter that fails and is not required": func(_ *testing.T, repo *gittest.Repo) {
-			repo.Git("config", "filter.upper.smudge", "echo half; exit 1")
-			repo.Git("config", "filter.process.process", "no-such-program-of-womm")
+			configure(t, repo, "[filter \"upper\"]\n\tsmudge = \"echo half; exit 1\"\n")
+			configure(t, repo, "[filter \"process\"]\n\tprocess = no-such-program-of-womm\n")
 		},
 		"filter with a hostile command": func(_ *testing.T, repo *gittest.Repo) {
 			repo.Git("config", "filter.upper.smudge", "echo \"$(echo 'a  b')\" '\"' \\\\ ; # ;x\n cat; pwd >/dev/null &&\techo end")
 		},
 		"filter of the commit": func(_ *testing.T, repo *gittest.Repo) {
-			repo.Git("config", "filter.upper.smudge", "cat ./a -")
+			configure(t, repo, "[filter \"upper\"]\n\tsmudge = cat ./a -\n")
 		},
 		"info/attributes": func(t *testing.T, repo *gittest.Repo) {
 			t.Helper()
@@ -278,7 +320,7 @@ func TestFilesAreAsInWorktree(t *testing.T) {
 
 			path := filepath.Join(gittest.TempDir(t), "attributes")
 			write(t, path, extra)
-			repo.Git("config", "core.attributesFile", path)
+			configure(t, repo, "[core]\n\tattributesFile = "+path+"\n")
 		},
 		"attributes file is a folder": func(t *testing.T, repo *gittest.Repo) {
 			t.Helper()
@@ -303,20 +345,17 @@ func TestFilesAreAsInWorktree(t *testing.T) {
 			repo.Git("config", "--global", "core.autocrlf", "true")
 			repo.Git("config", "core.autocrlf", "false")
 		},
-		"project empties the developer's": func(_ *testing.T, repo *gittest.Repo) {
+		"project empties the developer's": func(t *testing.T, repo *gittest.Repo) {
+			t.Helper()
 			repo.Git("config", "--global", "filter.upper.smudge", "tr a-z A-Z")
 			repo.Git("config", "--global", "core.attributesFile", "/dev/null")
-			repo.Git("config", "filter.upper.smudge", "")
-			repo.Git("config", "core.attributesFile", "")
+			repo.Git("config", "--global", "attr.tree", "convertible")
+			configure(t, repo, "[filter \"upper\"]\n\tsmudge =\n[core]\n\tattributesFile =\n[attr]\n\ttree =\n")
 		},
 		"names without a value": func(t *testing.T, repo *gittest.Repo) {
 			t.Helper()
 
-			file, err := os.OpenFile(filepath.Join(repo.Dir(), ".git", "config"), os.O_APPEND|os.O_WRONLY, 0)
-			must(t, err)
-
-			_, err = file.WriteString("[core]\n\tautocrlf\n\teol\n[filter \"upper\"]\n\trequired\n\tsmudge = tr a-z A-Z\n\tclean = tr A-Z a-z\n")
-			must(t, err, file.Close())
+			configure(t, repo, "[core]\n\tautocrlf\n\teol\n[filter \"upper\"]\n\trequired\n\tsmudge = tr a-z A-Z\n\tclean = tr A-Z a-z\n")
 		},
 		"included for the folder": func(t *testing.T, repo *gittest.Repo) {
 			t.Helper()
@@ -326,31 +365,31 @@ func TestFilesAreAsInWorktree(t *testing.T) {
 			repo.Git("config", "--global", "includeIf.gitdir:"+repo.Dir()+"/.path", path)
 		},
 		// These change how git works, but none of the bytes.
-		"settings left behind": func(_ *testing.T, repo *gittest.Repo) {
-			repo.Git("config", "core.autocrlf", "true")
-			repo.Git("config", "core.bigFileThreshold", "1")
-			repo.Git("config", "core.safecrlf", "true")
-			repo.Git("config", "core.checkStat", "minimal")
-			repo.Git("config", "core.trustctime", "false")
-			repo.Git("config", "checkout.workers", "4")
-			repo.Git("config", "checkout.thresholdForParallelism", "1")
-			repo.Git("config", "core.checkRoundtripEncoding", "UTF-16LE")
-			repo.Git("config", "i18n.commitEncoding", "ISO-8859-1")
-			repo.Git("config", "merge.default", "none")
-			repo.Git("config", "merge.none.driver", "false")
+		"settings left behind": func(t *testing.T, repo *gittest.Repo) {
+			t.Helper()
+			configure(t, repo, "[core]\n\tautocrlf = true\n\tbigFileThreshold = 1\n\tsafecrlf = true\n\tcheckStat = minimal\n\ttrustctime = false\n"+
+				"\tcheckRoundtripEncoding = UTF-16LE\n[checkout]\n\tworkers = 4\n\tthresholdForParallelism = 1\n"+
+				"[i18n]\n\tcommitEncoding = ISO-8859-1\n[merge]\n\tdefault = none\n[merge \"none\"]\n\tdriver = false\n")
+		},
+		// Versions that do not know optional paths take this for a relative one.
+		"optional attributes file is missing": func(t *testing.T, repo *gittest.Repo) {
+			t.Helper()
+			configure(t, repo, "[core]\n\tattributesFile = :(optional)"+gittest.TempDir(t)+"/missing\n")
+		},
+		"optional attributes file": func(t *testing.T, repo *gittest.Repo) {
+			t.Helper()
+
+			path := filepath.Join(gittest.TempDir(t), "attributes")
+			write(t, path, extra)
+			configure(t, repo, "[core]\n\tattributesFile = :(optional)"+path+"\n")
 		},
 	}
 
 	for _, autocrlf := range []string{"true", "input", "false"} {
 		for _, eol := range []string{"lf", "crlf", "native"} {
-			// Git refuses a repository where these two disagree.
-			if autocrlf == "input" && eol == "crlf" {
-				continue
-			}
-
-			cases["autocrlf "+autocrlf+", eol "+eol] = func(_ *testing.T, repo *gittest.Repo) {
-				repo.Git("config", "core.autocrlf", autocrlf)
-				repo.Git("config", "core.eol", eol)
+			cases["autocrlf "+autocrlf+", eol "+eol] = func(t *testing.T, repo *gittest.Repo) {
+				t.Helper()
+				configure(t, repo, "[core]\n\tautocrlf = "+autocrlf+"\n\teol = "+eol+"\n")
 			}
 		}
 	}
@@ -445,99 +484,187 @@ func TestGitInCopyKnowsTheSettings(t *testing.T) {
 func TestOtherSettingsStayBehind(t *testing.T) {
 	t.Parallel()
 
+	repo := sample(t)
+	head := plain.commit
+	own := "\n" + repo.Git("config", "--local", "--list") + "\n"
+
+	var (
+		lines  strings.Builder
+		others []string
+	)
+
 	for name, value := range map[string]string{
 		"core.symlinks": "false", "core.fileMode": "false", "core.ignoreCase": "true", "core.precomposeUnicode": "true",
-		"core.sparseCheckout": "true", "core.sparseCheckoutCone": "true", "core.worktree": "", "core.hooksPath": "/hooks",
+		"core.sparseCheckout": "true", "core.sparseCheckoutCone": "true", "core.hooksPath": "/hooks",
 		"core.fsmonitor": "true", "core.safecrlf": "true", "core.bigFileThreshold": "1", "core.checkStat": "minimal",
 		"core.trustctime": "false", "core.protectNTFS": "false", "core.protectHFS": "false", "core.quotePath": "false",
 		"core.checkRoundtripEncoding": "UTF-16", "core.longpaths": "true", "checkout.workers": "4",
-		"i18n.commitEncoding": "UTF-8", "merge.a.driver": "false", "diff.a.textconv": "cat", "attr.tree": "HEAD",
+		"i18n.commitEncoding": "UTF-8", "merge.a.driver": "false", "diff.a.textconv": "cat",
 		"remote.origin.url": "/nowhere", "credential.helper": "cache", "user.signingKey": "key", "commit.gpgSign": "true",
 		"alias.st": "status", "include.path": "nowhere", "filter.clean": "cat", "filter.a.other": "b", "filter.a.cleaner": "cat", "core.eol2": "lf",
+		"x.core.eol": "crlf",
 	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
+		// Git writes some of these itself, from what it finds out about the disk,
+		// and will do so in the copy too.
+		setting := "\n" + strings.ToLower(name) + "="
+		if strings.Contains(own, setting+value+"\n") {
+			value = "false"
+		}
 
-			repo := sample(t)
-			head := repo.Git("rev-parse", "HEAD")
+		first, last := strings.Index(name, "."), strings.LastIndex(name, ".")
+		section := name[:first]
 
-			if name == "core.worktree" {
-				value = repo.Dir()
-			}
+		if first != last {
+			section += ` "` + name[first+1:last] + `"`
+		}
 
-			// Git writes some of these itself, from what it finds out about the disk,
-			// and will do so in the copy too.
-			setting := strings.ToLower(name) + "="
-			if strings.Contains(repo.Git("config", "--local", "--list"), setting+value) {
-				value = "false"
-			}
+		fmt.Fprintf(&lines, "[%s]\n\t%s = %s\n", section, name[last+1:], value)
 
-			repo.Git("config", name, value)
-			write(t, filepath.Join(repo.Dir(), ".git", "info", "sparse-checkout"), "/a\n")
-
-			made := created(t, sourceOf(t, repo), head)
-			assertHolds(t, made.Path(), ".git", "a", "link", "run.sh", "src")
-
-			listed := inCopy(t, made).Git("config", "--local", "--list")
-			if strings.Contains(listed, setting+value) {
-				t.Errorf("the copy has the setting: %s", listed)
-			}
-		})
+		others = append(others, setting+value+"\n")
 	}
+
+	configure(t, repo, lines.String())
+	write(t, filepath.Join(repo.Dir(), ".git", "info", "sparse-checkout"), "/a\n")
+
+	inProject := "\n" + repo.Git("config", "--local", "--list") + "\n"
+	made := created(t, sourceOf(t, repo), head)
+	listed := "\n" + inCopy(t, made).Git("config", "--local", "--list") + "\n"
+
+	assertHolds(t, made.Path(), ".git", "a", "link", "run.sh", "src")
+
+	for _, setting := range others {
+		if !strings.Contains(inProject, setting) {
+			t.Errorf("the project has no %q, so this proves nothing", setting)
+		}
+
+		if strings.Contains(listed, setting) {
+			t.Errorf("the copy has %q", setting)
+		}
+	}
+}
+
+// This one keeps git from working in the project like the others do.
+func TestOtherWorkTreeStaysBehind(t *testing.T) {
+	t.Parallel()
+
+	repo := sample(t)
+	repo.Git("config", "core.worktree", repo.Dir())
+
+	made := created(t, sourceOf(t, repo), plain.commit)
+
+	assertHolds(t, made.Path(), ".git", "a", "link", "run.sh", "src")
+	assertGit(t, inCopy(t, made), made.Path(), "rev-parse", "--show-toplevel")
 }
 
 func TestValuesSurviveExactly(t *testing.T) {
 	t.Parallel()
 
+	repo := sample(t)
+	want := make(map[string]string)
+
 	for name, value := range map[string]string{
 		"line breaks": "a\n\nb\n", "spaces": "  a  ", "quotes": `"a' \" \\n`, "comments": "a # b ; c", "dash": "--global", "tab": "\ta\t",
-		"not UTF-8": "\xff\xfe", "shell": "$(exit 1)`exit`${HOME}", "empty": "", "long": strings.Repeat("ab ", 20000),
+		"not UTF-8": "\xff\xfe", "shell": "$(exit 1)`exit`${HOME}", "empty": "", "long": strings.Repeat("ab  ", 16<<10),
 	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
+		setting := `filter.An "odd" [name]\.=` + name + ".clean"
+		want[setting] = value
 
-			const setting = "filter.An \"odd\" [name]\\.=.clean"
+		repo.Git("config", setting, value)
+	}
 
-			repo := sample(t)
-			repo.Git("config", setting, value)
+	made := created(t, sourceOf(t, repo), plain.commit)
 
-			source := sourceOf(t, repo)
-			tested := exact(t, source, repo.Git("rev-parse", "HEAD"))
-			want := repo.Git("config", "--null", "--get", setting)
+	found := make(map[string]string)
 
-			made, err := Create(t.Context(), source, tested)
-			must(t, err)
-			assertGit(t, inCopy(t, made), want, "config", "--local", "--null", "--get", setting)
-		})
+	for record := range strings.SplitSeq(inCopy(t, made).Git("config", "--local", "--null", "--get-regexp", `^filter\.`), "\x00") {
+		if name, value, ok := strings.Cut(record, "\n"); ok {
+			found[name] = value
+		}
+	}
+
+	if !maps.Equal(found, want) {
+		t.Errorf("the copy has %.500q, want %.500q", found, want)
 	}
 }
 
-// Git before 2.43 writes this value without its last character.
+// A check gets few of the developer's variables, and none that starts with GIT_
+// unless the config names it.
+func TestStatusInCheck(t *testing.T) {
+	t.Parallel()
+
+	repo, commit := convertible(t)
+	useFilters(t, repo)
+
+	// The setting is in the environment alone.
+	settings := []string{"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=core.autocrlf", "GIT_CONFIG_VALUE_0=true"}
+	made := created(t, sourceIn(t, repo, t.TempDir(), settings...), commit)
+
+	id, err := runenv.NewRunID()
+	must(t, err)
+
+	forCheck, err := runenv.New(append(repo.Environ(), settings...), config.Env{}, nil, runenv.Run{ID: id, Root: made.Path()})
+	must(t, err)
+
+	status := func(dir string, environ []string) string {
+		var printed string
+
+		for _, args := range [][]string{{"read-tree", "HEAD"}, {"status", "--porcelain"}} {
+			command := exec.CommandContext(t.Context(), "git", args...) //nolint:gosec // The arguments are above.
+			command.Dir, command.Env = dir, environ
+
+			output, commandErr := command.Output()
+			must(t, commandErr)
+
+			printed = string(output)
+		}
+
+		return printed
+	}
+
+	dir := filepath.Join(gittest.TempDir(t), "worktree")
+	repo.Git("-c", "core.autocrlf=true", "worktree", "add", "--quiet", "--detach", dir, commit)
+	assertSameFiles(t, made.Path(), dir)
+
+	want := status(dir, append(repo.Environ(), settings...))
+	if got := status(made.Path(), forCheck.Variables()); got != want {
+		t.Errorf("git status in a check says %q, and %q in a worktree", got, want)
+	}
+}
+
+func TestDifferent(t *testing.T) {
+	t.Parallel()
+
+	want := map[string]string{"a": "1", "b": ""}
+
+	for name, found := range map[string]map[string]string{
+		"":  {"a": "1", "b": ""},
+		"a": {"a": "2", "b": ""},
+		"b": {"a": "1"},
+		"c": {"a": "1", "b": "", "c": ""},
+	} {
+		if got := different(want, found); got != name {
+			t.Errorf("different(%v, %v) = %q, want %q", want, found, got, name)
+		}
+	}
+}
+
+// Git before 2.43 writes this value without its last character. It comes from the
+// environment, so it is in force in the copy all the same.
 func TestValueThatOldGitLoses(t *testing.T) {
 	t.Parallel()
 
 	repo := sample(t)
-	head := repo.Git("rev-parse", "HEAD")
+	source := sourceIn(t, repo, t.TempDir(), "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=filter.a.clean", "GIT_CONFIG_VALUE_0=cat\r")
 
-	file, err := os.OpenFile(repo.Dir()+"/.git/config", os.O_APPEND|os.O_WRONLY, 0)
-	must(t, err)
-
-	_, err = file.WriteString("[filter \"a\"]\n\tclean = \"cat\r\"\n")
-	must(t, err, file.Close())
-
-	if got := repo.Git("config", "--null", "filter.a.clean"); got != "cat\r\x00" {
-		t.Fatalf("the project's value is %q, so this test proves nothing", got)
-	}
-
-	source := sourceOf(t, repo)
-
-	made, err := Create(t.Context(), source, exact(t, source, head))
+	made, err := Create(t.Context(), source, exact(t, source, plain.commit))
 	if errors.Is(err, ErrSetting) {
+		assertSays(t, err, "filter.a.clean", "a newer git")
+
 		return
 	}
 
 	must(t, err)
-	assertGit(t, inCopy(t, made), "cat\r\x00", "config", "--null", "filter.a.clean")
+	assertGit(t, inCopy(t, made), "cat\r\x00", "config", "--local", "--null", "filter.a.clean")
 }
 
 // pipe makes a named pipe that lets go of whoever opens it to read, as an empty
@@ -617,7 +744,7 @@ func TestSettingsThatCannotBeCarried(t *testing.T) {
 		return func(t *testing.T, repo *gittest.Repo) {
 			t.Helper()
 			write(t, filepath.Join(repo.Dir(), path), "* text\n")
-			repo.Git("config", "core.attributesFile", path)
+			configure(t, repo, "[core]\n\tattributesFile = "+path+"\n")
 		}
 	}
 
@@ -630,7 +757,7 @@ func TestSettingsThatCannotBeCarried(t *testing.T) {
 
 			path := filepath.Join(t.TempDir(), "pipe")
 			pipe(t, path)
-			repo.Git("config", "core.attributesFile", path)
+			configure(t, repo, "[core]\n\tattributesFile = "+path+"\n")
 		}, "pipe"},
 		"info/attributes is a pipe": {func(t *testing.T, repo *gittest.Repo) {
 			t.Helper()
@@ -639,17 +766,46 @@ func TestSettingsThatCannotBeCarried(t *testing.T) {
 		}, "info/attributes"},
 		"attributes file is not in the commit": {inProject("untracked"), `"untracked"`},
 		"attributes file is in the git folder": {inProject(".git/attributes"), `".git/attributes"`},
-		"value is too long": {func(_ *testing.T, repo *gittest.Repo) {
-			repo.Git("config", "filter.a.clean", strings.Repeat("a", maxValue+1))
-		}, "filter.a.clean"},
+		"attributes file is a link to nothing": {func(t *testing.T, repo *gittest.Repo) {
+			t.Helper()
+			must(t, os.Symlink("nowhere", repo.Dir()+"/untracked"))
+			repo.Git("config", "core.attributesFile", "untracked")
+		}, `"untracked"`},
+		"attributes file is a pipe at home": {func(t *testing.T, repo *gittest.Repo) {
+			t.Helper()
+
+			// Beside the global file, which is never in the real home folder.
+			global := repo.Git("config", "--global", "--show-origin", "--get", "maintenance.auto")
+			home := filepath.Dir(strings.TrimPrefix(strings.Fields(global)[0], "file:"))
+
+			if !strings.HasPrefix(home, os.TempDir()) {
+				t.Fatalf("the home folder is %q, which the test did not make", home)
+			}
+
+			pipe(t, filepath.Join(home, "pipe"))
+			repo.Git("config", "core.attributesFile", "~/pipe")
+		}, "/pipe"},
+		"attributes file is too large": {func(t *testing.T, repo *gittest.Repo) {
+			t.Helper()
+
+			path := filepath.Join(gittest.TempDir(t), "attributes")
+			write(t, path, "")
+			must(t, os.Truncate(path, maxFile))
+			configure(t, repo, "[core]\n\tattributesFile = "+path+"\n")
+		}, "100 MiB"},
+		"info/attributes is too large": {func(t *testing.T, repo *gittest.Repo) {
+			t.Helper()
+
+			path := filepath.Join(repo.Dir(), ".git", "info", "attributes")
+			write(t, path, "")
+			must(t, os.Truncate(path, maxFile))
+		}, "100 MiB"},
+		"attributes from a tree":             {func(_ *testing.T, repo *gittest.Repo) { repo.Git("config", "attr.tree", "HEAD") }, "attr.tree"},
+		"attributes from a tree, everywhere": {func(_ *testing.T, repo *gittest.Repo) { repo.Git("config", "--global", "attr.tree", "main") }, "attr.tree"},
 		"command has no value": {func(t *testing.T, repo *gittest.Repo) {
 			t.Helper()
 
-			file, err := os.OpenFile(repo.Dir()+"/.git/config", os.O_APPEND|os.O_WRONLY, 0)
-			must(t, err)
-
-			_, err = file.WriteString("[filter \"a\"]\n\tsmudge\n")
-			must(t, err, file.Close())
+			configure(t, repo, "[filter \"a\"]\n\tsmudge\n")
 		}, "filter.a.smudge"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -657,11 +813,40 @@ func TestSettingsThatCannotBeCarried(t *testing.T) {
 
 			repo := sample(t)
 			source := sourceOf(t, repo)
-			tested := exact(t, source, repo.Git("rev-parse", "HEAD"))
 			test.set(t, repo)
 
-			err := refused(t, source, tested, ErrSetting)
+			// Create does this before it makes anything.
+			carried, err := source.conversion(t.Context(), nil)
+			if carried != nil || !errors.Is(err, ErrSetting) {
+				t.Errorf("conversion = %v, %v, want the error %v", carried, err, ErrSetting)
+			}
+
 			assertSays(t, err, test.says)
+
+			if len(err.Error()) > 1000 {
+				t.Errorf("the error has %d bytes", len(err.Error()))
+			}
+		})
+	}
+}
+
+func TestSettingsStopCreate(t *testing.T) {
+	t.Parallel()
+
+	for name, line := range map[string]string{
+		"attr.tree":      "[attr]\n\ttree = HEAD\n",
+		"filter.a.clean": "[filter \"a\"]\n\tclean = " + strings.Repeat("a", 64<<10+1) + "\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			repo := sample(t)
+			configure(t, repo, line)
+
+			source := sourceOf(t, repo)
+
+			err := refused(t, source, exact(t, source, plain.commit), ErrSetting)
+			assertSays(t, err, name)
 
 			if len(err.Error()) > 1000 {
 				t.Errorf("the error has %d bytes", len(err.Error()))
@@ -676,7 +861,7 @@ func TestSettingOnlyInTheCopy(t *testing.T) {
 
 	repo := sample(t)
 	source := sourceOf(t, repo)
-	tested := exact(t, source, repo.Git("rev-parse", "HEAD"))
+	tested := exact(t, source, plain.commit)
 
 	place, err := source.Storage.CopyPath()
 	must(t, err)
@@ -693,14 +878,25 @@ func TestSettingOnlyInTheCopy(t *testing.T) {
 	}
 }
 
-func TestUnusableFilter(t *testing.T) {
+func TestUnusableFilter(t *testing.T) { //nolint:tparallel // The cases share a project.
 	t.Parallel()
 
-	for name, test := range map[string]struct {
+	repo, commit := convertible(t)
+	write(t, filepath.Join(repo.Dir(), ".git", "key"), "the key\n")
+
+	configFile := filepath.Join(repo.Dir(), ".git", "config")
+	original, err := os.ReadFile(configFile) //nolint:gosec // The test made it.
+	must(t, err)
+
+	source := sourceOf(t, repo)
+	tested := exact(t, source, commit)
+
+	for name, test := range map[string]struct { //nolint:paralleltest // The cases share a project.
 		settings map[string]string
 		want     error
 		says     []string
 	}{
+		"optional without a command":     {map[string]string{"required": "false"}, nil, nil},
 		"required without a command":     {map[string]string{"required": "yes"}, ErrFilter, []string{`"dir/windows.upper"`, `"upper"`}},
 		"required with clean alone":      {map[string]string{"required": "true", "clean": "cat"}, ErrCheckout, []string{"windows.upper", "filter upper"}},
 		"required with an empty command": {map[string]string{"required": "true", "smudge": ""}, ErrCheckout, []string{"windows.upper", "filter upper"}},
@@ -708,27 +904,23 @@ func TestUnusableFilter(t *testing.T) {
 		"process that is not found":      {map[string]string{"required": "true", "process": "no-such-program-of-womm"}, ErrCheckout, []string{"no-such-program-of-womm", "windows.upper"}},
 		// As a tool does that keeps its keys in the project's git folder.
 		"key is in the project": {map[string]string{"required": "true", "smudge": `cat "$(git rev-parse --git-dir)/key" -`}, ErrCheckout, []string{"key", "windows.upper"}},
-		"not required":          {map[string]string{"required": "false"}, nil, nil},
 		"smudge alone":          {map[string]string{"required": "true", "smudge": "cat"}, nil, nil},
 	} {
 		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-
-			repo, commit := convertible(t)
-			write(t, filepath.Join(repo.Dir(), ".git", "key"), "the key\n")
-
+			lines := "[filter \"upper\"]\n"
 			for setting, value := range test.settings {
-				repo.Git("config", "filter.upper."+setting, value)
+				lines += "\t" + setting + " = " + strings.ReplaceAll(value, `"`, `\"`) + "\n"
 			}
 
-			source := sourceOf(t, repo)
+			write(t, configFile, string(original)+lines)
+
 			if test.want == nil {
-				_ = created(t, source, commit)
+				must(t, created(t, source, commit).Remove(t.Context()))
 
 				return
 			}
 
-			assertSays(t, refused(t, source, exact(t, source, commit), test.want), test.says...)
+			assertSays(t, refused(t, source, tested, test.want), test.says...)
 		})
 	}
 }
@@ -740,8 +932,8 @@ func TestUnusableFilterThatNothingUses(t *testing.T) {
 	repo.Write(".gitattributes", "link filter=missing\nrun.sh filter=changing\n")
 	head := repo.Commit("a link is never filtered")
 	// Only the attributes of the commit count.
-	repo.Git("config", "filter.changing.smudge", "mkdir -p src; echo '* filter=missing' >src/.gitattributes; cat")
-	repo.Git("config", "filter.missing.required", "true")
+	configure(t, repo, "[filter \"changing\"]\n\tsmudge = \"mkdir -p src; echo '* filter=missing' >src/.gitattributes; cat\"\n")
+	configure(t, repo, "[filter \"missing\"]\n\trequired = true\n")
 
 	_ = created(t, sourceOf(t, repo), head)
 }
@@ -777,7 +969,7 @@ func TestCopyWithoutSettingIsNotUsed(t *testing.T) {
 	// Git refuses such a name.
 	carried := &conversion{values: map[string]string{"filter.a\nb.clean": "cat"}}
 
-	err = source.fill(t.Context(), repo.Git("rev-parse", "HEAD"), nil, carried, folder)
+	err = source.fill(t.Context(), plain.commit, nil, carried, folder)
 	if _, ok := errors.AsType[*git.CommandError](err); !ok {
 		t.Errorf("error = %v, want git's", err)
 	}

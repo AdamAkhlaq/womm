@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -18,6 +19,9 @@ import (
 const (
 	fileMode     = 0o600
 	sha256Length = 64
+	// maxEntries bounds the look through the copy's .git. A tool that keeps files
+	// there, such as git-lfs, stays far below it.
+	maxEntries = 500_000
 )
 
 // settings go on womm's own commands in the copy and win over the developer's.
@@ -50,7 +54,8 @@ type Source struct {
 // the copy is removed.
 //
 // Besides the errors of Claim it returns ErrSnapshot when the snapshot does not
-// agree with itself, ErrCheckout, ErrMalformedCommit, ErrIncomplete, ErrAltered or
+// agree with itself, ErrSetting or ErrFilter when the project's settings do not
+// work in the copy, ErrCheckout, ErrMalformedCommit, ErrIncomplete, ErrAltered or
 // ErrClash when the files are not all there as in the commit, and those of
 // snapshot.Store.Exact when the project has lost some of the commit. It then
 // removes what it had made, also when the context has ended. If womm is killed
@@ -209,7 +214,9 @@ func (s *Source) initialise(ctx context.Context, commit string, repository *git.
 	}
 
 	// Without this git cannot walk the history of a shallow clone.
-	shallow, err := os.ReadFile(filepath.Join(s.Project.CommonDir, "shallow"))
+	path := filepath.Join(s.Project.CommonDir, "shallow")
+
+	file, err := os.Open(path) //nolint:gosec // The path is in the project's .git.
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
@@ -217,8 +224,18 @@ func (s *Source) initialise(ctx context.Context, commit string, repository *git.
 	if err != nil {
 		return err
 	}
+	defer func() { _ = file.Close() }()
 
-	return os.WriteFile(filepath.Join(repository.GitDir, "shallow"), shallow, fileMode) //nolint:gosec // The path is in womm's own folder.
+	shallow, err := io.ReadAll(io.LimitReader(file, maxFile))
+	if err != nil {
+		return err
+	}
+
+	if len(shallow) == maxFile {
+		return fmt.Errorf("%q has 100 MiB or more, and womm reads less. `git fetch --unshallow` in the project does away with it", path)
+	}
+
+	return os.WriteFile(filepath.Join(repository.GitDir, "shallow"), shallow, fileMode)
 }
 
 // alternatesLine writes an absolute path as git reads it from an alternates
@@ -233,9 +250,10 @@ func alternatesLine(path string) string {
 }
 
 // ownFiles are in the copy before the checkout, or must not be there after it. A
-// filter that changed one could turn off a check below, make the next git command
-// wait for ever, or send what it writes to another place.
-var ownFiles = []string{".git/HEAD", ".git/config", ".git/commondir", ".git/shallow", ".git/info/attributes", ".git/objects/info/alternates"}
+// filter that changed one could turn off a check below, or send what the next git
+// command writes to another place. Git reads config.worktree as soon as a command
+// such as `git sparse-checkout` turns it on.
+var ownFiles = []string{".git/HEAD", ".git/config", ".git/config.worktree", ".git/commondir", ".git/shallow", ".git/info/attributes", ".git/objects/info/alternates"}
 
 // observation is what womm knows of the copy before the checkout runs the
 // developer's filters.
@@ -281,7 +299,11 @@ func (o *observation) confirm(ctx context.Context, commit string, repository *gi
 	}
 	defer func() { _ = top.Close() }()
 
-	// This comes before git runs again.
+	// These come before git runs again.
+	if err := confirmPlain(top, maxEntries, maxDepth); err != nil {
+		return err
+	}
+
 	if err := o.confirmOwn(top); err != nil {
 		return err
 	}
@@ -293,15 +315,70 @@ func (o *observation) confirm(ctx context.Context, commit string, repository *gi
 	return confirmFiles(top, entries, o.disk)
 }
 
-func (o *observation) confirmOwn(top *os.Root) error {
-	folders := make(map[string]bool)
+// confirmPlain refuses everything in the copy's .git but files and real folders.
+// Git would wait for ever on a named pipe, and could write through a link.
+func confirmPlain(top *os.Root, most, deepest int) error {
+	if err := confirmFolders(top, ".git/", make(map[string]bool)); err != nil {
+		return err
+	}
 
-	for _, folder := range []string{".git/objects/info/", ".git/objects/pack/", ".git/refs/heads/", ".git/refs/tags/"} {
-		if err := confirmFolders(top, folder, folders); err != nil {
-			return err
+	seen := 0
+
+	for folders := []string{".git"}; len(folders) > 0; {
+		folder := folders[len(folders)-1]
+		folders = folders[:len(folders)-1]
+
+		if strings.Count(folder, "/") >= deepest {
+			return fmt.Errorf("%q is in more than %d folders: %w", shorten(folder), deepest, ErrAltered)
+		}
+
+		names, err := namesIn(top, folder, most-seen+1)
+		if err != nil {
+			return fmt.Errorf("womm could not look into %q in its clean copy: %w. Try again", shorten(folder), reason(err))
+		}
+
+		if seen += len(names); seen > most {
+			return fmt.Errorf("the .git of womm's clean copy, which has more than %d entries: %w", most, ErrAltered)
+		}
+
+		for _, name := range names {
+			path := folder + "/" + name
+
+			info, err := look(top, path)
+			if err != nil {
+				return err
+			}
+
+			if info.IsDir() {
+				folders = append(folders, path)
+			} else if !info.Mode().IsRegular() {
+				return fmt.Errorf("%q: %w", shorten(path), ErrAltered)
+			}
 		}
 	}
 
+	return nil
+}
+
+// namesIn lists a folder, but not more than the given number of names.
+func namesIn(top *os.Root, folder string, most int) ([]string, error) {
+	opened, err := top.Open(folder)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = opened.Close() }()
+
+	names, err := opened.Readdirnames(most)
+	if errors.Is(err, io.EOF) {
+		err = nil
+	}
+
+	return names, err
+}
+
+// confirmOwn compares the files that womm and git wrote into .git before the
+// checkout. It comes after confirmPlain, so there is nothing to wait for.
+func (o *observation) confirmOwn(top *os.Root) error {
 	for _, name := range ownFiles {
 		want, made := o.files[name]
 
@@ -310,12 +387,13 @@ func (o *observation) confirmOwn(top *os.Root) error {
 			continue
 		}
 
-		var content []byte
-		if err == nil && info.Mode().IsRegular() {
-			content, err = top.ReadFile(name)
+		same := err == nil && made && info.Size() == int64(len(want))
+		if same {
+			content, readErr := top.ReadFile(name)
+			same = readErr == nil && bytes.Equal(content, want)
 		}
 
-		if err != nil || !made || !bytes.Equal(content, want) || !info.Mode().IsRegular() {
+		if !same {
 			return fmt.Errorf("%q: %w", name, ErrAltered)
 		}
 	}

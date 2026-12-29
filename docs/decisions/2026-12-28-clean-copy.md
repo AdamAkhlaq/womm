@@ -4,7 +4,7 @@
 
 These choices add to section 7 of the [build plan](../plan.md). None of them changes a decision in it. They describe `Create` in `internal/cleancopy`, which checks a snapshot out into the folder that the note on [the folder of the clean copy](2026-12-28-clean-copy-folder.md) describes.
 
-**The engine must not use it yet.** The second search for Git LFS pointers is still missing, and without it a check can get files that the developer does not see. The record of what the checkout wrote comes with it.
+**The engine must not use it yet.** The first gap in the note on [the project's checkout settings](2026-12-28-clean-copy-settings.md) has to be closed in `internal/git`. The second search for Git LFS pointers is still missing, and without it a check can get files that the developer does not see. The record of what the checkout wrote comes with it.
 
 What is said here about git was tried with 2.38.0, 2.43.0 and 2.56.1 on Linux, unless it says otherwise.
 
@@ -26,7 +26,7 @@ What is said here about git was tried with 2.38.0, 2.43.0 and 2.56.1 on Linux, u
 
 - **`git update-ref --no-deref HEAD`, then `git read-tree -m -u`.** Not `git checkout`: with the object of one file missing, it left the file out, printed an error and exited with code 0, on all three versions. `read-tree` failed in every case that was tried, with files and folders whose objects were missing or empty.
 - **womm looks for itself,** since git reports success for more than a complete checkout:
-  - The index is compared with the commit. A commit whose folder holds its entries in the wrong order, gets past every other step. git never writes one. womm stops with `ErrMalformedCommit`, and does the same when a path is in the commit twice, which it can also see on the disk.
+  - The index is compared with the commit. A commit whose folder holds its entries in the wrong order gets past every other step. git never writes one. womm stops with `ErrMalformedCommit`, and does the same when a path is in the commit twice, which it can also see on the disk.
   - Every path of the commit has to be on the disk as what it is in the commit: a file, a program, a link or a folder. No folder above it may be a link, because a check could write through that, even into the project. A filter can do all of this. Whether modes count is what git found out about the disk. Whether links count is that too, or the developer's `core.symlinks`.
   - HEAD has to be at the commit still, with no branch.
 - **The content of files is not checked.** git does not compare a loose object with its name when it reads one. An object that holds other content than its name says, but is otherwise well formed, is checked out and reported as success. So is another version of a folder in place of the right one, which `snapshot.Store.Exact` accepts too. Checks would then run on files that are not the commit's. Objects that are missing, cut short, of the wrong type or impossible to unpack are all refused, so this needs an object that was written wrongly or changed on purpose. The pull request that records what the checkout wrote closes it, as said below.
@@ -64,7 +64,7 @@ A check that makes commits needs a name and an address for git from the develope
 - **Verifying the content** falls to the pull request that records what the checkout wrote, because it reads every file on the disk anyway:
   - It hashes the bytes of each file as git hashes a file, and compares the result with the commit's entry. Equal means verified.
   - Different is allowed only where git's own attributes say that the content is converted on checkout: a filter, line endings, `ident` or `working-tree-encoding`. Everywhere else it is an error.
-  - It compares the target text of each link, which git never converts, and refuses a path on the disk that is not in the commit. A filter can cause either.
+  - It compares the target text of each link, which git never converts, and refuses a path on the disk that is not in the commit, a named pipe above all, since git waits on one. A filter can cause either.
   - It hashes the stored content of each folder object and compares it with its name. They are small.
   - What stays open is a wrong object for a file that is converted on checkout, since nothing says what the converted bytes should be. Hashing what `git cat-file` gives for just those files would narrow that to an object that changes in between.
 - **Objects can still vanish during a run,** if the project is pruned. Files that are checked out stay as they are.
