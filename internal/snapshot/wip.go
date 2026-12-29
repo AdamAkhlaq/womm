@@ -37,6 +37,10 @@ var takingSettings = append([]string{
 	"filter.lfs.required=true",
 }, withoutHooks...)
 
+// withoutTokens hides the GitHub tokens from clean filters. They are programs of
+// the project, which never get a token from womm.
+var withoutTokens = []string{"GH_TOKEN=", "GITHUB_TOKEN=", "WOMM_GITHUB_TOKEN="}
+
 // WorkInProgress returns the snapshot of the working files as they are on the
 // disk: every tracked file, staged or not, and every untracked one that git does
 // not ignore. The commit is the one at HEAD, named by its full hash.
@@ -93,7 +97,7 @@ func (s *Store) workingTree(ctx context.Context) (string, error) {
 
 	index := filepath.Join(folder, "index")
 	if copyErr := s.copyIndex(ctx, folder, index); copyErr != nil {
-		return "", fmt.Errorf("womm could not copy the project's index, in which git lists the tracked files: %w. Make sure that you may read it and that the disk is not full, then try again", copyErr)
+		return "", fmt.Errorf("womm could not copy the project's index, in which git lists the tracked files: %w. If another program was changing it, try again. If not, make sure that you may read it, that `git status` works and that the disk is not full", copyErr)
 	}
 
 	submodules, err := s.prepareIndex(ctx, index)
@@ -101,7 +105,7 @@ func (s *Store) workingTree(ctx context.Context) (string, error) {
 		return "", err
 	}
 
-	if _, addErr := s.take(ctx, index, nil, "add", "--all", "--sparse", "--no-warn-embedded-repo"); addErr != nil {
+	if _, _, addErr := s.take(ctx, index, nil, "add", "--all", "--sparse", "--no-warn-embedded-repo"); addErr != nil {
 		return "", addErr
 	}
 
@@ -203,7 +207,7 @@ func copyFile(from, to string) (time.Time, error) {
 // prepareIndex changes the copy of the index so that git looks at every tracked
 // file on the disk, and at no submodule. It returns the paths of the submodules.
 func (s *Store) prepareIndex(ctx context.Context, index string) ([]string, error) {
-	output, err := s.take(ctx, index, nil, "ls-files", "-v", "--stage", "-z")
+	output, usual, err := s.take(ctx, index, nil, "ls-files", "-v", "--stage", "-z")
 	if err != nil {
 		return nil, err
 	}
@@ -232,6 +236,8 @@ func (s *Store) prepareIndex(ctx context.Context, index string) ([]string, error
 		info, err := os.Lstat(filepath.Join(s.project.Root, path))
 
 		switch {
+		case err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR):
+			return nil, fmt.Errorf("%w\n%w", ErrNotTakenIn, err)
 		case err != nil:
 			// This is outside a sparse checkout, or a submodule that was deleted.
 		case submodule && info.IsDir() && tag == "M":
@@ -255,29 +261,47 @@ func (s *Store) prepareIndex(ctx context.Context, index string) ([]string, error
 			continue
 		}
 
-		if _, err := s.take(ctx, index, []byte(strings.Join(change.paths, "\x00")+"\x00"), "update-index", change.option, "-z", "--stdin"); err != nil {
+		if _, _, err := s.take(ctx, index, []byte(strings.Join(change.paths, "\x00")+"\x00"), "update-index", change.option, "-z", "--stdin"); err != nil {
 			return nil, err
 		}
 	}
 
-	return submodules, nil
+	return submodules, s.checkReadable(ctx, index, usual)
+}
+
+// checkReadable returns ErrNotTakenIn when git cannot look at a folder or a file.
+// Git add only prints a warning then, among those of filters and about line
+// endings, and goes on without it. This looks at the same places and runs no
+// filter. The usual words are what git prints anyway, such as about a setting.
+func (s *Store) checkReadable(ctx context.Context, index, usual string) error {
+	_, printed, err := s.take(ctx, index, nil, "ls-files", "--others", "--deleted", "--exclude-standard", "-z")
+	if err == nil && printed != "" && printed != usual {
+		err = fmt.Errorf("%w\nGit printed: %s", ErrNotTakenIn, printable(printed))
+	}
+
+	return err
 }
 
 // take runs a git command in the project that uses womm's copy of the index and
-// writes objects only to the store.
-func (s *Store) take(ctx context.Context, index string, stdin []byte, args ...string) ([]byte, error) {
+// writes objects only to the store. It also returns what git printed for people.
+func (s *Store) take(ctx context.Context, index string, stdin []byte, args ...string) (output []byte, printed string, err error) {
 	var options []string
 	for _, setting := range takingSettings {
 		options = append(options, "-c", setting)
 	}
 
-	output, err := s.project.Run(ctx, &git.Command{
-		Args: append(options, args...), Env: append(s.objects(), "GIT_INDEX_FILE="+index), Stdin: stdin,
+	output, err = s.project.Run(ctx, &git.Command{
+		Args: append(options, args...), Env: slices.Concat(s.objects(), withoutTokens, []string{"GIT_INDEX_FILE=" + index}),
+		Stdin: stdin, Stderr: &printed,
 	})
 
 	failure, answered := errors.AsType[*git.CommandError](err)
 	if !answered {
-		return output, err
+		return output, printed, err
+	}
+
+	if failure.ExitCode < 0 {
+		return nil, "", killed(err)
 	}
 
 	reason := ErrNotTakenIn
@@ -285,5 +309,5 @@ func (s *Store) take(ctx context.Context, index string, stdin []byte, args ...st
 		reason = ErrLFSFile
 	}
 
-	return nil, fmt.Errorf("%w\nGit printed: %s", reason, failure.Stderr)
+	return nil, "", fmt.Errorf("%w\nGit printed: %s", reason, printable(failure.Stderr))
 }

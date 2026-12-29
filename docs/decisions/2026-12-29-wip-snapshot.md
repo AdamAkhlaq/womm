@@ -8,7 +8,7 @@ These choices add to section 7 of the [build plan](../plan.md) and to the notes 
 
 1. HEAD's commit is checked as for an exact run.
 2. The project's index is copied into a new folder of womm's own.
-3. `git ls-files -v --stage` reads the copy, and `git update-index` changes a few marks in it, described below.
+3. `git ls-files -v --stage` reads the copy, and `git update-index` changes a few marks in it, described below. `git ls-files --others --deleted` then looks for what cannot be read.
 4. `git add --all --sparse` runs in the project with the copy as its index and the store as the place for new objects.
 5. `git write-tree` and `git commit-tree` run in the store, and the result is checked as for an exact run, so it can be checked out.
 
@@ -39,11 +39,21 @@ These choices add to section 7 of the [build plan](../plan.md) and to the notes 
 
 ## Filters
 
-- **The developer's clean filters run,** on files that git has to read, with the project's settings and attributes. They make the snapshot hold contents as git stores them. They are the developer's programs, get the same environment as from the rest of womm's git, and end when the context ends. What such a program writes itself is its own affair, as section 11 of the plan says.
+- **The developer's clean filters run,** on files that git has to read, with the project's settings and attributes. They make the snapshot hold contents as git stores them. They end when the context ends.
+- **What a filter gets:** the developer's environment, without the GitHub tokens in `GH_TOKEN`, `GITHUB_TOKEN` and `WOMM_GITHUB_TOKEN`, which are set to nothing. A filter is a program of the project, and womm gives those no token, as section 6 of the plan says for commands. It also gets the variables that womm sets for git: `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` with the copy, `GIT_OBJECT_DIRECTORY` with the store, `GIT_CONFIG_PARAMETERS` with womm's settings, and the ones in the note on [git plumbing](2026-12-24-git-plumbing.md) that stop questions, fetches and optional locks. A git that the filter starts therefore adds to the copy and the store and not to the project. A filter that means harm needs none of this: it runs with the developer's rights, and womm is not a sandbox (section 11).
 - **A required filter that fails** stops the snapshot with `ErrNotTakenIn` and git's words.
 - **One that is not required and fails** leaves the raw content, as `git add` does, and nobody is told. A warning is still owed.
 - **Git LFS never runs.** Its clean filter writes to `.git/lfs`, and an untracked file reaches it like any other. In its place womm sets a filter that leaves a mark and fails, so git stops at the first such file, and the error is `ErrLFSFile`. That needs no order of calls from the engine. It holds for the filter called `lfs`, the name that `git lfs install` gives, and also where git-lfs is not installed.
 - **Pointers that are in the index already** and need not be read go into the snapshot. The engine's call of `internal/unsupported` refuses those. A file that is as new as the index is read again, so an unchanged Git LFS file can give `ErrLFSFile` too.
+
+## What cannot be read
+
+**Anything that womm or git cannot read is an error that names it,** `ErrNotTakenIn`, and never left out. `git add` stops at a file that it cannot open. But for a folder it prints a warning, leaves out what is new there, keeps the old content of the rest and succeeds. The same goes for a file in a folder that it may list and not enter, and for `.gitignore`, whose rules then do not count.
+
+- **womm does not go by what `git add` prints,** where such a line stands among the words of filters and a warning about line endings for each file. `git ls-files --others --deleted --exclude-standard` looks at the same folders and files, runs no filter and says nothing about line endings. Anything it prints on standard error stops the snapshot, unless `ls-files --stage` just before printed exactly the same, as with a setting that git calls outdated.
+- **A folder that git ignores is not looked at,** and may be unreadable.
+- **A `.gitattributes` file** that cannot be read gets no attributes from git, only a warning. But it is a working file too. Taking away the right to read it changes its times, so `git add` reads it again and stops.
+- **Not covered:** attributes files outside the working files, such as `info/attributes`, for which git only prints a warning. And a folder that becomes unreadable between the look and `git add`.
 
 ## The commit
 
@@ -60,7 +70,7 @@ These choices add to section 7 of the [build plan](../plan.md) and to the notes 
 
 Measured on the development container with 50,000 tracked files, on 2.43.0 and 2.56.1. With no change or a few, `git status` took 0.05 to 0.1 seconds, and the snapshot 0.5 to 0.7 with the objects packed and 0.5 to 1.0 with each in a file of its own. It renewed no time in the project. With 1,000 files that had a new time and the old content it took as long, and renewed the time of the one pack. Without an index in the project, when git reads every file, it took 0.7 to 0.9 seconds and renewed the pack too.
 
-The snapshot also walks HEAD and the result to see that nothing is missing, which `git status` does not. A file whose time changed and whose content did not is written again, which renews the time of its object. With objects in files of their own that is one file each.
+The look for what cannot be read came later and is not in these figures. Measured alone on 2.43.0 it took about as long as `git status`. The snapshot also walks HEAD and the result to see that nothing is missing, which `git status` does not. A file whose time changed and whose content did not is written again, which renews the time of its object. With objects in files of their own that is one file each.
 
 A new file of 700 MiB took 12 MiB of memory, and one of 400 MiB took 404 MiB. Git streams a file only from `core.bigFileThreshold` on, 512 MiB by default, and only if no filter applies to it.
 

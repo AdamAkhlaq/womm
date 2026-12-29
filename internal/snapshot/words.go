@@ -68,6 +68,11 @@ type shownError struct {
 func (e *shownError) Error() string { return e.text }
 func (e *shownError) Unwrap() error { return e.error }
 
+// killed returns the error for a git that a signal ended.
+func killed(err error) error {
+	return &shownError{error: err, text: printable(err.Error()) + ". Something else on this machine ended git. Try again"}
+}
+
 // isNoAnswer reports whether an error that went through explain says something
 // else than that git ran and failed. Nothing follows from it about origin or a
 // repository, so whatever womm was doing has to end with it.

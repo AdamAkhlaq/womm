@@ -149,7 +149,7 @@ func commitAt(ctx context.Context, repository *git.Repository, name string) (str
 		return "", nil // Having no such commit is an answer.
 	default:
 		// A signal ended git, which says nothing about the commit.
-		return "", &shownError{error: err, text: printable(err.Error()) + ". Something else on this machine ended git. Try again"}
+		return "", killed(err)
 	}
 
 	return strings.TrimSpace(string(output)), nil

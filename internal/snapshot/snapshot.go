@@ -32,8 +32,8 @@ type Snapshot struct {
 	// leave it empty.
 	Base string
 	// OwnFiles is true when the files are exactly those of the commit that Exact,
-	// Merge or WorkInProgress was given. It is for telling the user. Whatever marks a commit must
-	// compare the trees itself and not trust this.
+	// Merge or WorkInProgress was given. It is for telling the user. Whatever marks
+	// a commit must compare the trees itself and not trust this.
 	OwnFiles bool
 }
 
