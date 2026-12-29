@@ -67,4 +67,3 @@ Whether modes count when womm looks at the files is what git found out about the
 What stays open, with `Create` succeeding:
 
 - Other ordinary files in `.git`. Tools such as git-lfs keep some there. `http-alternates` is one that git reads only for a server that it fetches from, so it does no harm.
-- Any path that is not in the commit, until the pull request that adds `Verify`. A pipe at `src/.gitattributes` made `git commit` in a check wait for ever.

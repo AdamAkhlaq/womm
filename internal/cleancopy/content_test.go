@@ -227,8 +227,9 @@ func TestWhatWasWritten(t *testing.T) {
 	made := created(t, sourceOf(t, repo), commit)
 	paths := strings.Split(repo.Git("ls-tree", "-r", "--name-only", commit), "\n")
 
-	if len(made.written) != len(paths) {
-		t.Errorf("%d paths are recorded, want %d", len(made.written), len(paths))
+	// HEAD is recorded too.
+	if len(made.written) != len(paths)+1 {
+		t.Errorf("%d paths are recorded, want %d", len(made.written), len(paths)+1)
 	}
 
 	link := state{fs.ModeSymlink, repo.Git("rev-parse", commit+":link"), int64(len("src/deep"))}
@@ -378,7 +379,7 @@ func TestFileChangesWhileItIsRead(t *testing.T) {
 		t.Errorf("error = %v, want the cause", err)
 	}
 
-	if _, err = readFiles(ctx, top, []git.TreeEntry{{Path: "file"}}, hashFor("")); !errors.Is(err, cause) {
+	if _, err = readFiles(ctx, top, []git.TreeEntry{{Path: "file"}}, hashFor(""), func(_ int, err error) error { return err }); !errors.Is(err, cause) {
 		t.Errorf("error = %v, want the cause", err)
 	}
 }
@@ -390,7 +391,7 @@ func TestCannotReadFile(t *testing.T) {
 	pipe(t, folder+"/pipe")
 
 	for path, want := range map[string]error{"pipe": errNotRegular, "missing": fs.ErrNotExist} {
-		_, err := readFiles(t.Context(), topOf(t, folder), []git.TreeEntry{{Path: path}}, hashFor(""))
+		_, err := readFiles(t.Context(), topOf(t, folder), []git.TreeEntry{{Path: path}}, hashFor(""), func(_ int, err error) error { return cannotRead(path, err) })
 		if !errors.Is(err, want) || !errors.Is(err, ErrAltered) {
 			t.Errorf("%s: error = %v, want %v and %v", path, err, want, ErrAltered)
 		}
@@ -402,8 +403,8 @@ func TestCannotReadFile(t *testing.T) {
 	seen, err := top.Lstat("pipe")
 	must(t, err)
 
-	if _, err := readContent(t.Context(), top.OpenFile, "pipe", seen, hashFor("")(), make([]byte, 1)); !errors.Is(err, errNotRegular) {
-		t.Errorf("error = %v, want %v", err, errNotRegular)
+	if now, err := readContent(t.Context(), top.OpenFile, "pipe", seen, hashFor("")(), make([]byte, 1)); !errors.Is(err, errNotRegular) || now.mode != fs.ModeNamedPipe {
+		t.Errorf("readContent = %v, %v, want a pipe and %v", now, err, errNotRegular)
 	}
 
 	// These say nothing about the copy.
@@ -422,7 +423,7 @@ func TestCannotReadFile(t *testing.T) {
 
 	// This can be opened, and reading its first byte is such a failure.
 	if _, err := os.Lstat("/proc/self/mem"); err == nil {
-		_, err = readFiles(t.Context(), topOf(t, "/proc/self"), []git.TreeEntry{{Path: "mem"}}, hashFor(""))
+		_, err = readFiles(t.Context(), topOf(t, "/proc/self"), []git.TreeEntry{{Path: "mem"}}, hashFor(""), func(_ int, err error) error { return cannotRead("mem", err) })
 		if !errors.Is(err, syscall.EIO) || errors.Is(err, ErrAltered) {
 			t.Errorf("error = %v, want %v alone", err, syscall.EIO)
 		}
@@ -475,8 +476,8 @@ func TestSubmoduleInCommit(t *testing.T) {
 	made := created(t, sourceOf(t, repo), repo.Git("rev-parse", "HEAD"))
 	assertHolds(t, made.Path()+"/module")
 
-	if _, found := made.written["module"]; found {
-		t.Error("the folder of a submodule is recorded as a file")
+	if got := made.written["module"]; got != (state{mode: fs.ModeDir}) {
+		t.Errorf("the submodule is recorded as %v, want a folder", got)
 	}
 }
 

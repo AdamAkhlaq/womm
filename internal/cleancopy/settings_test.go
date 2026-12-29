@@ -1004,11 +1004,14 @@ func TestUnusableFilterThatNothingUses(t *testing.T) {
 	repo := sample(t)
 	repo.Write(".gitattributes", "link filter=missing\nrun.sh filter=changing\n")
 	head := repo.Commit("a link is never filtered")
-	// Only the attributes of the commit count.
-	configure(t, repo, "[filter \"changing\"]\n\tsmudge = \"mkdir -p src; echo '* filter=missing' >src/.gitattributes; cat\"\n")
 	configure(t, repo, "[filter \"missing\"]\n\trequired = true\n[filter \"\"]\n\trequired = true\n[filter \"unspecified\"]\n\trequired = true\n")
 
-	_ = created(t, sourceOf(t, repo), head)
+	source := sourceOf(t, repo)
+	_ = created(t, source, head)
+
+	// Only the attributes of the commit count, so this is no unusable filter.
+	configure(t, repo, "[filter \"changing\"]\n\tsmudge = \"mkdir -p src; echo '* filter=missing' >src/.gitattributes; cat\"\n")
+	assertSays(t, refused(t, source, exact(t, source, head), ErrAltered), `"src/.gitattributes"`)
 }
 
 // A failure here must not look like a project without settings.

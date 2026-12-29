@@ -63,7 +63,7 @@ type Source struct {
 // instead, a later Create does that, but not while a git command of the killed
 // womm is still running.
 //
-// It does not notice a path that is not in the commit.
+// Nothing but the commit's own files is in the copy then, besides .git.
 func Create(ctx context.Context, source *Source, tested snapshot.Snapshot) (*Copy, error) {
 	entries, err := source.read(ctx, tested)
 	if err != nil {
@@ -154,6 +154,10 @@ func (s *Source) fill(ctx context.Context, commit string, entries []git.TreeEntr
 	}
 	defer func() { _ = top.Close() }()
 
+	if folder.made, err = top.Stat("."); err != nil {
+		return folder.cannotMake(err)
+	}
+
 	if initErr := s.initialise(ctx, commit, repository, top); initErr != nil {
 		return folder.cannotMake(initErr)
 	}
@@ -199,7 +203,9 @@ func (s *Source) fill(ctx context.Context, commit string, entries []git.TreeEntr
 		return s.explain(ctx, commit, err)
 	}
 
-	return nil
+	folder.written[headFile] = headOf(commit)
+
+	return folder.confirmNothingElse(ctx, top)
 }
 
 // confirmIndex makes sure that git read from the commit what it lists.
@@ -349,6 +355,19 @@ func confirmPlain(ctx context.Context, top *os.Root, most, deepest int) error {
 		return fmt.Errorf("%q: %w", ".git", ErrAltered)
 	}
 
+	return walk(ctx, top, ".git", info, most, deepest, func(path string, info fs.FileInfo) (enter bool, err error) {
+		if !info.IsDir() && !info.Mode().IsRegular() {
+			err = fmt.Errorf("%q: %w", shorten(path), ErrAltered)
+		}
+
+		return info.IsDir(), err
+	})
+}
+
+// walk visits everything below a folder, and goes into the folders for which visit
+// says so. It follows no link. It gives up with ErrAltered when there are too many
+// entries, or folders inside each other.
+func walk(ctx context.Context, top *os.Root, start string, info fs.FileInfo, most, deepest int, visit func(path string, info fs.FileInfo) (enter bool, err error)) error {
 	type found struct {
 		path string
 		info fs.FileInfo
@@ -356,7 +375,7 @@ func confirmPlain(ctx context.Context, top *os.Root, most, deepest int) error {
 
 	seen := 0
 
-	for folders := []found{{".git", info}}; len(folders) > 0; {
+	for folders := []found{{start, info}}; len(folders) > 0; {
 		folder, info := folders[len(folders)-1].path, folders[len(folders)-1].info
 		folders = folders[:len(folders)-1]
 
@@ -378,21 +397,24 @@ func confirmPlain(ctx context.Context, top *os.Root, most, deepest int) error {
 		}
 
 		if seen += len(names); seen > most {
-			return fmt.Errorf("the .git of womm's clean copy, which has more than %d entries: %w", most, ErrAltered)
+			return fmt.Errorf("%q in womm's clean copy, which has more than %d entries: %w", start, most, ErrAltered)
 		}
 
 		for _, name := range names {
-			path := folder + "/" + name
+			path := filepath.Join(folder, name)
 
 			info, err := look(top, path)
 			if err != nil {
 				return err
 			}
 
-			if info.IsDir() {
+			enter, err := visit(path, info)
+			if err != nil {
+				return err
+			}
+
+			if enter {
 				folders = append(folders, found{path, info})
-			} else if !info.Mode().IsRegular() {
-				return fmt.Errorf("%q: %w", shorten(path), ErrAltered)
 			}
 		}
 	}

@@ -32,7 +32,8 @@ const (
 
 // state is what a file or link is on the disk.
 type state struct {
-	// mode has the type, and for a file the bit that makes it a program.
+	// mode has the type, and for a file the bit that makes it a program. A
+	// submodule is a folder, and nothing else is known of it.
 	mode fs.FileMode
 	// hash names the bytes of the file, or the target of the link, as git does.
 	hash string
@@ -43,7 +44,7 @@ type state struct {
 // returns what is on the disk, by path. Only a file that git converts on checkout
 // may differ, and then what git stores for it has to be right.
 func (o *observation) confirmContent(ctx context.Context, commit string, repository *git.Repository, top *os.Root, entries []git.TreeEntry, carried *conversion) (map[string]state, error) {
-	states, err := readFiles(ctx, top, entries, hashFor(commit))
+	states, err := readFiles(ctx, top, entries, hashFor(commit), func(i int, err error) error { return cannotRead(entries[i].Path, err) })
 	if err != nil {
 		return nil, err
 	}
@@ -57,6 +58,8 @@ func (o *observation) confirmContent(ctx context.Context, commit string, reposit
 
 	for i, entry := range entries {
 		if entry.Type == git.TypeCommit {
+			written[entry.Path] = state{mode: fs.ModeDir}
+
 			continue
 		}
 
@@ -92,9 +95,10 @@ func (o *observation) confirmContent(ctx context.Context, commit string, reposit
 	return written, nil
 }
 
-// readFiles looks at every file and link of the commit, several at a time. Their
-// states have the places of their entries.
-func readFiles(ctx context.Context, top *os.Root, entries []git.TreeEntry, newHash func() hash.Hash) ([]state, error) {
+// readFiles looks at these files and links, several at a time. Their states have
+// the places of their entries. When one cannot be read, failed gets its place, and
+// what that returns ends the others.
+func readFiles(ctx context.Context, top *os.Root, entries []git.TreeEntry, newHash func() hash.Hash, failed func(i int, err error) error) ([]state, error) {
 	var (
 		next    atomic.Int64
 		readers sync.WaitGroup
@@ -117,7 +121,9 @@ func readFiles(ctx context.Context, top *os.Root, entries []git.TreeEntry, newHa
 
 				var err error
 				if states[i], err = readFile(ctx, top, entries[i].Path, newHash(), buffer); err != nil {
-					fail(cannotRead(entries[i].Path, err))
+					if err = failed(int(i), err); err != nil {
+						fail(err)
+					}
 				}
 			}
 		})
@@ -128,7 +134,8 @@ func readFiles(ctx context.Context, top *os.Root, entries []git.TreeEntry, newHa
 	return states, context.Cause(ctx)
 }
 
-// readFile finds out what is at a path, and reads it if it is a file or link.
+// readFile finds out what is at a path, and reads it if it is a file or link. With
+// errNotRegular it still says what else it is.
 func readFile(ctx context.Context, top *os.Root, name string, content hash.Hash, buffer []byte) (state, error) {
 	info, err := top.Lstat(name)
 	if err != nil {
@@ -143,7 +150,7 @@ func readFile(ctx context.Context, top *os.Root, name string, content hash.Hash,
 	}
 
 	if !info.Mode().IsRegular() {
-		return state{}, errNotRegular
+		return state{mode: info.Mode().Type()}, errNotRegular
 	}
 
 	return readContent(ctx, top.OpenFile, name, info, content, buffer)
@@ -159,7 +166,7 @@ func readContent(ctx context.Context, open opener, name string, seen fs.FileInfo
 
 	// The disk can give the number of a deleted file to a named pipe.
 	if !info.Mode().IsRegular() {
-		return state{}, errNotRegular
+		return state{mode: info.Mode().Type()}, errNotRegular
 	}
 
 	_, _ = fmt.Fprintf(content, "blob %d\x00", info.Size())
@@ -319,28 +326,42 @@ func findDamaged(objects []object, verify func([]object) error) error {
 // listed names the first of these paths.
 func listed(paths []string) string {
 	slices.Sort(paths)
-	paths = slices.Compact(paths)
 
 	var names []string
-	for _, path := range paths[:min(len(paths), maxListed)] {
+	for _, path := range slices.Compact(paths) {
 		names = append(names, strconv.Quote(shorten(path)))
 	}
 
-	if more := len(paths) - maxListed; more > 0 {
-		names = append(names, fmt.Sprintf("and %d more", more))
+	return strings.Join(bounded(names), ", ")
+}
+
+// bounded keeps the first entries of a list, and says how many more it had.
+func bounded(list []string) []string {
+	more := len(list) - maxListed
+	if more <= 0 {
+		return list
 	}
 
-	return strings.Join(names, ", ")
+	return append(list[:maxListed:maxListed], fmt.Sprintf("and %d more", more))
 }
 
 // cannotRead tells a failure that has to do with what the copy holds from one of
 // the system's, which says nothing about the copy.
 func cannotRead(name string, err error) error {
+	if failure := systemFailure(name, err); failure != nil {
+		return failure
+	}
+
+	return fmt.Errorf("%q, %w: %w", shorten(name), reason(err), ErrAltered)
+}
+
+// systemFailure returns an error if this one is the system's, and otherwise nil.
+func systemFailure(name string, err error) error {
 	for _, own := range []error{syscall.EMFILE, syscall.ENFILE, syscall.ENOMEM, syscall.EIO} {
 		if errors.Is(err, own) {
 			return fmt.Errorf("womm could not read %q in its clean copy: %w. Try again. If too many files are open, first raise the limit that `ulimit -n` shows", shorten(name), own)
 		}
 	}
 
-	return fmt.Errorf("%q, %w: %w", shorten(name), reason(err), ErrAltered)
+	return nil
 }
