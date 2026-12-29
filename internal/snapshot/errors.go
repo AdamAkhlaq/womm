@@ -26,6 +26,12 @@ var (
 	// ErrNoBase means that the base branch could not be fetched and the project
 	// has no copy of it.
 	ErrNoBase = errors.New("womm could not fetch this base from origin, and the project has no usable copy of it from an earlier fetch. Correct the problem below and try again, or use --base none to test the commit exactly as it is")
+	// ErrConflict means that a commit cannot be merged into its base without a
+	// person's help.
+	ErrConflict = errors.New("the branch conflicts with its base, so there is no merge result to test. Update the branch: run `git fetch origin`, then `git merge origin/` followed by the name of the base branch, correct the conflicts and commit. Then try again")
+	// ErrNoSharedHistory means that a commit and its base have no common ancestor,
+	// or that the project is too shallow to find it.
+	ErrNoSharedHistory = errors.New("git cannot find the history that both have in common, so it cannot merge them. If the project is a shallow clone, made with --depth, run `git fetch --unshallow origin` in it and try again. Otherwise check that the base is the right one, or use --base none to test the commit exactly as it is")
 
 	errNoOrigin       = errors.New("the project has no remote called origin with an address. Add one with `git remote add origin` and the address")
 	errNothingFetched = errors.New("git fetched nothing and reported no error. That happens when origin is itself a shallow clone, in which case run `git fetch --unshallow` there")
