@@ -59,7 +59,7 @@ Each of these is a mistake of the caller. No fingerprint is made, and the error 
 ## The type, and secrets
 
 - **A `Fingerprint` is made by this package only.** Its bytes are not exported, and `Parse` accepts nothing but 64 lowercase hexadecimal characters. The zero value stands for none. Its text is `no fingerprint`, which `internal/setupcache` refuses as a key, and `Parse` refuses 64 zeros.
-- **In JSON a `Fingerprint` is its text.** Writing the zero value is an error, and reading does what `Parse` does. Without that, `encoding/json` would write `{}` and read it back as zeros, and two such records would look equal. One case stays open: for `null` and for a missing field, `encoding/json` calls nothing and leaves the zero value without an error. So whatever reads a record in milestone 3 must refuse it when `IsZero` is true for any of its fingerprints.
+- **In JSON a `Fingerprint` is its text.** Writing the zero value is an error, and reading does what `Parse` does. Without that, `encoding/json` would write `{}` and read it back as zeros, and two such records would look equal. One case stays open: for `null` and for a missing field, `encoding/json` calls nothing and leaves the zero value without an error. So whatever reads a record in milestone 3 must refuse it when `IsZero` is true for any of its fingerprints. It must also read each record into a new variable, because `null` or a missing field leaves a fingerprint that is already there as it was, and `IsZero` cannot notice that.
 - **No value of a variable and nothing about the content of a `copy` file is shown,** in an error or when somebody prints an input. Both are kept behind a pointer to a string, which `fmt` and `log/slog` do not follow. A `String` method would not be enough, because `fmt` does not call it on what lies in an unexported field, and a pointer to an array is followed for some verbs. A name with a `=` in it may hold a value, so the error does not repeat it.
 - **A hash is not a secret kept safe.** Whoever can read the hash of a short value can guess the value. The plan stores hashes with the passes, in a folder that only the user can read.
 
@@ -67,7 +67,7 @@ Each of these is a mistake of the caller. No fingerprint is made, and the error 
 
 - **It is one number,** `formatVersion`, and part of every hash. Raising it changes every fingerprint, so no older cache or pass is used.
 - **Raise it** when the same input gives other bytes, or when something that did not count has to count. Also raise it when older fingerprints must not match any more for another reason, for example because passes were recorded wrongly.
-- **A test holds the fingerprints of three fixed inputs.** It fails when the bytes change, and says that the version has to be raised with the new values.
+- **Tests hold the fingerprints of four fixed inputs and one key of a cache.** They fail when the bytes change, and the first says that the version has to be raised with the new values.
 
 ## What is not noticed
 
