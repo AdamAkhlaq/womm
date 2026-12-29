@@ -80,7 +80,7 @@ func ExitCode(err error) int {
 		return ExitInterrupted
 	}
 
-	for _, wrong := range []error{base.ErrNoBase, snapshot.ErrNoSuchBranch, snapshot.ErrNotBranchName} {
+	for _, wrong := range []error{base.ErrNoBase, snapshot.ErrNoSuchBranch, snapshot.ErrBranchNotCommit, snapshot.ErrNotBranchName} {
 		if errors.Is(err, wrong) {
 			return ExitUsage
 		}

@@ -547,6 +547,8 @@ func TestExitCode(t *testing.T) {
 		{&base.RecordError{Err: &git.CommandError{ExitCode: 128}}, 2},
 		{base.ErrNoBase, 2},
 		{snapshot.ErrNotBranchName, 2},
+		{snapshot.ErrNoSuchBranch, 2},
+		{snapshot.ErrBranchNotCommit, 2},
 	} {
 		if got := run.ExitCode(test.err); got != test.want {
 			t.Errorf("ExitCode(%v) = %d, want %d", test.err, got, test.want)
