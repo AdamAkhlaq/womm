@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
@@ -383,6 +384,50 @@ func TestHashingStopsAtOnce(t *testing.T) {
 
 	if result.State != Interrupted || result.Output != "" || ctx.left != looks {
 		t.Errorf("result = %+v after %d looks at the context, want an interruption after none", result, looks-ctx.left)
+	}
+}
+
+// To send is a mistake, and only one look sees the value. The hash is then of a
+// part of the output, and must not be kept.
+func TestHashingThatEndsEarlyIsNoPass(t *testing.T) {
+	t.Parallel()
+
+	f := setUp(t, &config.Config{})
+	stop := make(chan struct{}, 1)
+	f.StopNow = stop
+	result := Result{Command: runlog.Versions(1), State: NotStarted}
+	r := newRun(&f.Input, func(ctx context.Context, c command.Command) command.Result {
+		ended := command.Run(ctx, c)
+		stop <- struct{}{}
+
+		return ended
+	})
+	r.one(t.Context(), &result, command.Command{Text: "echo 1.0", Dir: f.Root}, r.keepOutput)
+
+	if result.State != Interrupted || result.Output != "" {
+		t.Errorf("result = %+v, want an interruption without a hash", result)
+	}
+}
+
+func TestTheHashedLogIsClosed(t *testing.T) {
+	t.Parallel()
+
+	const open = "/proc/self/fd"
+	if _, err := os.Stat(open); err != nil {
+		t.Skip("only Linux lists the open files in this way")
+	}
+
+	record := setUp(t, &config.Config{Versions: []string{"true"}}).run(t.Context())
+
+	files, err := os.ReadDir(open)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, file := range files {
+		if path, err := os.Readlink(filepath.Join(open, file.Name())); err == nil && path == record.Versions[0].Log {
+			t.Errorf("%s is still open", path)
+		}
 	}
 }
 

@@ -239,8 +239,8 @@ func (r *run) interrupted(ctx context.Context) bool {
 	}
 }
 
-// keepOutput keeps a hash, because the text has no limit. When the run is being
-// stopped it gives up, and one then makes the pass an interruption.
+// keepOutput keeps a hash, because the text has no limit. One of a part of the
+// text is worth nothing, so a log that was not read to its end leaves none.
 func (r *run) keepOutput(ctx context.Context, result *Result) {
 	if result.State != Passed {
 		return
@@ -250,25 +250,22 @@ func (r *run) keepOutput(ctx context.Context, result *Result) {
 
 	log, err := r.Logs.Open(result.Command)
 	if err == nil {
+		defer log.Close() //nolint:errcheck // it was only read
+
 		for err == nil && !r.interrupted(ctx) {
 			_, err = io.CopyN(hash, log, 1<<20)
 		}
-
-		if errors.Is(err, io.EOF) {
-			err = nil
-		}
-
-		err = errors.Join(err, log.Close())
 	}
 
-	if err != nil {
+	switch {
+	case errors.Is(err, io.EOF):
+		result.Output = hex.EncodeToString(hash.Sum(nil))
+	case err == nil:
+		result.State = Interrupted
+	default:
 		result.State = Failed
 		result.Err = fmt.Errorf("what %s printed could not be read, and passes depend on it. Run womm again: %w", result.Command, err)
-
-		return
 	}
-
-	result.Output = hex.EncodeToString(hash.Sum(nil))
 }
 
 // explain says why commands did not start, as far as that is not known yet.
