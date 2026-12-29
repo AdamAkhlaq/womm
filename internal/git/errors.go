@@ -32,6 +32,12 @@ var (
 	// ErrNotRegularFile means that a commit holds something other than a regular
 	// file at the path: a folder, a symbolic link or a submodule.
 	ErrNotRegularFile = errors.New("the path is not a regular file in the commit. Replace it with a regular file, commit it and try again")
+	// ErrStopped means that womm stopped git, or did not start it, because the
+	// context had ended or the StopNow channel was closed.
+	ErrStopped = errors.New("git was stopped before it finished, because womm was told to stop. Run womm again to start over")
+	// ErrStillRunning means that womm could not stop everything in git's process
+	// group, so something may still be writing where git was at work.
+	ErrStillRunning = errors.New("something that git started may still be running and changing files")
 )
 
 // TooOldError means that the installed git is older than womm supports.
