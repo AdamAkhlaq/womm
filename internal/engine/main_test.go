@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -19,7 +20,8 @@ import (
 )
 
 const (
-	runID = "rabz27a7aaaac"
+	runID  = "rabz27a7aaaac"
+	commit = "0123456789012345678901234567890123456789"
 
 	// waits tells the test its process id and then runs until it is stopped or the
 	// test binary, which alone holds the lifeline open for writing, is gone.
@@ -69,6 +71,9 @@ type fixture struct {
 	// execute stands between the engine and internal/command.
 	execute func(context.Context, command.Command) command.Result
 	ready   *bufio.Reader
+	tb      testing.TB
+	// looks counts the calls of Verify.
+	looks int
 }
 
 func setUp(t *testing.T, c *config.Config) *fixture {
@@ -111,6 +116,8 @@ func setUp(t *testing.T, c *config.Config) *fixture {
 
 	f := &fixture{
 		Config: c, Root: root, Env: env, Logs: log, StopNow: stopNow.Done(),
+		Commit: commit, Verify: func(context.Context) ([]string, error) { return nil, nil },
+		tb:    t,
 		stop:  stop,
 		ready: bufio.NewReader(pipe),
 	}
@@ -130,7 +137,49 @@ func setUp(t *testing.T, c *config.Config) *fixture {
 }
 
 func (f *fixture) run(ctx context.Context) *Record {
-	return newRun(&f.Input, f.execute).run(ctx)
+	in := f.Input
+
+	var busy atomic.Bool
+
+	if f.Verify != nil {
+		in.Verify = func(ctx context.Context) ([]string, error) {
+			if !busy.CompareAndSwap(false, true) {
+				f.tb.Error("two verifications overlap")
+			}
+			defer busy.Store(false)
+
+			f.looks++
+
+			return f.Verify(ctx)
+		}
+	}
+
+	return newRun(&in, f.execute).run(ctx)
+}
+
+// changedOnce makes Verify report a change once the file x is there.
+func (f *fixture) changedOnce() {
+	f.Verify = func(context.Context) ([]string, error) {
+		if _, err := os.Stat(filepath.Join(f.Root, "x")); err == nil {
+			return []string{"x"}, nil
+		}
+
+		return nil, nil
+	}
+}
+
+// receive waits for a signal. The limit only ends a broken test.
+func receive[T any](tb testing.TB, signals <-chan T) T {
+	tb.Helper()
+
+	select {
+	case signal := <-signals:
+		return signal
+	case <-time.After(20 * time.Second):
+		tb.Error("the signal did not come")
+
+		return *new(T)
+	}
 }
 
 // waiting returns the process id of the command that runs waits. The limit only
@@ -210,7 +259,7 @@ func expect(t *testing.T, r *Record, verdict Verdict, want string) {
 			t.Errorf("%s is not started but has the log %q", result.Command, result.Log)
 		}
 
-		if result.Started.IsZero() && slices.Contains([]State{Passed, Failed, TimedOut}, result.State) {
+		if result.Started.IsZero() && slices.Contains([]State{Passed, Failed, TimedOut}, result.State) && result.Err == nil {
 			t.Errorf("%s is %s but has no start", result.Command, result.State)
 		}
 	}
