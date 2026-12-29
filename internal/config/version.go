@@ -2,9 +2,7 @@ package config
 
 import (
 	"cmp"
-	"fmt"
 	"regexp"
-	"strconv"
 	"strings"
 
 	"go.yaml.in/yaml/v4"
@@ -87,7 +85,7 @@ func (p *parser) requires(label string, node *yaml.Node) string {
 
 	oldest, ok := matchRelease(requiresPattern, text)
 	if !ok {
-		p.report(node, `%s must be ">=" and a full version, such as ">=0.1.0", not %s.%s`, label, quote(text), suggestRequires(text))
+		p.report(node, `%s must be ">=" and a full version, such as ">=0.1.0", not %s. %s`, label, quote(text), suggestRequires(text))
 
 		return ""
 	}
@@ -97,21 +95,23 @@ func (p *parser) requires(label string, node *yaml.Node) string {
 
 	if isRelease && current.isOlderThan(oldest) {
 		p.unsupported = append(p.unsupported, problemAt(node,
-			"this file needs womm %s or newer, and this is womm %s. Update womm and try again", oldest, current))
+			"this file needs womm %s or newer, and this is womm %s. Update womm and try again", shorten(oldest.String()), current))
 	}
 
 	return text
 }
 
 func suggestRequires(text string) string {
+	const otherwise = "Write the oldest womm that may use this file"
+
 	near, ok := matchRelease(nearRequiresPattern, text)
 	if !ok {
-		return " Write the oldest womm that may use this file"
+		return otherwise
 	}
 
 	for i := range near {
 		near[i] = cmp.Or(near[i], "0")
 	}
 
-	return fmt.Sprintf(" Did you mean %s?", strconv.Quote(">="+near.String()))
+	return didYouMean(">="+near.String(), requiresPattern.MatchString, otherwise)
 }

@@ -17,6 +17,9 @@ import (
 // noBase is the value of base for a project with no base branch.
 const noBase = "none"
 
+// removeIt is the advice on a needless part of a path with no spelling to offer.
+const removeIt = "Remove it"
+
 var (
 	portPattern     = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
 	variablePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -48,9 +51,8 @@ func (p *parser) base(label string, node *yaml.Node) string {
 		p.report(node, "%s must be a branch name or none, and git does not accept %s as a branch name. Write the name of the branch this project merges into, such as main", label, quote(name))
 	case strings.HasPrefix(name, "refs/"):
 		advice := "Write only the name, such as main"
-		if branch, found := strings.CutPrefix(name, "refs/heads/"); found && isBranchName(branch) &&
-			!strings.HasPrefix(branch, "refs/") && !strings.EqualFold(branch, noBase) {
-			advice = "Did you mean " + strconv.Quote(branch) + "?"
+		if branch, found := strings.CutPrefix(name, "refs/heads/"); found && !strings.EqualFold(branch, noBase) {
+			advice = didYouMean(branch, accepts((*parser).base), advice)
 		}
 
 		p.report(node, `%s must be only the name of a branch, without "refs/". %s`, label, advice)
@@ -83,9 +85,9 @@ func (p *parser) repo(label string, node *yaml.Node) string {
 		return repo
 	}
 
-	advice := ""
-	if near := repoAddress.ReplaceAllString(repo, "$1"); isRepo(near) {
-		advice = " Did you mean " + strconv.Quote(near) + "?"
+	advice := didYouMean(repoAddress.ReplaceAllString(repo, "$1"), isRepo, "")
+	if advice != "" {
+		advice = " " + advice
 	}
 
 	p.report(node, `%s must be the owner and name of a GitHub repository, such as "octo/app", not %s.%s`, label, quote(repo), advice)
@@ -111,35 +113,30 @@ func (p *parser) ports(label string, node *yaml.Node) []string {
 			p.report(item, "%s must start with a lowercase letter and use only lowercase letters, digits and underscores, because it becomes part of a variable name such as WOMM_PORT_APP. %s",
 				label, suggestValid(respell(name, '_'), portPattern.MatchString))
 		default:
-			p.isNew(seen, item)
+			p.isNew(seen, item, name)
 		}
 
 		return name
 	})(label, node)
 }
 
-// isNew reports a repeated list item. The map holds the line of each earlier
-// one.
-func (p *parser) isNew(seen map[string]int, item *yaml.Node) bool {
-	if line, found := seen[item.Value]; found {
-		p.report(item, "%s is already in this list, on line %d. Keep only one of them", quote(item.Value), line)
+// isNew reports a list item whose name is repeated. The map holds the line of
+// each earlier name. The item may be another spelling of the name.
+func (p *parser) isNew(seen map[string]int, item *yaml.Node, name string) bool {
+	if line, found := seen[name]; found {
+		what := "is"
+		if item.Value != name {
+			what = "names a file that is"
+		}
+
+		p.report(item, "%s %s already in this list, on line %d. Keep only one of them", quote(item.Value), what, line)
 
 		return false
 	}
 
-	seen[item.Value] = item.Line
+	seen[name] = item.Line
 
 	return true
-}
-
-// path reads a path that must stay inside the repository.
-func (p *parser) path(label string, node *yaml.Node) string {
-	text := p.text(label, node)
-	if text == "" || !p.isInside(label, node, text, "") {
-		return ""
-	}
-
-	return text
 }
 
 // patterns returns a function that reads a list of patterns. The entries are
@@ -164,72 +161,140 @@ func (p *parser) patterns(read func(string, *yaml.Node) string) func(string, *ya
 	}
 }
 
-// patternAdvice returns the problem's message, fitted to how the entry is
-// written in the file. A long pattern in it is shortened.
+// patternAdvice returns the problem's message, fitted to the file.
 func patternAdvice(problem pattern.Problem, item *yaml.Node) string {
 	message := problem.Message
+	every, below := strings.TrimSuffix(problem.Pattern, "/"), problem.Pattern+"*/"
 
-	// Only the message about this ending repeats the pattern. It escapes one that
-	// cannot be printed, which is then right for double quotes as it stands.
-	if start, found := strings.CutSuffix(problem.Pattern, "/**/"); found {
-		if escaped := repeated(strconv.Quote(start)); strings.Contains(message, escaped) {
-			return strings.ReplaceAll(message, escaped, repeated(quote(start)))
+	// Only the message about "**/" at the end repeats the pattern. It does so as
+	// the pattern stands, which YAML may not read back, or as strconv.Quote does.
+	for _, shown := range []func(string) string{func(text string) string { return `"` + text + `"` }, strconv.Quote} {
+		if !strings.Contains(message, shown(below)) {
+			continue
 		}
 
-		message = strings.ReplaceAll(message, `"`+start+"/**", `"`+shorten(start)+"/**")
+		if offer(below, isPattern) == "" {
+			return strings.NewReplacer("Write "+shown(every), `Remove the "/" at the end`, shown(below), `put "*/" after it`).Replace(message)
+		}
+
+		everyOffered, belowOffered := strconv.Quote(every), strconv.Quote(below)
+
+		return keepQuotes(strings.NewReplacer(shown(every), everyOffered, shown(below), belowOffered).Replace(message), everyOffered, belowOffered)
 	}
 
-	if item.Style&yaml.DoubleQuotedStyle != 0 && strings.Contains(message, `\`) {
-		message += `. In double quotes, YAML reads "\\" as one "\", so write each "\" in this advice twice`
+	return twiceInDoubleQuotes(message, item)
+}
+
+// twiceInDoubleQuotes fits advice about a "\" to how the entry is quoted.
+func twiceInDoubleQuotes(advice string, item *yaml.Node) string {
+	if item.Style&yaml.DoubleQuotedStyle != 0 && strings.Contains(advice, `\`) {
+		advice += `. In double quotes, YAML reads "\\" as one "\", so write each "\" in this advice twice`
 	}
 
-	return message
+	return advice
 }
 
-func repeated(quoted string) string {
-	return strings.TrimSuffix(quoted, `"`) + "/**"
+func isPattern(text string) bool {
+	_, err := pattern.Compile([]string{text})
+
+	return err == nil
 }
 
-// pattern reads one pattern, without judging its form.
+// pattern reads one pattern, judging only what pattern.Compile leaves to it.
 func (p *parser) pattern(label string, node *yaml.Node) string {
 	text := p.text(label, node)
-	if text == "!" {
+
+	switch {
+	case text == "!":
 		p.report(node, `%s is only a "!", which excludes nothing. Write the pattern to exclude after it, or remove it`, label)
+	case p.hasControl(label, node, text):
+		return refused(text)
 	}
 
 	return text
 }
 
-// pathPattern is like path, but takes a "!" at the start as an exclusion.
+// refused returns what stands for a pattern that has a problem already.
+func refused(text string) string {
+	if includesAny([]string{text}) {
+		return ""
+	}
+
+	return "!"
+}
+
+// pathPattern is like pattern, but the pattern must also be a path inside the
+// repository. A "!" at the start is an exclusion and not part of the path.
 func (p *parser) pathPattern(label string, node *yaml.Node) string {
 	text := p.pattern(label, node)
+
 	target, excludes := strings.CutPrefix(text, "!")
-
-	mark := ""
-	if excludes {
-		mark = "!"
-	}
-
-	switch {
-	case target == "" || p.isInside(label, node, target, mark):
+	if target == "" {
 		return text
-	case includesAny([]string{text}):
-		return ""
-	default:
-		return "!"
 	}
+
+	if !p.isInside(label, node, target) {
+		return refused(text)
+	}
+
+	clean := path.Clean(target)
+	if folderEnding(target) != "" {
+		clean += "/"
+	}
+
+	if clean == target {
+		return text
+	}
+
+	otherwise := removeIt
+
+	// The name must not become an exclusion, or malformed after another "!".
+	if strings.HasPrefix(clean, "!") && !strings.HasPrefix(target, "!") {
+		clean = `\` + clean
+		otherwise = twiceInDoubleQuotes(`Remove it, and write "\!" for the "!" that the name starts with`, node)
+	}
+
+	if excludes {
+		clean = "!" + clean
+	}
+
+	p.reportSpelling(label, node, clean, accepts((*parser).onlyPathPattern), otherwise)
+
+	return refused(text)
+}
+
+func (p *parser) onlyPathPattern(label string, node *yaml.Node) []string {
+	return p.patterns(p.pathPattern)(label, &yaml.Node{Kind: yaml.SequenceNode, Tag: typeList, Content: []*yaml.Node{node}})
+}
+
+// folderEnding returns the end of a path that can only be a folder, or "".
+func folderEnding(text string) string {
+	for _, ending := range []string{"/", "/."} {
+		if strings.HasSuffix(text, ending) {
+			return ending
+		}
+	}
+
+	return ""
+}
+
+func (p *parser) hasControl(label string, node *yaml.Node, text string) bool {
+	found := strings.ContainsFunc(text, unicode.IsControl)
+	if found {
+		p.report(node, "%s contains a line break or another control character. Remove it", label)
+	}
+
+	return found
 }
 
 // isInside reports a path that could lead outside the repository or into its
-// .git folder, or that has a needlessly long spelling. The mark is what stands
-// before the path in the file.
-func (p *parser) isInside(label string, node *yaml.Node, text, mark string) bool {
+// .git folder.
+func (p *parser) isInside(label string, node *yaml.Node, text string) bool {
 	clean := path.Clean(text)
 	first, _, _ := strings.Cut(clean, "/")
 
 	switch {
-	case strings.ContainsFunc(text, unicode.IsControl):
-		p.report(node, "%s contains a line break or another control character. Remove it", label)
+	case p.hasControl(label, node, text):
 	case strings.HasPrefix(text, "/"):
 		p.report(node, `%s is an absolute path. Write it relative to the repository root, without a "/" at the start`, label)
 	case slices.Contains(strings.Split(text, "/"), ".."):
@@ -241,10 +306,6 @@ func (p *parser) isInside(label string, node *yaml.Node, text, mark string) bool
 		p.report(node, "%s is inside the .git folder, which womm manages itself in the clean copy. Remove it", label)
 	case clean == ".":
 		p.report(node, "%s is the repository root itself. Name something inside it, or remove it", label)
-	case clean != strings.TrimSuffix(text, "/") && strings.HasPrefix(clean, "!"):
-		p.report(node, `%s has a "." or an extra "/" that is not needed. Remove it`, label)
-	case clean != strings.TrimSuffix(text, "/"):
-		p.reportSpelling(label, node, mark+clean)
 	default:
 		return true
 	}
@@ -252,23 +313,51 @@ func (p *parser) isInside(label string, node *yaml.Node, text, mark string) bool
 	return false
 }
 
-func (p *parser) reportSpelling(label string, node *yaml.Node, want string) {
-	p.report(node, `%s has a "." or an extra "/" that is not needed. Write it as %s`, label, strconv.Quote(want))
+func (p *parser) reportSpelling(label string, node *yaml.Node, want string, isValid func(string) bool, otherwise string) {
+	advice := otherwise
+	if shown := offer(want, isValid); shown != "" {
+		advice = keepQuotes("Write it as "+shown, shown)
+	}
+
+	p.report(node, `%s has a "." or an extra "/" that is not needed. %s`, label, advice)
 }
 
-func (p *parser) file(label string, node *yaml.Node) string {
-	text := p.path(label, node)
-	if strings.HasSuffix(text, "/") {
-		p.report(node, `%s must be a file, and a "/" at the end means a folder. Name each file in the folder that is needed`, label)
+func (p *parser) copyFiles(label string, node *yaml.Node) []string {
+	seen := map[string]int{}
+
+	return listOf(p, func(label string, item *yaml.Node) string {
+		return p.file(seen, label, item)
+	})(label, node)
+}
+
+func (p *parser) file(seen map[string]int, label string, node *yaml.Node) string {
+	text := p.text(label, node)
+	if text == "" || !p.isInside(label, node, text) {
+		return text
+	}
+
+	ending, clean := folderEnding(text), path.Clean(text)
+
+	switch {
+	case ending != "":
+		p.report(node, `%s must be a file, and a %q at the end means a folder. Name each file in the folder that is needed`, label, ending)
+	case p.isNew(seen, node, clean) && clean != text:
+		p.reportSpelling(label, node, clean, accepts(func(p *parser, label string, node *yaml.Node) string {
+			return p.file(map[string]int{}, label, node)
+		}), removeIt)
 	}
 
 	return text
 }
 
 func (p *parser) folder(label string, node *yaml.Node) string {
-	text := p.path(label, node)
-	if short, found := strings.CutSuffix(text, "/"); found {
-		p.reportSpelling(label, node, short)
+	text := p.text(label, node)
+	if text == "" || !p.isInside(label, node, text) {
+		return text
+	}
+
+	if clean := path.Clean(text); clean != text {
+		p.reportSpelling(label, node, clean, accepts((*parser).folder), removeIt)
 	}
 
 	return text

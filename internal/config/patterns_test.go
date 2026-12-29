@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/AdamAkhlaq/womm/internal/pattern"
 )
@@ -29,17 +30,21 @@ func TestMalformedPatterns(t *testing.T) {
 		slash    = invalid + `patterns always start at the repository root. Remove the "/" at the start`
 		absolute = `is an absolute path. Write it relative to the repository root, without a "/" at the start`
 		between  = invalid + `there is nothing between two slashes. Write a single "/"`
+		remove   = `has a "." or an extra "/" that is not needed. Remove it`
 		needless = `has a "." or an extra "/" that is not needed. Write it as `
-		dot      = invalid + `"." is not supported. Write the path from the repository root, as in "src/**", or "**" for every file`
-		root     = "is the repository root itself. Name something inside it, or remove it"
-		up       = invalid + `".." is not supported. Write the path from the repository root`
-		outside  = `contains "..", which could lead outside the repository. Write the path from the repository root, without ".."`
-		stars    = invalid + `"**" must stand alone between slashes, as in "src/**/*.go". Write a single "*" to match within a name`
-		escape   = invalid + `a "\" cannot come before a "/". Remove the "\", or write "\\" for a backslash in a name` + twice
-		unclosed = invalid + `this "[" has no closing "]". Add it, or write "\[" for a bracket in a name` + twice
-		lone     = `is only a "!", which excludes nothing. Write the pattern to exclude after it, or remove it`
-		blank    = "is blank. Give it a value, or remove it"
-		zero     = `contains the character U+0000, which cannot be passed to a command. Remove the "\0" or other escape that stands for it`
+		// Following this makes a name that starts with "!", not an exclusion.
+		removeMark = remove + `, and write "\!" for the "!" that the name starts with` + twice
+		copyQuotes = `. Copy the double quotes too, because YAML would not read the same text without them`
+		dot        = invalid + `"." is not supported. Write the path from the repository root, as in "src/**", or "**" for every file`
+		root       = "is the repository root itself. Name something inside it, or remove it"
+		up         = invalid + `".." is not supported. Write the path from the repository root`
+		outside    = `contains "..", which could lead outside the repository. Write the path from the repository root, without ".."`
+		stars      = invalid + `"**" must stand alone between slashes, as in "src/**/*.go". Write a single "*" to match within a name`
+		escape     = invalid + `a "\" cannot come before a "/". Remove the "\", or write "\\" for a backslash in a name` + twice
+		unclosed   = invalid + `this "[" has no closing "]". Add it, or write "\[" for a bracket in a name` + twice
+		lone       = `is only a "!", which excludes nothing. Write the pattern to exclude after it, or remove it`
+		blank      = "is blank. Give it a value, or remove it"
+		zero       = `contains the character U+0000, which cannot be passed to a command. Remove the "\0" or other escape that stands for it`
 	)
 
 	tests := []struct {
@@ -56,12 +61,29 @@ func TestMalformedPatterns(t *testing.T) {
 		{"!!a", invalid + `a pattern can start with only one "!". Remove one, or write "\!" for a name that starts with "!"` + twice, ""},
 		{"a ", trailing, ""},
 		{"! ", trailing, ""},
-		{"a\n", trailing, control},
+		{"a\n", control, ""},
+		{"!\ta", control, ""},
+		{"a\x7f", control, ""},
+		{"a\u0085**", control, ""},
 		{"/a", slash, absolute},
 		{"!/a", slash, absolute},
 		{"a//b", between, needless + `"a/b"`},
-		{"!a//b", between, needless + `"!a/b"`},
+		{"!a//b", between, needless + `"!a/b"` + copyQuotes},
 		{"./a", dot, needless + `"a"`},
+		{"./a/", dot, needless + `"a/"`},
+		{"a//", between, needless + `"a/"`},
+		{"a/.", dot, needless + `"a/"`},
+		{"./!a", dot, needless + `"\\!a"` + copyQuotes},
+		{"!./!a", dot, needless + `"!\\!a"` + copyQuotes},
+		{`./\!a`, dot, needless + `"\\!a"` + copyQuotes},
+		{"./!a ", trailing, removeMark},
+		{"./!" + strings.Repeat("a", 100), dot, removeMark},
+		{"./" + strings.Repeat("a", 100), dot, needless + `"` + strings.Repeat("a", 100) + `"`},
+		{"./" + strings.Repeat("a", 101), dot, remove},
+		{"a//b**", between, remove},
+		{"./a\"b", dot, needless + `"a\"b"` + copyQuotes},
+		{"./\u200b", dot, needless + `"\u200b"` + copyQuotes},
+		{"!!//a", invalid + `a pattern can start with only one "!". Remove one, or write "\!" for a name that starts with "!"` + twice, remove},
 		{".", dot, root},
 		{`a/\./b`, dot, ""},
 		{"../a", up, outside},
@@ -71,20 +93,30 @@ func TestMalformedPatterns(t *testing.T) {
 		{"a/**/", invalid + `"**/" at the end leaves out the files directly in the folder. Write "a/**" to match every file, or "a/**/*/" to match only files in folders below`, ""},
 		{"a%d/**/", invalid + `"**/" at the end leaves out the files directly in the folder. Write "a%d/**" to match every file, or "a%d/**/*/" to match only files in folders below`, ""},
 		{
-			strings.Repeat("é", 41) + "/**/",
-			invalid + `"**/" at the end leaves out the files directly in the folder. Write "` + strings.Repeat("é", 40) + `.../**" to match every file, or "` +
-				strings.Repeat("é", 40) + `.../**/*/" to match only files in folders below`, "",
+			strings.Repeat("é", 94) + "/**/",
+			invalid + `"**/" at the end leaves out the files directly in the folder. Write "` + strings.Repeat("é", 94) + `/**" to match every file, or "` +
+				strings.Repeat("é", 94) + `/**/*/" to match only files in folders below`, "",
 		},
 		{
-			strings.Repeat("\u00a0", 41) + "/**/",
-			invalid + `"**/" at the end leaves out the files directly in the folder. Write "` + strings.Repeat(`\u00a0`, 40) + `.../**" to match every file, or "` +
-				strings.Repeat(`\u00a0`, 40) + `.../**/*/" to match only files in folders below`, "",
+			strings.Repeat("é", 95) + "/**/",
+			invalid + `"**/" at the end leaves out the files directly in the folder. Remove the "/" at the end to match every file, or put "*/" after it to match only files in folders below`, "",
+		},
+		{
+			strings.Repeat("\u00a0", 95) + "/**/",
+			invalid + `"**/" at the end leaves out the files directly in the folder. Remove the "/" at the end to match every file, or put "*/" after it to match only files in folders below`, "",
+		},
+		{
+			`!a"b/**/`,
+			invalid + `"**/" at the end leaves out the files directly in the folder. Write "!a\"b/**" to match every file, or "!a\"b/**/*/" to match only files in folders below` + copyQuotes, "",
+		},
+		{
+			"\u00a0\"/**/",
+			invalid + `"**/" at the end leaves out the files directly in the folder. Write "\u00a0\"/**" to match every file, or "\u00a0\"/**/*/" to match only files in folders below` + copyQuotes, "",
 		},
 		{"[/**/", unclosed, ""},
 		{
-			`\*` + strings.Repeat("a", 39) + "/**/",
-			invalid + `"**/" at the end leaves out the files directly in the folder. Write "\*` + strings.Repeat("a", 38) + `.../**" to match every file, or "\*` +
-				strings.Repeat("a", 38) + `.../**/*/" to match only files in folders below` + twice, "",
+			`\*/**/`,
+			invalid + `"**/" at the end leaves out the files directly in the folder. Write "\\*/**" to match every file, or "\\*/**/*/" to match only files in folders below` + copyQuotes, "",
 		},
 		{`a\`, invalid + `there is nothing after the "\" at the end. Remove it, or write "\\" for a backslash in a name` + twice, ""},
 		{`a\/b`, escape, ""},
@@ -117,8 +149,8 @@ func TestMalformedPatterns(t *testing.T) {
 	}
 }
 
-// The advice about a backslash must work as it is written, in every way that an
-// entry can be quoted.
+// The advice about a backslash must work as it is written, in every form that
+// YAML has for the entry.
 func TestAdviceAboutBackslashesWorks(t *testing.T) {
 	t.Parallel()
 
@@ -139,34 +171,54 @@ func TestAdviceAboutBackslashesWorks(t *testing.T) {
 		{"[a/b]", `write "\[" for`, `\[a/b]`},
 		{"[[:alpha:]]", `"\[" for`, `\[[:alpha:]]`},
 		{"[z-a]", `"\-" for`, `[z\-a]`},
-		{`a\*/**/`, `Write "a\*/**" to match every file`, `a\*/**`},
 	}
 
+	// A plain entry cannot start with "!" or "[", or end in a space.
+	plain := func(text string) string {
+		if strings.HasPrefix(text, "!") || strings.ContainsAny(text, "[] ") {
+			return ""
+		}
+
+		return text
+	}
 	single := func(text string) string { return "'" + strings.ReplaceAll(text, "'", "''") + "'" }
 	double := func(text string) string { return `"` + strings.ReplaceAll(text, `\`, `\\`) + `"` }
+
+	block := func(text string) string { return "|-\n          " + text }
+	styles := map[string]func(string) string{"plain": plain, "single quotes": single, "double quotes": double, "block": block}
 
 	for _, tt := range tests {
 		t.Run(tt.pattern, func(t *testing.T) {
 			t.Parallel()
 
 			for _, input := range []string{checkFilesInput, setupFilesInput, setupCacheInput} {
-				for style, write := range map[string]func(string) string{"single": single, "double": double} {
+				for style, write := range styles {
+					if write(tt.pattern) == "" || style == "block" && input == setupCacheInput {
+						continue
+					}
+
 					_, err := Parse(fmt.Appendf(nil, input, write(tt.pattern)), runningVersion)
-					if err == nil || !strings.Contains(err.Error(), tt.advice) || strings.Contains(err.Error(), inDoubleQuotes) != (style == "double") {
-						t.Errorf("%s quotes: got error %v, want the advice %s, and the one on double quotes only there", style, err, tt.advice)
+					if err == nil || !strings.Contains(err.Error(), tt.advice) || strings.Contains(err.Error(), inDoubleQuotes) != (style == "double quotes") {
+						t.Errorf("%s: got error %v, want the advice %s, and the one on double quotes only there", style, err, tt.advice)
 					}
 
-					config, err := Parse(fmt.Appendf(nil, input, write(tt.followed)), runningVersion)
-					if err != nil {
-						t.Fatalf("%s quotes, with the advice followed: %v", style, err)
-					}
-
-					if !slices.ContainsFunc(slices.Collect(maps.Values(patternsIn(config))), func(list []string) bool { return slices.Contains(list, tt.followed) }) {
-						t.Errorf("%s quotes, with the advice followed: %q is not in %q", style, tt.followed, patternsIn(config))
-					}
+					assertReads(t, input, write(tt.followed), tt.followed)
 				}
 			}
 		})
+	}
+}
+
+func assertReads(t *testing.T, input, written, want string) {
+	t.Helper()
+
+	config, err := Parse(fmt.Appendf(nil, input, written), runningVersion)
+	if err != nil {
+		t.Fatalf("%s: %v", written, err)
+	}
+
+	if !slices.ContainsFunc(slices.Collect(maps.Values(patternsIn(config))), func(list []string) bool { return slices.Contains(list, want) }) {
+		t.Errorf("%s: %q is not in %q", written, want, patternsIn(config))
 	}
 }
 
@@ -182,6 +234,12 @@ func FuzzPatterns(f *testing.F) {
 			if config, err := Parse(fmt.Appendf(nil, input, fmt.Sprintf("%q", text)), runningVersion); err == nil {
 				assertPatternsCompile(t, config)
 			}
+		}
+
+		// Text that is not UTF-8 is not written into the file as it is.
+		if utf8.ValidString(text) {
+			assertSuggestionsWork(t, "files", []string{text})
+			assertSuggestionsWork(t, "setup.files", []string{text})
 		}
 	})
 }
@@ -225,6 +283,15 @@ func TestMalformedPatternsAmongOtherProblems(t *testing.T) {
 		{"malformed exclusion in a list that only excludes", inFiles("'!a**'"), []string{"2:35: " + onlyNots, `2:36: an item in "files"` + stars}},
 		{"no complaint about the list when an entry may be a name", inFiles("'!!a'"), []string{`2:36: an item in "files"` + twice}},
 		{"no complaint about the list when a name may start with two marks", inFiles("'!a', '!!!b'"), []string{`2:42: an item in "files"` + twice}},
+		{
+			"refused exclusion in a list that only excludes", inFiles(`"!a\tb"`),
+			[]string{"2:35: " + onlyNots, `2:36: an item in "files" contains a line break or another control character`},
+		},
+		{"no complaint about the list when a refused entry may include", inFiles(`"a\tb"`), []string{`2:36: an item in "files" contains a line break`}},
+		{
+			"misspelt exclusion in a list that only excludes", "setup: {run: x, files: [a], cache: ['!./b']}" + restOfFile,
+			[]string{`1:36: "cache" only excludes files`, `1:37: an item in "cache" has a "." or an extra "/"`},
+		},
 		{"exclusion with two marks inside its name", inFiles("'!a!!b'"), []string{"2:35: " + onlyNots}},
 		{"lone mark in a list that only excludes", inFiles("'!docs/**', '!'"), []string{"2:35: " + onlyNots, `2:48: an item in "files"` + mark}},
 		{
