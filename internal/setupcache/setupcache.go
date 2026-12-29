@@ -1,5 +1,5 @@
 // Package setupcache keeps what a project's setup made, such as node_modules, for
-// the next run. So far it saves a cache and removes old ones. Restoring one follows.
+// the next run. It saves and restores a cache, and removes old ones.
 //
 // What an entry of setup.cache selects, how a cache lies on the disk and what the
 // caller owes is in docs/decisions/2026-12-28-setup-cache.md.
@@ -17,6 +17,8 @@ import (
 	"syscall"
 	"time"
 )
+
+const noEntries = `"cache" lists nothing`
 
 var validKey = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
@@ -55,6 +57,8 @@ type Cache struct {
 	// create opens the record that is to be written.
 	create func(caches *os.Root, path string) (*os.File, error)
 	now    func() time.Time
+	// lstat looks at what may be a cache.
+	lstat func(caches *os.Root, path string) (os.FileInfo, error)
 	// transfer makes what copies and deletes trees.
 	transfer func(*choice) *transfer
 	// reached is called at each point where a test may stop womm, or do what another
@@ -98,7 +102,7 @@ func New(options *Options) (*Cache, error) {
 		return nil, fmt.Errorf("womm accepted a malformed \"cache\" in its config: %w. "+fault, err)
 	}
 
-	c := &Cache{Options: *options, sync: syncDisk, syncRecord: (*os.File).Sync, create: create, now: time.Now, transfer: newTransfer, reached: func(string) {}}
+	c := &Cache{Options: *options, sync: syncDisk, syncRecord: (*os.File).Sync, create: create, now: time.Now, lstat: (*os.Root).Lstat, transfer: newTransfer, reached: func(string) {}}
 
 	switch runtime.GOOS {
 	case "linux":
@@ -127,7 +131,7 @@ func isWithin(path, folder string) bool {
 // the run can go on after one, with a warning.
 func (c *Cache) Save(ctx context.Context) (Saved, error) {
 	if len(c.Entries) == 0 {
-		return Saved{Why: `"cache" lists nothing`}, nil
+		return Saved{Why: noEntries}, nil
 	}
 
 	folder, copied, err := c.checkPlaces()

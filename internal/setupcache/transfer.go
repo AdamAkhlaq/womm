@@ -20,6 +20,7 @@ const (
 	fileMode   = 0o600
 	// maxDepth bounds the open files that a copy needs, two for each level.
 	maxDepth = 1000
+	partSize = 16 << 20
 )
 
 // total is what a tree holds.
@@ -59,7 +60,7 @@ type transfer struct {
 	// The rest is replaced in tests.
 
 	device      func(info fs.FileInfo) any
-	copyContent func(to, from *os.File) (int64, error)
+	copyContent func(ctx context.Context, to, from *os.File) (int64, error)
 	readNames   func(folder *os.File) ([]string, error)
 	setTime     func(handle *os.File, changed time.Time) error
 	setMode     func(handle *os.File, mode fs.FileMode) error
@@ -78,9 +79,21 @@ func newTransfer(choice *choice) *transfer {
 	}
 }
 
-// copyContent is the only place that copies what a file holds.
-func copyContent(to, from *os.File) (int64, error) {
-	return io.Copy(to, from)
+// copyContent is the only place that copies what a file holds. It stops between two
+// parts of a large one when the context ends.
+func copyContent(ctx context.Context, to, from *os.File) (size int64, err error) {
+	for err == nil && ctx.Err() == nil {
+		var part int64
+
+		part, err = io.CopyN(to, from, partSize)
+		size += part
+	}
+
+	if errors.Is(err, io.EOF) {
+		err = nil
+	}
+
+	return size, err
 }
 
 // tree copies what is selected. It stops between two entries when the context ends.
@@ -100,12 +113,8 @@ func (t *transfer) tree(ctx context.Context, from, to *os.Root) error {
 // folder copies what is selected in a folder, whose path is below, and says whether
 // that was anything. info is what the folder was before it was opened.
 func (t *transfer) folder(ctx context.Context, from, to *os.Root, below string, info fs.FileInfo) (bool, error) {
-	if strings.Count(below, "/") >= maxDepth {
-		return false, t.reading(errTooDeep)
-	}
-
-	if t.device(info) != t.onDevice {
-		return false, t.reading(errMounted)
+	if err := t.enter(below, info); err != nil {
+		return false, err
 	}
 
 	found := false
@@ -142,6 +151,18 @@ func (t *transfer) folder(ctx context.Context, from, to *os.Root, below string, 
 	}
 
 	return found, nil
+}
+
+// enter refuses a folder that is too deep, or in which something is mounted.
+func (t *transfer) enter(below string, info fs.FileInfo) error {
+	switch {
+	case strings.Count(below, "/") >= maxDepth:
+		return t.reading(errTooDeep)
+	case t.device(info) != t.onDevice:
+		return t.reading(errMounted)
+	default:
+		return nil
+	}
 }
 
 // each calls visit for every entry of a folder, with its path in t.at.
@@ -192,7 +213,7 @@ func (t *transfer) entry(ctx context.Context, from, to *os.Root, name string, in
 	case verdict != copied:
 		return verdict, nil
 	case info.Mode().IsRegular():
-		return copied, t.file(from, to, name, info)
+		return copied, t.file(ctx, from, to, name, info)
 	case info.Mode().Type() == fs.ModeSymlink:
 		target, err := from.Readlink(name)
 		if err != nil {
@@ -250,19 +271,14 @@ func (t *transfer) subfolder(ctx context.Context, from, to *os.Root, name string
 	return copied, t.writing(t.settle(handle, to, name, info))
 }
 
-func (t *transfer) file(from, to *os.Root, name string, info fs.FileInfo) error {
+func (t *transfer) file(ctx context.Context, from, to *os.Root, name string, info fs.FileInfo) error {
 	t.reached("file looked at")
 
-	// If a named pipe has taken the place of the file, this does not wait for it.
-	source, err := from.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	source, err := openFile(from, name, info)
 	if err != nil {
 		return t.reading(err)
 	}
 	defer func() { _ = source.Close() }()
-
-	if opened, statErr := source.Stat(); statErr != nil || !os.SameFile(info, opened) {
-		return t.reading(errChanged)
-	}
 
 	// This fails for anything that has the name already, a link included.
 	target, err := to.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, fileMode)
@@ -270,11 +286,13 @@ func (t *transfer) file(from, to *os.Root, name string, info fs.FileInfo) error 
 		return t.writing(err)
 	}
 
-	size, err := t.copyContent(target, source)
+	size, err := t.copyContent(ctx, target, source)
 
 	now, statErr := source.Stat()
 
 	switch {
+	case ctx.Err() != nil:
+		err = context.Cause(ctx)
 	case err != nil:
 		err = t.copying(err)
 	case statErr != nil || size != info.Size() || now.Size() != size || !now.ModTime().Equal(info.ModTime()):
@@ -343,6 +361,23 @@ func device(info fs.FileInfo) any {
 
 func system(info fs.FileInfo) *syscall.Stat_t {
 	return info.Sys().(*syscall.Stat_t) //nolint:errcheck,forcetypeassert // Always so on Linux and macOS.
+}
+
+// openFile opens the file that info describes, and nothing else.
+func openFile(parent *os.Root, name string, info fs.FileInfo) (*os.File, error) {
+	// If a named pipe has taken the place of the file, this does not wait for it.
+	file, err := parent.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+
+	if opened, statErr := file.Stat(); statErr != nil || !os.SameFile(info, opened) {
+		_ = file.Close()
+
+		return nil, errChanged
+	}
+
+	return file, nil
 }
 
 // open opens a folder in another, and nothing else: not a link to one either, even
