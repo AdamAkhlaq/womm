@@ -217,6 +217,8 @@ func TestMergeRefusesConflicts(t *testing.T) {
 		},
 		"attributes that forbid it":     {writes(".gitattributes", "lines -merge\n"), writes("lines", "top\n"+lines), writes("lines", lines+"bottom\n"), []string{"lines"}},
 		"attributes only on the branch": {nothing, theirs, all(writes(".gitattributes", "lines merge=union\n"), ours), []string{"lines"}},
+		// Git stores the target of a link as if it were its content.
+		"attributes as a link's target": {links("lines merge=union", ".gitattributes"), theirs, ours, []string{"lines"}},
 		"attributes in a link":          {all(writes("target", "lines merge=union\n"), links("target", ".gitattributes")), theirs, ours, []string{"lines"}},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -252,23 +254,29 @@ func TestMergeRefusesConflicts(t *testing.T) {
 func TestMergeNamesOnlySomeConflicts(t *testing.T) {
 	t.Parallel()
 
-	many := func(content string) change {
-		return func(repo *gittest.Repo) {
-			for i := range maxConflicts + 2 {
-				repo.Write(fmt.Sprintf("%02d%s", i, strings.Repeat("x", 2*maxPathLength)), content)
+	for more, want := range []string{"x\"", "\n  and 1 more", "\n  and 2 more"} {
+		t.Run(fmt.Sprintf("%d more", more), func(t *testing.T) {
+			t.Parallel()
+
+			many := func(content string) change {
+				return func(repo *gittest.Repo) {
+					for i := range maxConflicts + more {
+						repo.Write(fmt.Sprintf("%02d%s", i, strings.Repeat("x", 2*maxPathLength)), content)
+					}
+				}
 			}
-		}
-	}
 
-	repo, commit, base := diverged(t, nothing, many("base\n"), many("work\n"))
-	_, err := opened(t, repo).Merge(t.Context(), commit, base)
+			repo, commit, base := diverged(t, nothing, many("base\n"), many("work\n"))
+			_, err := opened(t, repo).Merge(t.Context(), commit, base)
 
-	if !errors.Is(err, ErrConflict) || !strings.HasSuffix(err.Error(), "\n  and 2 more") || strings.Count(err.Error(), "\n  \"") != maxConflicts {
-		t.Errorf("error = %v, want %d conflicts and that there are 2 more", err, maxConflicts)
-	}
+			if !errors.Is(err, ErrConflict) || !strings.HasSuffix(err.Error(), want) || strings.Count(err.Error(), "\n  \"") != maxConflicts {
+				t.Errorf("error = %v, want %d conflicts and %q at the end", err, maxConflicts, want)
+			}
 
-	if strings.Contains(err.Error(), strings.Repeat("x", maxPathLength)) {
-		t.Errorf("error = %v, want shorter names", err)
+			if strings.Contains(err.Error(), strings.Repeat("x", maxPathLength)) {
+				t.Errorf("error = %v, want shorter names", err)
+			}
+		})
 	}
 }
 
@@ -656,6 +664,58 @@ func TestMergeWithSeveralCommonAncestors(t *testing.T) {
 	}
 }
 
+// Of the three common ancestors, only the first and the last share the newer one
+// whose top folder is missing. Not every version of git notices that.
+func TestMergeWithIncompleteAncestorOfDistantPair(t *testing.T) {
+	t.Parallel()
+
+	repo, _ := committed(t)
+	blob := repo.Git("rev-parse", "HEAD:womm.yml")
+
+	treeOf := func(names string) string {
+		var entries strings.Builder
+		for _, name := range names {
+			fmt.Fprintf(&entries, "100644 blob %s\t%c\n", blob, name)
+		}
+
+		return repo.GitInput([]byte(entries.String()), "mktree")
+	}
+
+	// The dates decide in which order git gives the common ancestors.
+	commitOf := func(date int, names string, parents ...string) string {
+		var raw strings.Builder
+
+		fmt.Fprintf(&raw, "tree %s\n", treeOf(names))
+
+		for _, parent := range parents {
+			fmt.Fprintf(&raw, "parent %s\n", parent)
+		}
+
+		fmt.Fprintf(&raw, "author x <x@example.com> %d +0000\ncommitter x <x@example.com> %d +0000\n\n%s\n", date, date, names)
+
+		return repo.GitInput([]byte(raw.String()), "hash-object", "-t", "commit", "-w", "--stdin")
+	}
+
+	oldest := commitOf(1, "o")
+	newer := commitOf(2, "no", oldest)
+	first, middle, last := commitOf(5, "ano", newer), commitOf(4, "bo", oldest), commitOf(3, "cno", newer)
+	commit, base := commitOf(6, "abcnow", first, middle, last), commitOf(6, "abcmno", last, middle, first)
+
+	repo.Git("branch", "left", commit)
+	repo.Git("branch", "right", base)
+
+	if got, want := repo.Git("merge-base", "--all", base, commit), first+"\n"+middle+"\n"+last; got != want {
+		t.Fatalf("the common ancestors are %s, want %s, so this test proves nothing", got, want)
+	}
+
+	assertMerged(t, opened(t, repo), repo, commit, base)
+	remove(t, objectPath(t, repo, newer+"^{tree}"))
+
+	if got, err := opened(t, repo).Merge(t.Context(), commit, base); !errors.Is(err, ErrIncompleteCommit) || got != (Snapshot{}) {
+		t.Errorf("Merge = %+v, %v, want ErrIncompleteCommit", got, err)
+	}
+}
+
 func TestMergeAfterMergeOfManyBranches(t *testing.T) {
 	t.Parallel()
 
@@ -748,11 +808,18 @@ func TestMergeIsStopped(t *testing.T) {
 
 	errStopped := errors.New("stopped by the test")
 
-	for _, command := range []string{"merge-base", "merge-tree", "commit-tree"} {
+	// The second runs only when there seems to be no shared history.
+	for _, command := range []string{"merge-base", "rev-list --quiet", "merge-tree", "commit-tree"} {
 		t.Run(command, func(t *testing.T) {
 			t.Parallel()
 
 			repo, commit, base := simple(t)
+
+			shallow := command == "rev-list --quiet"
+			if shallow {
+				repo = repo.Clone("--depth=1", "--no-single-branch")
+			}
+
 			cacheDir := t.TempDir()
 			pipe := filepath.Join(t.TempDir(), "pipe")
 			makePipe(t, pipe)
@@ -774,12 +841,19 @@ func TestMergeIsStopped(t *testing.T) {
 			}()
 
 			got, err := store.Merge(ctx, commit, base)
-			if !errors.Is(err, errStopped) || errors.Is(err, ErrConflict) || errors.Is(err, ErrNoSharedHistory) || errors.Is(err, ErrUnreadable) || got != (Snapshot{}) {
+			if !errors.Is(err, errStopped) || !errors.Is(err, git.ErrStopped) || errors.Is(err, ErrConflict) || errors.Is(err, ErrNoSharedHistory) || errors.Is(err, ErrUnreadable) || got != (Snapshot{}) {
 				t.Errorf("Merge = %+v, %v, want the reason for stopping", got, err)
 			}
 
 			assertOnlyStore(t, run.snapshots)
-			assertMerged(t, prepared(t, repo, cacheDir).opened(t), repo, commit, base)
+
+			again := prepared(t, repo, cacheDir).opened(t)
+
+			if !shallow {
+				assertMerged(t, again, repo, commit, base)
+			} else if _, err := again.Merge(t.Context(), commit, base); !errors.Is(err, ErrNoSharedHistory) {
+				t.Errorf("without a stop: error = %v, want ErrNoSharedHistory", err)
+			}
 		})
 	}
 }
@@ -844,7 +918,8 @@ func TestMergeIgnoresSettings(t *testing.T) {
 		environ = append(environ, fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", i, setting[0]), fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", i, setting[1]))
 	}
 
-	parameters := "GIT_CONFIG_PARAMETERS='merge.renames=false' 'core.attributesFile=" + attributes + "'"
+	// Every version of git runs the driver when it reads this.
+	parameters := "GIT_CONFIG_PARAMETERS='merge.default=custom' 'merge.custom.driver=" + program + " %O %A %B'"
 
 	check := func(place string, repo *gittest.Repo, environ ...string) {
 		store := prepared(t, repo, t.TempDir(), environ...).opened(t)
