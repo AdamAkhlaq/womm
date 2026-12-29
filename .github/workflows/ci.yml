@@ -85,9 +85,9 @@ jobs:
       - name: Build
         run: go build ./...
       # The limit is for each package. A test that hangs is then named in the log
-      # before the job's own limit ends the job without one. It must stay well above
-      # the slowest package on macOS (internal/snapshot, up to 334 s) and well below
-      # timeout-minutes. See docs/decisions/2026-12-29-test-time-limit.md.
+      # before the job's own limit ends the job, which names nothing. It must stay
+      # well above the slowest package on macOS (internal/snapshot, up to 334 s) and
+      # well below timeout-minutes. See docs/decisions/2026-12-29-test-time-limit.md.
       - name: Test
         run: go test -race -shuffle=on -timeout 7m ./...
 
