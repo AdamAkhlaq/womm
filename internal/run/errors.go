@@ -11,8 +11,10 @@ import (
 	"github.com/AdamAkhlaq/womm/internal/snapshot"
 )
 
-// The exit codes of a run that came to no result.
+// The exit codes of a run.
 const (
+	ExitPassed      = 0
+	ExitFailed      = 1
 	ExitUsage       = 2
 	ExitCouldNotRun = 4
 	ExitInterrupted = 130
