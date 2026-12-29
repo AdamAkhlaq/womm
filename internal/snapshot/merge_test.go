@@ -808,16 +808,32 @@ func TestMergeIsStopped(t *testing.T) {
 
 	errStopped := errors.New("stopped by the test")
 
-	// The second runs only when there seems to be no shared history.
-	for _, command := range []string{"merge-base", "rev-list --quiet", "merge-tree", "commit-tree"} {
-		t.Run(command, func(t *testing.T) {
+	for name, test := range map[string]struct {
+		command             string
+		shallow, incomplete bool
+		// without is what the merge gives when nobody stops it.
+		without error
+	}{
+		"looking for common ancestors":   {command: "merge-base"},
+		"walking a shallow history":      {command: "rev-list --quiet", shallow: true, without: ErrNoSharedHistory},
+		"reading an ancestor's folder":   {command: "ls-tree ANCESTOR", incomplete: true, without: ErrIncompleteCommit},
+		"merging":                        {command: "merge-tree"},
+		"finding out why a merge failed": {command: "--missing=print ANCESTOR", incomplete: true, without: ErrIncompleteCommit},
+		"making the merge commit":        {command: "commit-tree"},
+	} {
+		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			repo, commit, base := simple(t)
+			repo, commit, base := diverged(t, writes("a", "a\n"+lines), writes("a", "top\na\n"+lines), writes("a", "a\n"+lines+"bottom\n"))
+			ancestor := repo.Git("merge-base", commit, base)
+			command := strings.ReplaceAll(test.command, "ANCESTOR", ancestor)
 
-			shallow := command == "rev-list --quiet"
-			if shallow {
+			if test.shallow {
 				repo = repo.Clone("--depth=1", "--no-single-branch")
+			}
+
+			if test.incomplete {
+				remove(t, objectPath(t, repo, ancestor+":a"))
 			}
 
 			cacheDir := t.TempDir()
@@ -841,7 +857,7 @@ func TestMergeIsStopped(t *testing.T) {
 			}()
 
 			got, err := store.Merge(ctx, commit, base)
-			if !errors.Is(err, errStopped) || !errors.Is(err, git.ErrStopped) || errors.Is(err, ErrConflict) || errors.Is(err, ErrNoSharedHistory) || errors.Is(err, ErrUnreadable) || got != (Snapshot{}) {
+			if !errors.Is(err, errStopped) || !errors.Is(err, git.ErrStopped) || errors.Is(err, ErrConflict) || errors.Is(err, ErrNoSharedHistory) || errors.Is(err, ErrUnreadable) || errors.Is(err, ErrIncompleteCommit) || got != (Snapshot{}) {
 				t.Errorf("Merge = %+v, %v, want the reason for stopping", got, err)
 			}
 
@@ -849,12 +865,37 @@ func TestMergeIsStopped(t *testing.T) {
 
 			again := prepared(t, repo, cacheDir).opened(t)
 
-			if !shallow {
+			if test.without == nil {
 				assertMerged(t, again, repo, commit, base)
-			} else if _, err := again.Merge(t.Context(), commit, base); !errors.Is(err, ErrNoSharedHistory) {
-				t.Errorf("without a stop: error = %v, want ErrNoSharedHistory", err)
+			} else if _, err := again.Merge(t.Context(), commit, base); !errors.Is(err, test.without) {
+				t.Errorf("without a stop: error = %v, want %v", err, test.without)
 			}
 		})
+	}
+}
+
+// A real process that cannot be stopped would hold the test up for ten seconds,
+// so the errors are made here.
+func TestExplainFailedMergeKeepsWhatIsNotAnAnswer(t *testing.T) {
+	t.Parallel()
+
+	answer := &git.CommandError{ExitCode: 128, Stderr: "reason"}
+
+	for name, reason := range map[string]error{
+		"git may still be running": fmt.Errorf("git: %w", git.ErrStillRunning),
+		"womm was stopped":         fmt.Errorf("git: %w", git.ErrStopped),
+		"git could not be started": errors.New("could not run git"),
+	} {
+		for place, test := range map[string]struct{ merge, check error }{
+			"the merge": {reason, ErrIncompleteCommit},
+			"the check": {answer, reason},
+		} {
+			check := func(context.Context, string) error { return test.check }
+
+			if got := explainFailedMerge(t.Context(), check, []string{"ancestor"}, test.merge); !errors.Is(got, reason) || got.Error() != reason.Error() {
+				t.Errorf("%s, says %s: error = %v, want it as it is", name, place, got)
+			}
+		}
 	}
 }
 

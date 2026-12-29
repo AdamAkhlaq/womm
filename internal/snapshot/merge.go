@@ -173,7 +173,7 @@ func (s *Store) mergeCommit(ctx context.Context, commit, base string, shared []s
 func (s *Store) checkAncestors(ctx context.Context, ancestors []string, seen map[[2]string]bool) error {
 	for i, ancestor := range ancestors {
 		if _, err := s.Run(ctx, &git.Command{Args: []string{"ls-tree", ancestor}}); err != nil {
-			return s.explainFailedMerge(ctx, []string{ancestor}, err)
+			return explainFailedMerge(ctx, s.checkComplete, []string{ancestor}, err)
 		}
 
 		for _, other := range ancestors[:i] {
@@ -225,7 +225,7 @@ func (s *Store) mergeTree(ctx context.Context, commit, base string, shared []str
 
 	failure, failed := errors.AsType[*git.CommandError](err)
 	if err != nil && (!failed || failure.ExitCode != 1) {
-		return "", s.explainFailedMerge(ctx, shared, err)
+		return "", explainFailedMerge(ctx, s.checkComplete, shared, err)
 	}
 
 	// Git writes a tree even for a conflict, with marks in its files. Only success
@@ -276,11 +276,22 @@ func (s *Store) writeAttributes(ctx context.Context, commit, folder string) erro
 }
 
 // explainFailedMerge returns ErrIncompleteCommit when a common ancestor lacks
-// files. That is not looked for before, because most merges need few of them.
-func (s *Store) explainFailedMerge(ctx context.Context, shared []string, err error) error {
-	for _, ancestor := range shared {
-		if missing := s.checkComplete(ctx, ancestor); errors.Is(missing, ErrIncompleteCommit) {
-			return fmt.Errorf("the merge needs files of an older commit: %w\nGit also printed: %w", missing, err)
+// files. That is not looked for before, because most merges need few of them. An
+// error that is not git's own answer, such as that womm was stopped or that git may
+// still be running, is returned as it is, also when it comes from the check.
+func explainFailedMerge(ctx context.Context, check func(ctx context.Context, commit string) error, ancestors []string, err error) error {
+	if _, answered := errors.AsType[*git.CommandError](err); !answered {
+		return err
+	}
+
+	for _, ancestor := range ancestors {
+		problem := check(ctx, ancestor)
+
+		switch {
+		case errors.Is(problem, ErrIncompleteCommit):
+			return fmt.Errorf("the merge needs files of an older commit: %w\nGit also printed: %w", problem, err)
+		case problem != nil && !errors.Is(problem, ErrUnreadable):
+			return problem
 		}
 	}
 

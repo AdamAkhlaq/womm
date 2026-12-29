@@ -48,7 +48,7 @@ The rule is that the result has the same files as `git merge --no-ff --no-edit` 
 
 - **Everything new goes to the store.** In the project only modification times of object files can change, as the snapshot store note allows. `merge-tree` alone does that, and only when a file or folder that it had to put together is one that the project has. That was seen when both sides had made the same change or the same rename, for a merge into a renamed folder, and for some conflicts. Without a merge there is none.
 - **No reference** names the merge commit, since nothing prunes the store. `womm clean` must not remove the store while a run in any worktree uses it: the clean copy borrows the merge commit and its files until it is removed.
-- **Stopping** gives the context's cause. Objects without a commit can stay behind. They are harmless, because a later run asks git again. A hard kill can also leave a `git.new-` folder.
+- **Stopping** gives the context's cause and `git.ErrStopped`, also when it comes while womm finds out why a merge failed. That and `git.ErrStillRunning` are never replaced by an error about the project. Objects without a commit can stay behind. They are harmless, because a later run asks git again. A hard kill can also leave a `git.new-` folder.
 - **No command here lists references,** as the note on [fetching the base](2026-12-28-base-fetch.md) asks.
 
 ## Known costs
