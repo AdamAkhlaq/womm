@@ -478,9 +478,11 @@ func TestCauseIsThereWhenChannelIsSeenFirst(t *testing.T) {
 func TestSuccessWhileBeingStoppedIsNotSuccess(t *testing.T) {
 	t.Parallel()
 
-	// The trap comes after the child is started. A signal that reached the child
-	// before the shell had taken the trap out of it would be lost.
-	git := newStandIn(t, "forever >/dev/null 2>&1 &\ntrap 'echo cleaned; exit 0' TERM\necho $$ $! >&3\nwait")
+	// Only the child ends when it is asked, and that lets git go on. A trap that
+	// prints would depend on who gets the signal first: when the child is gone
+	// before the shell has got its own, the shell stops waiting and leaves at once.
+	// The child is started first, because it would ignore the request too.
+	git := newStandIn(t, "forever >/dev/null 2>&1 &\ntrap '' TERM\necho $$ $! >&3\nwait\necho cleaned")
 	ctx, cancel := context.WithCancel(t.Context())
 	got, pids := git.background(ctx, t, false)
 
@@ -536,7 +538,7 @@ func TestLeftoverAddsNothingToOutput(t *testing.T) {
 	t.Parallel()
 
 	git := newStandIn(t, `mkfifo ready
-(forever & trap 'echo late; exit 0' TERM; echo ready >ready; wait) &
+(forever & trap '' TERM; echo ready >ready; wait; echo late) &
 read -r line <ready
 echo $$ $! >&3
 echo done
