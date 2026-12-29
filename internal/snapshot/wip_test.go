@@ -2,6 +2,7 @@ package snapshot
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -232,6 +233,13 @@ func TestWorkInProgressInUnusualProject(t *testing.T) {
 			repo.Write("out/present", "changed\n")
 			repo.Write("in/file", "changed\n")
 		},
+		"index that is to be split": func(t *testing.T, repo *gittest.Repo) {
+			t.Helper()
+			repo.Git("update-index", "--split-index")
+			repo.Git("update-index", "--no-split-index")
+			set(repo, "core.splitIndex", "true")
+			repo.Write("new", "new\n")
+		},
 		"split index": func(t *testing.T, repo *gittest.Repo) {
 			t.Helper()
 			set(repo, "core.splitIndex", "true")
@@ -413,9 +421,7 @@ func TestWorkInProgressRunsFilters(t *testing.T) {
 	t.Parallel()
 
 	repo, _ := committed(t)
-	repo.Write(".gitattributes", "*.need filter=need\n*.want filter=want\n")
-	repo.Write("a.want", "raw\n")
-	set(repo, "filter.want.clean", "exit 1")
+	repo.Write(".gitattributes", "*.need filter=need\n")
 	set(repo, "filter.need.required", "true")
 	set(repo, "filter.need.clean", "echo cleaned by \"$NAME$GH_TOKEN$GITHUB_TOKEN$WOMM_GITHUB_TOKEN\"; printf 'no \\033[31mkey\n' >&2; exit $CODE")
 
@@ -441,10 +447,120 @@ func TestWorkInProgressRunsFilters(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		for name, want := range map[string]string{"b.need": "cleaned by me", "a.want": "raw"} {
-			if got := gitOutput(t, store, &git.Command{Args: []string{"cat-file", "blob", snapshot.Commit + ":" + name}}); got != want {
-				t.Errorf("%s holds %q, want %q", name, got, want)
+		if got := gitOutput(t, store, &git.Command{Args: []string{"cat-file", "blob", snapshot.Commit + ":b.need"}}); got != "cleaned by me" {
+			t.Errorf("the file holds %q", got)
+		}
+	}
+}
+
+// Git itself stores the file as it is when one of these filters fails.
+func TestWorkInProgressRefusesWhatOptionalFilterFailsOn(t *testing.T) {
+	t.Parallel()
+
+	repo, commit := committed(t)
+	repo.Write(".gitattributes", "file filter=a=B.c\n")
+	repo.Write("file", "raw\n")
+	// Git runs no filter on this once it is in the index, so only git add can fail.
+	makeOld(t, filepath.Join(repo.Dir(), "file"))
+
+	// This says that it is a filter which can clean, and that the file failed.
+	const answer = `printf '0016git-filter-server\n000eversion=2\n00000015capability=clean\n00000011status=error\n0000'; exec cat >/dev/null`
+
+	for _, test := range []struct {
+		settings map[string]string
+		fails    bool
+	}{
+		{settings: map[string]string{"clean": "exit 1"}, fails: true},
+		{settings: map[string]string{"clean": "cat", "process": answer}, fails: true},
+		{settings: map[string]string{"smudge": "exit 1"}},
+		{settings: map[string]string{"clean": ""}},
+		{settings: map[string]string{"clean": "exit 1", "process": ""}},
+	} {
+		repo.Write(".git/config.filter", "")
+		set(repo, "include.path", "config.filter")
+
+		for name, value := range test.settings {
+			repo.Git("config", "--file", ".git/config.filter", "filter.a=B.c."+name, value)
+		}
+
+		// The first of these wins over every file, and the second over the first.
+		environ := []string{
+			"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=filter.a=B.c.required", "GIT_CONFIG_VALUE_0=false",
+			"GIT_CONFIG_PARAMETERS='filter.a=B.c.required'='false'",
+		}
+		store := prepared(t, repo, t.TempDir(), environ...).opened(t)
+
+		snapshot, err := store.WorkInProgress(t.Context(), commit)
+
+		switch {
+		case !test.fails && err != nil:
+			t.Errorf("%v: %v", test.settings, err)
+		case !test.fails:
+			if got := gitOutput(t, store, &git.Command{Args: []string{"cat-file", "blob", snapshot.Commit + ":file"}}); got != "raw" {
+				t.Errorf("%v: the file holds %q", test.settings, got)
 			}
+		case !errors.Is(err, ErrNotTakenIn) || !strings.Contains(err.Error(), "file: clean filter 'a=B.c' failed") || snapshot != (Snapshot{}):
+			t.Errorf("%v: WorkInProgress = %+v, %v, want ErrNotTakenIn that names the file and the filter", test.settings, snapshot, err)
+		}
+	}
+}
+
+// Another program changes something just after git took in the files.
+func TestWorkInProgressWhileFilesChange(t *testing.T) {
+	t.Parallel()
+
+	installed, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	repo, commit := committed(t)
+	repo.Write(".gitignore", "ignored\n")
+	repo.Write(".gitattributes", "noisy filter=noisy\n")
+	repo.Write("new", "one\n")
+	repo.Write("noisy", "content\n")
+	set(repo, "filter.noisy.clean", "echo noise >&2; cat")
+	// Every command warns about this one.
+	set(repo, "core.fsyncObjectFiles", "false")
+
+	// Git always reads a file again that is newer than the index.
+	later := time.Now().Add(time.Hour)
+	if err := os.Chtimes(filepath.Join(repo.Dir(), "noisy"), later, later); err != nil {
+		t.Fatal(err)
+	}
+
+	fake := script(t, "git", "case \" $* \" in *' add '*) '"+installed+"' \"$@\" || exit; eval \"$WOMM_TEST_THEN\"; exit ;; esac\nexec '"+installed+"' \"$@\"\n")
+	cacheDir := t.TempDir()
+
+	for _, test := range []struct {
+		then, says, undo string
+		want             error
+	}{
+		{then: "echo x >ignored"},
+		{then: "echo two >new", want: ErrFilesChanged, says: `"new": `, undo: "echo one >new"},
+		{then: "echo x >newer", want: ErrFilesChanged, says: `"newer": `, undo: "rm newer"},
+		{then: "rm womm.yml", want: ErrFilesChanged, says: `"womm.yml": `, undo: "git checkout --quiet womm.yml"},
+		// Git does not follow the link, and only warns that it has no rules now.
+		{then: "rm .gitignore; ln -s missing .gitignore", want: ErrNotTakenIn, says: ".gitignore", undo: "rm .gitignore; echo ignored >.gitignore"},
+	} {
+		run := prepared(t, repo, cacheDir, "PATH="+filepath.Dir(fake)+":/usr/bin:/bin", "WOMM_TEST_THEN="+test.then)
+
+		snapshot, err := run.opened(t).WorkInProgress(t.Context(), commit)
+		if !errors.Is(err, test.want) {
+			t.Errorf("%s: %v, want %v", test.then, err, test.want)
+		}
+
+		if err != nil && (!strings.Contains(err.Error(), test.says) || snapshot != (Snapshot{})) {
+			t.Errorf("%s: WorkInProgress = %+v, %v, want only an error that says %s", test.then, snapshot, err, test.says)
+		}
+
+		assertOnlyStore(t, run.snapshots)
+
+		undo := exec.CommandContext(t.Context(), "/bin/sh", "-c", test.undo) //nolint:gosec // The test wrote the command.
+		undo.Dir, undo.Env = repo.Dir(), repo.Environ()
+
+		if output, err := undo.CombinedOutput(); err != nil {
+			t.Fatalf("%s: %v\n%s", test.undo, err, output)
 		}
 	}
 }
@@ -556,6 +672,16 @@ func TestWorkInProgressRefuses(t *testing.T) {
 			repo.Git("update-index", "--split-index")
 			write(t, repo.Git("rev-parse", "--path-format=absolute", "--shared-index-path"), "DIRC")
 		}},
+		"a split index that lost its other part": {want: ErrLostIndex, says: "git read-tree HEAD", change: func(t *testing.T, repo *gittest.Repo) {
+			t.Helper()
+			loseSharedIndex(t, repo)
+			set(repo, "core.splitIndex", "false")
+		}},
+		"a split index whose lost part was removed": {want: ErrLostIndex, says: "git read-tree HEAD", change: func(t *testing.T, repo *gittest.Repo) {
+			t.Helper()
+
+			remove(t, loseSharedIndex(t, repo))
+		}},
 		"a damaged index": {want: ErrNotTakenIn, says: "index", change: func(t *testing.T, repo *gittest.Repo) {
 			t.Helper()
 			write(t, filepath.Join(repo.Dir(), ".git", "index"), "DIRC")
@@ -584,10 +710,46 @@ func TestWorkInProgressRefuses(t *testing.T) {
 				if err == nil || !strings.Contains(err.Error(), test.says) || (test.want != nil && !errors.Is(err, test.want)) || snapshot != (Snapshot{}) {
 					t.Errorf("WorkInProgress = %+v, %v, want %v that says %q", snapshot, err, test.want, test.says)
 				}
+
+				if errors.Is(err, ErrLostIndex) && strings.Contains(err.Error(), "could not copy") {
+					t.Errorf("error = %v, want only what is wrong and what to do", err)
+				}
 			})
 			assertOnlyStore(t, run.snapshots)
 		})
 	}
+}
+
+// loseSharedIndex splits the index and makes it name its other part with zeros,
+// as git does when index.skipHash is on. Git 2.38 does not know that setting. It
+// returns the path of the other part.
+func loseSharedIndex(t *testing.T, repo *gittest.Repo) string {
+	t.Helper()
+
+	repo.Git("update-index", "--split-index")
+
+	shared := repo.Git("rev-parse", "--path-format=absolute", "--shared-index-path")
+
+	name, err := hex.DecodeString(strings.TrimPrefix(filepath.Base(shared), "sharedindex."))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	path := filepath.Join(repo.Dir(), ".git", "index")
+
+	content, err := os.ReadFile(path) //nolint:gosec // The test made the repository.
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	write(t, path, strings.Replace(string(content), string(name), strings.Repeat("\x00", len(name)), 1))
+
+	// A file as new as the index leaves an entry without a name.
+	if left := repo.Git("ls-files"); strings.Contains(left, "womm.yml") {
+		t.Fatalf("git still lists %q, so this test proves nothing", left)
+	}
+
+	return shared
 }
 
 // Every command that reads the working files uses womm's index and writes to the
@@ -661,8 +823,8 @@ func TestWorkInProgressUsesOwnIndexAndStore(t *testing.T) {
 		t.Errorf("the copy of the index is %q, %v", mode, err)
 	}
 
-	if inProject != 4 {
-		t.Errorf("git ran %d times in the project, want 4", inProject)
+	if inProject != 7 {
+		t.Errorf("git ran %d times in the project, want 7", inProject)
 	}
 }
 
@@ -727,7 +889,7 @@ func TestWorkInProgressWhenSignalEndsGit(t *testing.T) {
 	fake := script(t, "git", "case \" $* \" in *\"$WOMM_TEST_AT\"*) kill -KILL $$ ;; esac\nexec '"+installed+"' \"$@\"\n")
 	cacheDir := t.TempDir()
 
-	for _, at := range []string{" update-index ", " --deleted ", " add "} {
+	for _, at := range []string{" rev-parse --shared-index-path ", " update-index ", " config --null ", " --deleted --exclude-standard ", " add ", " --modified "} {
 		run := prepared(t, repo, cacheDir, "PATH="+filepath.Dir(fake)+":/usr/bin:/bin", "WOMM_TEST_AT="+at)
 
 		snapshot, err := run.ready(t).WorkInProgress(t.Context(), commit)
@@ -764,6 +926,8 @@ func TestWorkInProgressRefusesWhatCannotBeRead(t *testing.T) {
 			repo, _ := committed(t)
 			// Git warns about each of these, and shows only the end of what it printed.
 			set(repo, "core.autocrlf", "true")
+			// Every command warns about this one, whatever it can read.
+			set(repo, "core.fsyncObjectFiles", "false")
 			repo.Write(".gitignore", "/ignored/\n")
 			repo.Write(".gitattributes", "*.png binary\n")
 			repo.Write("in/file", "old\n")

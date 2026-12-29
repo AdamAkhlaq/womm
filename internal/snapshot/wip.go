@@ -37,9 +37,17 @@ var takingSettings = append([]string{
 	"filter.lfs.required=true",
 }, withoutHooks...)
 
+// sharedIndexPath asks for the other part of a split index. With true or false for
+// this setting, git would split or join the index first, and then name a part that
+// was never there or none. It takes any other word as if nothing were set.
+var sharedIndexPath = []string{"-c", "core.splitIndex=keep", "rev-parse", "--shared-index-path"}
+
 // withoutTokens hides the GitHub tokens from clean filters. They are programs of
 // the project, which never get a token from womm.
 var withoutTokens = []string{"GH_TOKEN=", "GITHUB_TOKEN=", "WOMM_GITHUB_TOKEN="}
+
+// requiredVariable holds the value of the settings from requiredFilters.
+const requiredVariable = "WOMM_FILTER_REQUIRED"
 
 // WorkInProgress returns the snapshot of the working files as they are on the
 // disk: every tracked file, staged or not, and every untracked one that git does
@@ -54,8 +62,8 @@ var withoutTokens = []string{"GH_TOKEN=", "GITHUB_TOKEN=", "WOMM_GITHUB_TOKEN="}
 // clean filters run on what git has to read. Nothing in the project changes but
 // the modification times of its object files.
 //
-// It returns ErrNotTakenIn, ErrLFSFile, ErrNestedRepository, or the errors of
-// Exact for HEAD and for the result.
+// It returns ErrNotTakenIn, ErrLFSFile, ErrNestedRepository, ErrFilesChanged,
+// ErrLostIndex, or the errors of Exact for HEAD and for the result.
 func (s *Store) WorkInProgress(ctx context.Context, head string) (Snapshot, error) {
 	current, err := s.Exact(ctx, head)
 	if err != nil {
@@ -96,17 +104,32 @@ func (s *Store) workingTree(ctx context.Context) (string, error) {
 	defer func() { _ = os.RemoveAll(folder) }()
 
 	index := filepath.Join(folder, "index")
-	if copyErr := s.copyIndex(ctx, folder, index); copyErr != nil {
+	if copyErr := s.copyIndex(ctx, folder, index); errors.Is(copyErr, ErrLostIndex) {
+		return "", copyErr
+	} else if copyErr != nil {
 		return "", fmt.Errorf("womm could not copy the project's index, in which git lists the tracked files: %w. If another program was changing it, try again. If not, make sure that you may read it, that `git status` works and that the disk is not full", copyErr)
 	}
 
-	submodules, err := s.prepareIndex(ctx, index)
+	submodules, usual, err := s.prepareIndex(ctx, index)
 	if err != nil {
 		return "", err
 	}
 
-	if _, _, addErr := s.take(ctx, index, nil, "add", "--all", "--sparse", "--no-warn-embedded-repo"); addErr != nil {
+	required, err := s.requiredFilters(ctx, index)
+	if err != nil {
+		return "", err
+	}
+
+	if readErr := s.checkReadable(ctx, index, usual); readErr != nil {
+		return "", readErr
+	}
+
+	if _, _, addErr := s.take(ctx, index, nil, append(required, "add", "--all", "--sparse", "--no-warn-embedded-repo")...); addErr != nil {
 		return "", addErr
+	}
+
+	if changedErr := s.checkUnchanged(ctx, index, usual); changedErr != nil {
+		return "", changedErr
 	}
 
 	// What is missing is looked for later, and gives a better error then.
@@ -173,11 +196,31 @@ func (s *Store) joinIndex(ctx context.Context, folder string, shared []os.DirEnt
 		}
 	}
 
+	var other []byte
+	if err == nil {
+		other, err = repository.Run(ctx, &git.Command{Args: sharedIndexPath})
+	}
+
+	if err == nil {
+		err = s.checkShared(other)
+	}
+
 	if err == nil {
 		_, err = repository.Run(ctx, &git.Command{Args: []string{"update-index", "--no-split-index"}})
 	}
 
 	return err
+}
+
+// checkShared returns ErrLostIndex when an index is split and does not say what
+// its other part is. Git gives that one a name of zeros then, and reads the index
+// without it and without an error.
+func (s *Store) checkShared(path []byte) error {
+	if strings.HasSuffix(strings.TrimSpace(string(path)), "."+strings.Repeat("0", s.hashLength)) {
+		return ErrLostIndex
+	}
+
+	return nil
 }
 
 // copyFile copies a file of the project's git directory to a new one, and returns
@@ -205,14 +248,25 @@ func copyFile(from, to string) (time.Time, error) {
 }
 
 // prepareIndex changes the copy of the index so that git looks at every tracked
-// file on the disk, and at no submodule. It returns the paths of the submodules.
-func (s *Store) prepareIndex(ctx context.Context, index string) ([]string, error) {
-	output, usual, err := s.take(ctx, index, nil, "ls-files", "-v", "--stage", "-z")
-	if err != nil {
-		return nil, err
+// file on the disk, and at no submodule. It returns the paths of the submodules,
+// and what git prints for people whatever it does, such as about a setting.
+func (s *Store) prepareIndex(ctx context.Context, index string) (submodules []string, usual string, err error) {
+	// The project may no longer have any file that could be the other part.
+	other, _, err := s.take(ctx, index, nil, sharedIndexPath...)
+	if err == nil {
+		err = s.checkShared(other)
 	}
 
-	var submodules, skipped, passedOver, unchanged []string
+	if err != nil {
+		return nil, "", err
+	}
+
+	output, usual, err := s.take(ctx, index, nil, "ls-files", "-v", "--stage", "-z")
+	if err != nil {
+		return nil, "", err
+	}
+
+	var skipped, passedOver, unchanged []string
 
 	for line := range strings.SplitSeq(strings.TrimSuffix(string(output), "\x00"), "\x00") {
 		facts, path, _ := strings.Cut(line, "\t")
@@ -237,7 +291,7 @@ func (s *Store) prepareIndex(ctx context.Context, index string) ([]string, error
 
 		switch {
 		case err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR):
-			return nil, fmt.Errorf("%w\n%w", ErrNotTakenIn, err)
+			return nil, "", fmt.Errorf("%w\n%w", ErrNotTakenIn, err)
 		case err != nil:
 			// This is outside a sparse checkout, or a submodule that was deleted.
 		case submodule && info.IsDir() && tag == "M":
@@ -262,17 +316,51 @@ func (s *Store) prepareIndex(ctx context.Context, index string) ([]string, error
 		}
 
 		if _, _, err := s.take(ctx, index, []byte(strings.Join(change.paths, "\x00")+"\x00"), "update-index", change.option, "-z", "--stdin"); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 	}
 
-	return submodules, s.checkReadable(ctx, index, usual)
+	return submodules, usual, nil
+}
+
+// requiredFilters returns the options that make git stop when a clean filter
+// fails, and not store the file as it is. They win over every setting of the
+// developer. A filter without a clean command leaves files alone, and git would
+// take that for a failure.
+func (s *Store) requiredFilters(ctx context.Context, index string) ([]string, error) {
+	output, _, err := s.take(ctx, index, nil, listSettings...)
+	if err != nil {
+		return nil, err
+	}
+
+	commands := map[string]string{}
+	for _, entry := range settingsIn(output) {
+		commands[entry.name] = entry.value
+	}
+
+	var options []string
+
+	for name, command := range commands {
+		filter, isClean := strings.CutSuffix(name, ".clean")
+		if !isClean {
+			filter, _ = strings.CutSuffix(name, ".process")
+		} else if _, both := commands[filter+".process"]; both {
+			continue // Git uses only the other one.
+		}
+
+		if strings.HasPrefix(name, "filter.") && filter != name && command != "" {
+			// With -c the name could not have an equals sign in it.
+			options = append(options, "--config-env="+filter+".required="+requiredVariable)
+		}
+	}
+
+	return options, nil
 }
 
 // checkReadable returns ErrNotTakenIn when git cannot look at a folder or a file.
 // Git add only prints a warning then, among those of filters and about line
 // endings, and goes on without it. This looks at the same places and runs no
-// filter. The usual words are what git prints anyway, such as about a setting.
+// filter.
 func (s *Store) checkReadable(ctx context.Context, index, usual string) error {
 	_, printed, err := s.take(ctx, index, nil, "ls-files", "--others", "--deleted", "--exclude-standard", "-z")
 	if err == nil && printed != "" && printed != usual {
@@ -280,6 +368,27 @@ func (s *Store) checkReadable(ctx context.Context, index, usual string) error {
 	}
 
 	return err
+}
+
+// checkUnchanged returns ErrFilesChanged when the files on the disk are no longer
+// those in the index, or an error of checkReadable. Git runs a clean filter here
+// for a file whose times say too little, and the words of that one do not count. To
+// git, a file that is gone is a modified one too.
+func (s *Store) checkUnchanged(ctx context.Context, index, usual string) error {
+	changed, printed, err := s.take(ctx, index, nil, "ls-files", "--others", "--modified", "--exclude-standard", "-z")
+	if err == nil && printed != usual {
+		err = s.checkReadable(ctx, index, usual)
+	}
+
+	if err != nil {
+		return err
+	}
+
+	if first, _, found := strings.Cut(string(changed), "\x00"); found {
+		return fmt.Errorf("%.*q: %w", maxPathLength, first, ErrFilesChanged)
+	}
+
+	return nil
 }
 
 // take runs a git command in the project that uses womm's copy of the index and
@@ -291,7 +400,7 @@ func (s *Store) take(ctx context.Context, index string, stdin []byte, args ...st
 	}
 
 	output, err = s.project.Run(ctx, &git.Command{
-		Args: append(options, args...), Env: slices.Concat(s.objects(), withoutTokens, []string{"GIT_INDEX_FILE=" + index}),
+		Args: append(options, args...), Env: slices.Concat(s.objects(), withoutTokens, []string{"GIT_INDEX_FILE=" + index, requiredVariable + "=true"}),
 		Stdin: stdin, Stderr: &printed,
 	})
 

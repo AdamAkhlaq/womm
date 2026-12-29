@@ -36,7 +36,11 @@ var (
 	// or that the project is too shallow to find it.
 	ErrNoSharedHistory = errors.New("git cannot find the history that both have in common, so it cannot merge them. If the project is a shallow clone, made with --depth, run `git fetch --unshallow origin` in it and try again. Otherwise check that the base is the right one, or use --base none to test the commit exactly as it is")
 	// ErrNotTakenIn means that git could not take in the working files.
-	ErrNotTakenIn = errors.New("git could not take in the working files as they are. Correct what git reports, or have git ignore the file, and try again")
+	ErrNotTakenIn = errors.New("git could not take in the working files as they are. Correct what git reports, or have git ignore the file, and try again. If a clean filter failed, `git config --show-origin --get-regexp ^filter` shows its command and where it is set. womm stops there even if git itself would store the file unfiltered")
+	// ErrFilesChanged means that the working files changed while git took them in.
+	ErrFilesChanged = errors.New("this file changed, appeared or went away while womm was reading the working files, so what womm read is not what is there now. Wait until nothing writes to them, such as an editor or a build, or have git ignore what is written, and try again")
+	// ErrLostIndex means that git has lost part of the project's index.
+	ErrLostIndex = errors.New("the project's index, in which git lists the tracked files, is split in two and has lost its larger part. Git has a fault that causes this when `index.skipHash`, which `feature.manyFiles` turns on, meets `core.splitIndex`. Run `git config index.skipHash false` and then `git read-tree HEAD`, which keeps your files and forgets only what was staged. Then try again")
 	// ErrLFSFile means that git had to read a file that belongs to Git LFS.
 	ErrLFSFile = errors.New("a working file belongs to Git LFS, as the attribute `filter=lfs` says, and womm cannot test such files. Take `filter=lfs` off its line in .gitattributes, so that git itself stores the file, and try again. If the repository needs Git LFS, run its checks in cloud CI instead")
 	// ErrNestedRepository means that an untracked folder is a repository of its
