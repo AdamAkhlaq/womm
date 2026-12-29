@@ -73,7 +73,14 @@ type fixture struct {
 func setUp(t *testing.T, c *config.Config) *fixture {
 	t.Helper()
 
-	root, logs, home := t.TempDir(), t.TempDir(), t.TempDir()
+	logs, home := t.TempDir(), t.TempDir()
+
+	// The path of a clean copy has no link in it either.
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	c.Env.Set = map[string]string{"LIFELINE": lifeline}
 
 	env, err := runenv.New([]string{"PATH=/usr/bin:/bin", "HOME=" + home}, c.Env, nil, runenv.Run{ID: runID, Root: root})
@@ -91,7 +98,7 @@ func setUp(t *testing.T, c *config.Config) *fixture {
 		t.Fatal(err)
 	}
 
-	pipe, err := os.OpenFile(ready, os.O_RDWR, 0) //nolint:gosec // the test chose the path
+	pipe, err := os.OpenFile(ready, os.O_RDWR, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
