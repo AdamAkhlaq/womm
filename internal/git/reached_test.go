@@ -8,7 +8,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/AdamAkhlaq/womm/internal/gittest"
 )
@@ -20,6 +22,7 @@ import (
 //	disk/work/other      a linked worktree of it, on the branch other
 //	disk/work/separate   its git directory is disk/store
 //	disk/work/dotgit     its .git is a link to disk/dotgit
+//	disk/work/named      its core.worktree names its own folder
 //	home/work            a link to disk/work
 //	home/project         a link to disk/work/project
 //	home/near/project    another link to it
@@ -55,6 +58,10 @@ func newLinked(t *testing.T) *linked {
 	repo.Git("init", "--quiet", "--initial-branch="+gittest.Branch, "--separate-git-dir="+filepath.Join(disk, "store"), filepath.Join(disk, "work", "separate"))
 	repo.Git("init", "--quiet", "--initial-branch="+gittest.Branch, filepath.Join(disk, "work", "dotgit"))
 
+	named := filepath.Join(disk, "work", "named")
+	repo.Git("init", "--quiet", "--initial-branch="+gittest.Branch, named)
+	repo.Git("-C", named, "config", "core.worktree", named)
+
 	// Git resolves links in the home folder when it reads "~" in a condition.
 	home, err := filepath.EvalSymlinks(valueOf(repo.Environ(), "HOME"))
 	if err != nil {
@@ -66,6 +73,8 @@ func newLinked(t *testing.T) *linked {
 	if err := errors.Join(
 		os.Rename(filepath.Join(disk, "work", "dotgit", ".git"), filepath.Join(disk, "dotgit")),
 		os.Symlink(filepath.Join(disk, "dotgit"), filepath.Join(disk, "work", "dotgit", ".git")),
+		os.Mkdir(filepath.Join(disk, "work", "dotgit", "sub"), 0o700),
+		os.Mkdir(filepath.Join(named, "sub"), 0o700),
 		os.Mkdir(near, 0o700),
 		os.Symlink(filepath.Join(disk, "work"), filepath.Join(home, "work")),
 		os.Symlink(repo.Dir(), filepath.Join(home, "project")),
@@ -127,6 +136,7 @@ func TestSettingsAreThoseOfTheShell(t *testing.T) {
 	direct := append([]string{"branch"}, worktree...)
 	through := func(names ...string) []string { return slices.Sorted(slices.Values(append(names, direct...))) }
 	work := []string{"capitals", "stars", "work"}
+	dotgit := slices.Sorted(slices.Values(append([]string{"branch"}, work...)))
 	elsewhere := gittest.New(t)
 
 	for _, test := range []struct {
@@ -139,7 +149,13 @@ func TestSettingsAreThoseOfTheShell(t *testing.T) {
 		{"subfolder", "HOME/work/project/sub", "", direct},
 		{"worktree", "HOME/work/other", "", worktree},
 		{"separate git directory", "HOME/work/separate", "", []string{"branch"}},
-		{".git is a link", "HOME/work/dotgit", "", slices.Sorted(slices.Values(append([]string{"branch"}, work...)))},
+		{".git is a link", "HOME/work/dotgit", "", dotgit},
+		{".git is a link, subfolder", "HOME/work/dotgit/sub", "", []string{"branch", "real"}},
+		{".git is a link, make -C", "HOME/work/dotgit/sub", "HOME/work/dotgit", dotgit},
+		{"make -C", "HOME/work/project/sub", "HOME/work/project", through(work...)},
+		{"make -C in a worktree", "DISK/work/other", "HOME/work", worktree},
+		{"core.worktree", "HOME/work/named", "", []string{"branch", "capitals", "real", "stars", "work"}},
+		{"core.worktree, make -C", "HOME/work/named/sub", "HOME/work/named", []string{"branch", "real"}},
 		{"PWD unset", "HOME/work/project", "unset", direct},
 		{"PWD is another folder", "HOME/work/project", "HOME", direct},
 		{"PWD is another repository", "HOME/work/project", elsewhere.Dir(), direct},
@@ -187,23 +203,79 @@ func TestSettingsAreThoseOfTheShell(t *testing.T) {
 
 // Without following the link first, the ".." would lead to a folder that is not
 // there.
-func TestDiscoverRelativeFolder(t *testing.T) {
+func TestDiscoverFollowsLinkBeforeDots(t *testing.T) {
 	project := newLinked(t)
 	t.Chdir(project.home)
 
-	repository, err := find(t, project.Environ()).Discover(t.Context(), "near/project/../other")
-	if want := filepath.Join(project.disk, "work", "other"); err != nil || repository.Root != want {
-		t.Errorf("found %+v, %v, want %s", repository, err, want)
+	const folder = "near/project/../other"
+
+	git := find(t, project.Environ())
+
+	for _, given := range []string{folder, project.home + "/" + folder} {
+		repository, err := git.Discover(t.Context(), given)
+		if want := filepath.Join(project.disk, "work", "other"); err != nil || repository.Root != want {
+			t.Errorf("%s: found %+v, %v, want %s", given, repository, err, want)
+		}
+	}
+
+	repository, err := git.Discover(t.Context(), "project")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The current folder is another one by the time that git runs.
+	if _, err := repository.Run(t.Context(), &Command{Args: []string{"rev-parse", "HEAD"}}); err != nil {
+		t.Errorf("found by a relative path: %v", err)
 	}
 }
 
-func TestDiscoverWithoutGitDirectoryInTheAnswer(t *testing.T) {
+func TestDiscoverInRemovedFolder(t *testing.T) {
+	git := find(t, gittest.Environ(t))
+	gone := filepath.Join(t.TempDir(), "gone")
+
+	if err := os.Mkdir(gone, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Chdir(gone)
+
+	if err := os.Remove(gone); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := git.Discover(t.Context(), "."); err == nil || !strings.Contains(err.Error(), "could not find the current folder") {
+		t.Errorf("error = %v, want one about the current folder", err)
+	}
+}
+
+// The link is turned to another repository before each command that Discover runs.
+func TestDiscoverRefusesTwoRepositories(t *testing.T) {
 	t.Parallel()
 
-	git := newStandIn(t, `case "$*" in *--is-bare-repository*) printf 'false\nfalse\ntrue\nfalse\n' ;; *) echo /somewhere ;; esac`)
+	project := newLinked(t)
+	other := gittest.New(t)
+	git := find(t, project.Environ())
 
-	if repository, err := git.Discover(t.Context(), t.TempDir()); err == nil || !strings.Contains(err.Error(), "rev-parse") {
-		t.Errorf("found %+v, %v, want an error", repository, err)
+	for start := 1; start <= 4; start++ {
+		link := filepath.Join(project.home, fmt.Sprintf("turned-%d", start))
+		if err := os.Symlink(project.Dir(), link); err != nil {
+			t.Fatal(err)
+		}
+
+		count := filepath.Join(t.TempDir(), "count")
+		turning := &Repository{git: git}
+		useScript(t, turning, fmt.Sprintf(`printf x >> '%s'
+if [ $(wc -c < '%s') -eq %d ]; then rm '%s' && ln -s '%s' '%s' || exit 99; fi
+exec '%s' "$@"
+`, count, count, start, link, other.Dir(), link, git.path))
+
+		if repository, err := turning.git.Discover(t.Context(), link); !errors.Is(err, ErrMoved) {
+			t.Errorf("turned before command %d: found %+v, %v, want ErrMoved", start, repository, err)
+		}
+
+		if resolved, err := filepath.EvalSymlinks(link); err != nil || resolved != other.Dir() {
+			t.Errorf("Discover ran fewer than %d commands, so this test shows nothing: %q, %v", start, resolved, err)
+		}
 	}
 }
 
@@ -264,9 +336,11 @@ func TestRunRefusesAnotherRepository(t *testing.T) {
 	refused := func(when, script string) {
 		t.Helper()
 
-		output, err := repository.Run(t.Context(), &Command{Args: []string{"-c", "alias.work=!" + script, "work"}})
-		if !errors.Is(err, ErrMoved) || exitedWith(err, 1) || len(output) != 0 {
-			t.Errorf("%s: %q, %v, want ErrMoved alone", when, output, err)
+		printed := "from before"
+
+		output, err := repository.Run(t.Context(), &Command{Args: []string{"-c", "alias.work=!" + script, "work"}, Stderr: &printed})
+		if !errors.Is(err, ErrMoved) || errors.Is(err, ErrNotRepository) || exitedWith(err, 1) || len(output) != 0 || printed != "" {
+			t.Errorf("%s: %q, %q, %v, want ErrMoved alone", when, output, printed, err)
 		} else if !strings.Contains(err.Error(), link) || !strings.Contains(err.Error(), repository.GitDir) {
 			t.Errorf("%s: %q does not name both paths", when, err)
 		}
@@ -279,7 +353,7 @@ func TestRunRefusesAnotherRepository(t *testing.T) {
 		}
 	}
 
-	refused("while git succeeds", "echo out; "+turn)
+	refused("while git succeeds", "echo out; echo err >&2; "+turn)
 	refused("before git starts", "echo ran >'"+marker+"'")
 	assertMissing(t, marker, "git was started")
 
@@ -287,12 +361,34 @@ func TestRunRefusesAnotherRepository(t *testing.T) {
 		t.Errorf("HEAD = %+v, %v, want the project's own %s", head, headErr, project.commit)
 	}
 
+	// That womm was told to stop, or that something may still run, says more than
+	// what became of the path.
+	turning := &Command{Args: []string{"-c", "alias.work=!echo out; " + turn, "work"}}
+	ended, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	if output, stopErr := repository.Run(ended, turning); !errors.Is(stopErr, ErrStopped) || len(output) != 0 {
+		t.Errorf("stopped before git starts: %q, %v, want ErrStopped alone", output, stopErr)
+	}
+
 	back()
 
-	// That womm was told to stop says more than what became of the path.
 	ending := &lateContext{Context: t.Context(), late: func() error { return context.Canceled }}
-	if _, stopErr := repository.Run(ending, &Command{Args: []string{"-c", "alias.work=!" + turn, "work"}}); !errors.Is(stopErr, ErrStopped) {
-		t.Errorf("stopped: %v, want ErrStopped", stopErr)
+	if output, stopErr := repository.Run(ending, turning); !errors.Is(stopErr, ErrStopped) || len(output) != 0 {
+		t.Errorf("stopped: %q, %v, want ErrStopped alone", output, stopErr)
+	}
+
+	back()
+
+	stuck := *repository.git
+	stuck.stopDelay = time.Millisecond
+	stuck.group = grouper{limit: time.Millisecond, kill: neverGoneAnswering(func(int, syscall.Signal) error { return nil })}
+
+	left := *repository
+	left.git = &stuck
+
+	if output, leftErr := left.Run(t.Context(), turning); !errors.Is(leftErr, ErrStillRunning) || len(output) != 0 {
+		t.Errorf("something may still run: %q, %v, want ErrStillRunning alone", output, leftErr)
 	}
 
 	back()

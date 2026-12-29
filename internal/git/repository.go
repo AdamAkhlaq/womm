@@ -1,7 +1,6 @@
 package git
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -34,8 +33,9 @@ type Repository struct {
 	// Shallow is true when part of the history is missing.
 	Shallow bool
 
-	// reached is GitDir as git would name it in the folder that Discover was
-	// given, with the links that led there. It is empty in a bare repository.
+	// reached is GitDir as git holds it when the developer starts it in the folder
+	// that Discover was given, which can have links in it. It is empty in a bare
+	// repository.
 	reached string
 }
 
@@ -57,7 +57,9 @@ func (g *Git) Bare(dir string, settings ...string) *Repository {
 // Discover finds the repository that a folder is in. It returns
 // ErrNotRepository, ErrBareRepository, ErrInsideGitDir or ErrOutsideWorkTree
 // when the folder is not in a working tree, and a CommandError when git refuses
-// the repository, for example because another user owns it.
+// the repository, for example because another user owns it. It returns ErrMoved
+// when the path leads to another folder at the end than at the start, since the
+// answers could then be from two repositories.
 //
 // Give it the folder as the developer reached it, as os.Getwd does, and not with
 // symbolic links resolved: settings can depend on that. See Repository.Run.
@@ -67,9 +69,11 @@ func (g *Git) Discover(ctx context.Context, folder string) (*Repository, error) 
 		return nil, fmt.Errorf("could not find the current folder: %w. Change to a folder that exists and try again", err)
 	}
 
-	// A path can hold a line break, so it comes last, and one to a command.
+	// Without an error this is some folder, and git reports the error better.
+	before, _ := os.Stat(folder)
+
 	facts, err := g.Run(ctx, &Command{Dir: folder, Args: []string{
-		"rev-parse", "--is-bare-repository", "--is-inside-git-dir", "--is-inside-work-tree", "--is-shallow-repository", "--git-dir",
+		"rev-parse", "--is-bare-repository", "--is-inside-git-dir", "--is-inside-work-tree", "--is-shallow-repository",
 	}})
 	if exitedWith(err, 128) {
 		err = explainNoRepository(folder, err)
@@ -84,13 +88,6 @@ func (g *Git) Discover(ctx context.Context, folder string) (*Repository, error) 
 		return nil, unexpectedOutput("rev-parse", facts)
 	}
 
-	_, last, _ := bytes.Cut(facts, fmt.Appendf(nil, "%t\n%t\n%t\n%t\n", bare, inGitDir, inWorkTree, shallow))
-
-	reached := withoutLineEnd(last)
-	if reached == "" {
-		return nil, unexpectedOutput("rev-parse", facts)
-	}
-
 	switch {
 	case bare:
 		return nil, fmt.Errorf("%q: %w", folder, ErrBareRepository)
@@ -100,9 +97,9 @@ func (g *Git) Discover(ctx context.Context, folder string) (*Repository, error) 
 		return nil, fmt.Errorf("%q: %w", folder, ErrOutsideWorkTree)
 	}
 
-	// In the top folder git answers ".git".
-	repository := &Repository{git: g, Shallow: shallow, reached: below(folder, reached)}
+	repository := &Repository{git: g, Shallow: shallow}
 
+	// One path to a command, because a path can hold a line break.
 	for flag, path := range map[string]*string{
 		"--show-toplevel":  &repository.Root,
 		"--git-dir":        &repository.GitDir,
@@ -119,7 +116,51 @@ func (g *Git) Discover(ctx context.Context, folder string) (*Repository, error) 
 		}
 	}
 
+	reached, configErr := repository.reachedFrom(ctx, folder)
+	if configErr != nil {
+		return nil, configErr
+	}
+
+	repository.reached = reached
+
+	if after, _ := os.Stat(folder); !os.SameFile(before, after) {
+		return nil, fmt.Errorf("%q: %w", folder, ErrMoved)
+	}
+
 	return repository, nil
+}
+
+// reachedFrom returns the path by which git holds the git directory when it is
+// started in a folder. Git goes to the top folder and holds ".git" there, which
+// it takes to be below PWD if PWD leads to the top folder. It holds the path
+// without links when ".git" is a file, and below the top folder when
+// core.worktree is set. The decision note has the measurements.
+func (r *Repository) reachedFrom(ctx context.Context, folder string) (string, error) {
+	const name = ".git"
+
+	if !sameFolder(below(r.Root, name), r.GitDir) {
+		return r.GitDir, nil
+	}
+
+	if sameFolder(folder, r.Root) {
+		return below(folder, name), nil
+	}
+
+	_, err := r.git.Run(ctx, &Command{Dir: folder, Args: []string{"config", "--get", "core.worktree"}})
+	if err == nil {
+		return r.GitDir, nil
+	}
+
+	if !exitedWith(err, 1) {
+		return "", err
+	}
+
+	// PWD can be left over from the program that started womm, such as make -C.
+	if pwd := r.Variable("PWD"); filepath.IsAbs(pwd) && sameFolder(pwd, r.Root) {
+		return below(pwd, name), nil
+	}
+
+	return below(r.Root, name), nil
 }
 
 // absolute is filepath.Abs without cleaning the result, which would remove ".."
@@ -139,10 +180,6 @@ func absolute(folder string) (string, error) {
 
 // below joins two paths as git does, without changing either.
 func below(folder, path string) string {
-	if filepath.IsAbs(path) {
-		return path
-	}
-
 	return strings.TrimSuffix(folder, "/") + "/" + path
 }
 
@@ -307,27 +344,44 @@ func (r *Repository) symbolicRef(ctx context.Context, name string) (string, erro
 //
 // Git is told the git directory by the path that the developer took, so that a
 // condition such as `includeIf "gitdir:~/work/"` holds here when it holds in
-// their shell, also when ~/work is a link. In a Dir below Root git uses the path
-// without links, there as here. It returns ErrMoved, and never output that could
-// be another repository's, when that path no longer leads to GitDir, before git
-// runs or once it has.
+// their shell, also when ~/work is a link. With a Dir below Root git uses the path
+// without links.
+//
+// It returns ErrMoved when that path does not lead to GitDir, before git runs or
+// once it has. ErrStopped and ErrStillRunning come before that. In each case
+// there is no output, which could be another repository's.
 func (r *Repository) Run(ctx context.Context, command *Command) ([]byte, error) {
 	if r.reached == "" {
 		return r.runAt(ctx, r.GitDir, command)
 	}
 
-	if err := r.confirmReached(); err != nil {
+	var (
+		output []byte
+		err    error
+	)
+
+	moved := r.confirmReached()
+	if moved == nil {
+		output, err = r.runAt(ctx, r.reached, command)
+		moved = r.confirmReached()
+	} else {
+		_, err = r.git.interruption(ctx, false)
+	}
+
+	if moved == nil {
+		return output, err
+	}
+
+	if command.Stderr != nil {
+		*command.Stderr = ""
+	}
+
+	// Any other error is left out, because an exit code can be an answer too.
+	if errors.Is(err, ErrStopped) || errors.Is(err, ErrStillRunning) {
 		return nil, err
 	}
 
-	output, err := r.runAt(ctx, r.reached, command)
-
-	// An exit code can be an answer too, so this also goes before a CommandError.
-	if moved := r.confirmReached(); moved != nil && !errors.Is(err, ErrStopped) && !errors.Is(err, ErrStillRunning) {
-		return nil, moved
-	}
-
-	return output, err
+	return nil, moved
 }
 
 func (r *Repository) confirmReached() error {

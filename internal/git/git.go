@@ -139,7 +139,8 @@ type Command struct {
 	Network bool
 	// Stderr, unless it is nil, receives the end of what git printed on standard
 	// error, also when git succeeds. It is what CommandError.Stderr holds when git
-	// fails, and as clean. It is for people to read.
+	// fails, and as clean. It is for people to read, and whoever prints it has to
+	// make control characters visible, as for a CommandError.
 	Stderr *string
 }
 
