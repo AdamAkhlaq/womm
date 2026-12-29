@@ -92,27 +92,54 @@ func (s *summary) kept(stderr io.Writer, outcome *run.Outcome) {
 		return
 	}
 
-	what := standing(outcome.KeptCopy)
-	// Otherwise it could end the line.
-	path := strings.NewReplacer("\n", "^J", "\t", "^I").Replace(outcome.KeptCopy)
-
-	switch {
-	case what == "":
+	switch left := leftAt(outcome); {
+	case left.what == "":
 		s.print("No clean copy was kept: something moved or removed it. womm does not remove one that was moved\n")
 
 		return
-	case what != aFolder || isLost(record.Changed) || isLost(record.ChangedAtEnd):
-		s.print("Kept what is now in the place of the clean copy, %s: %s\n", what, path)
+	case !left.isCopy:
+		s.print("%s\n", left)
 	case len(s.subject.Config.Copy) > 0:
-		s.print("Kept the clean copy, with the `copy` files and any secrets in them: %s\n", path)
+		s.print("Kept the clean copy, with the `copy` files and any secrets in them: %s\n", left.shown())
 	default:
-		s.print("Kept the clean copy: %s\n", path)
+		s.print("Kept the clean copy: %s\n", left.shown())
 	}
 
 	s.print("The next run in this folder removes it\n")
 }
 
 const aFolder = "a folder"
+
+// left is what is at the path of the clean copy after a run that was to keep it.
+type left struct {
+	path string
+	// what is empty if there is nothing.
+	what string
+	// isCopy is true if what is there passes for the clean copy.
+	isCopy bool
+}
+
+// leftAt alone decides what passes for the clean copy, for every output. Another
+// folder does if no comparison of the files saw it, because nothing here can ask
+// whether the folder is still the one that womm made.
+func leftAt(outcome *run.Outcome) left {
+	what, record := standing(outcome.KeptCopy), outcome.Record
+
+	return left{
+		path: outcome.KeptCopy, what: what,
+		isCopy: what == aFolder && !isLost(record.Changed) && !isLost(record.ChangedAtEnd),
+	}
+}
+
+// shown returns the path so that nothing in it ends the line.
+func (l left) shown() string {
+	return strings.NewReplacer("\n", "^J", "\t", "^I").Replace(l.path)
+}
+
+// String says what is there if it is not the clean copy.
+func (l left) String() string {
+	return fmt.Sprintf("Kept what is now in the place of the clean copy, %s: %s", l.what, l.shown())
+}
 
 // standing says what is at a path, and nothing if that is nothing. It follows no
 // link.

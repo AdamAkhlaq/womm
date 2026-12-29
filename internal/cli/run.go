@@ -21,7 +21,7 @@ var (
 
 // runFlags are the flags of a run.
 type runFlags struct {
-	noMark, keep bool
+	noMark, keep, json bool
 	// base is nil if the flag was not given.
 	base *string
 }
@@ -29,6 +29,7 @@ type runFlags struct {
 func (f *runFlags) addTo(flags *flag.FlagSet) {
 	onOff(flags, "no-mark", &f.noMark)
 	onOff(flags, "keep", &f.keep)
+	onOff(flags, "json", &f.json)
 	flags.Func("base", errBase.Error(), func(value string) error {
 		switch {
 		case f.base != nil:
@@ -72,6 +73,10 @@ func runChecks(ctx context.Context, flags *runFlags, process *Process) int {
 		report(process.Stderr, "this build cannot mark a commit yet, so nothing was run. Use `womm --no-mark` to run the checks without marking.\n")
 
 		return exitUsage
+	}
+
+	if flags.json {
+		return runForScript(ctx, flags, process)
 	}
 
 	return conduct(ctx, flags, process, process.Stdout).code
@@ -173,13 +178,18 @@ func release(lock interface{ Release() error }, outcome *run.Outcome) {
 // reportEnd says why a run came to no result, if it did not. The cause is why womm
 // was told to stop, or nil. An error that says no more than that is not shown.
 func reportEnd(stderr io.Writer, err, cause error) {
-	if err != nil && (!errors.Is(err, git.ErrStopped) || errors.Is(err, git.ErrStillRunning)) {
+	if err != nil && !cameFromStop(err) {
 		report(stderr, "%s\n", sentence(err))
 	}
 
 	if cause != nil {
 		report(stderr, "stopped (%v), so no result counts. Run womm again to start over.\n", cause)
 	}
+}
+
+// cameFromStop reports whether an error came from the stop and needs no showing.
+func cameFromStop(err error) bool {
+	return errors.Is(err, git.ErrStopped) && !errors.Is(err, git.ErrStillRunning)
 }
 
 // sentence returns the text of an error with one full stop at its end, or none after
