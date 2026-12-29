@@ -53,7 +53,9 @@ The first two happen also when the engine panics, and the panic goes on to the c
 
 **The first stop does not stop the removal,** whether it is the end of the context or the closed channel. Only when both have ended does womm leave the rest of the copy. It can hold the `copy` files, and the warning says so. The next run removes it. `cleancopy.Create` removes an unfinished copy of its own whatever has ended.
 
-**The same holds for a copy that an earlier run left.** One stop at the start of a run lets womm finish removing it, although the run is already over, because it holds the same secrets. After the second stop the rest stays, and that is a warning as well as the error of the run, since the command does not show why a run was interrupted. This warning always names the `copy` files, as womm does not know what the config of the earlier run was.
+**The same holds for a copy that an earlier run left.** One stop once `Test` has begun lets womm finish removing it, although the run is already over, because it holds the same secrets. After the second stop the rest stays. Whenever something is still there and the run was stopped in either way, that is a warning as well as the error of the run, also when it could not be removed for another reason, since the command does not show why a run was interrupted. This warning always names the `copy` files, as womm does not know what the config of the earlier run was.
+
+**A stop while `Choose` still reads the project** leaves an old copy as it was, and says nothing about it. womm has not touched the copy by then, and a deletion that can take long should not begin after womm was told to stop. The next run removes it.
 
 **A check that moves the copy away** fails the run, because `Verify` then says that the copy itself was removed or replaced. womm removes only what is at the copy's own path, so what the check moved stays where it put it, with the `copy` files.
 
