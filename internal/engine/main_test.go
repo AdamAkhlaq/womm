@@ -10,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/AdamAkhlaq/womm/internal/command"
 	"github.com/AdamAkhlaq/womm/internal/config"
@@ -108,28 +109,52 @@ func setUp(t *testing.T, c *config.Config) *fixture {
 	stopNow, stop := context.WithCancel(context.Background())
 	t.Cleanup(stop)
 
-	return &fixture{
+	f := &fixture{
 		Config: c, Root: root, Env: env, Logs: log, StopNow: stopNow.Done(),
-		stop:    stop,
-		execute: command.Run,
-		ready:   bufio.NewReader(pipe),
+		stop:  stop,
+		ready: bufio.NewReader(pipe),
 	}
+
+	// A command without the channel would never end in some tests.
+	f.execute = func(ctx context.Context, c command.Command) command.Result {
+		if c.StopNow != f.StopNow {
+			t.Errorf("%q was not given the channel that stops it at once", c.Text)
+
+			c.StopNow = f.StopNow
+		}
+
+		return command.Run(ctx, c)
+	}
+
+	return f
 }
 
 func (f *fixture) run(ctx context.Context) *Record {
 	return newRun(&f.Input, f.execute).run(ctx)
 }
 
-// waiting returns the process id of the command that runs waits.
+// waiting returns the process id of the command that runs waits. The limit only
+// ends a broken test.
 func (f *fixture) waiting(t *testing.T) int {
 	t.Helper()
 
-	var pid int
-	if _, err := fmt.Fscanln(f.ready, &pid); err != nil {
-		t.Fatal(err)
-	}
+	pids := make(chan int, 1)
 
-	return pid
+	go func() {
+		var pid int
+		if _, err := fmt.Fscanln(f.ready, &pid); err == nil {
+			pids <- pid
+		}
+	}()
+
+	select {
+	case pid := <-pids:
+		return pid
+	case <-time.After(20 * time.Second):
+		t.Fatal("the command did not start")
+
+		return 0
+	}
 }
 
 func all(r *Record) []*Result {

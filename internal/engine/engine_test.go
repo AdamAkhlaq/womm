@@ -189,7 +189,7 @@ func TestInterruptionDuringAfter(t *testing.T) {
 func TestAfterOutlivesAnInterruption(t *testing.T) {
 	t.Parallel()
 
-	f := setUp(t, &config.Config{After: []string{"true", "true"}})
+	f := setUp(t, &config.Config{Checks: []config.Check{{Name: "a"}}, After: []string{"true", "true"}})
 	ctx, cancel := context.WithCancel(t.Context())
 	f.execute = func(ctx context.Context, c command.Command) command.Result {
 		cancel()
@@ -197,7 +197,7 @@ func TestAfterOutlivesAnInterruption(t *testing.T) {
 		return command.Run(ctx, c)
 	}
 
-	expect(t, f.run(ctx), RunInterrupted, "after 1 passed, after 2 passed")
+	expect(t, f.run(ctx), RunInterrupted, "check a not started, after 1 passed, after 2 passed")
 }
 
 // Nothing of before has begun, so there is nothing to clear up.
@@ -273,6 +273,160 @@ func TestAFailureDuringAnInterruptionStays(t *testing.T) {
 	}
 
 	expect(t, f.run(ctx), RunInterrupted, "before 1 failed, before 2 blocked by before 1")
+}
+
+func TestInterruptionDuringFinish(t *testing.T) {
+	t.Parallel()
+
+	for _, atOnce := range []bool{false, true} {
+		f := setUp(t, &config.Config{})
+		ctx, cancel := context.WithCancel(t.Context())
+		t.Cleanup(cancel)
+
+		progress := make(chan Result, 2)
+		f.Progress = progress
+		result := Result{Command: runlog.Setup(), State: NotStarted}
+		newRun(&f.Input, f.execute).one(ctx, &result, command.Command{Text: "true", Dir: f.Root}, func(_ context.Context, result *Result) {
+			result.Output = "kept"
+
+			if atOnce {
+				f.stop()
+			} else {
+				cancel()
+			}
+		})
+
+		close(progress)
+		<-progress
+
+		if told := <-progress; result.State != Interrupted || result.Output != "" || told != result {
+			t.Errorf("result = %+v, told %+v, want an interruption", result, told)
+		}
+	}
+}
+
+// countdown is a context that ends when it has been asked a number of times.
+type countdown struct {
+	context.Context //nolint:containedctx // it is one itself
+
+	left int
+}
+
+func (c *countdown) Err() error {
+	c.left--
+	if c.left < 0 {
+		return context.Canceled
+	}
+
+	return nil
+}
+
+func TestHashingCanBeStopped(t *testing.T) {
+	t.Parallel()
+
+	const blocks = 4
+
+	// Every block of a megabyte that is read needs a look of its own.
+	stops := 0
+
+	for ; ; stops++ {
+		ctx := &countdown{Context: t.Context(), left: 1 << 20}
+		f := setUp(t, &config.Config{})
+		result := Result{Command: runlog.Versions(1), State: NotStarted}
+		r := newRun(&f.Input, func(_ context.Context, c command.Command) command.Result {
+			if err := os.WriteFile(c.LogPath, make([]byte, blocks<<20), 0o600); err != nil {
+				t.Error(err)
+			}
+
+			ctx.left = stops
+
+			return command.Result{Outcome: command.Exited}
+		})
+		r.one(ctx, &result, command.Command{}, r.keepOutput)
+
+		if result.State == Passed {
+			break
+		}
+
+		if result.State != Interrupted || result.Output != "" || result.Err != nil {
+			t.Fatalf("after %d looks the result is %+v, want an interruption", stops, result)
+		}
+	}
+
+	if stops <= blocks {
+		t.Errorf("the run was looked at %d times while %d megabytes were hashed", stops, blocks)
+	}
+}
+
+// What is counted here is how often the context is looked at, which is never once
+// the channel is closed.
+func TestHashingStopsAtOnce(t *testing.T) {
+	t.Parallel()
+
+	const looks = 100
+
+	ctx := &countdown{Context: t.Context(), left: looks}
+	f := setUp(t, &config.Config{})
+	result := Result{Command: runlog.Versions(1), State: NotStarted}
+	r := newRun(&f.Input, func(_ context.Context, c command.Command) command.Result {
+		if err := os.WriteFile(c.LogPath, []byte("1.0"), 0o600); err != nil {
+			t.Error(err)
+		}
+
+		f.stop()
+
+		ctx.left = looks
+
+		return command.Result{Outcome: command.Exited}
+	})
+	r.one(ctx, &result, command.Command{}, r.keepOutput)
+
+	if result.State != Interrupted || result.Output != "" || ctx.left != looks {
+		t.Errorf("result = %+v after %d looks at the context, want an interruption after none", result, looks-ctx.left)
+	}
+}
+
+func TestTimes(t *testing.T) {
+	t.Parallel()
+
+	f := setUp(t, &config.Config{Setup: &config.Setup{Run: "true"}, Before: []string{"true"}, After: []string{"true"}})
+	progress := make(chan Result, 6)
+	f.Progress = progress
+
+	var starts, ends []time.Time
+
+	f.execute = func(context.Context, command.Command) command.Result {
+		starts = append(starts, time.Now())
+		defer func() { ends = append(ends, time.Now()) }()
+
+		return command.Result{Outcome: command.Exited, Duration: time.Hour}
+	}
+
+	began := time.Now()
+	record := f.run(t.Context())
+	took := time.Since(began)
+
+	close(progress)
+
+	previous := record.Started
+
+	if previous.Before(began) || record.Duration > took || record.Duration < ends[2].Sub(record.Started) {
+		t.Errorf("the run took %v from %v, but %v from %v by the test's clock", record.Duration, previous, took, began)
+	}
+
+	for i, result := range all(record) {
+		if result.Started.Before(previous) || result.Started.After(starts[i]) || result.Duration != time.Hour {
+			t.Errorf("%s ran for %v from %v, want an hour, from between %v and %v", result.Command, result.Duration, result.Started, previous, starts[i])
+		}
+
+		if announced := <-progress; announced.State != Running || announced.Started != result.Started {
+			t.Errorf("%s was %s from %v, and started at %v", result.Command, announced.State, announced.Started, result.Started)
+		}
+
+		<-progress
+
+		previous = ends[i]
+	}
 }
 
 func TestHowACommandEnds(t *testing.T) {
@@ -385,12 +539,7 @@ func TestWhatACommandGets(t *testing.T) {
 
 	const show = `echo "$WOMM_RUN_ID ${WOMM_COMMIT-none} ${PWD#"$WOMM_ROOT"}."; echo "$0" >&2`
 
-	began := time.Now()
 	record := setUp(t, &config.Config{Versions: []string{show}, Setup: &config.Setup{Run: show, Timeout: time.Hour}, Before: []string{show}, After: []string{show}}).run(t.Context())
-
-	if record.Started.Before(began) {
-		t.Errorf("the run started at %v, before %v", record.Started, began)
-	}
 
 	var output []byte
 
@@ -404,8 +553,8 @@ func TestWhatACommandGets(t *testing.T) {
 			t.Errorf("%s printed %q", result.Command, log)
 		}
 
-		if result.State != Passed || result.Duration <= 0 || result.Duration > record.Duration || result.Started.Before(record.Started) {
-			t.Errorf("%+v does not fit into a run of %v from %v", result, record.Duration, record.Started)
+		if result.State != Passed || result.Duration <= 0 {
+			t.Errorf("result = %+v, want a pass that took some time", result)
 		}
 
 		if result.Command == runlog.Versions(1) {
@@ -472,7 +621,42 @@ func TestProgress(t *testing.T) {
 	// Nobody receives here, and the run ends all the same.
 	f = setUp(t, c)
 	f.Progress = make(chan Result)
-	expect(t, f.run(t.Context()), RunFailed, "versions 1 passed, setup failed, before 1 blocked by setup")
+	records := make(chan *Record, 1)
+
+	go func() { records <- f.run(t.Context()) }()
+
+	select {
+	case record = <-records:
+		expect(t, record, RunFailed, "versions 1 passed, setup failed, before 1 blocked by setup")
+	case <-time.After(20 * time.Second): // Only ends a broken test.
+		t.Error("the run waits for somebody to receive its progress")
+	}
+}
+
+func TestProgressDuringAnInterruption(t *testing.T) {
+	t.Parallel()
+
+	f := setUp(t, &config.Config{Before: []string{"true"}, After: []string{"true"}})
+	progress := make(chan Result, 4)
+	f.Progress = progress
+	run := f.execute
+	f.execute = func(ctx context.Context, c command.Command) command.Result {
+		defer f.stop()
+
+		return run(ctx, c)
+	}
+	f.run(t.Context())
+	close(progress)
+
+	var got []string
+	for result := range progress {
+		got = append(got, result.Command.String()+" "+string(result.State))
+	}
+
+	// The after command is never run, so it is not announced.
+	if want := []string{"before command 1 running", "before command 1 interrupted", "after command 1 interrupted"}; !slices.Equal(got, want) {
+		t.Errorf("progress = %q, want %q", got, want)
+	}
 }
 
 func TestRunItself(t *testing.T) {

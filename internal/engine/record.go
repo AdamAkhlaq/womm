@@ -12,7 +12,8 @@ type State string
 // The states of a command. All but Running are final.
 const (
 	// NotStarted means that womm could not start the command, and Err says why.
-	// Without an Err, it is a check, because this package does not run them yet.
+	// Without an Err, it is a check, because this package does not run them yet, not
+	// even to call them Interrupted when only after was interrupted.
 	NotStarted State = "not started"
 	// Running is only ever seen in Input.Progress.
 	Running State = "running"
@@ -41,10 +42,12 @@ type Result struct {
 	Signal int
 	// Started is zero if the command never ran.
 	Started time.Time
-	// Duration lasts until everything in the command's process group was gone, by
-	// a clock that cannot be set.
+	// Duration is how long the command ran, up to when it ended or womm began to
+	// stop it, as command.Result has it. Time the machine spent asleep counts, and
+	// the wait for the rest of the process group does not.
 	Duration time.Duration
-	// Log is the path of the command's output, and empty if there is none.
+	// Log is the path of the command's output, and empty if the command never ran,
+	// even if an empty file was made for it.
 	Log string
 	// Output is the SHA-256, in hexadecimal, of all that a versions command wrote.
 	// It is set only if the command passed.
@@ -67,7 +70,8 @@ type Record struct {
 	// Interrupted is set when the run was stopped at any time before Run returned.
 	Interrupted bool
 
-	Started  time.Time
+	Started time.Time
+	// Duration leaves out time asleep, so that of a command can be longer.
 	Duration time.Duration
 }
 
@@ -88,7 +92,7 @@ const (
 
 // Verdict judges the run. An interruption comes before everything else, and a
 // failure that womm saw before something that it could not find out. A record
-// without a blocking check that passed is never RunPassed.
+// without a blocking check that passed is never RunPassed. A nil record panics.
 func (r *Record) Verdict() Verdict {
 	if r.Interrupted {
 		return RunInterrupted

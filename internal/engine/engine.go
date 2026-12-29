@@ -25,28 +25,32 @@ const shortTimeout = 5 * time.Minute
 type Input struct {
 	// Config comes from config.Parse and is only read.
 	Config *config.Config
-	// Root is the absolute path of the prepared folder.
+	// Root is the absolute path of the prepared folder. Env must have been made
+	// for the same one, because WOMM_ROOT comes from there and is not compared.
 	Root string
 	Env  *runenv.Environment
 	Logs runlog.Run
 	// StopNow, once closed, stops everything at once, after included. Cancel the
 	// context of the run first. See command.Command for how to make it.
 	StopNow <-chan struct{}
-	// Progress, if set, receives a copy of a command's Result when the command
-	// starts, as Running, and when it ends. Run never waits for the receiver. A
-	// Result that finds the buffer full is dropped, and that is never an error, so
-	// the Record is the only complete account. Nothing is lost if the buffer has
-	// room for two Results for each command that the config lists, checks included.
-	// The channel must not be closed before Run returns.
+	// Progress, if set, receives a copy of a command's Result when the command is
+	// about to start, as Running, and when it is over. It may turn out not to have
+	// started after all, for want of its folder for example. Run never waits for
+	// the receiver. A Result that finds the buffer full is dropped, and that is
+	// never an error, so the Record is the only complete account. Nothing is lost
+	// with room for two Results for each command that the config lists, checks
+	// included. The channel must not be closed before Run returns.
 	Progress chan<- Result
 }
 
-// Run runs the versions commands, setup, before and after. It returns when every
-// process that it started has ended, or was given up as the Err of its Result says.
-// The checks are left NotStarted, so the verdict is never RunPassed.
+// Run runs the versions commands, setup, before and after. The checks are left
+// NotStarted, so the verdict is never RunPassed. Run returns when the process group
+// of every command is empty, or the Err of its Result says that it may not be. A
+// process that left its group is for the project's after to stop.
 //
 // When ctx ends, the running commands are stopped, and after still runs if before
-// had begun. The caller must look at ctx again before it acts on the record.
+// had begun. The caller must look at ctx again before it acts on the record. Every
+// field of in but Progress and StopNow must be set, or Run can panic.
 func Run(ctx context.Context, in Input) *Record { //nolint:gocritic // a copy cannot change during the run
 	return newRun(&in, command.Run).run(ctx)
 }
@@ -129,7 +133,7 @@ func (r *run) prepare(ctx context.Context) bool {
 }
 
 // inOrder runs commands until one does not pass.
-func (r *run) inOrder(ctx context.Context, results []Result, texts []string, finish func(*Result)) bool {
+func (r *run) inOrder(ctx context.Context, results []Result, texts []string, finish finisher) bool {
 	for i := range results {
 		r.one(ctx, &results[i], r.short(texts[i]), finish)
 
@@ -160,9 +164,12 @@ func (r *run) passed(result *Result) bool {
 	return result.State == Passed
 }
 
-// one runs a command and fills in its result. If set, finish has the last word on
-// it, before anybody is told that the command has ended.
-func (r *run) one(ctx context.Context, result *Result, c command.Command, finish func(*Result)) { //nolint:gocritic // the copy is filled in here
+// finisher ends the work on a command that has ended, and can change its result.
+type finisher func(context.Context, *Result)
+
+// one runs a command and fills in its result. If set, finish is called before
+// anybody is told that the command is over.
+func (r *run) one(ctx context.Context, result *Result, c command.Command, finish finisher) { //nolint:gocritic // the copy is filled in here
 	path, err := r.Logs.LogPath(result.Command)
 	if err != nil {
 		result.Err = err
@@ -173,9 +180,11 @@ func (r *run) one(ctx context.Context, result *Result, c command.Command, finish
 	c.LogPath, c.StopNow = path, r.StopNow
 	started := time.Now()
 
-	announced := *result
-	announced.State, announced.Started, announced.Log = Running, started, path
-	r.tell(&announced)
+	if !r.interrupted(ctx) {
+		announced := *result
+		announced.State, announced.Started, announced.Log = Running, started, path
+		r.tell(&announced)
+	}
 
 	ended := r.execute(ctx, c)
 	result.State = stateOf(ended)
@@ -183,17 +192,17 @@ func (r *run) one(ctx context.Context, result *Result, c command.Command, finish
 
 	// A command that was cancelled before it started has no duration.
 	if ended.Outcome != command.NotStarted && (ended.Outcome != command.Cancelled || ended.Duration > 0) {
-		result.Started, result.Duration, result.Log = started, time.Since(started), path
-	}
-
-	// A request to stop that came while leftovers were being stopped does not show
-	// in what the command returned.
-	if result.State == Passed && r.interrupted(ctx) {
-		result.State = Interrupted
+		result.Started, result.Duration, result.Log = started, ended.Duration, path
 	}
 
 	if finish != nil {
-		finish(result)
+		finish(ctx, result)
+	}
+
+	// Asked last, because a request to stop can come while leftovers are being
+	// stopped or during finish, and neither has to show it.
+	if result.State == Passed && r.interrupted(ctx) {
+		result.State, result.Output = Interrupted, ""
 	}
 
 	r.tell(result)
@@ -230,9 +239,9 @@ func (r *run) interrupted(ctx context.Context) bool {
 	}
 }
 
-// keepOutput keeps a hash and not the text, which has no limit. A text cut short
-// could make two different outputs look the same.
-func (r *run) keepOutput(result *Result) {
+// keepOutput keeps a hash, because the text has no limit. When the run is being
+// stopped it gives up, and one then makes the pass an interruption.
+func (r *run) keepOutput(ctx context.Context, result *Result) {
 	if result.State != Passed {
 		return
 	}
@@ -241,7 +250,14 @@ func (r *run) keepOutput(result *Result) {
 
 	log, err := r.Logs.Open(result.Command)
 	if err == nil {
-		_, err = io.Copy(hash, log)
+		for err == nil && !r.interrupted(ctx) {
+			_, err = io.CopyN(hash, log, 1<<20)
+		}
+
+		if errors.Is(err, io.EOF) {
+			err = nil
+		}
+
 		err = errors.Join(err, log.Close())
 	}
 
