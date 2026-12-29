@@ -55,7 +55,7 @@ The first two happen also when the engine panics, and the panic goes on to the c
 
 **The same holds for a copy that an earlier run left.** One stop once `Test` has begun lets womm finish removing it, although the run is already over, because it holds the same secrets. After the second stop the rest stays. Whenever something is still there and the run was stopped in either way, that is a warning as well as the error of the run, also when it could not be removed for another reason, since the command does not show why a run was interrupted. This warning always names the `copy` files, as womm does not know what the config of the earlier run was.
 
-**A stop while `Choose` still reads the project** leaves an old copy as it was, and says nothing about it. womm has not touched the copy by then, and a deletion that can take long should not begin after womm was told to stop. The next run removes it.
+**A stop while `Choose` still reads the project** leaves an old copy as it was, and says nothing about it. `Choose` deletes nothing, and `Test`, which would remove the copy even after a stop, is not reached. The next run removes it.
 
 **A check that moves the copy away** fails the run, because `Verify` then says that the copy itself was removed or replaced. womm removes only what is at the copy's own path, so what the check moved stays where it put it, with the `copy` files.
 
