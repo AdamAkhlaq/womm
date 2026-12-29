@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"runtime/debug"
 	"slices"
 	"sync"
 	"syscall"
@@ -47,6 +46,10 @@ type Input struct {
 	// must return soon after its context ends. Without it no check runs, and the
 	// verdict is CouldNotRun.
 	Verify func(ctx context.Context) (changed []string, err error)
+	// Cache, if set, is asked for what an earlier setup made, and to keep what this
+	// one makes. The files are then verified once more, straight after either. It
+	// does nothing if the config has no setup.
+	Cache Cache
 	// StopNow, once closed, stops every command at once, those of after included.
 	// Cancel the context of the run first: Verify hears only that, so without it Run
 	// waits until a verification has ended. See command.Command for how to make the
@@ -58,7 +61,8 @@ type Input struct {
 	// the receiver. A Result that finds the buffer full is dropped, and that is
 	// never an error, so the Record is the only complete account. Nothing is lost
 	// with room for two Results for each command that the config lists, checks
-	// included. The channel must not be closed before Run returns.
+	// included, and two more with a Cache: setup is then also told as Restoring and
+	// as Saving. The channel must not be closed before Run returns.
 	Progress chan<- Result
 }
 
@@ -69,8 +73,8 @@ type Input struct {
 //
 // When ctx ends, the running commands are stopped, and after still runs if before
 // had begun. The caller must look at ctx again before it acts on the record. Every
-// field of in but Progress and StopNow must be set, or Run can panic. A Verify that
-// panics or is nil is an error in the Record.
+// field of in but Cache, Progress and StopNow must be set, or Run can panic. A Verify
+// that panics or is nil is an error in the Record, and so is a Cache that panics.
 func Run(ctx context.Context, in Input) *Record { //nolint:gocritic // a copy cannot change during the run
 	return newRun(&in, command.Run).run(ctx)
 }
@@ -165,9 +169,21 @@ func (r *run) prepare(ctx context.Context) bool {
 		return true
 	}
 
-	r.one(ctx, ctx, &r.record.Setup[0], command.Command{Text: r.Config.Setup.Run, Dir: r.Root, Env: r.env, Timeout: r.Config.Setup.Timeout}, nil)
+	setup := &r.record.Setup[0]
 
-	return r.passed(&r.record.Setup[0])
+	var finish finisher
+
+	if r.Cache != nil {
+		if r.restore(ctx) {
+			return r.passed(setup)
+		}
+
+		finish = r.finishSetup
+	}
+
+	r.one(ctx, ctx, setup, command.Command{Text: r.Config.Setup.Run, Dir: r.Root, Env: r.env, Timeout: r.Config.Setup.Timeout}, finish)
+
+	return r.passed(setup)
 }
 
 // inOrder runs commands until one does not pass.
@@ -195,11 +211,11 @@ func (r *run) short(text string) command.Command {
 }
 
 func (r *run) passed(result *Result) bool {
-	if result.State != Passed && result.State != Interrupted {
+	if !result.State.good() && result.State != Interrupted {
 		r.cause = result.Command
 	}
 
-	return result.State == Passed
+	return result.State.good()
 }
 
 // finisher ends the work on a command that has ended, and can change its result.
@@ -402,8 +418,8 @@ func (r *run) lookAt(dir string) (State, error) {
 	return Failed, fmt.Errorf("the check's dir %q must be a folder inside the repository, and after setup and before it is not. Correct dir in womm.yml or commit the folder, and if there is a link on the way, make it relative: %w", dir, err)
 }
 
-// settle verifies the files after a check has ended, and reports whether to halt.
-// It begins after the end of the check, so a clean answer covers all of it.
+// settle verifies the files after a check has ended, or setup, and reports whether
+// to halt. It begins after the end of the command, so a clean answer covers all of it.
 func (r *run) settle(ctx context.Context, result *Result) bool {
 	r.verifying.Lock()
 	defer r.verifying.Unlock()
@@ -443,11 +459,7 @@ func (r *run) verify(ctx context.Context) {
 // ask calls Verify, and says whether the answer is clean. When it is not, and err
 // is nil too, files have changed or the run was interrupted.
 func (r *run) ask(ctx context.Context) (changed []string, clean bool, err error) {
-	defer func() {
-		if value := recover(); value != nil {
-			err = &schedule.PanicError{Task: "the verification of the files", Value: value, Stack: debug.Stack()}
-		}
-	}()
+	defer catch("the verification of the files", &err)
 
 	changed, err = r.Verify(ctx)
 

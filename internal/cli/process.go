@@ -20,6 +20,8 @@ type Process struct {
 	Stderr   io.Writer
 	// Terminal is false only if Stdout is certain not to be a terminal.
 	Terminal bool
+	// Stops is how a run is told to stop.
+	Stops Stops
 }
 
 // System returns the process as it really is.
@@ -31,6 +33,7 @@ func System() *Process {
 		Stdout:   os.Stdout,
 		Stderr:   os.Stderr,
 		Terminal: maybeTerminal(os.Stdout),
+		Stops:    stopsOnSignals,
 	}
 }
 
