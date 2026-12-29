@@ -853,26 +853,23 @@ func TestMergeIsStopped(t *testing.T) {
 			}
 
 			cacheDir := t.TempDir()
-			pipe := filepath.Join(t.TempDir(), "pipe")
-			makePipe(t, pipe)
-
-			// This waits for the test to read the pipe, and then to be stopped. It ends
-			// by itself in case the test does not live to do that.
-			fake := script(t, "git", "case \" $* \" in *' "+command+" '*) echo started >'"+pipe+"'; exec /bin/sleep 30 ;; esac\nexec '"+installed+"' \"$@\"\n")
-			run := prepared(t, repo, cacheDir, "PATH="+filepath.Dir(fake))
-			store := run.opened(t)
 
 			ctx, cancel := context.WithCancelCause(t.Context())
 			defer cancel(nil)
 
-			go func() {
-				// If git never comes here, the merge ends by itself and the test fails.
-				if content, err := os.ReadFile(pipe); err == nil && string(content) == "started\n" { //nolint:gosec // The test chose this path.
-					cancel(errStopped)
-				}
-			}()
+			// If git never comes there, the merge ends by itself and the test fails.
+			started, over := whenStarted(t, func() { cancel(errStopped) })
+
+			// This tells the test and then waits to be stopped. It ends by itself in
+			// case the test does not live to do that.
+			fake := script(t, "git", "case \" $* \" in *' "+command+" '*) echo started 1<>'"+started+"'; exec /bin/sleep 30 ;; esac\nexec '"+installed+"' \"$@\"\n")
+			run := prepared(t, repo, cacheDir, "PATH="+filepath.Dir(fake))
+			store := run.opened(t)
 
 			got, err := store.Merge(ctx, commit, base)
+
+			over()
+
 			if !errors.Is(err, errStopped) || !errors.Is(err, git.ErrStopped) || errors.Is(err, ErrConflict) || errors.Is(err, ErrNoSharedHistory) || errors.Is(err, ErrUnreadable) || errors.Is(err, ErrIncompleteCommit) || got != (Snapshot{}) {
 				t.Errorf("Merge = %+v, %v, want the reason for stopping", got, err)
 			}
