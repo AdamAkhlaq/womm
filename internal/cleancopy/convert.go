@@ -54,7 +54,7 @@ func (c *conversion) undoing(commit, name, size string, given *attributes) *undo
 
 		if given.ident == "set" {
 			w.ident.old, w.ident.new = []byte("$Id: "+name+" $"), []byte("$Id$")
-			w.stored.old, w.stored.new = w.ident.new, w.ident.new
+			w.again.old, w.again.new = w.ident.new, w.ident.old
 		}
 
 		u.ways = append(u.ways, w)
@@ -99,13 +99,22 @@ type way struct {
 	converts, auto, strips bool
 	endings, ident         replacer
 	text                   text
-	// stored finds each ident in what git stores.
-	stored replacer
+	// again puts each ident back as git does. Two contents of the disk can become
+	// the same without their idents, so pending keeps what it has still to give, and
+	// differs says that it gave something else.
+	again   replacer
+	pending []byte
+	differs bool
 }
 
 func (w *way) write(content []byte) {
 	content = w.endings.replace(content)
 	w.text.count(content)
+
+	if w.ident.old != nil {
+		w.pending = append(w.pending, content...)
+	}
+
 	w.name(w.ident.replace(content))
 }
 
@@ -114,19 +123,33 @@ func (w *way) name(content []byte) {
 		_, _ = w.stores.Write(content)
 	}
 
-	_ = w.stored.replace(content)
+	if w.ident.old != nil {
+		w.expect(w.again.replace(content))
+	}
+}
+
+// expect compares the next bytes that git writes with those on the disk.
+func (w *way) expect(content []byte) {
+	w.differs = w.differs || !bytes.HasPrefix(w.pending, content)
+	if w.differs {
+		w.pending = nil
+	} else {
+		w.pending = append(w.pending[:0], w.pending[len(content):]...)
+	}
 }
 
 func (w *way) end() {
-	w.text.count(w.endings.held)
-	w.name(w.ident.replace(w.endings.held))
+	held := w.endings.held
+	w.endings.old = nil
+	w.write(held)
+
 	w.name(w.ident.held)
+	w.expect(w.again.held)
 }
 
 // isGits says whether git's rules lead to the file as it is.
 func (w *way) isGits() bool {
-	// Git leaves no ident as it is stored.
-	if w.ident.made != w.stored.made {
+	if w.differs || len(w.pending) > 0 {
 		return false
 	}
 
@@ -267,43 +290,4 @@ func (c *conversion) uncertain(ctx context.Context, repository *git.Repository, 
 	}
 
 	return uncertain, nil
-}
-
-// forgetUnknown takes away each encoding that git does not know. Git then leaves
-// the file as it is, prints an error and reports success.
-func (c *conversion) forgetUnknown(ctx context.Context, repository *git.Repository, given map[string]attributes) error {
-	unknown := make(map[string]bool)
-
-	for path, rules := range given {
-		if c.hasFilter(&rules) || !rules.isEncoded() {
-			continue
-		}
-
-		if _, asked := unknown[rules.encoding]; !asked {
-			unknown[rules.encoding] = true
-
-			// Every encoding can read one of these.
-			for _, content := range []string{"\x00\x00\x00\x00", "aaaa"} {
-				var said string
-
-				_, err := repository.Run(ctx, &git.Command{Args: []string{"hash-object", "--stdin", "--path=" + path}, Stdin: []byte(content), Stderr: &said})
-				if err != nil {
-					return err
-				}
-
-				if !strings.Contains(said, "failed to encode") {
-					unknown[rules.encoding] = false
-
-					break
-				}
-			}
-		}
-
-		if unknown[rules.encoding] {
-			rules.encoding = ""
-			given[path] = rules
-		}
-	}
-
-	return nil
 }

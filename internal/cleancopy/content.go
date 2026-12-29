@@ -49,10 +49,6 @@ func (o *observation) confirmContent(ctx context.Context, commit string, reposit
 		return nil, err
 	}
 
-	if unknownErr := carried.forgetUnknown(ctx, repository, given); unknownErr != nil {
-		return nil, unknownErr
-	}
-
 	// Unlike the content, the size comes from the header of the object.
 	stored, err := repository.Run(ctx, &git.Command{Args: []string{"ls-tree", "-r", "-t", "-l", "-z", commit}})
 	if err != nil {

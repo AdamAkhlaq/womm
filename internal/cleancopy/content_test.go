@@ -267,8 +267,8 @@ func TestWritesCRLF(t *testing.T) {
 		names []string
 	)
 
-	for _, text := range []string{"", " text", " -text", " text=auto", " text=input", " text=other", " crlf", " -crlf", " crlf=input"} {
-		for _, eol := range []string{"", " eol=lf", " eol=crlf", " -eol"} {
+	for _, text := range []string{"", " text", " -text", " text=auto", " text=input", " text=other", " crlf", " -crlf", " crlf=input", " crlf=other", " text=other crlf", " text=true -crlf", " text=other crlf=input", " text=other crlf=auto"} {
+		for _, eol := range []string{"", " eol=lf", " eol=crlf", " -eol", " eol=other"} {
 			name := strconv.Itoa(len(names))
 			names = append(names, name)
 			rules.WriteString(name + text + eol + "\n")
@@ -278,6 +278,8 @@ func TestWritesCRLF(t *testing.T) {
 	write(t, repo.Dir()+"/.git/info/attributes", rules.String())
 
 	object := repo.GitInput([]byte("one\ntwo\n"), "hash-object", "-w", "--stdin")
+	// Git may leave these line endings alone.
+	mixed := repo.GitInput([]byte("one\r\ntwo\n"), "hash-object", "-w", "--stdin")
 	source := sourceOf(t, repo)
 
 	var (
@@ -287,7 +289,7 @@ func TestWritesCRLF(t *testing.T) {
 
 	for _, name := range names {
 		entries = append(entries, git.TreeEntry{Mode: "100644", Path: name})
-		wanted.WriteString(object + " " + name + "\n")
+		wanted.WriteString(object + " " + name + "\n" + mixed + " " + name + "\n")
 	}
 
 	given, err := attributesOf(t.Context(), source.Project, entries)
@@ -305,9 +307,15 @@ func TestWritesCRLF(t *testing.T) {
 
 			// Each file comes with an empty line before it and after it.
 			for i, content := range strings.Split(strings.TrimSuffix(string(output), "\n"), "\n\n") {
-				applied := given[names[i]]
-				if got, want := settings.writesCRLF(&applied), strings.Contains(content, "\r"); got != want {
-					t.Errorf("autocrlf %q, eol %q, attributes %+v: writesCRLF = %v, want %v", autocrlf, eol, applied, got, want)
+				applied := given[names[i/2]]
+
+				got, want := settings.writesCRLF(&applied), strings.HasSuffix(content, "\r")
+				if i%2 == 1 {
+					got = got && !isAuto(&applied)
+				}
+
+				if got != want {
+					t.Errorf("autocrlf %q, eol %q, attributes %+v, content %q: womm expects CRLF: %v, want %v", autocrlf, eol, applied, content, got, want)
 				}
 			}
 		}
@@ -562,9 +570,10 @@ func TestObjectsCannotBeCompared(t *testing.T) {
 
 		source := sourceIn(t, repo, t.TempDir(), path)
 
-		err := refused(t, source, exact(t, source, plain.commit), ErrCheckout)
-		if name == "once" {
-			assertSays(t, err, "the reason")
+		if name == "is killed" {
+			assertSays(t, refused(t, source, exact(t, source, plain.commit), ErrCrashed), "a newer one may work")
+		} else {
+			assertSays(t, refused(t, source, exact(t, source, plain.commit), ErrCheckout), "the reason")
 		}
 	}
 

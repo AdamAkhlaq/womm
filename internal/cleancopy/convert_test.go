@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -90,10 +91,13 @@ func TestConvertedFileIsCompared(t *testing.T) {
 		"attributes": {
 			"*.crlf text eol=crlf\n*.auto text=auto eol=crlf\n*.id ident\n*.both text eol=crlf ident\n*.either text=auto eol=crlf ident\n" +
 				"*.unknown working-tree-encoding=NOSUCH\n*.unknown-crlf text eol=crlf working-tree-encoding=NOSUCH\n" +
-				"*.latin working-tree-encoding=ISO-8859-1\n*.seven working-tree-encoding=UTF-7\n*.wide working-tree-encoding=UTF-16\n*.wider working-tree-encoding=UTF-32LE\n*.text text\n",
+				"*.latin working-tree-encoding=ISO-8859-1\n*.seven working-tree-encoding=UTF-7\n*.wide working-tree-encoding=UTF-16\n*.wider working-tree-encoding=UTF-32LE\n*.marked working-tree-encoding=UTF-16BE-BOM\n*.eol eol=crlf\n*.text text\n",
 			"",
-			map[string]string{"a.auto": text, "a.id": ident, "a.both": ident, "a.either": ident, "mixed.text": "one\r\ntwo\nthree\n", "plain": "$Id: x $\nthree\n", "windows.either": "$Id$\r\none\ntwo\n", "windows.crlf": "one\r\ntwo\r\n", "a.unknown": "caf\u00e9 is\n", "a.unknown-crlf": "caf\u00e9 is\n"},
-			map[string]string{"mixed.crlf": "one\r\ntwo\nthree\n", "zero.crlf": "a\x00\r\nb\nthree\n", "old.id": "$Id: before $\nthree\n", "a.latin": "caf\u00e9 is\n", "a.seven": "caf\u00e9 is\n", "zero.id": "\x00 $Id: before $\nthree\n", "zz.wide": "caf\u00e9 is\n", "zz.wider": "caf\u00e9 is\n"},
+			map[string]string{"a.auto": text, "a.id": ident, "a.both": ident, "a.either": ident, "mixed.text": "one\r\ntwo\nthree\n", "plain": "$Id: x $\nthree\n", "windows.either": "$Id$\r\none\ntwo\n", "windows.crlf": "one\r\ntwo\r\n", "twice.id": "$Id$Id$ two\n", "a.eol": text},
+			map[string]string{
+				"mixed.crlf": "one\r\ntwo\nthree\n", "zero.crlf": "a\x00\r\nb\nthree\n", "old.id": "$Id: before $\nthree\n", "a.latin": "caf\u00e9 is\n", "a.seven": "caf\u00e9 is\n", "zero.id": "\x00 $Id: before $\nthree\n", "zz.wide": "caf\u00e9 is\n", "zz.wider": "caf\u00e9 is\n", "zz.marked": "caf\u00e9 is\n",
+				"a.unknown": "caf\u00e9 is\n", "a.unknown-crlf": "caf\u00e9 is\n", "mixed.eol": "one\r\ntwo\nthree\n",
+			},
 		},
 		"core.autocrlf": {
 			"*.upper filter=upper\n*.two filter=upper working-tree-encoding=NOSUCH\n*.gone filter=gone\n*.empty filter=empty\n*.id ident\n*.text text\n*.before crlf\n",
@@ -142,11 +146,20 @@ func TestConvertedFileIsCompared(t *testing.T) {
 
 			assertSays(t, err, strings.Join(want, ", ")+": this is not as")
 
-			// Git would not leave these as it stores them.
+			// Git would not leave this one as it stores it, and it replaces the first
+			// of two idents that share a dollar.
 			_, err = createdAfter(t, source, commit, func(top string) {
 				write(t, top+"/a.id", ident)
+
+				if _, found := files["twice.id"]; found {
+					write(t, top+"/twice.id", "$Id$Id: "+repo.Git("rev-parse", commit+":twice.id")+" $ two\n")
+				}
 			})
-			assertSays(t, err, `"a.id": this is not as`)
+			assertSays(t, err, `"a.id"`, "this is not as")
+
+			if strings.Contains(err.Error(), "twice.id") != (files["twice.id"] != "") {
+				t.Errorf("error = %v, want it to name twice.id if it is there", err)
+			}
 		})
 	}
 }
@@ -166,7 +179,7 @@ func TestUndoingIsExact(t *testing.T) {
 		for i, content := range []string{
 			"", "a", "\n", "\r", "\r\n", "\n\n", "a\n", "a\nb", "a\r\n", "a\r\nb\n", "a\r\r\n", "a\r\r\nb\n", "a\rb\n", "a\n\r", "\n\r\n", "a\x00b\n", "a\x01\n", strings.Repeat("a", 127) + "\x01\n",
 			strings.Repeat("a", 128) + "\x01\n", strings.Repeat("a", 127) + "\x7f\n", strings.Repeat("a", 128) + "\x7f\n", strings.Repeat("a", 127) + "\u00e9\n", strings.Repeat("a", 300) + "\rb\n", strings.Repeat("a", 300) + "\x00\n", "a\n\x1a", "a\n\x1a\x1a", "\b\t\x1b\f\n", "a\v\n",
-			"$Id$", "$Id$\n", "a $Id$ b $Id$\nc\n", "$Id$Id$\n", "$Id$Id$Id$\n", "$$Id$$\n", "$I$Id$\n", "$Id$$Id$\n", "$Id\n$\n", "$id$\n", "$Id$\r\n", "$Id$\r\nb\n", "$Id: x $\n", "$Id: x y $\n", "$Id: x\n$\n", "$Id:$\n", "$Id: \n", "$Id$\x00\n",
+			"$Id$", "$Id$\n", "$Id$Id$", "a$Id$Id$Id$$Id$Id$\n", "a $Id$ b $Id$\nc\n", "$Id$Id$\n", "$Id$Id$Id$\n", "$$Id$$\n", "$I$Id$\n", "$Id$$Id$\n", "$Id\n$\n", "$id$\n", "$Id$\r\n", "$Id$\r\nb\n", "$Id: x $\n", "$Id: x y $\n", "$Id: x\n$\n", "$Id:$\n", "$Id: \n", "$Id$\x00\n",
 			strings.Repeat("a", 997) + "\n$Id$\n" + strings.Repeat("line\n", 9), strings.Repeat("a\n", 600), strings.Repeat("$Id$\n", 300),
 		} {
 			// With text=auto, git reads past the end of its memory here, and can crash.
@@ -261,7 +274,7 @@ func changedOnce(content, hash string) []string {
 	var changed []string
 
 	for _, change := range []struct{ old, new string }{
-		{"\r\n", "\n"}, {"\r\n", "\r\r\n"}, {"\n", "\r\n"}, {"\n", "\n\n"}, {"\r", ""}, {"a", "b"}, {"Id: ", "Id:"}, {hash[:3], "x"}, {"$Id: " + hash + " $", "$Id$"}, {"", "x"}, {"", "\r"},
+		{"\r\n", "\n"}, {"\r\n", "\r\r\n"}, {"\n", "\r\n"}, {"\n", "\n\n"}, {"\r", ""}, {"a", "b"}, {"Id: ", "Id:"}, {hash[:3], "x"}, {"$Id: " + hash + " $", "$Id$"}, {"$Id: " + hash + " $Id$", "$Id$Id: " + hash + " $"}, {"", "x"}, {"", "\r"},
 	} {
 		changed = append(changed, strings.Replace(content, change.old, change.new, 1), strings.ReplaceAll(content, change.old, change.new))
 	}
@@ -282,13 +295,92 @@ func TestGitCannotSayHowFilesAreConverted(t *testing.T) {
 	_, endingsErr := carried.uncertain(t.Context(), nowhere, entries, crlf)
 	_, identErr := carried.uncertain(t.Context(), nowhere, entries, map[string]attributes{"a": {text: "unset", ident: "set"}})
 
-	// Git answers this one without a repository, but not without a folder.
-	missing := found.Bare(filepath.Join(gittest.TempDir(t), "missing"))
-	encodingErr := carried.forgetUnknown(t.Context(), missing, map[string]attributes{"a": {encoding: "latin1"}})
-
-	for i, err := range []error{endingsErr, identErr, encodingErr} {
+	for i, err := range []error{endingsErr, identErr} {
 		if err == nil {
 			t.Errorf("git gave answer %d in a repository that is not there", i)
 		}
+	}
+}
+
+// Git's answer comes in more than one part.
+func TestAttributesOfManyFiles(t *testing.T) {
+	t.Parallel()
+
+	repo := gittest.New(t)
+	write(t, repo.Dir()+"/.git/info/attributes", "first ident\nlast eol=crlf\n")
+
+	files := make([]git.TreeEntry, maxAsked+1)
+	for i := range files {
+		files[i] = git.TreeEntry{Mode: "100644", Path: strconv.Itoa(i)}
+	}
+
+	files[0].Path, files[maxAsked].Path = "first", "last"
+	links := slices.Repeat([]git.TreeEntry{{Mode: "120000", Path: "link"}}, maxAsked)
+
+	project := sourceOf(t, repo).Project
+
+	given, err := attributesOf(t.Context(), project, append(links, files...))
+	must(t, err)
+
+	if len(given) != len(files) || given["first"].ident != "set" || given["last"].eol != "crlf" || given["1"].ident != "unspecified" {
+		t.Errorf("git answered for %d of %d files, and with %v and %v", len(given), len(files), given["first"], given["last"])
+	}
+
+	// Git fails for a path like this one, in whichever part it is.
+	for _, i := range []int{0, maxAsked} {
+		files[i].Path = "../outside"
+
+		if _, err := attributesOf(t.Context(), project, files); err == nil {
+			t.Errorf("no error, although git could not answer for file %d", i)
+		}
+
+		files[i].Path = "inside"
+	}
+}
+
+// Whichever of its git commands is killed, Create fails and leaves nothing behind.
+func TestGitIsKilled(t *testing.T) {
+	t.Parallel()
+
+	repo, commit := committed(t, map[string]string{
+		".gitattributes": "*.eol eol=crlf\n*.id ident\n", "mixed.eol": "one\r\ntwo\n", "old.id": "$Id: old $\n", "plain": "one\n",
+	})
+
+	program, err := exec.LookPath("git")
+	must(t, err)
+
+	folder := gittest.TempDir(t)
+	writeProgram(t, folder+"/git", "#!/bin/sh\nread -r left <'"+folder+"/left'\necho $((left - 1)) >'"+folder+"/left'\n[ \"$left\" != 1 ] || kill -9 $$\nexec '"+program+"' \"$@\"\n")
+	write(t, folder+"/left", "0\n")
+
+	// A required filter without a command makes womm ask for the attributes once more.
+	configure(t, repo, "[filter \"unused\"]\n\trequired = true\n")
+
+	source := sourceIn(t, repo, t.TempDir(), "PATH="+folder+":/usr/bin:/bin")
+	tested := exact(t, source, commit)
+
+	for start := 1; ; start++ {
+		write(t, folder+"/left", strconv.Itoa(start)+"\n")
+
+		made, err := Create(t.Context(), source, tested)
+		if err == nil {
+			must(t, made.Remove(t.Context()))
+
+			left, readErr := os.ReadFile(filepath.Join(folder, "left")) //nolint:gosec // The test made it.
+			must(t, readErr)
+
+			// Git was not started so often, or womm took no notice.
+			if more, notNumber := strconv.Atoi(strings.TrimSpace(string(left))); notNumber != nil || more < 1 || start < 20 {
+				t.Errorf("Create succeeded although start %d of git was killed, %q", start, left)
+			}
+
+			return
+		}
+
+		if made != nil || !errors.Is(err, ErrCrashed) || strings.Contains(err.Error(), "disk") {
+			t.Fatalf("start %d of git was killed: Create = %v, %v, want no copy and %v", start, made, err, ErrCrashed)
+		}
+
+		assertNothingLeft(t, source)
 	}
 }

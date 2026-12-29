@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"unique"
 
 	"github.com/AdamAkhlaq/womm/internal/git"
 )
@@ -25,6 +26,8 @@ const (
 
 	// maxValue keeps a value below what a system takes as one argument.
 	maxValue = 64 << 10
+	// maxAsked is for how many files git is asked for attributes at once.
+	maxAsked = 50_000
 )
 
 // conversion is what a project says about how its files are written.
@@ -285,6 +288,19 @@ func isFile(entry git.TreeEntry) bool { return strings.HasPrefix(entry.Mode, "10
 // attributesOf asks git for the attributes that the checkout went by, for the
 // files among these entries.
 func attributesOf(ctx context.Context, repository *git.Repository, entries []git.TreeEntry) (map[string]attributes, error) {
+	// Git's answer has the path of each file six times.
+	if len(entries) > maxAsked {
+		given, err := attributesOf(ctx, repository, entries[:maxAsked])
+		if err != nil {
+			return nil, err
+		}
+
+		others, err := attributesOf(ctx, repository, entries[maxAsked:])
+		maps.Copy(given, others)
+
+		return given, err
+	}
+
 	var paths strings.Builder
 
 	for _, entry := range entries {
@@ -312,10 +328,11 @@ func attributesOf(ctx context.Context, repository *git.Repository, entries []git
 		return nil, err
 	}
 
-	// Each attribute of a file gives the path, its own name and its value.
+	// Each attribute of a file gives the path, its own name and its value. What is
+	// kept must not hold on to the whole answer.
 	for f := range slices.Chunk(strings.Split(string(output), "\x00"), 6*3) {
 		if len(f) == 6*3 {
-			given[f[0]] = attributes{f[2], f[5], f[8], f[11], f[14], f[17]}
+			given[strings.Clone(f[0])] = unique.Make(attributes{f[2], f[5], f[8], f[11], f[14], f[17]}).Value()
 		}
 	}
 
@@ -373,11 +390,12 @@ func (c *conversion) writesCRLF(given *attributes) bool {
 
 // textOrCRLF is the rule about line endings, which had another name once.
 func (a *attributes) textOrCRLF() string {
-	if a.text == "unspecified" {
-		return a.crlf
+	// Git takes any value that it does not know as if there were none.
+	if slices.Contains([]string{"set", "unset", "auto", "input"}, a.text) {
+		return a.text
 	}
 
-	return a.text
+	return a.crlf
 }
 
 // isAuto says whether git looks at the file before it writes CRLF.

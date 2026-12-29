@@ -56,9 +56,9 @@ type Source struct {
 // Besides the errors of Claim it returns ErrSnapshot when the snapshot does not
 // agree with itself, ErrSetting or ErrFilter when the project's settings do not
 // work in the copy, ErrCheckout, ErrMalformedCommit, ErrIncomplete, ErrAltered,
-// ErrClash or ErrDamaged when the files are not all there as in the commit, and
-// those of snapshot.Store.Exact when the project has lost some of the commit. It
-// then removes what it had made, also when the context has ended or something that
+// ErrClash or ErrDamaged when the files are not all there as in the commit,
+// ErrCrashed when git did, and those of snapshot.Store.Exact when the project has
+// lost some of the commit. It then removes what it had made, also when the context has ended or something that
 // git started is still running, which git.ErrStillRunning says. If womm is killed
 // instead, a later Create does that, but not while a git command of the killed
 // womm is still running.
@@ -102,7 +102,7 @@ func (c *Copy) discard(ctx context.Context, err error) error {
 // a git command, and give advice that has nothing to do with the reason.
 func stopped(ctx context.Context, err error) error {
 	if ctx.Err() == nil {
-		return err
+		return crashed(err)
 	}
 
 	reason := fmt.Errorf("womm was stopped before its clean copy was ready: %w. The next run makes a new one", context.Cause(ctx))
@@ -115,6 +115,16 @@ func stopped(ctx context.Context, err error) error {
 	default:
 		return reason
 	}
+}
+
+// crashed replaces what womm says about a failure of git if a signal ended git. The
+// advice would be about the disk or a filter.
+func crashed(err error) error {
+	if failure, ok := errors.AsType[*git.CommandError](err); ok && failure.ExitCode < 0 {
+		return fmt.Errorf("%w: %w", ErrCrashed, failure)
+	}
+
+	return err
 }
 
 // stoppedError is git.ErrStopped too, without its words, which say the same.
