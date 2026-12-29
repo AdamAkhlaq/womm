@@ -75,6 +75,8 @@ func TestUsageErrors(t *testing.T) {
 		{"value twice", []string{"--no-mark", "--base", "a", "--base=b"}, "--base: the flag is given twice", "`womm --help`"},
 		{"flag twice", []string{"--no-mark", "--no-mark"}, "--no-mark: the flag is given twice", "`womm --help`"},
 		{"value for a flag without one", []string{"--no-mark=false"}, "--no-mark takes no value. Give it as --no-mark alone", "`womm --help`"},
+		{"empty value for a flag without one", []string{"--no-mark="}, "--no-mark takes no value", "`womm --help`"},
+		{"three dashes", []string{"---no-mark"}, `there is no flag "---no-mark"`, "`womm --help`"},
 		{"argument after a value", []string{"--no-mark", "--base=main", "x"}, `unexpected argument "x"`, "`womm --help`"},
 		{"unknown flag", []string{"--nope"}, `there is no flag "--nope"`, "`womm --help`"},
 		{"unknown command", []string{"nope"}, `unknown command "nope"`, "`womm --help`"},

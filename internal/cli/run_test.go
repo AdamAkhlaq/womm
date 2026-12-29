@@ -217,6 +217,48 @@ func TestSummaryCannotBeWritten(t *testing.T) {
 	}
 }
 
+// waitingWriter takes nothing until the channel is closed.
+type waitingWriter struct {
+	strings.Builder
+
+	open chan struct{}
+}
+
+func (w *waitingWriter) Write(block []byte) (int, error) {
+	<-w.open
+
+	return w.Builder.Write(block)
+}
+
+func TestNoLineIsLostWhenNobodyReads(t *testing.T) {
+	t.Parallel()
+
+	p := newProject(t)
+	// Two of each kind, or the room for a setup cache could make up for one.
+	p.repo.Write("womm.yml", `version: 1
+base: main
+versions: ['true', 'true']
+setup: {run: 'true', files: [womm.yml]}
+before: ['true', 'true']
+after: ['true', 'true']
+checks: [{name: a, run: 'true'}, {name: b, run: 'true'}]
+`)
+	p.repo.Commit("checks")
+
+	stdout := &waitingWriter{open: make(chan struct{})}
+	process := p.process(p.repo.Dir())
+	process.Stdout = stdout
+	process.Stops = func(ctx context.Context) (context.Context, <-chan struct{}, func()) {
+		return ctx, nil, func() { close(stdout.open) }
+	}
+
+	execute(t, process, "--no-mark").assertCode(t, exitOK)
+
+	if started, over := strings.Count(stdout.String(), " started\n"), strings.Count(stdout.String(), " ended: "); started != 9 || over != 9 {
+		t.Errorf("%d commands started and %d ended, want 9 each, in %q", started, over, stdout.String())
+	}
+}
+
 func TestReportEnd(t *testing.T) {
 	t.Parallel()
 
@@ -410,7 +452,7 @@ func TestWarnings(t *testing.T) {
 		"womm: warning: the base \"main\" could not be fetched, so womm used what the project last fetched of it: no network.\n" +
 		"womm: warning: other.\nwomm: setup: so does this.\nwomm: gone: something still runs.\n" +
 		"womm: warning: after command 2 failed, so something may be left to clear up by hand. It changes no result.\n" +
-		"womm: warning: old cache.\nwomm: broken.\nwomm: warning: odd.\nwomm: warning: files that are in git changed after the last check had passed. " +
+		"womm: warning: old cache.\nwomm: broken.\nwomm: warning: odd.\nwomm: warning: the clean copy no longer matched the commit after the last check had passed. " +
 		"It changes no result, but look at what the `after` commands and anything left running do:\n  x\n  y\n"
 	if out.String() != want {
 		t.Errorf("%q, want %q", out.String(), want)

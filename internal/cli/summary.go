@@ -126,7 +126,8 @@ func warn(stderr io.Writer, subject *run.Subject, outcome *run.Outcome) {
 	}
 
 	if len(record.ChangedAtEnd) > 0 {
-		report(stderr, "warning: files that are in git changed after the last check had passed. It changes no result, but look at what the `after` commands and anything left running do:\n  %s\n", strings.Join(record.ChangedAtEnd, "\n  "))
+		report(stderr, "warning: the clean copy no longer matched the commit after the last check had passed. It changes no result, but look at what the `after` commands and anything left running do:\n  %s\n%s",
+			strings.Join(record.ChangedAtEnd, "\n  "), adviceOnLoss(record.ChangedAtEnd, subject.Config))
 	}
 }
 

@@ -89,7 +89,12 @@ func TestProgress(t *testing.T) {
 		shown.progress(&result)
 	}
 
-	want := "  setup is being restored from an earlier run\n  setup reused\n  setup started\n  setup is being saved for later runs\n  setup ended: 0s\n"
+	for _, state := range []engine.State{engine.Failed, engine.Interrupted} {
+		shown.progress(&engine.Result{Command: runlog.After(1), State: state})
+	}
+
+	want := "  setup is being restored from an earlier run\n  setup reused\n  setup started\n  setup is being saved for later runs\n  setup ended: 0s\n" +
+		"  after command 1: failed before it started\n  after command 1: not started, interrupted\n"
 	if out.String() != want {
 		t.Errorf("%q, want %q", out.String(), want)
 	}
@@ -149,7 +154,7 @@ func TestCommands(t *testing.T) {
 				Before: []engine.Result{ended(runlog.Before(2), engine.Failed)}, Checks: []engine.Result{{Command: runlog.Check("lint"), State: engine.Blocked, By: runlog.Before(2)}},
 			},
 			"\n  ✗ before command 2   0s, exit 1\n  - lint               not started, because before command 2 did not pass\n" +
-				"\nbefore command 2, all of its output:\n  one\n  full log: womm logs \"before command 2\"\n\n",
+				"\nbefore command 2, its output:\n  one\n  full log: womm logs \"before command 2\"\n\n",
 		},
 		"before changed files": {
 			firstID,

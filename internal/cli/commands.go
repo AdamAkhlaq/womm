@@ -17,7 +17,7 @@ import (
 // excerptLines is how many lines of a failed command's log are shown.
 const excerptLines = 40
 
-// lostCopy is how Record.Changed begins when the whole clean copy is gone.
+// lostCopy is how a list of changes begins when the whole clean copy is gone.
 const lostCopy = "the clean copy itself "
 
 func (s *summary) header() {
@@ -48,18 +48,21 @@ func (s *summary) progress(result *engine.Result) {
 
 	switch result.State {
 	case engine.Running:
-		what = "started"
+		what = " started"
 	case engine.Restoring:
-		what = "is being restored from an earlier run"
+		what = " is being restored from an earlier run"
 	case engine.Saving:
-		what = "is being saved for later runs"
+		what = " is being saved for later runs"
 	case engine.SetupRestored:
-		what = "reused"
+		what = " reused"
 	default:
-		what = "ended: " + describe(result)
+		what = ": " + describe(result)
+		if !result.Started.IsZero() {
+			what = " ended" + what
+		}
 	}
 
-	s.print("  %s %s\n", label(result.Command), what)
+	s.print("  %s%s\n", label(result.Command), what)
 }
 
 // commands prints a line for every command, in the order of the config, and then
@@ -88,9 +91,7 @@ func (s *summary) commands(outcome *run.Outcome) {
 
 		s.print("\nThe clean copy no longer matched the commit %s:\n  %s\n", when, strings.Join(record.Changed, "\n  "))
 
-		if strings.HasPrefix(record.Changed[0], lostCopy) && len(s.subject.Config.Copy) > 0 {
-			s.print("If a command moved the copy, it still holds the `copy` files where it is now, and womm does not remove it. Look for it and delete it.\n")
-		}
+		s.print("%s", adviceOnLoss(record.Changed, s.subject.Config))
 	}
 
 	if reason := record.Cache.NotRestored; reason != "" {
@@ -108,6 +109,16 @@ func (s *summary) commands(outcome *run.Outcome) {
 	}
 
 	s.print("\n")
+}
+
+// adviceOnLoss returns a line about the `copy` files if the clean copy is gone and
+// held any, and otherwise nothing.
+func adviceOnLoss(changed []string, settings *config.Config) string {
+	if !strings.HasPrefix(changed[0], lostCopy) || len(settings.Copy) == 0 {
+		return ""
+	}
+
+	return "If a command moved the copy, it still holds the `copy` files where it is now, and womm does not remove it. Look for it and delete it.\n"
 }
 
 // excerpt prints the end of a command's log.
@@ -129,7 +140,7 @@ func (s *summary) excerpt(runID string, command runlog.Command) {
 	case shown < end.Total:
 		s.print("\n%s, last %d of %d lines:\n", name, shown, end.Total)
 	default:
-		s.print("\n%s, all of its output:\n", name)
+		s.print("\n%s, its output:\n", name)
 	}
 
 	for _, line := range end.Lines {

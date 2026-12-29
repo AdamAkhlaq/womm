@@ -55,7 +55,8 @@ func exitCode(t *testing.T, err error) int {
 }
 
 // assert checks the exit code, that standard output is as given but for the
-// durations, and that standard error has the text, or is empty if that is.
+// durations, and that standard error has the text. Whole lines, or no text, have to
+// be all of it.
 func (r result) assert(t *testing.T, code int, stdout, stderr string) {
 	t.Helper()
 
@@ -67,7 +68,7 @@ func (r result) assert(t *testing.T, code int, stdout, stderr string) {
 		t.Errorf("standard output %q, want %q", got, stdout)
 	}
 
-	if !strings.Contains(r.stderr, stderr) || stderr == "" && r.stderr != "" {
+	if whole := stderr == "" || strings.HasSuffix(stderr, "\n"); !strings.Contains(r.stderr, stderr) || whole && r.stderr != stderr {
 		t.Errorf("standard error %q, want %q", r.stderr, stderr)
 	}
 }
@@ -89,7 +90,10 @@ func TestRun(t *testing.T) {
 	repo.Write(".gitignore", "secret\n")
 	repo.Write("secret", "hush\n")
 
-	const mismatch = "\nThe clean copy no longer matched the commit during the checks, so no check that was running counts:\n"
+	const (
+		mismatch = "\nThe clean copy no longer matched the commit during the checks, so no check that was running counts:\n"
+		advice   = "If a command moved the copy, it still holds the `copy` files where it is now, and womm does not remove it. Look for it and delete it.\n"
+	)
 
 	// All but the first are tested with --base none. The header is left out here.
 	for _, tt := range []struct {
@@ -119,14 +123,21 @@ func TestRun(t *testing.T) {
 		{
 			"move", "copy: [secret]\nchecks: [{name: unit, run: 'mv \"$WOMM_ROOT\" \"" + moved + "\"'}]", 1,
 			unverified + mismatch + "  the clean copy itself was removed or replaced\n" +
-				"If a command moved the copy, it still holds the `copy` files where it is now, and womm does not remove it. Look for it and delete it.\n" +
+				advice +
 				"\n1 of 1 check did not pass, after 0s: unit\n" + notMarked, "",
+		},
+		{
+			"after moves", "copy: [secret]\nafter: ['mv \"$WOMM_ROOT\" \"" + moved + " too\"']\nchecks: [{name: unit, run: 'true'}]", 0,
+			"  unit started\n  unit ended: 0s\n  after command 1 started\n  after command 1 ended: 0s\n" +
+				"\n  ✓ unit              0s\n  ✓ after command 1   0s\n\nLGTM  1 check passed in 0s\n" + notMarked,
+			"womm: warning: the clean copy no longer matched the commit after the last check had passed. It changes no result, but look at what the `after` commands and anything left running do:\n" +
+				"  the clean copy itself was removed or replaced\n" + advice,
 		},
 		{
 			"versions", "versions: [echo no tool; exit 1]\nchecks: [{name: unit, run: 'true'}]", 4,
 			"  versions command 1 started\n  versions command 1 ended: 0s, exit 1\n" +
 				"\n  ✗ versions command 1   0s, exit 1\n  - unit                 not started, because versions command 1 did not pass\n" +
-				"\nversions command 1, all of its output:\n  no tool\n  full log: womm logs \"versions command 1\"\n" +
+				"\nversions command 1, its output:\n  no tool\n  full log: womm logs \"versions command 1\"\n" +
 				"\nversions command 1 did not pass, so no check was started, after 0s\n" + notMarked, "",
 		},
 		{"missing copy file", "copy: [.env]\nchecks: [{name: unit, run: 'true'}]", 4, "", ".env"},
