@@ -27,8 +27,10 @@ const (
 // settings go on every command in the store, because configuration that the
 // developer passes in the environment wins over the store's own file. The
 // decision note on the snapshot store explains each one.
-var settings = []string{
-	"core.bare=true",
+var settings = append([]string{"core.bare=true"}, withoutHooks...)
+
+// withoutHooks turns off what git runs by itself.
+var withoutHooks = []string{
 	"core.hooksPath=/dev/null",
 	"hook.reference-transaction.enabled=false",
 	"hook.post-index-change.enabled=false",
