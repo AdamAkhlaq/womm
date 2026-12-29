@@ -205,6 +205,30 @@ func TestFetchBaseReachesOriginAsProjectDoes(t *testing.T) {
 	}
 }
 
+// The condition names the link by which the developer went to the project.
+func TestFetchBaseReachesOriginFromLinkedFolder(t *testing.T) {
+	t.Parallel()
+
+	origin, project := cloned(t)
+	link := filepath.Join(gittest.TempDir(t), "link")
+
+	if err := os.Symlink(project.Dir(), link); err != nil {
+		t.Fatal(err)
+	}
+
+	project.Git("config", "remote.origin.url", serve(t, origin))
+	include(project, "gitdir:"+link+"/.git", "[http]\n\textraHeader = \"Authorization: "+wantedHeader+"\"\n")
+
+	next := addFile(origin, "next")
+
+	run, err := prepare(t.Context(), append(project.Environ(), noProxy), t.TempDir(), link)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assertFresh(t, run.opened(t), "main", next)
+}
+
 func TestFetchBaseReachesOriginThroughProgramsAndPathsOfProject(t *testing.T) {
 	t.Parallel()
 
