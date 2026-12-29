@@ -1,6 +1,7 @@
 package setupcache
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -310,20 +311,20 @@ func TestOwnFileIsLost(t *testing.T) {
 
 	for name, test := range map[string]struct {
 		lose func(p places, vendor string) error
-		// copies is set when only the copying can tell.
-		copies bool
+		// copies is what is named when only the copying can tell.
+		copies string
 	}{
-		"removed":        {func(_ places, vendor string) error { return os.Remove(vendor + "/own") }, false},
-		"folder removed": {func(_ places, vendor string) error { return os.RemoveAll(vendor) }, false},
+		"removed":        {func(_ places, vendor string) error { return os.Remove(vendor + "/own") }, ""},
+		"folder removed": {func(_ places, vendor string) error { return os.RemoveAll(vendor) }, ""},
 		"now a folder": {func(_ places, vendor string) error {
 			return errors.Join(os.Remove(vendor+"/own"), os.Mkdir(vendor+"/own", 0o700))
-		}, false},
+		}, ""},
 		"folder now a file": {func(_ places, vendor string) error {
 			return errors.Join(os.RemoveAll(vendor), os.WriteFile(vendor, nil, 0o600))
-		}, false},
+		}, ""},
 		"folder now a link": {func(_ places, vendor string) error {
 			return errors.Join(os.Rename(vendor, vendor+"2"), os.Symlink("vendor2", vendor))
-		}, true},
+		}, "vendor"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -343,7 +344,7 @@ func TestOwnFileIsLost(t *testing.T) {
 
 			gittest.AssertUnchanged(t, p.to+"/"+key, func() {
 				saved, err := c.Save(t.Context())
-				if err != nil || !strings.Contains(saved.Why, `"vendor/own" belongs to the project`) || copies != test.copies {
+				if err != nil || !strings.Contains(saved.Why, strconv.Quote(cmp.Or(test.copies, "vendor/own"))+" belongs to the project") || copies != (test.copies != "") {
 					t.Errorf("Save = %+v, %v, and it copied: %t", saved, err, copies)
 				}
 			})

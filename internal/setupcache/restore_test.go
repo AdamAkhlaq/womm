@@ -259,6 +259,11 @@ func TestNoCacheToRestore(t *testing.T) {
 		"relies on no folder": {func(_ *Cache, p places) error {
 			return changeRecord(p, func(r *record) { r.Relied = [][]byte{} })
 		}, `"packages": this folder belongs to the project now`},
+		"relies on one folder less": {func(_ *Cache, p places) error {
+			return changeRecord(p, func(r *record) {
+				r.Relied = slices.DeleteFunc(r.Relied, func(path []byte) bool { return string(path) == "packages/a/node_modules" })
+			})
+		}, `"packages/a/node_modules": this folder belongs to the project now`},
 		"null for the folders": {func(_ *Cache, p places) error { return changeRecord(p, func(r *record) { r.Relied = nil }) }, damaged},
 		"null for the files":   {func(_ *Cache, p places) error { return changeRecord(p, func(r *record) { r.LeftOut = nil }) }, damaged},
 
@@ -296,7 +301,7 @@ func TestNoCacheToRestore(t *testing.T) {
 			c.LeaveOut = append(c.LeaveOut, "node_modules/file")
 
 			return nil
-		}, `"node_modules/file" is a file of the project now`},
+		}, `"node_modules/file" is a file of the project now and was not there as one when it was saved, or the other way round. If this comes back at every run, make sure that setup leaves that file in its place`},
 		"file of the project no longer": {func(c *Cache, p places) error {
 			c.LeaveOut = c.LeaveOut[:2]
 

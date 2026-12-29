@@ -6,6 +6,7 @@
 package setupcache
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -278,15 +279,8 @@ func (c *Cache) build(ctx context.Context, caches *os.Root, copied, name string)
 		return Saved{}, err
 	}
 
-	saved := Saved{Why: chosen.whyNothing(t.total), Skipped: t.skipped}
+	saved := Saved{Why: cmp.Or(chosen.whyRefused(), chosen.whyNothing(t.total)), Skipped: t.skipped}
 	if saved.Why != "" {
-		return saved, nil
-	}
-
-	// The walk also knows of a link above a file, or of another spelling.
-	if path, differs := chosen.differs(inBytes(chosen.leftOut)); differs {
-		saved.Why = whyLost(path)
-
 		return saved, nil
 	}
 

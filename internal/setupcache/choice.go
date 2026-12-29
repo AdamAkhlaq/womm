@@ -40,6 +40,9 @@ type choice struct {
 	// relied the folders of snapshot that were copied. The cache is complete only
 	// together with both.
 	leftOut, relied []string
+
+	// replaced is a path of the project at which something else was copied.
+	replaced string
 }
 
 type entry struct {
@@ -142,6 +145,9 @@ func (c *choice) account(path string, isFolder bool, result outcome) {
 	switch {
 	case result == projectOwned && !isFolder:
 		c.leftOut = append(c.leftOut, path)
+	case result == copied && (c.leaveOut[path] || c.snapshot[path] && !isFolder):
+		// In a fresh copy, the project's own file or folder is in the way of this.
+		c.replaced = path
 	case result == copied && c.snapshot[path]:
 		c.relied = append(c.relied, path)
 	}
@@ -198,6 +204,20 @@ func (c *choice) lost(from *os.Root) string {
 
 func whyLost(path string) string {
 	return fmt.Sprintf("%q belongs to the project, and setup removed or replaced it"+noCache+"Make sure that setup leaves it in its place", shorten(path))
+}
+
+// whyRefused says why every restore would refuse what was copied, or returns "".
+func (c *choice) whyRefused() string {
+	if c.replaced != "" {
+		return whyLost(c.replaced)
+	}
+
+	// The file was there before the copying, so this need not be the fault of setup.
+	if path, differs := c.differs(inBytes(c.leftOut)); differs {
+		return fmt.Sprintf("%q belongs to the project, and womm did not find it under exactly that path"+noCache+"Make sure that setup puts no link in the place of a folder above it, and that the project spells that folder the same everywhere, capitals included", shorten(path))
+	}
+
+	return ""
 }
 
 // whyNothing says why what was copied must not become a cache, or returns "". A
