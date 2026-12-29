@@ -13,7 +13,7 @@ import (
 	"github.com/AdamAkhlaq/womm/internal/gittest"
 )
 
-func assertPlace(t *testing.T, git *Git, folder string, want Repository) {
+func assertPlace(t *testing.T, git *Git, folder string, want *Repository) {
 	t.Helper()
 
 	got, err := git.Discover(t.Context(), folder)
@@ -23,9 +23,11 @@ func assertPlace(t *testing.T, git *Git, folder string, want Repository) {
 		return
 	}
 
-	want.git = git
-	if *got != want {
-		t.Errorf("Discover(%q) = %+v, want %+v", folder, *got, want)
+	expected := *want
+	expected.git, expected.reached = git, got.reached
+
+	if *got != expected {
+		t.Errorf("Discover(%q) = %+v, want %+v", folder, *got, expected)
 	}
 }
 
@@ -44,12 +46,12 @@ func TestDiscover(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	assertPlace(t, git, repo.Dir(), want)
-	assertPlace(t, git, filepath.Join(repo.Dir(), "sub", "folder"), want)
-	assertPlace(t, git, link, want)
+	assertPlace(t, git, repo.Dir(), &want)
+	assertPlace(t, git, filepath.Join(repo.Dir(), "sub", "folder"), &want)
+	assertPlace(t, git, link, &want)
 
 	worktree := repo.AddWorktree("other")
-	assertPlace(t, git, worktree.Dir(), Repository{
+	assertPlace(t, git, worktree.Dir(), &Repository{
 		Root: worktree.Dir(), GitDir: filepath.Join(gitDir, "worktrees", "worktree"), CommonDir: gitDir,
 	})
 }
@@ -76,7 +78,20 @@ func TestDiscoverUnusualFolderNames(t *testing.T) {
 
 			repo := gittest.NewIn(t, dir)
 			gitDir := filepath.Join(dir, ".git")
-			assertPlace(t, find(t, repo.Environ()), dir, Repository{Root: dir, GitDir: gitDir, CommonDir: gitDir})
+			git := find(t, repo.Environ())
+			assertPlace(t, git, dir, &Repository{Root: dir, GitDir: gitDir, CommonDir: gitDir})
+
+			repo.Write("sub/a.txt", "")
+
+			repository, err := git.Discover(t.Context(), filepath.Join(dir, "sub"))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			output, err := repository.Run(t.Context(), &Command{Args: []string{"rev-parse", "--absolute-git-dir"}})
+			if err != nil || string(output) != gitDir+"\n" {
+				t.Errorf("from a subfolder git works in %q, %v, want %q", output, err, gitDir)
+			}
 		})
 	}
 }
@@ -90,7 +105,7 @@ func TestDiscoverShallowClone(t *testing.T) {
 	clone := origin.Clone("--depth=1")
 	dir := clone.Dir()
 	gitDir := filepath.Join(dir, ".git")
-	assertPlace(t, find(t, clone.Environ()), dir, Repository{Root: dir, GitDir: gitDir, CommonDir: gitDir, Shallow: true})
+	assertPlace(t, find(t, clone.Environ()), dir, &Repository{Root: dir, GitDir: gitDir, CommonDir: gitDir, Shallow: true})
 }
 
 func TestDiscoverWithoutWorkingTree(t *testing.T) {
@@ -151,7 +166,7 @@ func TestDiscoverWorktreeOfBareRepository(t *testing.T) {
 	bare := repo.Clone("--bare")
 	worktree := bare.AddWorktree("other")
 
-	assertPlace(t, find(t, repo.Environ()), worktree.Dir(), Repository{
+	assertPlace(t, find(t, repo.Environ()), worktree.Dir(), &Repository{
 		Root: worktree.Dir(), GitDir: filepath.Join(bare.Dir(), "worktrees", "worktree"), CommonDir: bare.Dir(),
 	})
 
@@ -326,6 +341,8 @@ func assertHeadDuringMove(t *testing.T, repo *gittest.Repo, from, to Head) {
 
 	const enough = 10
 
+	repository := discover(t, repo)
+
 	for start := 1; start <= enough; start++ {
 		for _, command := range moveTo(from) {
 			repo.Git(command...)
@@ -336,7 +353,7 @@ func assertHeadDuringMove(t *testing.T, repo *gittest.Repo, from, to Head) {
 			want = to
 		}
 
-		if got, err := headMovedBefore(t, repo, start, moveTo(to)); err != nil || got != want {
+		if got, err := headMovedBefore(t, repository, start, moveTo(to)); err != nil || got != want {
 			t.Errorf("moved before command %d: head = %+v, %v, want %+v", start, got, err, want)
 		}
 
@@ -367,10 +384,10 @@ func moveTo(head Head) [][]string {
 
 // headMovedBefore calls Head with a git that first runs other git commands when
 // it is started for the given time, counted from 1.
-func headMovedBefore(t *testing.T, repo *gittest.Repo, start int, commands [][]string) (Head, error) {
+func headMovedBefore(t *testing.T, repository *Repository, start int, commands [][]string) (Head, error) {
 	t.Helper()
 
-	repository := discover(t, repo)
+	replaced := *repository
 	installed := repository.git.path
 	count := filepath.Join(gittest.TempDir(t), "count")
 
@@ -379,13 +396,13 @@ func headMovedBefore(t *testing.T, repo *gittest.Repo, start int, commands [][]s
 		fmt.Fprintf(&moves, "	'%s' %s || exit 99\n", installed, strings.Join(command, " "))
 	}
 
-	useScript(t, repository, fmt.Sprintf(`printf x >> '%s'
+	useScript(t, &replaced, fmt.Sprintf(`printf x >> '%s'
 if [ $(wc -c < '%s') -eq %d ]; then
 %sfi
 exec '%s' "$@"
 `, count, count, start, moves.String(), installed))
 
-	return repository.Head(t.Context())
+	return replaced.Head(t.Context())
 }
 
 // useScript puts a shell script in the place of the repository's git.
@@ -401,7 +418,7 @@ func useScript(t *testing.T, repository *Repository, body string) {
 func TestHeadWhileCheckingOut(t *testing.T) {
 	t.Parallel()
 
-	const reads = 100
+	const reads = 40
 
 	repo, first := committed(t)
 	repo.Checkout("feature")

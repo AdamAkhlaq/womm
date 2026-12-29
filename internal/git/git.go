@@ -137,6 +137,11 @@ type Command struct {
 	// shared ssh connection. So it must not also check out files, which runs
 	// filters.
 	Network bool
+	// Stderr, unless it is nil, receives the end of what git printed on standard
+	// error, also when git succeeds. It is what CommandError.Stderr holds when git
+	// fails, and as clean. It is for people to read, and whoever prints it has to
+	// make control characters visible, as for a CommandError.
+	Stderr *string
 }
 
 // Run runs git and returns its standard output. When git exits with a code other
@@ -162,6 +167,10 @@ func (g *Git) Run(ctx context.Context, command *Command) ([]byte, error) {
 
 	name := "git " + strings.Join(args, " ")
 	ran := g.start(ctx, command)
+
+	if command.Stderr != nil {
+		*command.Stderr = ending(ran.stderr)
+	}
 
 	if ran.stopped != nil {
 		return ran.stdout, fmt.Errorf("%s: %w", name, errors.Join(ran.stopped, ran.left))

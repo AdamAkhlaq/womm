@@ -443,6 +443,8 @@ func TestSuccessDoesNotHideRequestToStop(t *testing.T) {
 	}}
 	if output, err := git.Run(closing, command); !errors.Is(err, ErrStopped) || string(output) != "done\n" {
 		t.Errorf("channel: got %q and %v, want the output and ErrStopped", output, err)
+	} else if want := "git work: " + ErrStopped.Error(); err.Error() != want {
+		t.Errorf("channel: the message is %q, want %q, as the context has no cause to give", err, want)
 	}
 }
 
