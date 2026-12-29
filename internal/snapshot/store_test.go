@@ -1,6 +1,7 @@
 package snapshot
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"os"
@@ -188,17 +189,57 @@ func makePipe(t *testing.T, path string) {
 	}
 }
 
-// openPipe makes a named pipe and holds it open for writing.
-func openPipe(t *testing.T, path string) {
+// openPipe makes a named pipe and holds both ends of it open.
+func openPipe(t *testing.T, path string) *os.File {
 	t.Helper()
 	makePipe(t, path)
 
-	writer, err := os.OpenFile(path, os.O_RDWR, 0) //nolint:gosec // The path is in the test's own folder.
+	pipe, err := os.OpenFile(path, os.O_RDWR, 0) //nolint:gosec // The path is in the test's own folder.
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	t.Cleanup(func() { _ = writer.Close() })
+	t.Cleanup(func() { _ = pipe.Close() })
+
+	return pipe
+}
+
+// whenStarted makes a named pipe and calls tell once a script has written a line
+// to it. After over, which the test calls when no script can come any more, it
+// never does.
+//
+// The test holds both ends for all that time. Opening one alone waits for the
+// other, and where a signal interrupts that on macOS just when the script comes,
+// the pipe is closed again and what the script wrote is lost.
+func whenStarted(t *testing.T, tell func()) (path string, over func()) {
+	t.Helper()
+
+	const end = "over\n"
+
+	path = filepath.Join(t.TempDir(), "started")
+	pipe := openPipe(t, path)
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		line, err := bufio.NewReader(pipe).ReadString('\n')
+		if err != nil {
+			t.Error(err)
+		}
+
+		if line != end {
+			tell()
+		}
+	}()
+
+	return path, func() {
+		if _, err := pipe.WriteString(end); err != nil {
+			t.Error(err)
+		}
+
+		<-done
+	}
 }
 
 // Opening the first pipe in the ordinary way would wait for a writer, and

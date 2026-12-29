@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 )
 
 const (
@@ -25,22 +26,23 @@ func unfinishedName() string {
 	return unfinished + rand.Text()
 }
 
-// sweep deletes what killed saves left.
+// sweep deletes what killed saves left, and what was taken away. It goes on after an
+// error.
 func (c *Cache) sweep(ctx context.Context, caches *os.Root) error {
 	names, err := c.transfer(nil).list(caches)
-	if err != nil {
-		return err
-	}
+	failed := []error{err}
 
 	for _, name := range names {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+
 		if strings.HasPrefix(name, unfinished) {
-			if err := c.discard(ctx, caches, name); err != nil {
-				return err
-			}
+			failed = append(failed, c.discard(ctx, caches, name))
 		}
 	}
 
-	return nil
+	return errors.Join(failed...)
 }
 
 // takeAway renames an entry of the folder of all caches, so that nobody finds a cache
@@ -142,30 +144,47 @@ func (t *transfer) delete(ctx context.Context, parent *os.Root, name string) err
 }
 
 // checkPlaces compares the two folders as they really are, because their paths can lead
-// through links or, on some disks, differ in capitals only.
-func (c *Cache) checkPlaces(ctx context.Context) error {
-	folder, err := filepath.EvalSymlinks(c.Folder)
+// through links or, on some disks, differ in capitals only. It returns the paths
+// without links, for all that follows. Its errors go on after "because".
+func (c *Cache) checkPlaces() (folder, copied string, err error) {
+	folder, err = withoutLinks(c.Folder)
 	if err != nil {
-		return c.cannotSave(ctx, fmt.Errorf("it cannot be found: %w", reason(err)))
+		return "", "", fmt.Errorf("its folder %q is not one that womm can use: %w. Remove what is there, and womm makes it again", c.Folder, err)
 	}
 
-	copied, err := filepath.EvalSymlinks(c.Copy)
+	copied, err = withoutLinks(c.Copy)
 	if err != nil {
-		return c.cannotSave(ctx, &failure{path: ".", cause: reason(err)})
+		return "", "", fmt.Errorf("womm cannot use the clean copy %q: %w. Make sure that nothing else removes or moves it while womm runs", c.Copy, err)
 	}
 
 	for _, pair := range [][2]string{{folder, copied}, {copied, folder}} {
 		inside, err := isReallyWithin(pair[0], pair[1])
 		if err != nil {
-			return c.cannotSave(ctx, err)
+			return "", "", fmt.Errorf("womm cannot look at each folder above %q: %w. Make sure that you may enter them all", pair[0], reason(err))
 		}
 
 		if inside {
-			return fmt.Errorf("womm saved no setup cache, because its folder %q and the clean copy %q are inside each other. If a link in womm's storage leads there, remove it. Otherwise this is a fault in womm, so please report it", c.Folder, c.Copy)
+			return "", "", fmt.Errorf("its folder %q and the clean copy %q are inside each other. If a link in womm's storage leads there, remove it. Otherwise this is a fault in womm, so please report it", c.Folder, c.Copy)
 		}
 	}
 
-	return c.checkMounts(folder, copied)
+	c.reached("places compared")
+
+	return folder, copied, c.checkMounts(folder, copied)
+}
+
+// withoutLinks resolves the links above a folder. The folder itself may not be one.
+func withoutLinks(path string) (string, error) {
+	info, err := os.Lstat(path)
+	if err == nil && !info.IsDir() {
+		err = syscall.ENOTDIR
+	}
+
+	if err == nil {
+		path, err = filepath.EvalSymlinks(path)
+	}
+
+	return path, reason(err)
 }
 
 // isReallyWithin compares each folder above a path, and what it leads to, with a folder.
@@ -198,7 +217,7 @@ func (c *Cache) checkMounts(folder, copied string) error {
 		return nil
 	}
 
-	const unknown = "womm saved no setup cache, because it could not read the system's list of what is mounted: %q: %w. Make /proc available as usual"
+	const unknown = "womm could not read the system's list of what is mounted: %q: %w. Make /proc available as usual"
 
 	file, err := os.Open(c.mounts)
 	if err != nil {
@@ -226,7 +245,7 @@ func (c *Cache) checkMounts(folder, copied string) error {
 		// The kernel writes these characters in octal, and no others.
 		point := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`).Replace(fields[mountPoint])
 		if point != folder && isWithin(point, folder) || point != copied && isWithin(point, copied) {
-			return fmt.Errorf("womm saved no setup cache, because something is mounted at %q. Unmount it, and make sure that setup does not leave it mounted", point)
+			return fmt.Errorf("something is mounted at %q. Unmount it, and make sure that setup does not leave it mounted", point)
 		}
 	}
 

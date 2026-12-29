@@ -887,8 +887,8 @@ func TestDeepestCopy(t *testing.T) {
 	for range levels {
 		must(t, top.Mkdir("d", 0o700))
 
-		next, err := top.OpenRoot("d")
-		must(t, err, top.Close())
+		next, openErr := top.OpenRoot("d")
+		must(t, openErr, top.Close())
 
 		top = next
 	}
@@ -900,11 +900,23 @@ func TestDeepestCopy(t *testing.T) {
 		t.Errorf("%d folders were copied, want %d", copying.total.Folders, levels)
 	}
 
-	must(t, top.Mkdir("d", 0o700), top.Close(), os.Mkdir(p.to+" again", 0o700))
+	must(t, top.Mkdir("d", 0o700))
 
-	if err := newTransfer(nil).run(t.Context(), p.from, p.to+" again"); !errors.Is(err, errTooDeep) {
+	info, err := top.Stat(".")
+	must(t, err)
+
+	target, err := os.OpenRoot(p.outside)
+	must(t, err)
+
+	// The way down to the last folder is not gone twice.
+	copying = newTransfer(nil)
+	copying.onDevice = copying.device(info)
+
+	if _, err := copying.folder(t.Context(), top, target, strings.Repeat("d/", levels-1)+"d", info); !errors.Is(err, errTooDeep) {
 		t.Errorf("error = %v for one folder more, want errTooDeep", err)
 	}
+
+	must(t, top.Close(), target.Close())
 }
 
 // ignoresPermissions says whether the tests run as a user whom permission bits do
