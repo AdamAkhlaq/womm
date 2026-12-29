@@ -93,17 +93,19 @@ Added on 29 December 2026, with everything below.
 
 - **Layout, version 1:** each working folder has one folder for all its setup caches, and a cache is a folder in it, named by its key. It holds `content`, with what was copied, and `record.json`. Both folders have mode 0700 and the record 0600.
 - **The key** is 64 lowercase hexadecimal characters, a SHA-256 that the caller makes. Any other form is refused before it becomes a path, as a fault in womm. So are a folder of all caches and a clean copy of which one is inside the other, or that are not absolute paths in their simplest form.
-- **The record** holds the version of the layout, the path of the clean copy, the number of files, links and folders and of bytes in `content`, the project's files that were left out, and the folders that belong to the snapshot. The last two are what "What a restore owes" needs. The path of the copy is in it because what setup makes often contains it, as Python's virtual environments do. Paths are stored as bytes in base64, because JSON text cannot hold every file name.
+- **The record** holds the version of the layout, the key, the path of the clean copy, the number of files, links and folders and of bytes in `content`, the project's files that were left out, and the folders that belong to the snapshot. The last two are what "What a restore owes" needs. The path of the copy is in it because what setup makes often contains it, as Python's virtual environments do. Paths are stored as bytes in base64, because JSON text cannot hold every file name, and they are sorted, so that the same cache gives the same record.
 - **The version** is raised when an older womm would misread a cache, or when older caches must not be used any more.
 
 ## Saving
 
-- **A save is all or nothing.** The cache is built under a name of its own, `unfinished-` and a random part, beside the others. Only when it is complete does one rename give it the key as its name. A save that fails or is stopped, or that finds that the clean copy changed, leaves nothing under a key.
+- **A save is all or nothing.** The cache is built under a name of its own, `unfinished-` and a random part, beside the others. Only when it is complete does one rename give it the key as its name. A save that fails or is stopped, or that finds that the clean copy changed, leaves the key as it was.
 - **No cache without a reason.** When a cache would lack something, `Save` gives the reason and no error. What was there before stays. With no entries it does nothing at all.
-- **An older cache with the same key is replaced.** It is removed just before the rename, because a folder with something in it cannot be replaced in one step. When womm is killed or stopped, or the rename fails, at that moment, there is no cache with that key, and the next run runs setup again.
+- **An older cache with the same key is replaced.** Because a folder with something in it cannot be replaced in one step, the old cache is renamed to an `unfinished-` name first, then the new one gets the key, and only then is the old one deleted. So at every instant the key holds the whole old cache, the whole new one, or nothing. It holds nothing only between the two renames, which took 7 to 8 microseconds in three tries. A kill there means that the next run runs setup again. A stop does not separate the two renames, and when the second one fails, the old cache gets its name back.
+- **Once the new cache has its name, the save has succeeded.** When the old one cannot be deleted, `Save` returns no error and says in `Left` what is in the way, because the cache can be used. After a stop it says nothing. The next save removes what is left.
 - **What a killed save leaves** starts with `unfinished-`, which no key does. The next save in the same working folder removes it before it does anything else. When it cannot, it saves nothing and says why. A save that is stopped cleans nothing up, so that womm ends soon, and leaves that to the next one too. A save that fails removes what it wrote.
-- **Two saves at the same time** are prevented by the lock of the working folder. If a caller does not hold it, nothing incomplete ever has a key as its name, and caches with other keys stay as they are. One save may remove what the other is building, which then fails, and the one that fails may have removed the fresh cache of the other. Then there is none with that key.
-- **A mount** in the clean copy or among the caches means that nothing is saved, because its content would be copied or deleted. On Linux, womm looks through `/proc/self/mountinfo` first. That also shows a folder of the same file system that is mounted a second time. Without `/proc` nothing is saved, with an error that says so. On both systems, a folder on another device than the top of its tree is an error while copying and while deleting. On macOS this is the only protection. Something that is mounted after the look at the list, from the same file system, is not noticed.
+- **Two saves at the same time** are prevented by the lock of the working folder. If a caller does not hold it, nothing incomplete ever has a key as its name, and caches with other keys stay as they are. One save may remove what the other is building, which then fails. In the tests, where a second save ran at every step of a first one, there was always a whole cache at the end. With other timing there may be none.
+- **A mount** in the clean copy or among the caches means that nothing is saved, because its content would be copied or deleted. On Linux, womm looks through `/proc/self/mountinfo` first. That also shows a folder of the same file system that is mounted a second time. Without `/proc`, with an empty list, or with a line in it that womm does not understand, nothing is saved, with an error that says so. On both systems, a folder on another device than the top of its tree is an error while copying and while deleting. On macOS this is the only protection. Something that is mounted after the look at the list, from the same file system, is not noticed.
+- **The caches and the clean copy may not be inside each other,** by any route. `New` compares the paths as text. `Save` resolves links in both and compares each folder above one with the other as the system identifies it, before it writes anything. That also covers two spellings on a disk that ignores capitals, which a test shows on macOS only. A path that cannot be resolved means that nothing is saved.
 
 ## A power loss
 
@@ -119,11 +121,15 @@ A restored cache with silently wrong content is worse than none. Without a flush
   | `sync`, for the whole system | 1.67 to 1.76 s | 0.29 to 0.33 s |
   | `fsync` for each file and folder | 15.5 to 27.7 s | part of the copy |
 
+  Replacing an old cache of the same size took 7.0 to 7.3 s with `syncfs`, of which 5.2 to 5.5 s went into deleting the old one after the new one was in place. The machine was busier then, and a first save took 1.9 s.
+
 - **Not `sync`,** although it measured the same here. It waits for every file system of the machine, so a network share that does not answer or a slow removable disk could hold up a save without limit, and it slows down everything else. `syncfs` also writes what other programs have waiting, but only on the disk that holds the caches.
 - **Not a flush for each file on Linux,** because a save would take 10 to 20 times as long.
-- **On macOS** there is no such call for one file system. Each file and folder is handed to the disk with `fsync`, and the sync of the record, which Go does with `F_FULLFSYNC`, then makes the disk keep everything. That this covers the earlier files is how Apple describes the call, and was not tried. On a disk that cannot do it, such as some network shares, Go uses `fsync` there too, which promises less. What it costs is known only from the tests in CI, which save small trees.
+- **On macOS** there is no such call for one file system. Each file and each folder below `content` is handed to the disk with `fsync`. `content` itself, the folder of the cache and symbolic links are not. The sync of the record, which Go does with `F_FULLFSYNC`, then makes the disk keep everything. That this covers the earlier files is how Apple describes the call, and was not tried. If a link or a name in one of those two folders were lost all the same, the counts would show it, but a link with another text would not be noticed. On a disk that cannot do it, such as some network shares, Go uses `fsync` there too, which promises less. What it costs is known only from the tests in CI, which save small trees.
 - **What a reader can notice:** a record that is missing or cannot be read, and a number of files, links, folders or bytes that differs. **What it cannot notice** is a file that has its length but other content, or a wrong mode or time. Only the order above protects against that, as far as the disk keeps what it says it has kept.
-- **The number of the system call** is written down for amd64 in one file, because the table in Go's `syscall` package is frozen and lacks it there. Linux never changes such a number. A test makes the real call on every Linux system that the tests run on. For other architectures the package has the number or womm does not build: `arm64`, `riscv64` and `arm` build, and `386` does not. `golang.org/x/sys` has all of them, but one number is not worth a dependency. It is looked at again when cloning is written.
+- **After `Save` has returned,** a power loss can still undo the last renames, because the folder of all caches is not flushed after them. Then the new cache may be missing under its key and an `unfinished-` folder may remain. That is safe, and only means that setup runs again, so a second flush is not worth its time.
+- **A flush cannot be stopped.** The system does not let go of `syncfs` or `fsync` when the context ends, so a disk that does not answer blocks a save until it does. A flush that a signal interrupts is tried again, at most 100 times. The engine owes nothing for this, but the user documentation should say that womm can hang when the disk with its storage does.
+- **The number of the system call** is written down for amd64 in one file, because the table in Go's `syscall` package is frozen and lacks it there. Linux never changes such a number. A test makes the real call on every Linux system that the tests run on, also on a pipe, which `fsync` refuses. For other architectures the package has the number or womm does not build: `arm64`, `riscv64` and `arm` build, and `386` does not. `golang.org/x/sys` has all of them, but one number is not worth a dependency. It is looked at again when cloning is written.
 
 ## Removing
 
@@ -135,6 +141,7 @@ A restored cache with silently wrong content is worse than none. Without a flush
 
 ## What the engine owes
 
+- **It passes only a folder from `internal/storage`.** That package makes the folder, and its mode and owner are decided there. `Save` does not look at them, and would write into a folder that everybody may change.
 - **It holds the lock of the working folder** while it calls `Save`, and while a run uses a cache. That is how womm knows that no run is using what a save removes.
 - **It saves after setup has succeeded and its processes are stopped, and before any check starts.** Nothing compares a cache with the copy again.
 - **An error of `Save` is a warning.** It says nothing about the setup. The run goes on, and setup runs again next time.
@@ -144,12 +151,17 @@ A restored cache with silently wrong content is worse than none. Without a flush
 
 `Restore` follows in a later pull request. Before it writes anything, it must make sure that all of this holds, and otherwise act as if there were no cache:
 
-- The record can be read, and its version is the one that this womm writes. That another version is refused is not tested until there is a reader.
+- The folder of the cache and `content` are real folders and `record.json` is a real file. None of them is a link.
+- The record can be read, nothing follows its JSON value, and each field is there once and spelled as womm writes it. Go accepts a field that is there twice or in other capitals, and turns `null` and `{}` into a record with version 0. None of these is a record.
+- The key in the record is the name of the folder.
+- The version is the one that this womm writes. That another version is refused is not tested until there is a reader.
 - The path of the clean copy is the same.
 - The number of files, links and folders and of bytes in `content` is what the record says.
 - Every path that was left out is still one of the project's files.
 - Every folder that belongs to the snapshot is in the copy, as a real folder.
 - Nothing is in the way of what it writes.
+
+The counts find a cache that is incomplete, not one that was changed on purpose or by another program. One file added and another of the same size removed gives the same counts. A cache is womm's own storage and is trusted like the rest of it.
 
 ## What removing old caches will add
 

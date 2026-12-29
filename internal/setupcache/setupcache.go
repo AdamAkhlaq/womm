@@ -46,6 +46,11 @@ type Cache struct {
 	mounts string
 	// sync returns when what was written among the caches is on the disk.
 	sync func(caches *os.File) error
+	// flush hands one file or folder of the content to the disk. It is nil on Linux,
+	// where sync does it for all of them.
+	flush func(handle *os.File) error
+	// syncRecord returns when the record is on the disk, and on macOS all else too.
+	syncRecord func(record *os.File) error
 	// create opens the record that is to be written.
 	create func(caches *os.Root, path string) (*os.File, error)
 	// transfer makes what copies and deletes trees.
@@ -62,6 +67,9 @@ type Saved struct {
 	// Skipped holds the paths of the named pipes, sockets and devices that the
 	// entries select and that were left out.
 	Skipped []string
+	// Left says, for the user, that the cache was saved and that something of the one
+	// it replaced could not be removed. The next save tries again.
+	Left error
 }
 
 // New refuses options that only a fault in womm can cause. It touches no file.
@@ -86,9 +94,14 @@ func New(options *Options) (*Cache, error) {
 		return nil, fmt.Errorf("womm accepted a malformed \"cache\" in its config: %w. "+fault, err)
 	}
 
-	c := &Cache{Options: *options, sync: syncDisk, create: create, transfer: newTransfer, reached: func(string) {}}
-	if runtime.GOOS == "linux" {
+	c := &Cache{Options: *options, sync: syncDisk, syncRecord: (*os.File).Sync, create: create, transfer: newTransfer, reached: func(string) {}}
+
+	switch runtime.GOOS {
+	case "linux":
 		c.mounts = "/proc/self/mountinfo"
+	case "darwin":
+		// There, no call waits for one whole file system. See syncDisk.
+		c.flush = func(handle *os.File) error { return syscall.Fsync(int(handle.Fd())) }
 	}
 
 	return c, nil
@@ -112,7 +125,7 @@ func (c *Cache) Save(ctx context.Context) (Saved, error) {
 		return Saved{Why: `"cache" lists nothing`}, nil
 	}
 
-	if err := c.checkMounts(); err != nil {
+	if err := c.checkPlaces(ctx); err != nil {
 		return Saved{}, err
 	}
 
@@ -124,46 +137,71 @@ func (c *Cache) Save(ctx context.Context) (Saved, error) {
 	return saved, nil
 }
 
-func (c *Cache) save(ctx context.Context) (saved Saved, err error) {
+func (c *Cache) save(ctx context.Context) (Saved, error) {
 	caches, err := openTop(c.Folder)
 	if err != nil {
-		return saved, err
+		return Saved{}, err
 	}
 	defer func() { _ = caches.Close() }()
 
 	err = c.sweep(ctx, caches)
 	if err != nil {
-		return saved, err
+		return Saved{}, err
 	}
 
 	name := unfinishedName()
 
-	// Once the context has ended, the next save sweeps instead.
-	defer func() {
-		if ctx.Err() == nil {
-			err = errors.Join(err, c.discard(ctx, caches, name))
-		}
-	}()
+	saved, err := c.build(ctx, caches, name)
+	if err == nil && saved.Why == "" {
+		var old string
 
-	saved, err = c.build(ctx, caches, name)
-	if err != nil || saved.Why != "" {
-		return saved, err
+		old, err = c.publish(ctx, caches, name)
+		if err == nil {
+			if left := c.delete(ctx, caches, old); left != nil && ctx.Err() == nil {
+				saved.Left = fmt.Errorf("womm saved the setup cache, but in its folder %q: %w. The next save tries again. Make sure that nothing is mounted there", c.Folder, left)
+			}
+
+			return saved, nil
+		}
 	}
 
+	// Once the context has ended, the next save sweeps instead.
+	if ctx.Err() == nil {
+		err = errors.Join(err, c.discard(ctx, caches, name))
+	}
+
+	return saved, err
+}
+
+// publish gives a whole cache its key as its name. It returns the name that the older
+// cache with that key has now, or nothing if there was none. Between the two renames
+// there is no cache, because a folder with something in it cannot be replaced.
+func (c *Cache) publish(ctx context.Context, caches *os.Root, name string) (string, error) {
 	c.reached("record written")
 
-	err = c.discard(ctx, caches, c.Key)
-	if err != nil {
-		return saved, err
-	}
-
-	c.reached("old cache removed")
-
 	if ctx.Err() != nil {
-		return saved, context.Cause(ctx)
+		return "", context.Cause(ctx)
 	}
 
-	return saved, caches.Rename(name, c.Key)
+	old, err := takeAway(caches, c.Key)
+	if err != nil {
+		return "", err
+	}
+
+	c.reached("old cache out of the way")
+
+	if err := caches.Rename(name, c.Key); err != nil {
+		if old != "" {
+			// The old cache is still whole. If this fails too, the next save sweeps it.
+			_ = caches.Rename(old, c.Key)
+		}
+
+		return "", err
+	}
+
+	c.reached("cache in place")
+
+	return old, nil
 }
 
 // build makes a whole cache under a name that no reader takes for one.
@@ -198,9 +236,10 @@ func (c *Cache) build(ctx context.Context, caches *os.Root, name string) (Saved,
 	defer func() { _ = disk.Close() }()
 
 	t := c.transfer(chosen)
-	if runtime.GOOS == "darwin" {
-		// There, no call waits for one whole file system. See syncDisk.
-		t.flush = func(handle *os.File) error { return syscall.Fsync(int(handle.Fd())) }
+	if c.flush != nil {
+		t.flush = func(handle *os.File) error {
+			return uninterrupted(func() error { return c.flush(handle) })
+		}
 	}
 
 	if err := t.tree(ctx, from, to); err != nil {
@@ -215,15 +254,31 @@ func (c *Cache) build(ctx context.Context, caches *os.Root, name string) (Saved,
 	c.reached("content written")
 
 	// Without this, the record could survive a power loss that the content does not.
-	if err := c.sync(disk); err != nil {
+	if err := uninterrupted(func() error { return c.sync(disk) }); err != nil {
 		return Saved{}, err
 	}
 
 	c.reached("content on the disk")
 
 	return saved, c.writeRecord(caches, name, &record{
-		Version: layoutVersion, Copy: []byte(c.Copy), Total: t.total, LeftOut: inBytes(chosen.leftOut), Relied: inBytes(chosen.relied),
+		Version: layoutVersion, Key: c.Key, Copy: []byte(c.Copy), Total: t.total, LeftOut: inBytes(chosen.leftOut), Relied: inBytes(chosen.relied),
 	})
+}
+
+// uninterrupted repeats a system call that a signal interrupted, as Go itself does,
+// but not without end.
+func uninterrupted(call func() error) error {
+	const attempts = 100
+
+	var err error
+
+	for range attempts {
+		if err = call(); !errors.Is(err, syscall.EINTR) {
+			break
+		}
+	}
+
+	return err
 }
 
 // openTop opens a folder by its path, unless it is a link.

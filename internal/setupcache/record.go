@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"slices"
 )
 
 const (
@@ -19,6 +20,8 @@ const (
 // cannot hold every name.
 type record struct {
 	Version int
+	// Key is the name of the folder.
+	Key string
 	// Copy is the top folder of the clean copy that the cache was made from. Files in
 	// the cache may name it.
 	Copy []byte
@@ -32,9 +35,10 @@ type record struct {
 	Relied [][]byte
 }
 
+// inBytes also sorts, so that the record does not depend on how the disk lists names.
 func inBytes(paths []string) [][]byte {
 	found := make([][]byte, len(paths))
-	for i, path := range paths {
+	for i, path := range slices.Sorted(slices.Values(paths)) {
 		found[i] = []byte(path)
 	}
 
@@ -59,7 +63,7 @@ func (c *Cache) writeRecord(caches *os.Root, name string, r *record) error {
 
 	_, err = file.Write(text)
 	if err == nil {
-		err = file.Sync()
+		err = c.syncRecord(file)
 	}
 
 	return errors.Join(err, file.Close())
