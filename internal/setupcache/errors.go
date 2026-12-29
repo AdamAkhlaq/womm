@@ -80,7 +80,7 @@ func (c *Cache) cannotSave(ctx context.Context, err error) error {
 }
 
 func (c *Cache) cannotPrune(done string, err error) error {
-	return fmt.Errorf("womm %s the setup cache, but could not remove what is too old. In its folder %q: %w. The next save tries again. Make sure that nothing is mounted there and that you may write there", done, c.Folder, reason(err))
+	return fmt.Errorf("%s, but could not remove what is too old. In its folder %q: %w. The next save tries again. Make sure that nothing is mounted there and that you may write there", done, c.Folder, reason(err))
 }
 
 // reason drops the paths that errors of the os package carry.

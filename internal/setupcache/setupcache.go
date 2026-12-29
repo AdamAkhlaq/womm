@@ -69,8 +69,8 @@ type Saved struct {
 	// Skipped holds the paths of the named pipes, sockets and devices that the
 	// entries select and that were left out.
 	Skipped []string
-	// Left says, for the user, that the cache was saved, and what then went wrong when
-	// old ones were to be removed. The next save tries again.
+	// Left says, for the user, whether the cache was saved, and what went wrong when old
+	// ones were to be removed. The next save tries again.
 	Left error
 	// Unknown is as in the result of Used.
 	Unknown []string
@@ -135,8 +135,6 @@ func (c *Cache) Save(ctx context.Context) (Saved, error) {
 		return Saved{}, fmt.Errorf("womm saved no setup cache, because %w", err)
 	}
 
-	c.reached("places compared")
-
 	saved, err := c.save(ctx, folder, copied)
 	if err != nil {
 		return saved, c.cannotSave(ctx, err)
@@ -152,9 +150,10 @@ func (c *Cache) save(ctx context.Context, folder, copied string) (Saved, error) 
 	}
 	defer func() { _ = caches.Close() }()
 
-	err = c.sweep(ctx, caches)
-	if err != nil {
-		return Saved{}, err
+	// What cannot be removed is in nobody's way, because no name is used twice.
+	swept := c.sweep(ctx, caches)
+	if ctx.Err() != nil {
+		return Saved{}, context.Cause(ctx)
 	}
 
 	name := unfinishedName()
@@ -167,7 +166,7 @@ func (c *Cache) save(ctx context.Context, folder, copied string) (Saved, error) 
 
 			saved.Unknown, left = c.prune(ctx, caches)
 			if left != nil && ctx.Err() == nil {
-				saved.Left = c.cannotPrune("saved", left)
+				saved.Left = c.cannotPrune("womm saved the setup cache", left)
 			}
 
 			return saved, nil
@@ -179,7 +178,15 @@ func (c *Cache) save(ctx context.Context, folder, copied string) (Saved, error) 
 		err = errors.Join(err, c.discard(ctx, caches, name))
 	}
 
-	return saved, err
+	if err != nil {
+		return saved, errors.Join(err, swept)
+	}
+
+	if swept != nil {
+		saved.Left = c.cannotPrune("womm saved no setup cache", swept)
+	}
+
+	return saved, nil
 }
 
 // publish gives a whole cache its key as its name, and takes it away from an older cache

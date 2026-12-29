@@ -52,6 +52,7 @@ func TestTwoAreKept(t *testing.T) {
 		"nine":             {[]time.Duration{9 * day, 8 * day, 3 * day, 4 * day, 2 * day, 5 * day, 7 * day, 6 * day, 10 * day}, 4},
 		"same time":        {[]time.Duration{day, day, day}, 0},
 		"in the future":    {[]time.Duration{day, -day, -2 * day}, 2},
+		"in this second":   {[]time.Duration{day, time.Millisecond, 2 * day}, 1},
 		"at this moment":   {[]time.Duration{day, 0, 2 * day}, 1},
 		"a fraction apart": {[]time.Duration{day, day - time.Millisecond}, 1},
 	} {
@@ -85,7 +86,7 @@ func TestTwoAreKept(t *testing.T) {
 				last, err := os.Stat(p.to + "/" + numbered(test.kept) + "/" + recordName)
 				must(t, err)
 
-				if !used.ModTime().After(last.ModTime()) || test.ages[test.kept] > 0 && !used.ModTime().Equal(past) {
+				if !used.ModTime().After(last.ModTime()) || test.ages[test.kept] >= day && !used.ModTime().Equal(past) {
 					t.Errorf("the cache was used at %v, and the other at %v", used.ModTime(), last.ModTime())
 				}
 			}
@@ -116,6 +117,218 @@ func TestClockGoesBack(t *testing.T) {
 	c.now = func() time.Time { return past.Add(-time.Hour * 48) }
 	c.mustSave(t)
 	assertKeys(t, c.Folder, numbered(2), numbered(4))
+}
+
+// On a disk that keeps whole seconds, the present time could be stored as the same one.
+func TestWholeSeconds(t *testing.T) {
+	t.Parallel()
+
+	second := past.Truncate(time.Second)
+
+	for name, test := range map[string]struct{ now, want time.Duration }{
+		"same second": {700 * time.Millisecond, time.Second},
+		"next second": {1200 * time.Millisecond, 1200 * time.Millisecond},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			c, p := caching(t)
+			putCache(t, p.to, key, second.Add(-time.Hour), "file")
+			putCache(t, p.to, other, second, "file")
+			c.use(t, second.Add(test.now), key, other)
+
+			if info, err := os.Stat(p.to + "/" + key + "/" + recordName); err != nil || !info.ModTime().Equal(second.Add(test.want)) {
+				t.Errorf("the cache was used at %v (%v), want %v after the other", info, err, test.want)
+			}
+		})
+	}
+}
+
+// Another program moves a link above the caches after the folders were compared.
+func TestUsedStaysInTheFolderThatWasCompared(t *testing.T) {
+	t.Parallel()
+
+	c, p := caching(t)
+	link := p.outside + "/link"
+	elsewhere := p.from + "/to"
+	c.Folder = link + "/to"
+
+	for _, caches := range []string{p.to, elsewhere} {
+		for i, name := range []string{key, other, oldest} {
+			putCache(t, caches, name, past.Add(-time.Duration(i)*time.Hour), "file")
+		}
+	}
+
+	must(t, os.Symlink(filepath.Dir(p.to), link))
+
+	c.reached = func(point string) {
+		if point == "places compared" {
+			must(t, os.Remove(link), os.Symlink(p.from, link))
+		}
+	}
+
+	gittest.AssertUnchanged(t, p.from, func() {
+		_, err := c.Used(t.Context())
+		must(t, err)
+	})
+	assertKeys(t, p.to, key, other)
+}
+
+func TestNamesGoBeforeAnythingIsDeleted(t *testing.T) {
+	t.Parallel()
+
+	c, p := caching(t)
+	putCache(t, p.to, key, past, "file")
+
+	for i := range 4 {
+		putCache(t, p.to, numbered(i), past.Add(-time.Duration(i)*time.Hour), "file")
+	}
+
+	deleting := false
+
+	c.step(func(_ int, point string) {
+		if point == "entry looked at" && !deleting {
+			deleting = true
+
+			for i := 1; i < 4; i++ {
+				if _, err := os.Lstat(p.to + "/" + numbered(i)); err == nil {
+					t.Errorf("%q still has its name when the deleting starts", numbered(i))
+				}
+			}
+		}
+	})
+
+	c.use(t, past, numbered(0), key)
+
+	if !deleting {
+		t.Error("nothing was deleted")
+	}
+}
+
+// assertStuck checks an error about a folder named closed, and that there are only these
+// caches and one leftover.
+func assertStuck(t *testing.T, caches string, err, cause error, says string, want ...string) {
+	t.Helper()
+
+	if !errors.Is(err, cause) || !strings.Contains(err.Error(), says) || !strings.Contains(err.Error(), "closed") {
+		t.Errorf("error = %v, want one that says %q", err, says)
+	}
+
+	left, err := os.ReadDir(caches)
+	must(t, err)
+
+	if len(left) != len(want)+1 || !strings.HasPrefix(left[len(want)].Name(), unfinished) {
+		t.Fatalf("there is %v, want the caches %q and one leftover", left, want)
+	}
+
+	for i, name := range want {
+		if left[i].Name() != name {
+			t.Errorf("there is %q, want %q", left[i].Name(), name)
+		}
+
+		readCache(t, caches+"/"+name)
+	}
+}
+
+// What can never be removed does not keep womm from saving, and is never a cache.
+func TestStuckLeftover(t *testing.T) {
+	t.Parallel()
+
+	for name, stuck := range map[string]struct {
+		stick, free func(c *Cache, p places) error
+		want        error
+	}{
+		"mounted": {func(c *Cache, _ places) error {
+			c.transfer = func(chosen *choice) *transfer {
+				deleting := newTransfer(chosen)
+				deleting.device = func(info fs.FileInfo) any { return info.Name() == "closed" }
+
+				return deleting
+			}
+
+			return nil
+		}, func(c *Cache, _ places) error {
+			c.transfer = newTransfer
+
+			return nil
+		}, errMounted},
+		"without permissions": {func(_ *Cache, p places) error {
+			return chmod(p.to+"/"+key+"/content/closed", 0)
+		}, func(_ *Cache, p places) error {
+			found, err := filepath.Glob(p.to + "/" + unfinished + "*/content/closed")
+			if err != nil || len(found) != 1 {
+				return errors.Join(err, errors.New("there is no such folder"))
+			}
+
+			return chmod(found[0], 0o700)
+		}, fs.ErrPermission},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			if errors.Is(stuck.want, fs.ErrPermission) && ignoresPermissions(t) {
+				t.Skip("this needs a user whom permission bits stop")
+			}
+
+			c, p := caching(t)
+			putCache(t, p.to, key, past, "closed/file")
+			must(t, stuck.stick(c, p))
+
+			for _, saves := range [][]string{{key}, {key}, {key, other}, {other, oldest}} {
+				c.Key = saves[len(saves)-1]
+				saved, err := c.Save(t.Context())
+				must(t, err)
+				assertStuck(t, p.to, saved.Left, stuck.want, "womm saved the setup cache, but", saves...)
+			}
+
+			c.Entries = []string{"typo"}
+
+			saved, err := c.Save(t.Context())
+			must(t, err)
+
+			if saved.Why == "" {
+				t.Error("a typo was saved")
+			}
+
+			assertStuck(t, p.to, saved.Left, stuck.want, "womm saved no setup cache, but", other, oldest)
+
+			c.Entries = []string{"node_modules"}
+			c.sync = func(*os.File) error { return syscall.EIO }
+
+			_, err = c.Save(t.Context())
+			if !errors.Is(err, syscall.EIO) {
+				t.Errorf("error = %v, want EIO too", err)
+			}
+
+			assertStuck(t, p.to, err, stuck.want, "womm saved no setup cache, so", other, oldest)
+			must(t, stuck.free(c, p))
+			c.use(t, past, other, oldest)
+		})
+	}
+}
+
+// What may be a cache and cannot be looked at is not called something else.
+func TestCacheThatCannotBeLookedAt(t *testing.T) {
+	t.Parallel()
+
+	if ignoresPermissions(t) {
+		t.Skip("this needs a user whom permission bits stop")
+	}
+
+	c, p := caching(t)
+	for i, name := range []string{key, other, oldest, numbered(1)} {
+		putCache(t, p.to, name, past.Add(-time.Duration(i)*time.Hour), "file")
+	}
+
+	must(t, chmod(p.to+"/"+numbered(1), 0))
+
+	unknown, err := c.Used(t.Context())
+	if unknown != nil || !errors.Is(err, fs.ErrPermission) || !strings.Contains(err.Error(), numbered(1)+`" could not be looked at`) {
+		t.Errorf("Used = %q, %v, want an error about the cache", unknown, err)
+	}
+
+	must(t, chmod(p.to+"/"+numbered(1), 0o700))
+	assertKeys(t, p.to, numbered(1), key, other)
 }
 
 // What is not a cache stays as it is, is named, and does not count as one of the two.
@@ -254,7 +467,7 @@ func TestUsedFindsNoCache(t *testing.T) {
 			must(t, put(p))
 
 			gittest.AssertUnchanged(t, filepath.Dir(p.to), func() {
-				want := "womm used the setup cache, but could not remove what is too old. In its folder " + strconv.Quote(p.to)
+				want := "womm removed no old setup cache in " + strconv.Quote(p.to) + ", because it found none to mark as used"
 				if name == "link for the caches" {
 					want = "womm removed no old setup cache, because its folder " + strconv.Quote(p.to)
 				}

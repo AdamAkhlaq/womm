@@ -168,6 +168,8 @@ func (c *Cache) checkPlaces() (folder, copied string, err error) {
 		}
 	}
 
+	c.reached("places compared")
+
 	return folder, copied, c.checkMounts(folder, copied)
 }
 

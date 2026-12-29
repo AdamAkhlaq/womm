@@ -861,11 +861,14 @@ func TestUnknownLeftovers(t *testing.T) {
 		return listing
 	}
 
-	if _, err := c.Save(t.Context()); !errors.Is(err, syscall.EIO) || !strings.Contains(err.Error(), "In its folder") {
-		t.Errorf("error = %v, want one about the folder of all caches", err)
+	saved, err := c.Save(t.Context())
+	must(t, err)
+
+	if !errors.Is(saved.Left, syscall.EIO) || !strings.Contains(saved.Left.Error(), "In its folder") {
+		t.Errorf("left = %v, want one about the folder of all caches", saved.Left)
 	}
 
-	assertKeys(t, p.to)
+	assertKeys(t, p.to, key)
 }
 
 func TestNameNotTakenAway(t *testing.T) {
@@ -1040,8 +1043,12 @@ func TestFolderSwappedWhileRemoved(t *testing.T) {
 			}
 
 			gittest.AssertUnchanged(t, p.to+"/canary", func() {
-				if _, err := c.Save(t.Context()); (err == nil) != (at == "folder opened") || err != nil && !strings.Contains(err.Error(), "could not be removed") {
-					t.Errorf("error = %v, want one about the folder only if it was not open yet", err)
+				saved, err := c.Save(t.Context())
+				must(t, err)
+
+				// The second look finds only the link.
+				if saved.Left != nil {
+					t.Errorf("left = %v", saved.Left)
 				}
 			})
 
@@ -1166,9 +1173,11 @@ func TestOldCacheOnAnotherDevice(t *testing.T) {
 		return deleting
 	}
 
-	// The first save meets it in what was left. The other has only the old cache to remove.
-	if _, err := c.Save(t.Context()); !errors.Is(err, errMounted) || !strings.Contains(err.Error(), "/"+contentName+`" could not be removed`) {
-		t.Errorf("error = %v, want errMounted", err)
+	saved, err := c.Save(t.Context())
+	must(t, err)
+
+	if !errors.Is(saved.Left, errMounted) || !strings.Contains(saved.Left.Error(), "womm saved the setup cache") || strings.Count(saved.Left.Error(), "/"+contentName+`" could not be removed`) != 2 {
+		t.Errorf("left = %v, want errMounted for both", saved.Left)
 	}
 
 	isKept := func(file string) {
@@ -1180,19 +1189,6 @@ func TestOldCacheOnAnotherDevice(t *testing.T) {
 	}
 
 	isKept("file")
-
-	for _, name := range names(t, p.to) {
-		if strings.Count(name, "/") == 1 && strings.HasPrefix(name, unfinished) {
-			must(t, os.RemoveAll(p.to+"/"+name))
-		}
-	}
-
-	saved, err := c.Save(t.Context())
-	must(t, err)
-
-	if !errors.Is(saved.Left, errMounted) || !strings.Contains(saved.Left.Error(), "womm saved the setup cache") {
-		t.Errorf("left = %v, want errMounted", saved.Left)
-	}
 
 	isKept("node_modules/old")
 

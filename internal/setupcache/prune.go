@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -28,6 +30,8 @@ var (
 // It returns the names of what is neither a cache nor a leftover. womm did not make
 // that, so it stays.
 func (c *Cache) Used(ctx context.Context) ([]string, error) {
+	const used = "womm used the setup cache"
+
 	folder, _, err := c.checkPlaces()
 	if err != nil {
 		return nil, fmt.Errorf("womm removed no old setup cache, because %w", err)
@@ -35,9 +39,14 @@ func (c *Cache) Used(ctx context.Context) ([]string, error) {
 
 	caches, err := openTop(folder)
 	if err != nil {
-		return nil, c.cannotPrune("used", err)
+		return nil, c.cannotPrune(used, err)
 	}
 	defer func() { _ = caches.Close() }()
+
+	_, err = usedAt(caches, c.Key)
+	if err != nil {
+		return nil, fmt.Errorf("womm removed no old setup cache in %q, because it found none to mark as used: %q: %w. Make sure that no other womm runs in this working folder", c.Folder, c.Key, reason(err))
+	}
 
 	unknown, err := c.prune(ctx, caches)
 
@@ -45,29 +54,28 @@ func (c *Cache) Used(ctx context.Context) ([]string, error) {
 	case ctx.Err() != nil:
 		return unknown, fmt.Errorf("womm was stopped before it had removed all old setup caches: %w. The next save removes them", context.Cause(ctx))
 	case err != nil:
-		return unknown, c.cannotPrune("used", err)
+		return unknown, c.cannotPrune(used, err)
 	default:
 		return unknown, nil
 	}
 }
 
 func (c *Cache) prune(ctx context.Context, caches *os.Root) ([]string, error) {
-	others, doomed, unknown, err := c.others(caches)
+	there, err := c.others(caches)
 	if err == nil {
-		err = c.markUsed(caches, others)
+		err = c.markUsed(caches, there.caches)
 	}
 
 	if err != nil {
-		return unknown, err
+		return there.unknown, err
 	}
 
 	c.reached("cache marked as used")
 
-	for _, old := range others[min(len(others), kept-1):] {
+	doomed, failed := there.links, there.failed
+	for _, old := range there.caches[min(len(there.caches), kept-1):] {
 		doomed = append(doomed, old.key)
 	}
-
-	var failed []error
 
 	for _, name := range doomed {
 		_, err := takeAway(caches, name)
@@ -76,7 +84,7 @@ func (c *Cache) prune(ctx context.Context, caches *os.Root) ([]string, error) {
 		c.reached("old cache taken away")
 	}
 
-	return unknown, errors.Join(append(failed, c.sweep(ctx, caches))...)
+	return there.unknown, errors.Join(append(failed, c.sweep(ctx, caches))...)
 }
 
 type use struct {
@@ -84,9 +92,18 @@ type use struct {
 	at  time.Time
 }
 
-// others sorts what is in the folder besides this cache and leftovers: caches, the one
-// used last first, links with the name of a cache, and everything else.
-func (c *Cache) others(caches *os.Root) (found []use, links, unknown []string, err error) {
+// entries is what the folder of all caches holds besides this cache and leftovers.
+type entries struct {
+	// caches has the one used last first.
+	caches []use
+	// links have the name of a cache.
+	links   []string
+	unknown []string
+	// failed holds an error for each that may be a cache and could not be looked at.
+	failed []error
+}
+
+func (c *Cache) others(caches *os.Root) (there entries, err error) {
 	names, err := c.transfer(nil).list(caches)
 
 	// Which of two caches used at the same time goes must not depend on the disk.
@@ -101,21 +118,24 @@ func (c *Cache) others(caches *os.Root) (found []use, links, unknown []string, e
 
 		switch isKey := validKey.MatchString(name); {
 		case isKey && formErr == nil:
-			found = append(found, use{name, at})
+			there.caches = append(there.caches, use{name, at})
 		case isKey && errors.Is(formErr, errLink):
-			links = append(links, name)
+			there.links = append(there.links, name)
+		case isKey && !errors.Is(formErr, errNoCache):
+			there.failed = append(there.failed, fmt.Errorf("%q could not be looked at: %w", name, reason(formErr)))
 		default:
-			unknown = append(unknown, name)
+			there.unknown = append(there.unknown, name)
 		}
 	}
 
-	slices.SortStableFunc(found, func(a, b use) int { return b.at.Compare(a.at) })
+	slices.SortStableFunc(there.caches, func(a, b use) int { return b.at.Compare(a.at) })
 
-	return found, links, unknown, err
+	return there, err
 }
 
-// usedAt fails unless the entry has the form of a cache. It does not read the record,
-// so that a cache with a damaged one, or of another version, grows old like any other.
+// usedAt fails with errLink or errNoCache when the entry has not the form of a cache. It
+// does not read the record, so that a cache with a damaged one, or of another version,
+// grows old like any other.
 func usedAt(caches *os.Root, name string) (time.Time, error) {
 	folder, err := caches.Lstat(name)
 	if err != nil {
@@ -127,12 +147,12 @@ func usedAt(caches *os.Root, name string) (time.Time, error) {
 	}
 
 	file, err := caches.Lstat(name + "/" + recordName)
-	if err != nil {
-		return time.Time{}, err
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || err == nil && !file.Mode().IsRegular() {
+		return time.Time{}, errNoCache
 	}
 
-	if !file.Mode().IsRegular() {
-		return time.Time{}, errNoCache
+	if err != nil {
+		return time.Time{}, err
 	}
 
 	return file.ModTime(), nil
@@ -141,13 +161,9 @@ func usedAt(caches *os.Root, name string) (time.Time, error) {
 // markUsed gives this cache a later time than every other has. A clock that went back
 // must not make the cache used last look like the oldest.
 func (c *Cache) markUsed(caches *os.Root, others []use) error {
-	if _, err := usedAt(caches, c.Key); err != nil {
-		return fmt.Errorf("%q could not be marked as used: %w", c.Key, reason(err))
-	}
-
 	now := c.now()
-	if len(others) > 0 && !now.After(others[0].at) {
-		// Some file systems keep whole seconds.
+	// Some file systems keep whole seconds only.
+	if len(others) > 0 && !now.Truncate(time.Second).After(others[0].at) {
 		now = others[0].at.Add(time.Second)
 	}
 
