@@ -139,7 +139,7 @@ func explainMissingSpace(f *syntaxFault) (Problem, bool) {
 
 	// The pattern matches only one-byte characters up to the name's end.
 	return f.at(previous, match[3]+1).problem(
-		"there is no space after this colon, so YAML does not read %q as a setting. Put a space after the colon", text[match[2]:match[3]]), true
+		"there is no space after this colon, so YAML does not read %s as a setting. Put a space after the colon", quote(text[match[2]:match[3]])), true
 }
 
 func explainTextAfterClosing(f *syntaxFault) (Problem, bool) {

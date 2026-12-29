@@ -4,6 +4,9 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode/utf8"
+
+	"go.yaml.in/yaml/v4"
 )
 
 // suggest says what to write in place of an unknown setting: the closest known
@@ -55,11 +58,53 @@ func respell(name string, separator rune) string {
 }
 
 func suggestValid(candidate string, isValid func(string) bool) string {
-	if isValid(candidate) {
-		return "Did you mean " + strconv.Quote(candidate) + "?"
+	return didYouMean(candidate, isValid, "Choose another name")
+}
+
+// didYouMean suggests the text, or returns otherwise if it cannot be offered.
+func didYouMean(text string, isValid func(string) bool, otherwise string) string {
+	shown := offer(text, isValid)
+	if shown == "" {
+		return otherwise
 	}
 
-	return "Choose another name"
+	return keepQuotes("Did you mean " + shown + "?")
+}
+
+// offer returns the text as a value to copy into womm.yml: always whole and in
+// double quotes, where YAML reads every escape that strconv.Quote writes. It
+// returns "" for text that womm would refuse or that is too long to show whole.
+func offer(text string, isValid func(string) bool) string {
+	if utf8.RuneCountInString(text) > longestOffered || !isValid(text) {
+		return ""
+	}
+
+	return strconv.Quote(text)
+}
+
+// keepQuotes finishes advice that offers a value. Without its double quotes, a
+// value with an escape in it would be read as other text.
+func keepQuotes(advice string) string {
+	if !strings.Contains(advice, `\`) {
+		return advice
+	}
+
+	if !strings.HasSuffix(advice, "?") {
+		advice += "."
+	}
+
+	return advice + ` Copy the double quotes too, because YAML reads "\" as an escape only inside them`
+}
+
+// accepts turns a method that reads a setting into a test of one value for it.
+func accepts[T any](read func(*parser, string, *yaml.Node) T) func(string) bool {
+	return func(text string) bool {
+		var trial parser
+
+		read(&trial, "", &yaml.Node{Kind: yaml.ScalarNode, Tag: typeText, Style: yaml.DoubleQuotedStyle, Value: text})
+
+		return len(trial.problems) == 0
+	}
 }
 
 // editDistance counts the single-character insertions, deletions and

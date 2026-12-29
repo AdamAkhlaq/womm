@@ -495,6 +495,8 @@ func TestParseDurations(t *testing.T) {
 
 	rejected := map[string]string{
 		"20":                    `1:10: "max_age" has no unit. Write 20s for seconds, 20m for minutes or 20h for hours`,
+		"2562047":               `1:10: "max_age" has no unit. Write 2562047s for`,
+		"2562048":               `1:10: "max_age" must be a whole number and one unit (s, m or h), such as 90s, 20m or 24h, not 2562048`,
 		`"20"`:                  `1:10: "max_age" has no unit`,
 		"0s":                    `1:10: "max_age" cannot be 0s. ` + zero,
 		"00":                    `1:10: "max_age" cannot be 00. ` + zero,

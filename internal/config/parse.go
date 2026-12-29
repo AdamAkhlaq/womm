@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"go.yaml.in/yaml/v4"
 )
@@ -22,7 +23,12 @@ const (
 	typeMerge   = "!!merge"
 )
 
-const longestQuoted = 40
+const (
+	// longestQuoted is how much of a value from the file a message shows.
+	longestQuoted = 40
+	// longestOffered is the longest value that a message says to write.
+	longestOffered = 100
+)
 
 var (
 	wholeNumberPattern  = regexp.MustCompile(`^(0|[1-9]\d*)$`)
@@ -105,7 +111,7 @@ func (p *parser) config(root *yaml.Node) *Config {
 		{"parallel", storeRef(&config.Parallel, p.parallel)},
 		{"max_age", store(&config.MaxAge, p.maxAge)},
 		{"repo", store(&config.Repo, p.repo)},
-		{"copy", store(&config.Copy, listOf(p, p.file))},
+		{"copy", store(&config.Copy, p.copyFiles)},
 		{"env", store(&config.Env, p.env)},
 		{"versions", store(&config.Versions, commands)},
 		{"ports", store(&config.Ports, p.ports)},
@@ -465,7 +471,7 @@ func (p *parser) duration(label string, node *yaml.Node, zeroAllowed bool) time.
 		p.report(node, "%s cannot be %s. Write a time longer than zero, such as 90s, 20m or 24h", label, shorten(node.Value))
 
 		return 0
-	case len(node.Value) <= longestQuoted && digitsPattern.MatchString(node.Value):
+	case digitsPattern.MatchString(node.Value) && fitsEveryUnit(node.Value):
 		p.report(node, "%s has no unit. Write %[2]ss for seconds, %[2]sm for minutes or %[2]sh for hours", label, node.Value)
 
 		return 0
@@ -490,6 +496,12 @@ func (p *parser) duration(label string, node *yaml.Node, zeroAllowed bool) time.
 	return time.Duration(count) * unit
 }
 
+func fitsEveryUnit(number string) bool {
+	count, err := strconv.ParseInt(number, 10, 64)
+
+	return err == nil && count <= math.MaxInt64/int64(time.Hour)
+}
+
 func describe(node *yaml.Node) string {
 	switch node.ShortTag() {
 	case typeList:
@@ -503,15 +515,29 @@ func describe(node *yaml.Node) string {
 	}
 }
 
+// quote describes text from the file. It may be shortened, so it is never
+// something to write: see offer.
 func quote(text string) string {
 	return strconv.Quote(shorten(text))
 }
 
+// shorten never cuts between a "\" and the character it belongs to, or before a
+// combining mark, where the last character shown would look like another one.
 func shorten(text string) string {
 	chars := []rune(text)
 	if len(chars) <= longestQuoted {
 		return text
 	}
 
-	return string(chars[:longestQuoted]) + "..."
+	end := longestQuoted
+	for end > 0 && unicode.IsMark(chars[end]) {
+		end--
+	}
+
+	shown := string(chars[:end])
+	if escapes := len(shown) - len(strings.TrimRight(shown, `\`)); escapes%2 == 1 {
+		shown = strings.TrimSuffix(shown, `\`)
+	}
+
+	return shown + "..."
 }

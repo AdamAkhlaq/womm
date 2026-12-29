@@ -181,7 +181,7 @@ func (g *needGraph) judgeNeeds(i int) {
 
 	for j, name := range entry.Needs {
 		node := entry.needsNode.Content[j]
-		if name == "" || !g.isNew(seen, node) {
+		if name == "" || !g.isNew(seen, node, name) {
 			continue
 		}
 

@@ -352,6 +352,7 @@ func TestValidateChecks(t *testing.T) {
 		{"files that only exclude", check("a", ", files: ['!docs/**', '!*.md']"), []string{`2:30: "files" only excludes files, so this check's pass would fit every commit. To depend on every other file, put "**" first in the list`}},
 		{"absolute dir", check("a", ", dir: /srv"), []string{`2:28: "dir" is an absolute path`}},
 		{"dir outside the repository", check("a", ", dir: ../b"), []string{`2:28: "dir" contains ".."`}},
+		{"blank dir", check("a", ", dir: ''"), []string{`2:28: "dir" is blank`}},
 		{"dir is the root", check("a", ", dir: ."), []string{`2:28: "dir" is the repository root itself. Name something inside it, or remove it`}},
 	}
 	for _, tt := range tests {
@@ -413,13 +414,19 @@ func TestValidateSettings(t *testing.T) {
 			`1:8: an item in "copy" has a "." or an extra "/" that is not needed. Write it as "a"`, `1:13: an item in "copy" has a "." or an extra "/" that is not needed. Write it as "b/c"`,
 			`1:19: an item in "copy" has a "." or an extra "/" that is not needed. Write it as "d/e"`,
 		}},
+		{"copied name that starts with a mark", "copy: [./!a]\n", []string{`1:8: an item in "copy" has a "." or an extra "/" that is not needed. Write it as "!a"`}},
+		{"no suggestion of a blank name", "copy: ['./ ']\n", []string{`1:8: an item in "copy" has a "." or an extra "/" that is not needed. Remove it`}},
+		{"copied file twice", "copy:\n  - a\n  - b\n  - a\n  - 'a'\n", []string{`4:5: "a" is already in this list, on line 2. Keep only one of them`, `5:5: "a" is already in this list, on line 2`}},
+		{"copied file in another spelling", "copy:\n  - a/b\n  - ./a//b\n", []string{`3:5: "./a//b" names a file that is already in this list, on line 2. Keep only one of them`}},
+		{"copied file misspelt first", "copy:\n  - ./a\n  - a\n", []string{`2:5: an item in "copy" has a "." or an extra "/" that is not needed. Write it as "a"`, `3:5: "a" is already in this list, on line 2`}},
+		{"copied folder and file", "copy: [a/, a]\n", []string{`1:8: an item in "copy" must be a file, and a "/" at the end`}},
 		{"exclusions outside the repository", "setup: {run: x, files: ['!../x', a], cache: ['!/x', '!~/x', a]}\n", []string{
 			`1:25: an item in "files" ` + outside, `1:46: an item in "cache" ` + absolute, `1:53: an item in "cache" starts with "~"`,
 		}},
 		{"other spelling of an exclusion", "setup: {run: x, files: [a], cache: ['build/**', '!./build/gen']}\n", []string{`1:49: an item in "cache" has a "." or an extra "/" that is not needed. Write it as "!build/gen"`}},
 		{"exclusion of nothing", "setup: {run: x, files: [a, '!']}\n", []string{`1:28: an item in "files" is only a "!", which excludes nothing. Write the pattern to exclude after it, or remove it`}},
 		{"exclusion of the root", "setup: {run: x, files: [a, '!.']}\n", []string{`1:28: an item in "files" ` + root}},
-		{"path that would become an exclusion", "setup: {run: x, files: [./!a]}\n", []string{`1:25: an item in "files" has a "." or an extra "/" that is not needed. Remove it`}},
+		{"path that would become an exclusion", "setup: {run: x, files: [./!a]}\n", []string{`1:25: an item in "files" has a "." or an extra "/" that is not needed. Write it as "\\!a"`}},
 		{"git folder", "copy: [.git/config, ./.git]\nsetup: {run: x, files: [.git/HEAD, '!.git'], cache: [.GIT, .git/]}\n", []string{
 			`1:8: an item in "copy" ` + git, `1:21: an item in "copy" ` + git, `2:25: an item in "files" ` + git, `2:36: an item in "files" ` + git,
 			`2:54: an item in "cache" ` + git, `2:60: an item in "cache" ` + git,
@@ -427,6 +434,7 @@ func TestValidateSettings(t *testing.T) {
 		{"control character in a path", "copy: [\"a\\nb\"]\nsetup: {run: x, files: [\"!\\ta\"]}\n", []string{`1:8: an item in "copy" contains a line break or another control character. Remove it`, `2:25: an item in "files" contains a line break`}},
 		{"long path in a suggestion", "copy: [./" + strings.Repeat("a", 60) + "]\n", []string{`1:8: an item in "copy" has a "." or an extra "/" that is not needed. Write it as "` + strings.Repeat("a", 60) + `"`}},
 		{"copy of a folder", "copy: [certs/]\n", []string{`1:8: an item in "copy" must be a file, and a "/" at the end means a folder. Name each file in the folder that is needed`}},
+		{"copy of a folder by its dot", "copy: [a/.]\n", []string{`1:8: an item in "copy" must be a file, and a "/." at the end means a folder. Name each file in the folder that is needed`}},
 
 		{"cache without files", "setup:\n  run: x\n  cache: [a]\n", []string{`3:10: "cache" is set and "files" is not, ` + stale + `. Add "files" to "setup", listing everything the install reads, such as the lockfile`}},
 		{"cache with empty files", "setup: {run: x, files: [], cache: [a]}\n", []string{`1:24: "files" includes no files, ` + stale + `. List everything the install reads`}},
@@ -511,6 +519,8 @@ func TestValidateBase(t *testing.T) {
 		"refs/heads/-x":            "Write only the name, such as main",
 		"refs/heads/refs/heads/a":  "Write only the name, such as main",
 		"refs/heads/none":          "Write only the name, such as main",
+		`"refs/heads/\u00a0"`:      "Write only the name, such as main",
+		`"refs/heads/a\u00a0b"`:    `Did you mean "a\u00a0b"? Copy the double quotes too, because YAML reads "\" as an escape only inside them`,
 	} {
 		t.Run("rejects "+input, func(t *testing.T) {
 			t.Parallel()
@@ -547,21 +557,22 @@ func TestValidateAccepts(t *testing.T) {
 	t.Parallel()
 
 	for name, input := range map[string]string{
-		"check names":                "version: 1\nchecks: [{name: 2e, run: x}, {name: a--b, run: x}, {name: " + strings.Repeat("a", 64) + ", run: x}]",
-		"advisory needs blocking":    "version: 1\nchecks: [{name: a, run: x}, {name: b, run: x, advisory: true, needs: [a]}]",
-		"advisory needs advisory":    "version: 1\nchecks: [{name: a, run: x}, {name: b, run: x, advisory: true}, {name: c, run: x, advisory: true, needs: [b]}]",
-		"needs a later check":        "version: 1\nchecks: [{name: a, run: x, needs: [b]}, {name: b, run: x}]",
-		"needs in a diamond":         "version: 1\nchecks: [{name: a, run: x, needs: [b, c]}, {name: b, run: x, needs: [d]}, {name: c, run: x, needs: [d]}, {name: d, run: x}]",
-		"exclusion after a pattern":  "version: 1\nchecks: [{name: a, run: x, files: ['**', '!docs/**']}]",
-		"port names":                 "ports: [db2, test_db, a_]" + restOfFile,
-		"variables like minimal":     "env: {set: {Path: x, LANGUAGE: x, LC: x, _A1: x}, inherit: [WOMMAT, a]}" + restOfFile,
-		"dots in names":              "copy: [a..b, .env, ...c, a~, .gitignore, a/.git, '!a']" + restOfFile,
-		"patterns in cache":          "setup: {run: x, files: [a], cache: ['**/node_modules', dist/, '!dist/x', '\\!a']}" + restOfFile,
-		"empty cache":                "setup: {run: x, cache: []}" + restOfFile,
-		"empty files with no cache":  "setup: {run: x, files: []}" + restOfFile,
-		"repository after a dash":    "repo: octo/-app" + restOfFile,
-		"repository with dots":       "repo: octo-org/app.github.io" + restOfFile,
-		"repository that ends in it": "repo: octo/digit" + restOfFile,
+		"check names":                 "version: 1\nchecks: [{name: 2e, run: x}, {name: a--b, run: x}, {name: " + strings.Repeat("a", 64) + ", run: x}]",
+		"advisory needs blocking":     "version: 1\nchecks: [{name: a, run: x}, {name: b, run: x, advisory: true, needs: [a]}]",
+		"advisory needs advisory":     "version: 1\nchecks: [{name: a, run: x}, {name: b, run: x, advisory: true}, {name: c, run: x, advisory: true, needs: [b]}]",
+		"needs a later check":         "version: 1\nchecks: [{name: a, run: x, needs: [b]}, {name: b, run: x}]",
+		"needs in a diamond":          "version: 1\nchecks: [{name: a, run: x, needs: [b, c]}, {name: b, run: x, needs: [d]}, {name: c, run: x, needs: [d]}, {name: d, run: x}]",
+		"exclusion after a pattern":   "version: 1\nchecks: [{name: a, run: x, files: ['**', '!docs/**']}]",
+		"port names":                  "ports: [db2, test_db, a_]" + restOfFile,
+		"variables like minimal":      "env: {set: {Path: x, LANGUAGE: x, LC: x, _A1: x}, inherit: [WOMMAT, a]}" + restOfFile,
+		"dots in names":               "copy: [a..b, .env, ...c, a~, .gitignore, a/.git, '!a']" + restOfFile,
+		"copies that a disk may join": "copy: [a, A, \"\\u00e9\", \"e\\u0301\"]" + restOfFile,
+		"patterns in cache":           "setup: {run: x, files: [a], cache: ['**/node_modules', dist/, '!dist/x', '\\!a']}" + restOfFile,
+		"empty cache":                 "setup: {run: x, cache: []}" + restOfFile,
+		"empty files with no cache":   "setup: {run: x, files: []}" + restOfFile,
+		"repository after a dash":     "repo: octo/-app" + restOfFile,
+		"repository with dots":        "repo: octo-org/app.github.io" + restOfFile,
+		"repository that ends in it":  "repo: octo/digit" + restOfFile,
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
