@@ -74,7 +74,7 @@ jobs:
       matrix:
         os: [ubuntu-26.04, macos-26-intel]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -91,19 +91,20 @@ jobs:
       #
       # There are three steps because the state of each step is all that is left of
       # a job that stalls. Together they test every package once, which the tests in
-      # internal/tools/cigate check. The slowest group comes last, so that the limit
-      # is reached before the job's own in every step. See
-      # docs/decisions/2026-12-29-test-steps.md.
+      # internal/tools/cigate check. The slowest group comes last, and the limit is
+      # normally reached before the job's own: the last step has to begin within
+      # about 12.5 minutes. See docs/decisions/2026-12-29-test-steps.md.
       - name: Test setupcache
         run: go test -race -shuffle=on -timeout 7m ./internal/setupcache
       - name: Test every other package
         if: ${{ !cancelled() }}
-        # grep fails when it finds no package, so this never tests nothing.
+        # Without a package, go test would test only the current folder. So this
+        # fails when go list or grep finds none.
         run: |
           set -euo pipefail
           all=$(go list ./...)
-          others=$(grep -vxE '.*/internal/(setupcache|snapshot|cleancopy)' <<< "$all")
-          go test -race -shuffle=on -timeout 7m $others
+          others=$(grep -vxE 'github.com/AdamAkhlaq/womm/internal/(setupcache|snapshot|cleancopy)' <<< "$all")
+          go test -race -shuffle=on -timeout 7m ${others:?no package is left to test}
       - name: Test snapshot and cleancopy
         if: ${{ !cancelled() }}
         run: go test -race -shuffle=on -timeout 7m ./internal/snapshot ./internal/cleancopy

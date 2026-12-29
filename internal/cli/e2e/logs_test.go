@@ -61,7 +61,7 @@ func TestUsageErrorGoesToStandardError(t *testing.T) {
 			t.Errorf("%s ended with %v and the standard output %q, want exit code 2 and nothing", command, err, stdout.String())
 		}
 
-		want := "womm: flag provided but not defined: -nope\nRun `" + command + " --help` to see what " + command + " accepts.\n"
+		want := "womm: there is no flag \"--nope\"\nRun `" + command + " --help` to see what " + command + " accepts.\n"
 		if stderr.String() != want {
 			t.Errorf("%s: standard error %q, want %q", command, stderr.String(), want)
 		}

@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"runtime/debug"
 	"slices"
@@ -10,6 +11,10 @@ import (
 
 	"github.com/AdamAkhlaq/womm/internal/schedule"
 )
+
+// ErrRestoreChanged is in the Err of setup when a restore changed files of the
+// commit. The same cache would do so again, and must never be restored any more.
+var ErrRestoreChanged = errors.New("restoring the saved setup changed files of the commit")
 
 // Cache keeps what setup made for a later run. Its methods are called at most once
 // in a run, when nothing else runs in Root. As with Verify, each must return soon
@@ -46,9 +51,10 @@ type CacheRecord struct {
 	NotSaved    string
 	// Warnings must be shown, and do not affect the verdict.
 	Warnings []error
-	// Unusable means that Restore left a folder in which nothing may run, and nothing
-	// did after versions. The Err of setup says why. The caller can run the same
-	// config in a new folder and without a restore.
+	// Unusable means that Restore left a folder in which nothing may run, or one that
+	// could not be verified, and that nothing ran there after versions. The Err of
+	// setup says why. The caller can run the same config in a new folder and without a
+	// restore. False says nothing about the folder if the run was interrupted.
 	Unusable bool
 }
 
@@ -71,6 +77,7 @@ func (r *run) restore(ctx context.Context) bool {
 	announced.State, announced.Started = Restoring, started
 	r.tell(&announced)
 
+	verified := false
 	answer, err := r.askRestore(ctx)
 	r.record.Cache.NotRestored = answer.Reason
 	r.record.Cache.warn(answer.Warning)
@@ -81,14 +88,14 @@ func (r *run) restore(ctx context.Context) bool {
 	case !answer.Done:
 		return false
 	case !r.interrupted(ctx):
-		err = r.verifyRestored(ctx)
+		verified, err = r.verifyRestored(ctx)
 	}
 
 	// Asked last, as for a command.
 	switch result.Err = err; {
 	case r.interrupted(ctx):
 		result.State = Interrupted
-	case err == nil:
+	case verified:
 		result.State, result.Started, result.Duration = SetupRestored, started, time.Since(started)
 	}
 
@@ -98,16 +105,17 @@ func (r *run) restore(ctx context.Context) bool {
 }
 
 // verifyRestored makes sure that nothing runs on files that a restore changed. The
-// project did nothing wrong then, so they are not in Record.Changed.
-func (r *run) verifyRestored(ctx context.Context) error {
-	changed, _, err := r.ask(ctx)
-	if len(changed) == 0 {
-		return err
+// project did nothing wrong then, so they are not in Record.Changed. If Verify only
+// says that it was stopped, the files are not verified and there is no error.
+func (r *run) verifyRestored(ctx context.Context) (verified bool, err error) {
+	changed, verified, err := r.ask(ctx)
+	if len(changed) > 0 {
+		err = errors.Join(fmt.Errorf("%w, so womm ran nothing on them. The project is not at fault. Run womm again, and report it if it happens again:\n%s", ErrRestoreChanged, strings.Join(changed, "\n")), err)
 	}
 
-	r.record.Cache.Unusable = true
+	r.record.Cache.Unusable = err != nil
 
-	return fmt.Errorf("restoring the saved setup changed files of the commit, so womm ran nothing on them. The project is not at fault. Run womm again, and report it if it happens again:\n%s", strings.Join(changed, "\n"))
+	return verified, err
 }
 
 // finishSetup verifies the files as soon as setup has passed, so that a change is

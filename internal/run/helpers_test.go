@@ -1,6 +1,7 @@
 package run_test
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -42,12 +43,24 @@ var made struct {
 const (
 	startedVariable  = "WOMM_TEST_STARTED"
 	finishedVariable = "WOMM_TEST_FINISHED"
+	lockVariable     = "WOMM_TEST_LOCK"
 )
 
-// TestMain lets the test binary be a git that takes long.
+// TestMain lets the test binary be a git that takes long, or a command that looks
+// whether a lock is held. Not every system has a program for that.
 func TestMain(m *testing.M) {
 	if started := os.Getenv(startedVariable); started != "" {
 		takeLong(started, os.Getenv(finishedVariable))
+	}
+
+	if path := os.Getenv(lockVariable); path != "" {
+		_, err := lock.Acquire(path)
+		if _, held := errors.AsType[*lock.HeldError](err); held {
+			os.Exit(0)
+		}
+
+		fmt.Fprintln(os.Stderr, "the lock is not held", err)
+		os.Exit(1)
 	}
 
 	os.Exit(runTests(m))

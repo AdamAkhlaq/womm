@@ -12,7 +12,7 @@ import (
 // does not.
 type Outcome struct {
 	// RunID is also the name of the run's logs. It is empty if womm did not get that
-	// far.
+	// far. There are no logs of that name if they could not be started.
 	RunID string
 	// Record says what happened to each command. It is nil if none was to run.
 	Record *engine.Record
@@ -20,11 +20,13 @@ type Outcome struct {
 	Err error
 	// Warnings are to be shown, in this order, and do not change the exit code.
 	Warnings []error
-	// KeptCopy is the path of the clean copy if it was kept. It holds the `copy`
-	// files. The next run in the working folder removes it.
+	// KeptCopy is the path of the clean copy if it was kept and something is still
+	// there. It holds the `copy` files. The next run in the working folder removes it.
 	KeptCopy string
 
 	copyPath string
+	// oldCopy is why something that an earlier run left is still at the copy's path.
+	oldCopy error
 }
 
 // ExitCode returns the exit code for the whole run.
