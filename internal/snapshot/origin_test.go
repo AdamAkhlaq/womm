@@ -552,6 +552,10 @@ func TestExplain(t *testing.T) {
 		{name: "GIT_SSH_COMMAND", value: "SSHPASS=pass ssh -p tünnel99"},
 		{name: "HTTPS_PROXY", value: "you:word@proxy"},
 		{name: "GIT_SSH", value: ""},
+		{name: "core.sshcommand", value: "KEY=abcd;prog"},
+		{name: "credential.helper", value: "/run/me:token/helper"},
+		{name: "core.gitproxy", value: "x9y8z7;prog"},
+		{name: "remote.origin.uploadpack", value: "/opt/tools-2/a_b~c.d+e/pack"},
 		{name: "http.proxy", value: "me:password@proxy"},
 		{name: "credential.usehttppath", value: "true"},
 		{name: "protocol.version", value: "2"},
@@ -574,6 +578,11 @@ func TestExplain(t *testing.T) {
 		"SSHPASS=pass ssh -p tünnel99: 1":                    "git printed: [GIT_SSH_COMMAND]: 1",
 		"proxy you:word@proxy":                               "git printed: proxy [HTTPS_PROXY]",
 		"...\ufffdnnel99: 1":                                 "git printed: ...[GIT_SSH_COMMAND]: 1",
+		"KEY=abcd;prog: not found":                           "git printed: [core.sshcommand]: not found",
+		"no /run/me:token/helper":                            "git printed: no [credential.helper]",
+		"no x9y8z7;prog":                                     "git printed: no [core.gitproxy]",
+		"no /opt/tools-2/a_b~c.d+e/pack":                     "git printed: no /opt/tools-2/a_b~c.d+e/pack",
+		"one\ttwo\rthree":                                    "git printed: one two three",
 		"true version 2":                                     "git printed: true version 2",
 		"\x1b[31mred\x1b[0m\a\u009b":                         "git printed: red",
 		"":                                                   "git stopped without saying why",
@@ -581,6 +590,12 @@ func TestExplain(t *testing.T) {
 		if got := explain(&git.CommandError{Args: []string{"fetch"}, Stderr: printed}, secretsIn(settings)).Error(); got != want {
 			t.Errorf("explain(%q) = %q, want %q", printed, got, want)
 		}
+	}
+
+	// Git's words are in this one too, and it must still be found.
+	got := explain(fmt.Errorf("git: %w\nbad port swordfish", git.ErrStillRunning), secretsIn(settings))
+	if !errors.Is(got, git.ErrStillRunning) || !strings.HasSuffix(got.Error(), "bad port [core.sshcommand]") {
+		t.Errorf("explain = %v, want git.ErrStillRunning and no secret", got)
 	}
 }
 

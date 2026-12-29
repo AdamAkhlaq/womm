@@ -33,7 +33,7 @@ These choices add to section 7 of the [build plan](../plan.md). None of them cha
 
 The rule is that the result has the same files as `git merge --no-ff --no-edit` in a new clone with git's default configuration. The tests compare the two for every clean case.
 
-- **None of the developer's, the project's or the system's settings are read** for the merge and the commit, neither from files nor from the environment. Git still reads the `config` file of the store and looks for `info/attributes` there, and both are womm's own. That covers renames and their limits, `merge.directoryRenames`, `merge.renormalize`, `merge.default`, `diff.algorithm`, filters and merge drivers, and settings that a later git adds. Pinning each with `-c` would need a list that is never complete.
+- **None of the developer's, the project's or the system's settings are read** for the merge and the commit, neither from files nor from the environment. That covers renames and their limits, `merge.directoryRenames`, `merge.renormalize`, `merge.default`, `diff.algorithm`, filters and merge drivers, and settings that a later git adds. Pinning each with `-c` would need a list that is never complete. Git still reads the `config` file of the store and looks for `info/attributes` there, and both are womm's own.
 - **No program runs.** A driver that `.gitattributes` names is not defined, so git merges as text, as it does in a new clone. Text conversion and external diff play no part in a merge.
 - **Attributes files outside the repository are not read:** `core.attributesFile`, the one in the home folder, the system's, and the project's `.git/info/attributes`.
 - **`.gitattributes` files are read from the base,** where `git merge` would read them. In a bare repository `merge-tree` reads none, and `--attr-source` and `attr.tree` are not in 2.38. womm therefore copies them from the base commit into a temporary folder, next to the store, and names that as the working tree. So `merge=union` works, and `-merge` gives a conflict. Links are left out, as git does. No path can lead out of the folder.
@@ -61,6 +61,5 @@ Both are accepted for now, end by themselves and can be stopped. They were measu
 ## For the pull requests that follow
 
 - **The engine** maps `ErrConflict`, `ErrNoSharedHistory` and the errors of `Exact` to exit code 4. It checks for submodules and Git LFS, and loads `womm.yml`, from the snapshot's `Commit` and not from HEAD, because the base can bring either. It shows the base commit and whether it was stale, and takes the snapshot again before marking.
-- **Known gap:** in a clone made with `--depth=1`, which holds one branch only, `FetchBase` itself fails when the base has a commit that the branch lacks, before any merge. Its advice, `git fetch origin`, is not enough there. It should suggest `git fetch --unshallow origin`.
 
 The tests of this package passed with git 2.38.0, 2.43.0 and 2.56.1.

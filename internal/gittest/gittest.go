@@ -59,7 +59,8 @@ func Environ(tb testing.TB) []string {
 	// The first lets Clone take --filter, which a server reads from its own
 	// configuration. The second stops git from leaving maintenance running in the
 	// background after a commit, which would change the repository under a test.
-	settings := "[uploadpack]\n\tallowFilter = true\n[maintenance]\n\tauto = false\n"
+	// The third saves time: nothing here has to outlive a power loss.
+	settings := "[uploadpack]\n\tallowFilter = true\n[maintenance]\n\tauto = false\n[core]\n\tfsync = none\n"
 	if err := os.WriteFile(config, []byte(settings), 0o600); err != nil {
 		tb.Fatal(err)
 	}
@@ -187,9 +188,13 @@ func (r *Repo) Commit(message string) string {
 	r.tb.Helper()
 
 	r.Git("add", "--all")
-	r.Git("commit", "--quiet", "--allow-empty", "--message="+message)
 
-	return r.Git("rev-parse", "HEAD")
+	// This begins with the branch and the hash in brackets. Asking for the hash
+	// would start git once more for every commit of every test.
+	printed := r.Git("-c", "core.abbrev=no", "commit", "--allow-empty", "--message="+message)
+	made, _, _ := strings.Cut(printed, "] ")
+
+	return made[strings.LastIndex(made, " ")+1:]
 }
 
 // Checkout switches to a new branch that starts at HEAD.

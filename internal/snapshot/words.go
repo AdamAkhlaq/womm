@@ -31,13 +31,16 @@ type secret struct {
 
 // explain puts an error from git into words that can be printed. They hold no
 // control characters, and names in place of what must not be shown. Only git's
-// words are changed: what womm adds, such as a path to remove, has to stay.
+// words are changed: what womm adds, such as a path to remove, has to stay. An
+// error that is not git's answer keeps its identity.
 func explain(err error, hidden []secret) error {
 	failure, ok := errors.AsType[*git.CommandError](err)
 
 	switch {
+	case err == nil:
+		return nil
 	case !ok:
-		return err
+		return &shownError{error: err, text: hide(printable(err.Error()), hidden)}
 	case failure.Stderr == "":
 		return errors.New("git stopped without saying why")
 	}
@@ -52,6 +55,16 @@ func explain(err error, hidden []secret) error {
 
 	return errors.New("git printed: " + hide(text, hidden))
 }
+
+// shownError is an error with other words.
+type shownError struct {
+	error
+
+	text string
+}
+
+func (e *shownError) Error() string { return e.text }
+func (e *shownError) Unwrap() error { return e.error }
 
 func printable(text string) string {
 	return strings.Map(func(char rune) rune {
@@ -133,8 +146,8 @@ func secretsIn(settings []setting) []secret {
 			add(value[strings.LastIndex(value, " ")+1:], shortestSecret)
 		case section == "core", last == "helper", last == "uploadpack", slices.Contains(secretVariables[:3], last):
 			// The name of a program alone, such as cache or a path, is no secret, and
-			// without it the message says little. Only its arguments can be one.
-			if strings.ContainsFunc(strings.TrimSpace(entry.value), unicode.IsSpace) {
+			// without it the message says little. Anything else can be a command.
+			if strings.ContainsFunc(strings.TrimSpace(entry.value), isUnusualInPath) {
 				addParts(entry.value, add)
 			}
 		case section == "credential", last == "serveroption", strings.HasSuffix(strings.ToLower(last), "proxy"):
@@ -145,6 +158,10 @@ func secretsIn(settings []setting) []secret {
 	slices.SortStableFunc(hidden, func(a, b secret) int { return cmp.Compare(len(b.text), len(a.text)) })
 
 	return hidden
+}
+
+func isUnusualInPath(char rune) bool {
+	return !unicode.IsLetter(char) && !unicode.IsDigit(char) && !strings.ContainsRune("/._~+-", char)
 }
 
 func addParts(value string, add func(text string, shortest int)) {
