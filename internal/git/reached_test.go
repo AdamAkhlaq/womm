@@ -398,10 +398,16 @@ func TestDiscoverRefusesTwoRepositories(t *testing.T) {
 
 	git := find(t, project.Environ())
 
+	// This git answers no question when it is asked them all at once.
+	const inSteps = "case \"$*\" in *--is-bare-repository*--git-common-dir*) exit 1 ;; esac\n"
+
 	// In a subfolder Discover runs one more command, for core.worktree.
-	for folder, commands := range map[string]int{"": 4, "sub": 5} {
-		for start := 1; start <= commands; start++ {
-			link := filepath.Join(project.home, fmt.Sprintf("turned-%s%d", folder, start))
+	for _, test := range []struct {
+		folder, script string
+		commands       int
+	}{{"", "", 1}, {"sub", "", 2}, {"", inSteps, 5}, {"sub", inSteps, 6}} {
+		for start := 1; start <= test.commands; start++ {
+			link := filepath.Join(project.home, fmt.Sprintf("turned-%s%d-%d", test.folder, test.commands, start))
 			if err := os.Symlink(project.Dir(), link); err != nil {
 				t.Fatal(err)
 			}
@@ -410,11 +416,11 @@ func TestDiscoverRefusesTwoRepositories(t *testing.T) {
 			turning := &Repository{git: git}
 			useScript(t, turning, fmt.Sprintf(`printf x >> '%s'
 if [ $(wc -c < '%s') -eq %d ]; then rm '%s' && ln -s '%s' '%s' || exit 99; fi
-exec '%s' "$@"
-`, count, count, start, link, other.Dir(), link, git.path))
+%sexec '%s' "$@"
+`, count, count, start, link, other.Dir(), link, test.script, git.path))
 
-			if repository, err := turning.git.Discover(t.Context(), filepath.Join(link, folder)); !errors.Is(err, ErrMoved) {
-				t.Errorf("in %q, turned before command %d: found %+v, %v, want ErrMoved", folder, start, repository, err)
+			if repository, err := turning.git.Discover(t.Context(), filepath.Join(link, test.folder)); !errors.Is(err, ErrMoved) {
+				t.Errorf("in %q, turned before command %d of %d: found %+v, %v, want ErrMoved", test.folder, start, test.commands, repository, err)
 			}
 
 			if resolved, err := filepath.EvalSymlinks(link); err != nil || resolved != other.Dir() {

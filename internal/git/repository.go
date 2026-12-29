@@ -72,48 +72,9 @@ func (g *Git) Discover(ctx context.Context, folder string) (*Repository, error) 
 	// Without an error this is some folder, and git reports the error better.
 	before, _ := os.Stat(folder)
 
-	facts, err := g.Run(ctx, &Command{Dir: folder, Args: []string{
-		"rev-parse", "--is-bare-repository", "--is-inside-git-dir", "--is-inside-work-tree", "--is-shallow-repository",
-	}})
-	if exitedWith(err, 128) {
-		err = explainNoRepository(folder, err)
-	}
-
+	repository, err := g.locate(ctx, folder)
 	if err != nil {
-		return nil, fmt.Errorf("%q: %w", folder, err)
-	}
-
-	var bare, inGitDir, inWorkTree, shallow bool
-	if _, err := fmt.Sscanf(string(facts), "%t\n%t\n%t\n%t\n", &bare, &inGitDir, &inWorkTree, &shallow); err != nil {
-		return nil, unexpectedOutput("rev-parse", facts)
-	}
-
-	switch {
-	case bare:
-		return nil, fmt.Errorf("%q: %w", folder, ErrBareRepository)
-	case inGitDir:
-		return nil, fmt.Errorf("%q: %w", folder, ErrInsideGitDir)
-	case !inWorkTree:
-		return nil, fmt.Errorf("%q: %w", folder, ErrOutsideWorkTree)
-	}
-
-	repository := &Repository{git: g, Shallow: shallow}
-
-	// One path to a command, because a path can hold a line break.
-	for flag, path := range map[string]*string{
-		"--show-toplevel":  &repository.Root,
-		"--git-dir":        &repository.GitDir,
-		"--git-common-dir": &repository.CommonDir,
-	} {
-		output, err := g.Run(ctx, &Command{Dir: folder, Args: []string{"rev-parse", "--path-format=absolute", flag}})
-		if err != nil {
-			return nil, err
-		}
-
-		*path = withoutLineEnd(output)
-		if !filepath.IsAbs(*path) {
-			return nil, unexpectedOutput("rev-parse "+flag, output)
-		}
+		return nil, err
 	}
 
 	reached, configErr := repository.reachedFrom(ctx, folder)
@@ -128,6 +89,116 @@ func (g *Git) Discover(ctx context.Context, folder string) (*Repository, error) 
 	}
 
 	return repository, nil
+}
+
+// Questions that `git rev-parse` answers in the order it is asked, each with one
+// line.
+var (
+	folderFacts = []string{"--is-bare-repository", "--is-inside-git-dir", "--is-inside-work-tree", "--is-shallow-repository"}
+	folderPaths = []string{"--show-toplevel", "--git-dir", "--git-common-dir"}
+)
+
+// locate asks git about the repository that a folder is in, with one start if
+// that gives a clear answer.
+func (g *Git) locate(ctx context.Context, folder string) (*Repository, error) {
+	repository, err := g.locateAtOnce(ctx, folder)
+	if repository != nil || err != nil {
+		return repository, err
+	}
+
+	return g.locateInSteps(ctx, folder)
+}
+
+// locateAtOnce asks every question with one start. It returns nothing when the
+// answer is not clear or git has failed, and the questions then have to be asked
+// in steps. An error is one that no further question could change.
+func (g *Git) locateAtOnce(ctx context.Context, folder string) (*Repository, error) {
+	args := slices.Concat([]string{"rev-parse"}, folderFacts, []string{"--path-format=absolute"}, folderPaths)
+
+	output, err := g.Run(ctx, &Command{Dir: folder, Args: args})
+	if errors.Is(err, ErrStillRunning) {
+		return nil, fmt.Errorf("%q: %w", folder, err)
+	}
+
+	// Git has answered every question if it succeeded. A path can hold a line
+	// break, but not when there are only as many as there are answers.
+	lines := strings.SplitAfter(string(output), "\n")
+	if err != nil || len(lines) != len(folderFacts)+len(folderPaths)+1 || lines[len(lines)-1] != "" {
+		return nil, nil //nolint:nilnil,nilerr // The steps find the answer or the error.
+	}
+
+	paths := make([]string, 0, len(folderPaths))
+
+	for _, line := range lines[len(folderFacts) : len(lines)-1] {
+		path := strings.TrimSuffix(line, "\n")
+		if !filepath.IsAbs(path) {
+			return nil, nil //nolint:nilnil // The same.
+		}
+
+		paths = append(paths, path)
+	}
+
+	shallow, err := checkFacts(folder, strings.Join(lines[:len(folderFacts)], ""))
+	if err != nil {
+		return nil, err
+	}
+
+	return &Repository{git: g, Shallow: shallow, Root: paths[0], GitDir: paths[1], CommonDir: paths[2]}, nil
+}
+
+// locateInSteps asks for the facts first and then for each path on its own.
+func (g *Git) locateInSteps(ctx context.Context, folder string) (*Repository, error) {
+	facts, err := g.Run(ctx, &Command{Dir: folder, Args: slices.Concat([]string{"rev-parse"}, folderFacts)})
+	if exitedWith(err, 128) {
+		err = explainNoRepository(folder, err)
+	}
+
+	if err != nil {
+		return nil, fmt.Errorf("%q: %w", folder, err)
+	}
+
+	shallow, err := checkFacts(folder, string(facts))
+	if err != nil {
+		return nil, err
+	}
+
+	paths := make([]string, 0, len(folderPaths))
+
+	for _, question := range folderPaths {
+		output, err := g.Run(ctx, &Command{Dir: folder, Args: []string{"rev-parse", "--path-format=absolute", question}})
+		if err != nil {
+			return nil, err
+		}
+
+		path := withoutLineEnd(output)
+		if !filepath.IsAbs(path) {
+			return nil, unexpectedOutput("rev-parse "+question, output)
+		}
+
+		paths = append(paths, path)
+	}
+
+	return &Repository{git: g, Shallow: shallow, Root: paths[0], GitDir: paths[1], CommonDir: paths[2]}, nil
+}
+
+// checkFacts returns an error when a folder is not in a working tree. The facts
+// are the answers to folderFacts.
+func checkFacts(folder, facts string) (shallow bool, err error) {
+	var bare, inGitDir, inWorkTree bool
+	if _, err := fmt.Sscanf(facts, "%t\n%t\n%t\n%t\n", &bare, &inGitDir, &inWorkTree, &shallow); err != nil {
+		return false, unexpectedOutput("rev-parse", []byte(facts))
+	}
+
+	switch {
+	case bare:
+		return false, fmt.Errorf("%q: %w", folder, ErrBareRepository)
+	case inGitDir:
+		return false, fmt.Errorf("%q: %w", folder, ErrInsideGitDir)
+	case !inWorkTree:
+		return false, fmt.Errorf("%q: %w", folder, ErrOutsideWorkTree)
+	}
+
+	return shallow, nil
 }
 
 // reachedFrom returns the path by which git holds the git directory when it is
