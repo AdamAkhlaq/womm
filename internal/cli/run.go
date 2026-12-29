@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"io"
 	"strings"
 	"sync"
 	"syscall"
@@ -105,14 +106,7 @@ func runChecks(ctx context.Context, flags *runFlags, process *Process) int {
 
 	warn(process.Stderr, subject, outcome)
 
-	// One that says no more than that womm was told to stop is not shown.
-	if err := outcome.Err; err != nil && (!errors.Is(err, git.ErrStopped) || errors.Is(err, git.ErrStillRunning)) {
-		report(process.Stderr, "%s.\n", sentence(err))
-	}
-
-	if code == exitInterrupted {
-		report(process.Stderr, "stopped (%v), so no result counts. Run womm again to start over.\n", context.Cause(ctx))
-	}
+	reportEnd(process.Stderr, outcome.Err, context.Cause(ctx))
 
 	if outcome.Record != nil {
 		summary.verdict(outcome.Record, code)
@@ -128,13 +122,28 @@ func runChecks(ctx context.Context, flags *runFlags, process *Process) int {
 
 // test tests the subject and gives up its lock, also after a panic.
 func test(ctx context.Context, subject *run.Subject) (outcome *run.Outcome) {
-	defer func() {
-		if err := subject.Release(); err != nil && outcome != nil {
-			outcome.Warnings = append(outcome.Warnings, err)
-		}
-	}()
+	defer func() { release(subject, outcome) }()
 
 	return subject.Test(ctx, &run.TestOptions{})
+}
+
+// release gives up a lock. The outcome is nil after a panic.
+func release(lock interface{ Release() error }, outcome *run.Outcome) {
+	if err := lock.Release(); err != nil && outcome != nil {
+		outcome.Warnings = append(outcome.Warnings, err)
+	}
+}
+
+// reportEnd says why a run came to no result, if it did not. The cause is why womm
+// was told to stop, or nil. An error that says no more than that is not shown.
+func reportEnd(stderr io.Writer, err, cause error) {
+	if err != nil && (!errors.Is(err, git.ErrStopped) || errors.Is(err, git.ErrStillRunning)) {
+		report(stderr, "%s.\n", sentence(err))
+	}
+
+	if cause != nil {
+		report(stderr, "stopped (%v), so no result counts. Run womm again to start over.\n", cause)
+	}
 }
 
 // sentence returns the text of an error for a sentence that goes on, because what

@@ -14,6 +14,7 @@ import (
 	"github.com/AdamAkhlaq/womm/internal/base"
 	"github.com/AdamAkhlaq/womm/internal/config"
 	"github.com/AdamAkhlaq/womm/internal/engine"
+	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/run"
 	"github.com/AdamAkhlaq/womm/internal/runlog"
 	"github.com/AdamAkhlaq/womm/internal/snapshot"
@@ -140,6 +141,49 @@ func TestSummaryCannotBeWritten(t *testing.T) {
 	}
 }
 
+func TestReportEnd(t *testing.T) {
+	t.Parallel()
+
+	cause := errors.New("test signal")
+
+	const stopped = "womm: stopped (test signal), so no result counts. Run womm again to start over.\n"
+
+	for _, tt := range []struct {
+		err, cause error
+		want       string
+	}{
+		{nil, nil, ""},
+		{errors.New("disk full"), nil, "womm: disk full.\n"},
+		{git.ErrStopped, cause, stopped},
+		{errors.New("disk full"), cause, "womm: disk full.\n" + stopped},
+		{errors.Join(git.ErrStopped, git.ErrStillRunning), cause, "womm: " + git.ErrStopped.Error() + "\n" + git.ErrStillRunning.Error() + ".\n" + stopped},
+	} {
+		var out strings.Builder
+
+		reportEnd(&out, tt.err, tt.cause)
+
+		if out.String() != tt.want {
+			t.Errorf("%v and %v: %q, want %q", tt.err, tt.cause, out.String(), tt.want)
+		}
+	}
+}
+
+type stuckLock struct{}
+
+func (stuckLock) Release() error { return errors.New("stuck") }
+
+func TestFailedReleaseIsAWarning(t *testing.T) {
+	t.Parallel()
+
+	outcome := &run.Outcome{}
+	release(stuckLock{}, outcome)
+	release(stuckLock{}, nil)
+
+	if len(outcome.Warnings) != 1 || outcome.Warnings[0].Error() != "stuck" {
+		t.Errorf("the warnings %v, want one", outcome.Warnings)
+	}
+}
+
 func TestHear(t *testing.T) {
 	t.Parallel()
 
@@ -193,6 +237,18 @@ func ended(command runlog.Command, state engine.State) engine.Result {
 	}
 
 	return result
+}
+
+func TestSummaryCannotDriveATerminal(t *testing.T) {
+	t.Parallel()
+
+	var out strings.Builder
+
+	(&summary{out: &output{to: &out}}).print("%s\n", "a\x1b[31mb")
+
+	if out.String() != "a^[[31mb\n" {
+		t.Errorf("%q", out.String())
+	}
 }
 
 func TestVerdict(t *testing.T) {
