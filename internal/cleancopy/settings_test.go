@@ -823,15 +823,7 @@ func TestSettingsThatCannotBeCarried(t *testing.T) {
 		"attributes file is a pipe at home": {func(t *testing.T, repo *gittest.Repo) {
 			t.Helper()
 
-			// Beside the global file, which is never in the real home folder.
-			global := repo.Git("config", "--global", "--show-origin", "--get", "maintenance.auto")
-			home := filepath.Dir(strings.TrimPrefix(strings.Fields(global)[0], "file:"))
-
-			if !strings.HasPrefix(home, os.TempDir()) {
-				t.Fatalf("the home folder is %q, which the test did not make", home)
-			}
-
-			pipe(t, filepath.Join(home, "pipe"))
+			pipe(t, filepath.Join(homeOf(t, repo), "pipe"))
 			repo.Git("config", "core.attributesFile", "~/pipe")
 		}, "/pipe"},
 		"attributes file is too large": {func(t *testing.T, repo *gittest.Repo) {
@@ -877,6 +869,38 @@ func TestSettingsThatCannotBeCarried(t *testing.T) {
 			}
 		})
 	}
+}
+
+// This leads out of the home folder and back, which is the same place from
+// everywhere.
+func TestAttributesFileAtHome(t *testing.T) {
+	t.Parallel()
+
+	repo := sample(t)
+	home := homeOf(t, repo)
+
+	write(t, filepath.Join(home, "rules"), "a -text\n")
+	repo.Git("config", "core.attributesFile", "~/../../"+filepath.Base(filepath.Dir(home))+"/"+filepath.Base(home)+"/rules")
+
+	source := sourceOf(t, repo)
+
+	if _, err := source.conversion(t.Context(), nil); err != nil {
+		t.Error(err)
+	}
+}
+
+// homeOf is the folder of the global file, which is never the real home folder.
+func homeOf(t *testing.T, repo *gittest.Repo) string {
+	t.Helper()
+
+	global := repo.Git("config", "--global", "--show-origin", "--get", "maintenance.auto")
+	home := filepath.Dir(strings.TrimPrefix(strings.Fields(global)[0], "file:"))
+
+	if !strings.HasPrefix(home, os.TempDir()) {
+		t.Fatalf("the home folder is %q, which the test did not make", home)
+	}
+
+	return home
 }
 
 func TestSettingsStopCreate(t *testing.T) {

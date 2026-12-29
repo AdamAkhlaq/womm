@@ -79,26 +79,8 @@ func (o *observation) confirmContent(ctx context.Context, commit string, reposit
 		return nil, err
 	}
 
-	known := make(map[string]bool)
-
 	for _, entry := range different {
-		attributes := given[entry.Path]
-		if isFile(entry) && carried.converts(&attributes) {
-			continue
-		}
-
-		// Git leaves a file as it is stored if it does not know the encoding.
-		encoding := attributes.encoding
-		if isFile(entry) && isValue(encoding) && !known[encoding] {
-			content, filterErr := repository.Run(ctx, &git.Command{Args: []string{"cat-file", "--filters", "--path=" + entry.Path, entry.Hash}})
-			if filterErr != nil {
-				return nil, filterErr
-			}
-
-			known[encoding] = nameOf(string(content), hashFor(commit)()) != entry.Hash
-		}
-
-		if !known[encoding] {
+		if attributes := given[entry.Path]; !isFile(entry) || !carried.converts(&attributes) {
 			altered = append(altered, entry.Path)
 		}
 	}
@@ -155,19 +137,30 @@ func readFile(ctx context.Context, top *os.Root, name string, content hash.Hash,
 
 	if info.Mode().Type() == fs.ModeSymlink {
 		target, linkErr := top.Readlink(name)
+		_, _ = fmt.Fprintf(content, "blob %d\x00%s", len(target), target)
 
-		return state{fs.ModeSymlink, nameOf(target, content), int64(len(target))}, linkErr
+		return state{fs.ModeSymlink, hex.EncodeToString(content.Sum(nil)), int64(len(target))}, linkErr
 	}
 
 	if !info.Mode().IsRegular() {
 		return state{}, errNotRegular
 	}
 
-	file, _, err := openNow(top.OpenFile, name, info)
+	return readContent(ctx, top.OpenFile, name, info, content, buffer)
+}
+
+// readContent reads the file that was seen at a path.
+func readContent(ctx context.Context, open opener, name string, seen fs.FileInfo, content hash.Hash, buffer []byte) (state, error) {
+	file, info, err := openNow(open, name, seen)
 	if err != nil {
 		return state{}, err
 	}
 	defer func() { _ = file.Close() }()
+
+	// The disk can give the number of a deleted file to a named pipe.
+	if !info.Mode().IsRegular() {
+		return state{}, errNotRegular
+	}
 
 	_, _ = fmt.Fprintf(content, "blob %d\x00", info.Size())
 
@@ -194,13 +187,6 @@ func readFile(ctx context.Context, top *os.Root, name string, content hash.Hash,
 	}
 
 	return state{info.Mode() & 0o100, hex.EncodeToString(content.Sum(nil)), info.Size()}, err
-}
-
-// nameOf is the name under which git stores this content.
-func nameOf(content string, empty hash.Hash) string {
-	_, _ = fmt.Fprintf(empty, "blob %d\x00%s", len(content), content)
-
-	return hex.EncodeToString(empty.Sum(nil))
 }
 
 // hashFor returns the hash that a repository with a commit of this name uses.

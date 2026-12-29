@@ -396,6 +396,16 @@ func TestCannotReadFile(t *testing.T) {
 		}
 	}
 
+	// This has the number of the file that womm saw, as if the disk had used the
+	// number again. Nothing writes to it, so it would look like an empty file.
+	top := topOf(t, folder)
+	seen, err := top.Lstat("pipe")
+	must(t, err)
+
+	if _, err := readContent(t.Context(), top.OpenFile, "pipe", seen, hashFor("")(), make([]byte, 1)); !errors.Is(err, errNotRegular) {
+		t.Errorf("error = %v, want %v", err, errNotRegular)
+	}
+
 	// These say nothing about the copy.
 	for _, own := range []error{syscall.EMFILE, syscall.ENFILE, syscall.ENOMEM, syscall.EIO} {
 		err := cannotRead("file", &fs.PathError{Op: "open", Path: "file", Err: own})
@@ -437,6 +447,21 @@ func TestStopWhileObjectsAreCompared(t *testing.T) {
 		if !errors.Is(err, first) || calls != 1 {
 			t.Errorf("findDamaged = %v after %d calls, want %v at once", err, calls, first)
 		}
+
+		// The same while it looks for the object.
+		calls = 0
+
+		err = findDamaged([]object{{"a", "a"}, {"b", "b"}}, func([]object) error {
+			calls++
+			if calls == 1 {
+				return &git.CommandError{ExitCode: 128}
+			}
+
+			return first
+		})
+		if !errors.Is(err, first) || errors.Is(err, ErrDamaged) || calls != 2 {
+			t.Errorf("findDamaged = %v after %d calls, want %v after 2", err, calls, first)
+		}
 	}
 }
 
@@ -464,10 +489,49 @@ func TestAttributesThatConvertNothing(t *testing.T) {
 	head := repo.Commit("z")
 	configure(t, repo, "[filter \"changing\"]\n\tsmudge = \"{ for i in a src/deep/b src/deep/c; do echo x >$i; done; } >&2; cat\"\n"+
 		"[filter \"empty\"]\n\tsmudge =\n[filter \"unspecified\"]\n\tsmudge = tr a-z A-Z\n")
-	write(t, repo.Dir()+"/.git/info/attributes", "z filter=changing\na working-tree-encoding=UTF-9\nb working-tree-encoding=utf-8\nc filter=empty\n")
+	write(t, repo.Dir()+"/.git/info/attributes", "z filter=changing\na working-tree-encoding=Utf8\nb working-tree-encoding=utf-8\nc filter=empty\n")
 
 	source := sourceOf(t, repo)
 	assertSays(t, refused(t, source, exact(t, source, head), ErrAltered), `"a", "src/deep/b", "src/deep/c": this is not`)
+}
+
+// Git then writes .gitattributes itself in that encoding.
+func TestEverythingHasAnEncoding(t *testing.T) {
+	t.Parallel()
+
+	repo, _ := inTwoVersions(t, "sha1")
+	rule := repo.GitInput([]byte("* working-tree-encoding=UTF-16LE\n"), "hash-object", "-w", "--stdin")
+	repo.Git("update-index", "--add", "--cacheinfo", "100644,"+rule+",.gitattributes")
+	repo.Git("commit", "--quiet", "--message", "encoding")
+
+	made := created(t, sourceOf(t, repo), repo.Git("rev-parse", "HEAD"))
+
+	content, err := os.ReadFile(made.Path() + "/a")
+	must(t, err)
+
+	if want := "o\x00n\x00e\x00\n\x00"; string(content) != want {
+		t.Errorf("the file holds %q, want %q", content, want)
+	}
+
+	content, err = os.ReadFile(made.Path() + "/.gitattributes")
+	must(t, err)
+
+	if !strings.HasPrefix(string(content), "*\x00 \x00") {
+		t.Errorf("the rules are %q, which git did not convert, so this proves little", content)
+	}
+}
+
+// writeProgram writes a program that the test runs. A process that another test
+// forks meanwhile would hold the file open for writing, and then Linux refuses to
+// run it.
+func writeProgram(t *testing.T, path, content string) {
+	t.Helper()
+
+	syscall.ForkLock.RLock()
+	defer syscall.ForkLock.RUnlock()
+
+	write(t, path, content)
+	must(t, chmod(path, 0o700))
 }
 
 // Git can fail for a reason that has nothing to do with an object.
@@ -486,8 +550,7 @@ func TestObjectsCannotBeCompared(t *testing.T) {
 		"once":      "[ -e '" + folder + "/failed' ] || { : >'" + folder + "/failed'; echo the reason >&2; exit 128; }",
 		"is killed": "kill -9 $$",
 	} {
-		write(t, folder+"/git", "#!/bin/sh\ncase \"$*\" in *--verify-objects*) "+action+" ;; esac\nexec '"+program+"' \"$@\"\n")
-		must(t, chmod(folder+"/git", 0o700))
+		writeProgram(t, folder+"/git", "#!/bin/sh\ncase \"$*\" in *--verify-objects*) "+action+" ;; esac\nexec '"+program+"' \"$@\"\n")
 
 		source := sourceIn(t, repo, t.TempDir(), path)
 

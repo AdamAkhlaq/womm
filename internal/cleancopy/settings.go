@@ -298,7 +298,13 @@ func attributesOf(ctx context.Context, repository *git.Repository, entries []git
 		return given, nil
 	}
 
-	output, err := outside(repository).Run(ctx, &git.Command{
+	// The commit's own files were not on the disk yet when the checkout began. So
+	// git must not find one now that core.attributesFile names, and runs outside
+	// the working tree.
+	outside := *repository
+	outside.Root = ""
+
+	output, err := outside.Run(ctx, &git.Command{
 		Args:  []string{"check-attr", "--cached", "--stdin", "-z", "filter", "working-tree-encoding", "ident", "text", "crlf", "eol"},
 		Stdin: []byte(paths.String()),
 	})
@@ -316,29 +322,22 @@ func attributesOf(ctx context.Context, repository *git.Repository, entries []git
 	return given, nil
 }
 
-// outside is the same repository for commands that must not see its files. Those
-// of the commit were not on the disk yet when the checkout began, so git must not
-// find one now that core.attributesFile names.
-func outside(repository *git.Repository) *git.Repository {
-	bare := *repository
-	bare.Root = ""
-
-	return &bare
-}
-
 // isValue says whether an attribute has a value of its own. Git shows one of the
 // other words also when that is the value, which nobody uses.
 func isValue(attribute string) bool {
 	return !slices.Contains([]string{"", "unspecified", "unset", "set"}, attribute)
 }
 
-// converts says whether git may write a file with other bytes than it stores. It
-// leaves encodings out.
+// converts says whether git may write a file with other bytes than it stores. An
+// encoding counts even if git does not know it and leaves the file as it is.
 func (c *conversion) converts(given *attributes) bool {
 	filter := "filter." + given.filter
 	hasFilter := isValue(given.filter) && (c.values[filter+".smudge"] != "" || c.values[filter+".process"] != "")
 
-	return hasFilter || given.ident == "set" || c.writesCRLF(given)
+	encoding := strings.ToLower(given.encoding)
+	hasEncoding := isValue(encoding) && encoding != "utf-8" && encoding != "utf8"
+
+	return hasFilter || hasEncoding || given.ident == "set" || c.writesCRLF(given)
 }
 
 // writesCRLF says whether git may change line endings, by the rules of git's
