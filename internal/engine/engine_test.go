@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
@@ -33,7 +34,7 @@ func TestFailureAtEachStep(t *testing.T) {
 
 	const (
 		first = "versions 1 passed, versions 2 passed, "
-		ready = first + "setup passed, before 1 passed, before 2 passed, check a not started, check b not started, "
+		ready = first + "setup passed, before 1 passed, before 2 passed, check a passed, check b passed, "
 	)
 
 	tests := []struct {
@@ -42,7 +43,7 @@ func TestFailureAtEachStep(t *testing.T) {
 		verdict Verdict
 		want    string
 	}{
-		{"none", whole("true", "true", "true", "true"), CouldNotRun, ready + "after 1 passed, after 2 passed"},
+		{"none", whole("true", "true", "true", "true"), RunPassed, ready + "after 1 passed, after 2 passed"},
 		{
 			"versions", whole("exit 3", "true", "true", "true"), CouldNotRun,
 			"versions 1 failed, versions 2 blocked by versions 1, setup blocked by versions 1, before 1 blocked by versions 1, before 2 blocked by versions 1, check a blocked by versions 1, check b blocked by versions 1, after 1 blocked by versions 1, after 2 blocked by versions 1",
@@ -55,7 +56,7 @@ func TestFailureAtEachStep(t *testing.T) {
 			"before", whole("true", "true", "exit 3", "true"), RunFailed,
 			first + "setup passed, before 1 failed, before 2 blocked by before 1, check a blocked by before 1, check b blocked by before 1, after 1 passed, after 2 passed",
 		},
-		{"after", whole("true", "true", "true", "exit 3"), CouldNotRun, ready + "after 1 failed, after 2 passed"},
+		{"after", whole("true", "true", "true", "exit 3"), RunPassed, ready + "after 1 failed, after 2 passed"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -189,7 +190,7 @@ func TestInterruptionDuringAfter(t *testing.T) {
 func TestAfterOutlivesAnInterruption(t *testing.T) {
 	t.Parallel()
 
-	f := setUp(t, &config.Config{Checks: []config.Check{{Name: "a"}}, After: []string{"true", "true"}})
+	f := setUp(t, &config.Config{After: []string{"true", "true"}})
 	ctx, cancel := context.WithCancel(t.Context())
 	f.execute = func(ctx context.Context, c command.Command) command.Result {
 		cancel()
@@ -197,7 +198,7 @@ func TestAfterOutlivesAnInterruption(t *testing.T) {
 		return command.Run(ctx, c)
 	}
 
-	expect(t, f.run(ctx), RunInterrupted, "check a not started, after 1 passed, after 2 passed")
+	expect(t, f.run(ctx), RunInterrupted, "after 1 passed, after 2 passed")
 }
 
 // Nothing of before has begun, so there is nothing to clear up.
@@ -286,7 +287,7 @@ func TestInterruptionDuringFinish(t *testing.T) {
 		progress := make(chan Result, 2)
 		f.Progress = progress
 		result := Result{Command: runlog.Setup(), State: NotStarted}
-		newRun(&f.Input, f.execute).one(ctx, &result, command.Command{Text: "true", Dir: f.Root}, func(_ context.Context, result *Result) {
+		newRun(&f.Input, f.execute).one(ctx, ctx, &result, command.Command{Text: "true", Dir: f.Root}, func(_ context.Context, result *Result) {
 			result.Output = "kept"
 
 			if atOnce {
@@ -342,7 +343,7 @@ func TestHashingCanBeStopped(t *testing.T) {
 
 			return command.Result{Outcome: command.Exited}
 		})
-		r.one(ctx, &result, command.Command{}, r.keepOutput)
+		r.one(ctx, ctx, &result, command.Command{}, r.keepOutput)
 
 		if result.State == Passed {
 			break
@@ -379,10 +380,55 @@ func TestHashingStopsAtOnce(t *testing.T) {
 
 		return command.Result{Outcome: command.Exited}
 	})
-	r.one(ctx, &result, command.Command{}, r.keepOutput)
+	r.one(ctx, ctx, &result, command.Command{}, r.keepOutput)
 
 	if result.State != Interrupted || result.Output != "" || ctx.left != looks {
 		t.Errorf("result = %+v after %d looks at the context, want an interruption after none", result, looks-ctx.left)
+	}
+}
+
+// To send is a mistake, and only one look sees the value. The hash is then of a
+// part of the output, and must not be kept.
+func TestHashingThatEndsEarlyIsNoPass(t *testing.T) {
+	t.Parallel()
+
+	f := setUp(t, &config.Config{})
+	stop := make(chan struct{}, 1)
+	f.StopNow = stop
+	result := Result{Command: runlog.Versions(1), State: NotStarted}
+	r := newRun(&f.Input, func(ctx context.Context, c command.Command) command.Result {
+		ended := command.Run(ctx, c)
+		stop <- struct{}{}
+
+		return ended
+	})
+	r.one(t.Context(), t.Context(), &result, command.Command{Text: "echo 1.0", Dir: f.Root}, r.keepOutput)
+
+	if result.State != Interrupted || result.Output != "" {
+		t.Errorf("result = %+v, want an interruption without a hash", result)
+	}
+}
+
+func TestFilesAreClosed(t *testing.T) {
+	t.Parallel()
+
+	const open = "/proc/self/fd"
+	if _, err := os.Stat(open); err != nil {
+		t.Skip("only Linux lists the open files in this way")
+	}
+
+	f := setUp(t, &config.Config{Versions: []string{"true"}, Checks: []config.Check{check("a", "true")}})
+	record := f.run(t.Context())
+
+	files, err := os.ReadDir(open)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, file := range files {
+		if path, err := os.Readlink(filepath.Join(open, file.Name())); err == nil && (path == record.Versions[0].Log || path == f.Root) {
+			t.Errorf("%s is still open", path)
+		}
 	}
 }
 
@@ -503,7 +549,7 @@ func TestACommandWithoutALog(t *testing.T) {
 
 	f := setUp(t, &config.Config{})
 	result := Result{State: NotStarted}
-	newRun(&f.Input, f.execute).one(t.Context(), &result, command.Command{Text: "true", Dir: f.Root}, nil)
+	newRun(&f.Input, f.execute).one(t.Context(), t.Context(), &result, command.Command{Text: "true", Dir: f.Root}, nil)
 
 	if result.State != NotStarted || result.Err == nil || !strings.Contains(result.Err.Error(), "there can be no log") {
 		t.Errorf("result = %+v, want one that did not start for want of a log", result)
@@ -517,7 +563,7 @@ func TestTimeouts(t *testing.T) {
 	record := setUp(t, &config.Config{Setup: &config.Setup{Run: "true", Timeout: 1}, After: []string{"true"}}).run(t.Context())
 	expect(t, record, RunFailed, "setup timed out, after 1 blocked by setup")
 
-	f := setUp(t, &config.Config{Versions: []string{"v"}, Setup: &config.Setup{Run: "s", Timeout: time.Hour}, Before: []string{"b"}, After: []string{"a"}})
+	f := setUp(t, &config.Config{Versions: []string{"v"}, Setup: &config.Setup{Run: "s", Timeout: time.Hour}, Before: []string{"b"}, Checks: []config.Check{{Name: "c", Run: "c", Timeout: 2 * time.Hour}}, After: []string{"a"}})
 	got := map[string]time.Duration{}
 	f.execute = func(ctx context.Context, c command.Command) command.Result {
 		got[c.Text] = c.Timeout
@@ -527,7 +573,7 @@ func TestTimeouts(t *testing.T) {
 	}
 	f.run(t.Context())
 
-	for text, want := range map[string]time.Duration{"v": 5 * time.Minute, "s": time.Hour, "b": 5 * time.Minute, "a": 5 * time.Minute} {
+	for text, want := range map[string]time.Duration{"v": 5 * time.Minute, "s": time.Hour, "b": 5 * time.Minute, "c": 2 * time.Hour, "a": 5 * time.Minute} {
 		if got[text] != want {
 			t.Errorf("%s may take %v, want %v", text, got[text], want)
 		}
@@ -664,6 +710,9 @@ func TestRunItself(t *testing.T) {
 
 	record := Run(t.Context(), setUp(t, &config.Config{Before: []string{"true", "exit 3"}, After: []string{"true"}}).Input)
 	expect(t, record, RunFailed, "before 1 passed, before 2 failed, after 1 passed")
+
+	record = Run(t.Context(), setUp(t, &config.Config{Checks: []config.Check{check("a", "true")}}).Input)
+	expect(t, record, RunPassed, "check a passed")
 }
 
 func TestVerdict(t *testing.T) {
@@ -674,7 +723,7 @@ func TestVerdict(t *testing.T) {
 
 	verdicts := map[State]Verdict{
 		Passed: RunPassed, Failed: RunFailed, TimedOut: RunFailed,
-		NotStarted: CouldNotRun, Blocked: CouldNotRun, Interrupted: CouldNotRun, Running: CouldNotRun, "": CouldNotRun,
+		Unverified: CouldNotRun, NotStarted: CouldNotRun, Blocked: CouldNotRun, Interrupted: CouldNotRun, Running: CouldNotRun, "": CouldNotRun,
 	}
 	for state, want := range verdicts {
 		for name, record := range map[string]*Record{
@@ -684,6 +733,12 @@ func TestVerdict(t *testing.T) {
 		} {
 			if got := record.Verdict(); got != want {
 				t.Errorf("%s %q gives %q, want %q", name, state, got, want)
+			}
+
+			// womm failed itself, but what it saw fail has failed.
+			record.Err = errors.New("fault")
+			if got := record.Verdict(); (got == RunFailed) != (want == RunFailed) || got == RunPassed {
+				t.Errorf("%s %q gives %q with an error", name, state, got)
 			}
 
 			record.Interrupted = true
@@ -708,6 +763,10 @@ func TestVerdict(t *testing.T) {
 		"only advisory checks":          {&Record{Setup: one(Passed), Checks: []Result{{State: Passed, Advisory: true}}}, CouldNotRun},
 		"an advisory check that failed": {&Record{Checks: slices.Concat(one(Passed), advisory)}, RunPassed},
 		"after that failed":             {&Record{Checks: one(Passed), After: one(Failed)}, RunPassed},
+		"changed files":                 {&Record{Checks: one(Unverified), Changed: []string{"x"}}, RunFailed},
+		"changed files and an error":    {&Record{Checks: one(Unverified), Changed: []string{"x"}, Err: errors.New("disk")}, RunFailed},
+		"changed by an advisory check":  {&Record{Checks: slices.Concat(one(Passed), advisory), Changed: []string{"x"}}, RunPassed},
+		"warnings":                      {&Record{Checks: one(Passed), ChangedAtEnd: []string{"x"}, Warning: errors.New("disk")}, RunPassed},
 		"a failure and an unknown":      {&Record{Checks: slices.Concat(one(Failed), one(NotStarted))}, RunFailed},
 	} {
 		if got := test.record.Verdict(); got != test.want {

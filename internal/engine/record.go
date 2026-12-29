@@ -12,8 +12,7 @@ type State string
 // The states of a command. All but Running are final.
 const (
 	// NotStarted means that womm could not start the command, and Err says why.
-	// Without an Err, it is a check, because this package does not run them yet, not
-	// even to call them Interrupted when only after was interrupted.
+	// Without an Err it is a check, and the Err of the Record says why.
 	NotStarted State = "not started"
 	// Running is only ever seen in Input.Progress.
 	Running State = "running"
@@ -27,6 +26,11 @@ const (
 	// Interrupted means that the run was stopped before the command had passed,
 	// whether or not it had started.
 	Interrupted State = "interrupted"
+	// Unverified is a check that did not fail by itself, but does not count: the
+	// tracked files had changed when it ended or was to start, or womm could not
+	// find out. The Record says which. Started is zero if the check never ran.
+	Unverified State = "unverified"
+	// Checks that a later part does not run will be "reused" and "not selected".
 )
 
 // Result is what happened to one command.
@@ -67,6 +71,19 @@ type Record struct {
 	Checks []Result
 	After  []Result
 
+	// Changed has the lines of Verify about the tracked files that had changed
+	// before or during the checks, after which no check passed. ChangedBefore is set
+	// if none had started, so that setup or before must have done it.
+	Changed       []string
+	ChangedBefore bool
+	// Err means that womm itself failed during the checks, so that it cannot say
+	// that they pass.
+	Err error
+	// ChangedAtEnd has the lines for files that had changed only after every check
+	// was verified, and Warning says why womm could not find out. Both must be
+	// shown, and neither affects the verdict.
+	ChangedAtEnd []string
+	Warning      error
 	// Interrupted is set when the run was stopped at any time before Run returned.
 	Interrupted bool
 
@@ -98,7 +115,7 @@ func (r *Record) Verdict() Verdict {
 		return RunInterrupted
 	}
 
-	failed, unknown, checked := false, false, false
+	failed, unknown, checked := false, r.Err != nil, false
 
 	for i := range r.Versions {
 		unknown = unknown || r.Versions[i].State != Passed
@@ -111,7 +128,8 @@ func (r *Record) Verdict() Verdict {
 			}
 
 			unknown = unknown || results[i].State != Passed
-			failed = failed || results[i].State == Failed || results[i].State == TimedOut
+			failed = failed || results[i].State == Failed || results[i].State == TimedOut ||
+				results[i].State == Unverified && len(r.Changed) > 0
 		}
 	}
 
