@@ -32,7 +32,7 @@ type secret struct {
 // explain puts an error from git into words that can be printed. They hold no
 // control characters, and names in place of what must not be shown. Only git's
 // words are changed: what womm adds, such as a path to remove, has to stay. An
-// error that is not git's answer keeps its identity.
+// error that is not git's answer keeps its identity, and isNoAnswer knows it.
 func explain(err error, hidden []secret) error {
 	failure, ok := errors.AsType[*git.CommandError](err)
 
@@ -56,7 +56,8 @@ func explain(err error, hidden []secret) error {
 	return errors.New("git printed: " + hide(text, hidden))
 }
 
-// shownError is an error with other words.
+// shownError is an error from internal/git that is not an answer from git, with
+// other words. Git was stopped, for example, or did not start.
 type shownError struct {
 	error
 
@@ -65,6 +66,15 @@ type shownError struct {
 
 func (e *shownError) Error() string { return e.text }
 func (e *shownError) Unwrap() error { return e.error }
+
+// isNoAnswer reports whether an error that went through explain says something
+// else than that git ran and failed. Nothing follows from it about origin or a
+// repository, so whatever womm was doing has to end with it.
+func isNoAnswer(err error) bool {
+	_, ok := errors.AsType[*shownError](err)
+
+	return ok
+}
 
 func printable(text string) string {
 	return strings.Map(func(char rune) rune {
@@ -135,8 +145,9 @@ func secretsIn(settings []setting) []secret {
 		case section == "url" || last == "url":
 			// The user name and password are gone from what git printed.
 			for _, address := range []string{rest, entry.value} {
-				_, query, _ := strings.Cut(address, "?")
-				add(strings.TrimSuffix(strings.TrimSuffix(query, ".insteadof"), ".pushinsteadof"), shortestSecret)
+				if start := strings.IndexAny(address, "?#"); start >= 0 {
+					add(strings.TrimSuffix(strings.TrimSuffix(address[start+1:], ".insteadof"), ".pushinsteadof"), shortestSecret)
+				}
 			}
 		case last == "extraheader":
 			addParts(entry.value, add)

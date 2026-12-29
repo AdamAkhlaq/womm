@@ -519,7 +519,7 @@ func TestFetchBaseWhenStorageCannotBeUsed(t *testing.T) {
 		want            error
 		fetches         bool
 	}{
-		"no place for the folder":      {" config --null --list ", `mv "$folder" "$folder-moved"`, errNoFolder, false},
+		"no place for the folder":      {" " + baseRefs, `mv "$folder" "$folder-moved"`, errNoFolder, false},
 		"no repository in the folder":  {" init ", "echo reason >&2; exit 1", errNoFolder, false},
 		"files that cannot be read":    {" --missing=print ", "echo reason >&2; exit 1", ErrUnreadable, true},
 		"a commit that cannot be read": {" " + tipRef + "^", "echo reason >&2; exit 1", nil, true},
@@ -562,6 +562,7 @@ func TestFetchBaseOfBranchThatHoldsNoCommit(t *testing.T) {
 	last := origin.Git("rev-parse", "HEAD")
 	origin.Git("tag", "--annotate", "--message=tag", "of-commit")
 	origin.Git("tag", "--annotate", "--message=tag", "of-tree", "HEAD^{tree}")
+	origin.Git("tag", "--annotate", "--message=tag", "of-tag", "of-tree")
 
 	store := opened(t, project)
 
@@ -573,11 +574,11 @@ func TestFetchBaseOfBranchThatHoldsNoCommit(t *testing.T) {
 	hold(origin, "heads/odd", "of-commit")
 	assertFresh(t, store, "odd", last)
 
-	for _, name := range []string{"of-tree", "HEAD^{tree}", "HEAD:womm.yml"} {
+	for name, kind := range map[string]string{"of-tree": "tree", "of-tag": "tree", "HEAD^{tree}": "tree", "HEAD:womm.yml": "blob"} {
 		hold(origin, "heads/odd", name)
 
-		if base, err := store.FetchBase(t.Context(), "odd"); !errors.Is(err, ErrBranchNotCommit) || base != (Base{}) || strings.Contains(err.Error(), "damaged") {
-			t.Errorf("a branch that holds %s: FetchBase = %+v, %v, want only ErrBranchNotCommit", name, base, err)
+		if base, err := store.FetchBase(t.Context(), "odd"); !errors.Is(err, ErrBranchNotCommit) || base != (Base{}) || !strings.HasPrefix(err.Error(), `"odd": it leads to a `+kind+": ") {
+			t.Errorf("a branch that holds %s: FetchBase = %+v, %v, want only ErrBranchNotCommit, for a %s", name, base, err, kind)
 		}
 	}
 
