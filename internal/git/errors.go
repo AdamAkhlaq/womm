@@ -32,6 +32,9 @@ var (
 	// ErrNotRegularFile means that a commit holds something other than a regular
 	// file at the path: a folder, a symbolic link or a submodule.
 	ErrNotRegularFile = errors.New("the path is not a regular file in the commit. Replace it with a regular file, commit it and try again")
+	// ErrMoved means that the path to a repository no longer leads there, or that
+	// the repository is gone.
+	ErrMoved = errors.New("the path no longer leads to the repository that womm found there. Go to the project's folder again and run womm there")
 	// ErrStopped means that womm stopped git, or did not start it, because the
 	// context had ended or the StopNow channel was closed.
 	ErrStopped = errors.New("git was stopped before it finished, because womm was told to stop. Run womm again to start over")
