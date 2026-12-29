@@ -1,0 +1,70 @@
+# The snapshot of the working files
+
+29 December 2026
+
+These choices add to section 7 of the [build plan](../plan.md) and to the notes on the [snapshot store](2026-12-28-snapshot-store.md) and the [merge result](2026-12-28-merge-result.md). None of them changes a decision in the plan. They describe `Store.WorkInProgress` in `internal/snapshot`, which records the working files as they are for `womm --wip`. What is said about git was tried with 2.38.0, 2.43.0 and 2.56.1 on Linux.
+
+## How it is taken
+
+1. HEAD's commit is checked as for an exact run.
+2. The project's index is copied into a new folder of womm's own.
+3. `git ls-files -v --stage` reads the copy, and `git update-index` changes a few marks in it, described below.
+4. `git add --all --sparse` runs in the project with the copy as its index and the store as the place for new objects.
+5. `git write-tree` and `git commit-tree` run in the store, and the result is checked as for an exact run, so it can be checked out.
+
+**The tree is the one that `git add --all && git write-tree` gives** in another copy of the same working files. Tests compare the two, with SHA-1 and SHA-256, in a main and in a linked worktree. Everything follows from that: the disk wins over what is staged, a tracked file that is also ignored is kept, untracked files are taken unless some ignore rule covers them, and an empty folder, a named pipe or a socket that is not tracked is left out. The exceptions are listed in the next two sections.
+
+## Where the disk wins over what git was told
+
+- **Files marked with `--assume-unchanged`** lose the mark in the copy, so git looks at them. `git add` alone would keep the old content.
+- **Files marked with `--skip-worktree`** lose the mark if there is something on the disk at their path. That covers the habit of hiding local changes with this mark, and a file that is there although a sparse checkout leaves it out.
+- **A file with that mark that is not on the disk stays as the index has it,** normally as HEAD has it. In a sparse checkout most files are like that, and they are not deletions.
+- **`core.trustctime` and `core.checkStat`** are set to git's defaults. The other values make git miss some changes.
+- **An index with an unfinished merge** is accepted, and the content on the disk is taken. A developer who has resolved a conflict wants to test that before `git add`. A file that still has conflict marks goes in with them, as the checks would see it in the working folder. The commit has HEAD as its only parent all the same.
+- **Not covered:** `core.fileMode=false` and `core.symlinks=false` are followed, because they describe the disk. A change that leaves size, times and file number as they were cannot be seen.
+
+## Submodules and other repositories
+
+- **A submodule stays at the commit that the index names,** which is HEAD's unless another one was staged. If its folder is on the disk, the copy marks it with `--skip-worktree`, so git does not look inside, where `git add` would take the commit that is checked out there and run `git status`. One whose folder was deleted counts as deleted. While a merge has left a submodule open, git accepts no mark for it and reads its HEAD. `internal/unsupported` refuses the snapshot in every case but the deleted one.
+- **An untracked folder that is a repository of its own is refused** with `ErrNestedRepository`, which names it. Git would record a submodule that nobody asked for, without its files. To leave it out silently would let checks pass or fail for a reason that the developer cannot see. This includes a linked worktree of the project inside its own folder. If git ignores the folder, nothing is refused. A repository without a commit stops git itself, whose words name the folder.
+
+## Nothing is written to the project
+
+- **`GIT_INDEX_FILE` names the copy** in every command that reads the working files, and `GIT_OBJECT_DIRECTORY` the store. So the project's index is never refreshed and `index.lock` never taken. Only the modification times of object files can change, as the note on the snapshot store allows.
+- **The copy starts from the project's index and not from HEAD's tree.** The index holds what git remembers of each file, so files that have not changed are not read again. It also says which files are tracked, and holds the marks above. Without an index in the project, git starts with an empty one, as it does there.
+- **The copy keeps the index's modification time.** Git reads a file again if it is not older than the index, because a change in the same moment may not show. With a later time on the copy such a change would be missed.
+- **A copy is never torn.** Git writes a new index beside the old one and renames it into place, so the file that womm has opened stays as it was. A program that writes into the index in place is not covered.
+- **`core.splitIndex`** keeps most of the index in a second file, whose time git renews at every read. So womm copies both parts into an empty repository of its own and has git join them there. New indexes are never split, since git would put the second part into the project.
+- **Off:** the file system monitor, the untracked cache and hooks. One hook, `post-index-change`, would otherwise run.
+
+## Filters
+
+- **The developer's clean filters run,** on files that git has to read, with the project's settings and attributes. They make the snapshot hold contents as git stores them. They are the developer's programs, get the same environment as from the rest of womm's git, and end when the context ends. What such a program writes itself is its own affair, as section 11 of the plan says.
+- **A required filter that fails** stops the snapshot with `ErrNotTakenIn` and git's words.
+- **One that is not required and fails** leaves the raw content, as `git add` does, and nobody is told. A warning is still owed.
+- **Git LFS never runs.** Its clean filter writes to `.git/lfs`, and an untracked file reaches it like any other. In its place womm sets a filter that leaves a mark and fails, so git stops at the first such file, and the error is `ErrLFSFile`. That needs no order of calls from the engine. It holds for the filter called `lfs`, the name that `git lfs install` gives, and also where git-lfs is not installed.
+- **Pointers that are in the index already** and need not be read go into the snapshot. The engine's call of `internal/unsupported` refuses those. A file that is as new as the index is read again, so an unchanged Git LFS file can give `ErrLFSFile` too.
+
+## The commit
+
+- **When the files are those of HEAD, the snapshot is HEAD itself,** so checks that use git see the real history. The kind is still `WorkInProgress`, and `OwnFiles` is true. Nothing may mark a commit through this kind.
+- **Otherwise it is a commit on top of HEAD,** made as the merge commit is: never signed, by `womm <womm@womm.invalid>`, without the developer's settings, and with HEAD's date. So the same files on the same HEAD give the same commit.
+
+## What it promises
+
+- **Each file is as git read it at some moment during the call.** Two files can be from different moments, and a file that another program was just writing can be half written, as with `git add`. Nothing short of a lock on the whole folder would change that. It is safe: nothing is marked, and a pass is saved for the content that was tested.
+- **A tracked file that has become a named pipe, a socket or a device** stops git at once, with `ErrNotTakenIn`. A named pipe called `.gitignore` or `.gitattributes` makes every git command that looks at the folder wait, `git status` too. womm does not look for one, and the wait ends with the context.
+- **`git.ErrStopped`, `git.ErrStillRunning` and `git.ErrMoved`** can be found in the error with `errors.Is`.
+
+## Cost
+
+Measured on the development container with 50,000 tracked files, on 2.43.0 and 2.56.1. With no change or a few, `git status` took 0.05 to 0.1 seconds, and the snapshot 0.5 to 0.7 with the objects packed and 0.5 to 1.0 with each in a file of its own. It renewed no time in the project. With 1,000 files that had a new time and the old content it took as long, and renewed the time of the one pack. Without an index in the project, when git reads every file, it took 0.7 to 0.9 seconds and renewed the pack too.
+
+The snapshot also walks HEAD and the result to see that nothing is missing, which `git status` does not. A file whose time changed and whose content did not is written again, which renews the time of its object. With objects in files of their own that is one file each.
+
+A new file of 700 MiB took 12 MiB of memory, and one of 400 MiB took 404 MiB. Git streams a file only from `core.bigFileThreshold` on, 512 MiB by default, and only if no filter applies to it.
+
+## For the pull requests that follow
+
+- **The engine** reads HEAD with `Repository.Head` and gives its commit to `WorkInProgress`, without a base. It then calls `internal/unsupported` on the snapshot's commit, as for the other kinds.
+- **`womm clean`** owes two things. A run that is killed leaves its `git.new-` folder beside the store. Its name is random and nothing uses it again. And the contents of the working files stay in the store, also of an untracked file with a secret that nobody ignored. Only this user can read them.
