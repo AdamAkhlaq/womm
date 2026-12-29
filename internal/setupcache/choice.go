@@ -191,7 +191,7 @@ func (c *choice) whyNothing(found total) string {
 	case found.Files+found.Links > 0:
 		return ""
 	case found.Folders > 0:
-		return `"cache" selects only empty folders` + noCache + `List the folders that setup fills, such as node_modules, or remove "cache"`
+		return `"cache" selects folders with no file to save in them` + noCache + `List the folders that setup fills, such as node_modules, or remove "cache"`
 	default:
 		return `the "!" entries in "cache" exclude everything that the others select` + noCache + `Remove or narrow the ones that exclude too much`
 	}

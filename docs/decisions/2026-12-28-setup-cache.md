@@ -19,14 +19,14 @@ Everything was tried on Linux. The tests also run on macOS in CI, and what only 
 
 - **The `.git` at the top of the clean copy,** whatever the entries say. One further down, as in a dependency installed from git, belongs to what setup made and is saved.
 - **The project's own files.** The caller passes the path of every tracked file and link and of every `copy` file, and none of them is saved. `copy` files often hold secrets, and are in the copy anyway. The paths that an entry selects and that are left out in this way are listed, because the cache is only complete together with them.
-- **A folder with nothing in it but the project's own files,** at every depth. A folder that setup left empty is saved, unless one of the project's files belongs beneath it.
+- **A folder that belongs to the project and from which nothing was copied.** It belongs to the project when one of the project's files has its place beneath it, at any depth. Whatever else is in it was excluded or is a special file. A folder that setup made is saved even when it is empty.
 
 ## When there must be no cache
 
 A cache that lacks something would later skip a setup that is needed. So nothing may be kept, and the user is told why, in two cases:
 
 - **An including entry matches nothing that can be saved.** That is so when nothing matches, and when all that matches is the project's own or a named pipe, a socket or a device. The entry may be misspelt. Where setup makes a folder on some machines only, the entry for it means that setup runs every time on the others. That costs time and never a wrong result. An entry whose matches are all excluded is not at fault, as in `files`. One that could only match inside a folder that is excluded whole counts as matching nothing, because womm does not look there.
-- **No file or link is copied at all,** as with `['a', '!a']`, or when setup made only empty folders.
+- **No file or link is copied at all,** as with `['a', '!a']`, or when no file or link that can be saved is in the folders that are selected.
 
 The reason names the entry, and for something that cannot be saved also one path.
 
@@ -41,10 +41,11 @@ An empty list means that the project wants no cache. The caller does not copy an
 ## Writing
 
 - **Nothing that is there is replaced.** A file is made exclusively, so a file or a link that has its name already is an error. A folder that is there is filled, and gets neither the mode nor the time of the one in the cache. Its time becomes that of the last thing written in it. In a clean copy such a folder belongs to the snapshot, and git gives folders no times either.
-- **No path goes through a link.** Each folder is opened from the one above it and compared with what womm had looked at, on the side that is read and on the side that is written. A program that swaps a folder for a link at that moment causes an error and no write elsewhere. Modes and times are set through what womm has open and not by name, since a name can lead to a hard link to another file by then. For the time of a file, that is `/proc/self/fd` on Linux and `/.vol/<device>/<inode number>` on macOS. Where neither works, the copy fails. Before that, the name must still lead to what was written. On macOS, `/.vol` finds no file that has lost its last name.
+- **No path goes through a link.** Each folder is opened from the one above it and compared with what womm had looked at, on the side that is read and on the side that is written. A program that swaps a folder for a link at that moment causes an error and no write elsewhere. Modes and times are set through what womm has open and not by name, since a name can lead to a hard link to another file by then. For the time of a file, that is `/proc/self/fd` on Linux and `/.vol/<device>/<inode number>` on macOS. Where that path does not lead there, as on Linux without `/proc` or on a disk without `/.vol` on macOS, every save and restore fails with an error that names it, and there is never a cache. Before that, the name must still lead to what was written. On macOS, `/.vol` finds no file that has lost its last name.
 - **Until it is complete, a folder has mode 0700 and a file 0600.** The final mode is set last, because it may be read-only.
 - **What changes while it is copied is an error,** because processes can outlive setup, such as a build daemon that writes in `node_modules/.cache`. The copy could hold half of an old file and half of a new one, or lack what was added late, and every later run would use it. So womm compares the size and time of each file before and after it is copied, and the time of each folder before and after everything in it.
-  - **Not noticed:** a change within one step of the file system's clock, a file that is rewritten with the same length and gets its old time back, and a file that is rewritten in place after it was copied. Nothing should be running in the copy.
+  - **Not noticed:** a change within one step of the file system's clock, a file that is rewritten with the same length and gets its old time back, a file that is rewritten in place after it was copied, a mode that changes, and a file that is added to, removed from or replaced in a folder that is finished, while womm copies the rest of the folder above it. Walking everything a second time is not worth its cost.
+  - **What follows:** a cache holds what each folder held at some moment, and not all of them at the same one. Nothing verifies a cache later. So saving relies on the rule below that nothing else writes in the clean copy at that time.
 - **A context** is checked before each entry, so a very large file is finished before womm stops. After an error or a stop, what was copied stays, and the caller deals with it.
 - **At most 1,000 folders inside each other** are copied, because each level needs two open files. Beyond that there is an error.
 - **An error names the path and the side:** reading or writing. The clean copy and the cache are different places, so the advice differs. A long path is shortened in it, because a deep tree can have paths of 200 kB. A caller must shorten the other paths that it prints. With such paths a copy also needs some hundred megabytes of memory, which was not changed.
@@ -82,6 +83,7 @@ All of this must be looked at before anything is written.
 ## For the pull requests that follow
 
 - **The errors here are only causes.** The caller adds what they mean for the run and what to do. An error while a cache is saved means that none is saved.
+- **Nothing else may write in the clean copy while a cache is saved.** The engine calls it when setup has ended and its processes are stopped, and before any check starts. A process that left setup's group can still break this, and only what is noticed above protects against it.
 - **The copy must be the only one that writes to its target,** and the target of a save must be new and empty.
 - **Something mounted in the clean copy** is not looked for here, and would be copied like any folder. Saving has to look for it first and save nothing, as removing a clean copy does.
 - **Names on a disk that ignores capitals:** when a snapshot has `Vendor/a` and `vendor/b`, the disk shows one folder, for example `Vendor` with both files. `internal/cleancopy` refuses two files that become one, but not two folders. womm then finds `Vendor/b`, which is not among the paths of the snapshot, and would save a tracked file. A restore finds it in the way, so nothing is overwritten, but the cache is never used. Before a save, the caller should therefore pass each path as the disk spells it, or save nothing when a tracked file is found under another spelling. This was not tried.

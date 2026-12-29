@@ -351,37 +351,60 @@ func (t *transfer) when(point, path string, action func()) {
 	}
 }
 
-// releasePipe keeps a copy that waits for a named pipe from waiting for ever. A
-// correct one never does, however slow it is: a pipe can only be opened in this way
-// while someone waits to read it.
-func releasePipe(t *testing.T, path string) {
-	t.Helper()
-
-	const patience = 10 * time.Second
-
-	finished, released := make(chan struct{}), make(chan struct{})
-	t.Cleanup(func() { close(finished); <-released })
+// releasePipe ends a wait for a named pipe, so that a broken copy cannot hang the
+// tests. The pipe must exist already. It returns a function that stops this and says
+// whether anyone had the pipe open for reading.
+func releasePipe(path string) func() bool {
+	finished, wasRead := make(chan struct{}), make(chan bool, 1)
 
 	go func() {
-		defer close(released)
-
-		again := time.NewTicker(patience)
+		again := time.NewTicker(10 * time.Second)
 		defer again.Stop()
+
+		found := false
 
 		for {
 			select {
 			case <-finished:
+				wasRead <- found
+
 				return
 			case <-again.C:
 			}
 
+			// This fails while nobody reads.
 			if pipe, err := os.OpenFile(path, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil { //nolint:gosec // The test made it.
 				_ = pipe.Close()
-
-				t.Error("the copy waited for a named pipe")
+				found = true
 			}
 		}
 	}()
+
+	return func() bool { close(finished); return <-wasRead }
+}
+
+// Whether a file is opened without waiting shows in how it is open, so this needs no
+// pipe and no clock.
+func TestFileIsOpenedWithoutWaiting(t *testing.T) {
+	t.Parallel()
+
+	p := prepared(t)
+	write(t, p.from+"/a/file")
+
+	copying := selecting(t, "a")
+	copying.copyContent = func(to, from *os.File) (int64, error) {
+		raw, err := from.SyscallConn()
+		must(t, err, raw.Control(func(fd uintptr) {
+			flags, _, failed := syscall.Syscall(syscall.SYS_FCNTL, fd, syscall.F_GETFL, 0)
+			if failed != 0 || flags&syscall.O_NONBLOCK == 0 {
+				t.Errorf("flags are %#x (%v), want O_NONBLOCK in them", flags, failed)
+			}
+		}))
+
+		return copyContent(to, from)
+	}
+
+	must(t, copying.run(t.Context(), p.from, p.to))
 }
 
 // A process that setup left behind can put anything where a file or a folder was,
@@ -409,12 +432,24 @@ func TestReplacedDuringCopy(t *testing.T) {
 				write(t, p.outside+"/file", p.from+"/a/file", p.from+"/a/other file", p.from+"/a/deep/file", p.from+"/a/other deep/file")
 
 				path := p.from + "/" + replaced.path
-				if name == "pipe" {
-					releasePipe(t, path)
-				}
-
 				copying := selecting(t, replaced.path)
-				copying.when(replaced.point, replaced.path, func() { must(t, os.Rename(path, path+".moved"), put(p, path)) })
+				copying.when(replaced.point, replaced.path, func() {
+					must(t, os.Rename(path, path+".moved"), put(p, path))
+
+					if name != "pipe" {
+						return
+					}
+
+					stop := releasePipe(path)
+
+					// A file is opened to see what it is. In place of a folder, the pipe
+					// itself is never opened.
+					t.Cleanup(func() {
+						if wasRead := stop(); wasRead && where == "folder" {
+							t.Error("a named pipe was opened as a folder")
+						}
+					})
+				})
 
 				gittest.AssertUnchanged(t, p.outside, func() {
 					err := copying.run(t.Context(), p.from, p.to)
@@ -632,6 +667,61 @@ func TestCopiedFileLosesItsName(t *testing.T) {
 
 	assertFails(t, copying.run(t.Context(), p.from, p.to), "writing", "a/file", errChanged)
 	assertSame(t, "outside", tree(t, p.outside), before)
+}
+
+func TestCopiedFileIsGone(t *testing.T) {
+	t.Parallel()
+
+	p := prepared(t)
+	write(t, p.from+"/a/file")
+
+	copying := selecting(t, "a")
+	copying.copyContent = func(to, from *os.File) (int64, error) {
+		must(t, os.Remove(p.to+"/a/file"))
+
+		return copyContent(to, from)
+	}
+
+	assertFails(t, copying.run(t.Context(), p.from, p.to), "writing", "a/file", errChanged)
+}
+
+// After the name was compared, only what is open counts.
+func TestNameIsSwappedBeforeTheTimeIsSet(t *testing.T) {
+	t.Parallel()
+
+	for name, link := range map[string]func(old, path string) error{"hard link": os.Link, "symbolic link": os.Symlink} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			p := prepared(t)
+			write(t, p.from+"/a/file")
+			must(t, chmod(p.from+"/a/file", 0o755), os.Chtimes(p.from+"/a/file", past, past))
+
+			copying := selecting(t, "a/file")
+			copying.setTime = func(handle *os.File, changed time.Time) error {
+				if info, err := handle.Stat(); err != nil || info.IsDir() {
+					return errors.Join(err, setTime(handle, changed))
+				}
+
+				// The file keeps a name, which macOS needs to find it.
+				must(t, os.Rename(p.to+"/a/file", p.to+"/moved"), link(p.outside+"/canary", p.to+"/a/file"))
+
+				return setTime(handle, changed)
+			}
+
+			before := tree(t, p.outside)
+
+			must(t, copying.run(t.Context(), p.from, p.to))
+			assertSame(t, "outside", tree(t, p.outside), before)
+
+			info, err := os.Stat(p.to + "/moved")
+			must(t, err)
+
+			if info.Mode() != 0o755 || !info.ModTime().Equal(past) {
+				t.Errorf("the copied file is %v of %v", info.Mode(), info.ModTime())
+			}
+		})
+	}
 }
 
 func TestSystemRefuses(t *testing.T) {
