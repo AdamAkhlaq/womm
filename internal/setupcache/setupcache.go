@@ -1,5 +1,5 @@
 // Package setupcache keeps what a project's setup made, such as node_modules, for
-// the next run. So far it saves a cache. Restoring one and removing old ones follow.
+// the next run. So far it saves a cache and removes old ones. Restoring one follows.
 //
 // What an entry of setup.cache selects, how a cache lies on the disk and what the
 // caller owes is in docs/decisions/2026-12-28-setup-cache.md.
@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
+	"time"
 )
 
 var validKey = regexp.MustCompile(`^[0-9a-f]{64}$`)
@@ -53,6 +54,7 @@ type Cache struct {
 	syncRecord func(record *os.File) error
 	// create opens the record that is to be written.
 	create func(caches *os.Root, path string) (*os.File, error)
+	now    func() time.Time
 	// transfer makes what copies and deletes trees.
 	transfer func(*choice) *transfer
 	// reached is called at each point where a test may stop womm, or do what another
@@ -67,9 +69,11 @@ type Saved struct {
 	// Skipped holds the paths of the named pipes, sockets and devices that the
 	// entries select and that were left out.
 	Skipped []string
-	// Left says, for the user, that the cache was saved and that something of the one
-	// it replaced could not be removed. The next save tries again.
+	// Left says, for the user, whether the cache was saved, and what went wrong when old
+	// ones were to be removed. The next save tries again.
 	Left error
+	// Unknown is as in the result of Used.
+	Unknown []string
 }
 
 // New refuses options that only a fault in womm can cause. It touches no file.
@@ -94,7 +98,7 @@ func New(options *Options) (*Cache, error) {
 		return nil, fmt.Errorf("womm accepted a malformed \"cache\" in its config: %w. "+fault, err)
 	}
 
-	c := &Cache{Options: *options, sync: syncDisk, syncRecord: (*os.File).Sync, create: create, transfer: newTransfer, reached: func(string) {}}
+	c := &Cache{Options: *options, sync: syncDisk, syncRecord: (*os.File).Sync, create: create, now: time.Now, transfer: newTransfer, reached: func(string) {}}
 
 	switch runtime.GOOS {
 	case "linux":
@@ -112,7 +116,8 @@ func isWithin(path, folder string) bool {
 }
 
 // Save copies what the entries select from the clean copy into the cache, in place of
-// one with the same key. It also removes what killed saves left.
+// one with the same key. It also removes what killed saves left, and all caches but
+// this one and the one used last before it.
 //
 // Call it when setup has succeeded and its processes are stopped, before anything else
 // runs in the copy, and hold the lock of the working folder. Nothing may write in the
@@ -125,11 +130,12 @@ func (c *Cache) Save(ctx context.Context) (Saved, error) {
 		return Saved{Why: `"cache" lists nothing`}, nil
 	}
 
-	if err := c.checkPlaces(ctx); err != nil {
-		return Saved{}, err
+	folder, copied, err := c.checkPlaces()
+	if err != nil {
+		return Saved{}, fmt.Errorf("womm saved no setup cache, because %w", err)
 	}
 
-	saved, err := c.save(ctx)
+	saved, err := c.save(ctx, folder, copied)
 	if err != nil {
 		return saved, c.cannotSave(ctx, err)
 	}
@@ -137,28 +143,30 @@ func (c *Cache) Save(ctx context.Context) (Saved, error) {
 	return saved, nil
 }
 
-func (c *Cache) save(ctx context.Context) (Saved, error) {
-	caches, err := openTop(c.Folder)
+func (c *Cache) save(ctx context.Context, folder, copied string) (Saved, error) {
+	caches, err := openTop(folder)
 	if err != nil {
 		return Saved{}, err
 	}
 	defer func() { _ = caches.Close() }()
 
-	err = c.sweep(ctx, caches)
-	if err != nil {
-		return Saved{}, err
+	// What cannot be removed is in nobody's way, because no name is used twice.
+	swept := c.sweep(ctx, caches)
+	if ctx.Err() != nil {
+		return Saved{}, context.Cause(ctx)
 	}
 
 	name := unfinishedName()
 
-	saved, err := c.build(ctx, caches, name)
+	saved, err := c.build(ctx, caches, copied, name)
 	if err == nil && saved.Why == "" {
-		var old string
-
-		old, err = c.publish(ctx, caches, name)
+		err = c.publish(ctx, caches, name)
 		if err == nil {
-			if left := c.delete(ctx, caches, old); left != nil && ctx.Err() == nil {
-				saved.Left = fmt.Errorf("womm saved the setup cache, but in its folder %q: %w. The next save tries again. Make sure that nothing is mounted there", c.Folder, left)
+			var left error
+
+			saved.Unknown, left = c.prune(ctx, caches)
+			if left != nil && ctx.Err() == nil {
+				saved.Left = c.cannotPrune("womm saved the setup cache", left)
 			}
 
 			return saved, nil
@@ -170,22 +178,30 @@ func (c *Cache) save(ctx context.Context) (Saved, error) {
 		err = errors.Join(err, c.discard(ctx, caches, name))
 	}
 
-	return saved, err
+	if err != nil {
+		return saved, errors.Join(err, swept)
+	}
+
+	if swept != nil {
+		saved.Left = c.cannotPrune("womm saved no setup cache", swept)
+	}
+
+	return saved, nil
 }
 
-// publish gives a whole cache its key as its name. It returns the name that the older
-// cache with that key has now, or nothing if there was none. Between the two renames
-// there is no cache, because a folder with something in it cannot be replaced.
-func (c *Cache) publish(ctx context.Context, caches *os.Root, name string) (string, error) {
+// publish gives a whole cache its key as its name, and takes it away from an older cache
+// with that key. Between the two renames there is no cache, because a folder with
+// something in it cannot be replaced.
+func (c *Cache) publish(ctx context.Context, caches *os.Root, name string) error {
 	c.reached("record written")
 
 	if ctx.Err() != nil {
-		return "", context.Cause(ctx)
+		return context.Cause(ctx)
 	}
 
 	old, err := takeAway(caches, c.Key)
 	if err != nil {
-		return "", err
+		return err
 	}
 
 	c.reached("old cache out of the way")
@@ -196,17 +212,17 @@ func (c *Cache) publish(ctx context.Context, caches *os.Root, name string) (stri
 			_ = caches.Rename(old, c.Key)
 		}
 
-		return "", err
+		return err
 	}
 
 	c.reached("cache in place")
 
-	return old, nil
+	return nil
 }
 
 // build makes a whole cache under a name that no reader takes for one.
-func (c *Cache) build(ctx context.Context, caches *os.Root, name string) (Saved, error) {
-	from, err := openTop(c.Copy)
+func (c *Cache) build(ctx context.Context, caches *os.Root, copied, name string) (Saved, error) {
+	from, err := openTop(copied)
 	if err != nil {
 		return Saved{}, &failure{path: ".", cause: reason(err)}
 	}
