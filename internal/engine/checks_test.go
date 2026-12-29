@@ -122,6 +122,16 @@ func TestLimit(t *testing.T) {
 	}
 }
 
+func TestDefaultParallel(t *testing.T) {
+	t.Parallel()
+
+	for cores, want := range map[int]int{1: 1, 2: 1, 3: 1, 8: 4} {
+		if got := defaultParallel(cores); got != want {
+			t.Errorf("%d checks run at once with %d cores, want %d", got, cores, want)
+		}
+	}
+}
+
 func TestAdvisoryChecks(t *testing.T) {
 	t.Parallel()
 
@@ -210,21 +220,21 @@ func TestWhatACheckGets(t *testing.T) {
 func TestDir(t *testing.T) {
 	t.Parallel()
 
-	for _, dir := range []string{"missing", "file", "file/in", "..", "sub/../..", "/", "out", "up", "loop", strings.Repeat("a", 300)} {
+	for _, dir := range []string{"missing", "file", "file/in", "..", "sub/../..", "/", "out", "up", "absolute", "loop", strings.Repeat("a", 300)} {
 		t.Run(dir[:min(len(dir), 9)], func(t *testing.T) {
 			t.Parallel()
 
 			a := check("a", "true")
 			a.Dir, a.UsesGit = dir, true
 			c := parallel(1, a, check("b", "true", "a"), check("c", "true"))
-			c.Before = []string{"mkdir sub; echo > file; ln -s / out; ln -s .. up; ln -s ./loop loop"}
+			c.Before = []string{"mkdir sub; echo > file; ln -s / out; ln -s .. up; ln -s \"$PWD/sub\" absolute; ln -s ./loop loop"}
 			f := setUp(t, c)
 			progress := make(chan Result, 8)
 			f.Progress = progress
 			record := f.run(t.Context())
 			expect(t, record, RunFailed, "before 1 passed, check a failed, check b blocked by check a, check c passed")
 
-			if err := record.Checks[0].Err; err == nil || !strings.Contains(err.Error(), "must be a folder inside the repository") || !strings.Contains(err.Error(), "Correct dir in womm.yml") {
+			if err := record.Checks[0].Err; err == nil || !strings.Contains(err.Error(), "must be a folder inside the repository") || !strings.Contains(err.Error(), "Correct dir in womm.yml") || !strings.Contains(err.Error(), "make it relative") {
 				t.Errorf("Err = %v, want what is wrong and what to do", err)
 			}
 
@@ -366,6 +376,43 @@ func TestVerificationsTakeTurns(t *testing.T) {
 
 	if f.looks != 4 {
 		t.Errorf("%d verifications, want 4", f.looks)
+	}
+}
+
+// Nothing is recovered then, and the other check must still get its turn.
+func TestVerificationThatEndsItsGoroutine(t *testing.T) {
+	t.Parallel()
+
+	f := setUp(t, parallel(2, check("a", "true"), check("b", "true")))
+	ended := make(chan struct{}, 2)
+	f.execute = func(ctx context.Context, c command.Command) command.Result {
+		result := command.Run(context.WithoutCancel(ctx), c)
+		ended <- struct{}{}
+
+		return result
+	}
+	f.Verify = func(context.Context) ([]string, error) {
+		if f.looks == 2 {
+			receive(t, ended)
+			receive(t, ended)
+			runtime.Goexit()
+		}
+
+		return nil, nil
+	}
+
+	records := make(chan *Record, 1)
+	go func() { records <- f.run(t.Context()) }()
+
+	record := receive(t, records)
+	if record == nil {
+		return
+	}
+
+	expect(t, record, CouldNotRun, "check a unverified, check b unverified")
+
+	if _, ended := errors.AsType[*schedule.PanicError](record.Err); !ended {
+		t.Errorf("Err = %v, want the scheduler's", record.Err)
 	}
 }
 
@@ -602,6 +649,51 @@ func TestAFailureBeforeAnInterruptedVerificationStays(t *testing.T) {
 		return nil, ctx.Err()
 	}
 	expect(t, f.run(ctx), RunInterrupted, "check a failed, check b interrupted, check c blocked by check a")
+}
+
+func TestAnInterruptionReachesVerify(t *testing.T) {
+	t.Parallel()
+
+	for look := 1; look <= 3; look++ {
+		f := setUp(t, parallel(1, check("a", "true")))
+		ctx, cancel := context.WithCancel(t.Context())
+		f.Verify = func(ctx context.Context) ([]string, error) {
+			if f.looks == look {
+				cancel()
+
+				if ctx.Err() == nil {
+					t.Errorf("verification %d does not hear of the interruption", look)
+				}
+			}
+
+			return nil, ctx.Err()
+		}
+
+		if got := f.run(ctx).Verdict(); got != RunInterrupted || f.looks != look {
+			t.Errorf("verdict = %q after %d verifications, want an interruption after %d", got, f.looks, look)
+		}
+	}
+}
+
+func TestTheContextOfACheck(t *testing.T) {
+	t.Parallel()
+
+	f := setUp(t, parallel(1, check("a", "true")))
+	ctx, cancel := context.WithCancel(t.Context())
+	f.execute = func(got context.Context, _ command.Command) command.Result {
+		if got == ctx {
+			t.Error("the check has the context of the run, so a change of the files would not stop it")
+		}
+
+		cancel()
+
+		if got.Err() == nil {
+			t.Error("the check does not hear of the interruption")
+		}
+
+		return command.Result{Outcome: command.Cancelled, Duration: 1}
+	}
+	f.run(ctx)
 }
 
 func TestInterruptionOfRunningChecks(t *testing.T) {
