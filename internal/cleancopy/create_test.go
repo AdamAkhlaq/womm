@@ -71,6 +71,7 @@ func created(t *testing.T, source *Source, commit string) *Copy {
 
 	made, err := Create(t.Context(), source, exact(t, source, commit))
 	must(t, err)
+	assertVerifies(t, made)
 
 	return made
 }
