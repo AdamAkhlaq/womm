@@ -446,10 +446,11 @@ func TestMessagesCannotDriveATerminal(t *testing.T) {
 
 	plain := newProject(t)
 
-	// Git says that it cannot follow the .git, and names it as it is.
-	folder := filepath.Join(gittest.TempDir(t), evil)
-	broken := gittest.Open(t, gittest.TempDir(t))
-	broken.Write(".git", "gitdir: "+folder+"\n")
+	// Git names a configuration file that it cannot make sense of.
+	config := gittest.Open(t, gittest.TempDir(t))
+	config.Write(filepath.Join(evil, "config"), "[broken\n")
+
+	environ := append(plain.repo.Environ(), "GIT_CONFIG_GLOBAL="+filepath.Join(config.Dir(), evil, "config"))
 
 	home := gittest.Open(t, gittest.TempDir(t))
 	home.Write(filepath.Join(evil, ".cache"), "a file, so womm can make no folder there")
@@ -464,7 +465,7 @@ func TestMessagesCannotDriveATerminal(t *testing.T) {
 	}
 
 	for name, process := range map[string]*Process{
-		"message of git": {Dir: broken.Dir(), Environ: broken.Environ()},
+		"message of git": {Dir: plain.repo.Dir(), Environ: environ},
 		"path": {Dir: plain.repo.Dir(), Environ: plain.repo.Environ(), CacheDir: func() (string, error) {
 			return filepath.Join(home.Dir(), evil, ".cache"), nil
 		}},
