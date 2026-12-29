@@ -15,3 +15,4 @@ This choice adds to section 18 of the [build plan](../plan.md). It does not chan
 - **What this does not help with:** a runner that itself stands still, a package that starts in the last minutes of the job, and a job that is only slow. If no package needs seven minutes but all of them together pass the job's 15, the job still ends with nothing named. That is not far off: the macOS job of the pull request that added this limit passed after 706 of its 900 seconds.
 - **Not `-v` or `-json`:** with several packages, `go test -v` holds back what a package prints until that package ends, so it would not name a test that still runs. `-json` does not hold it back, but its log is hard to read and it gives no stacks.
 - **Locally** nothing changes. Nothing else ends the tests there, so Go's 10 minutes are right.
+- **Later the same day** the tests were split over [three steps](2026-12-29-test-steps.md), each with this limit, because a job stalled again without a log.
