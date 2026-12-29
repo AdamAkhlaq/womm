@@ -557,6 +557,8 @@ func TestExplain(t *testing.T) {
 		{name: "core.gitproxy", value: "x9y8z7;prog"},
 		{name: "remote.origin.uploadpack", value: "/opt/tools-2/a_b~c.d+e/pack"},
 		{name: "http.proxy", value: "me:password@proxy"},
+		{name: "credential.helper", value: "KEY=lion"},
+		{name: "remote.origin.url", value: "https://host/project#key=tiger"},
 		{name: "credential.usehttppath", value: "true"},
 		{name: "protocol.version", value: "2"},
 	}
@@ -582,6 +584,8 @@ func TestExplain(t *testing.T) {
 		"no /run/me:token/helper":                            "git printed: no [credential.helper]",
 		"no x9y8z7;prog":                                     "git printed: no [core.gitproxy]",
 		"no /opt/tools-2/a_b~c.d+e/pack":                     "git printed: no /opt/tools-2/a_b~c.d+e/pack",
+		"no KEY=lion":                                        "git printed: no [credential.helper]",
+		"https://host/project#key=tiger/info":                "git printed: https://host/project#[remote.origin.url]/info",
 		"one\ttwo\rthree":                                    "git printed: one two three",
 		"true version 2":                                     "git printed: true version 2",
 		"\x1b[31mred\x1b[0m\a\u009b":                         "git printed: red",

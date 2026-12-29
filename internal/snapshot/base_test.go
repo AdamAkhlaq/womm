@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -519,7 +520,7 @@ func TestFetchBaseWhenStorageCannotBeUsed(t *testing.T) {
 		want            error
 		fetches         bool
 	}{
-		"no place for the folder":      {" config --null --list ", `mv "$folder" "$folder-moved"`, errNoFolder, false},
+		"no place for the folder":      {" " + baseRefs, `mv "$folder" "$folder-moved"`, errNoFolder, false},
 		"no repository in the folder":  {" init ", "echo reason >&2; exit 1", errNoFolder, false},
 		"files that cannot be read":    {" --missing=print ", "echo reason >&2; exit 1", ErrUnreadable, true},
 		"a commit that cannot be read": {" " + tipRef + "^", "echo reason >&2; exit 1", nil, true},
@@ -554,6 +555,33 @@ func TestFetchBaseWhenStorageCannotBeUsed(t *testing.T) {
 	}
 }
 
+// Git is started in the store, which is gone by then. That says nothing about
+// origin, so the project's copy of the base is no answer.
+func TestFetchBaseWhenGitCannotStart(t *testing.T) {
+	t.Parallel()
+
+	installed, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, project := cloned(t)
+
+	// The store is opened before this file says where it is.
+	place := filepath.Join(t.TempDir(), "place")
+	fake := script(t, "git", "PATH='"+os.Getenv("PATH")+"'\nexport PATH\nfolder=$(cat '"+place+"' 2>/dev/null) && case \" $* \" in\n"+
+		"*' config --null --list '*) mv \"$folder\" \"$folder-moved\" ;;\nesac\nexec '"+installed+"' \"$@\"\n")
+	run := prepared(t, project, t.TempDir(), "PATH="+filepath.Dir(fake))
+	store := run.opened(t)
+
+	write(t, place, filepath.Dir(run.snapshots))
+
+	base, err := store.FetchBase(t.Context(), "main")
+	if !errors.Is(err, fs.ErrNotExist) || !strings.Contains(err.Error(), "could not run git") || errors.Is(err, ErrNoBase) || base != (Base{}) {
+		t.Errorf("FetchBase = %+v, %v, want only that git could not run, and no base", base, err)
+	}
+}
+
 // Git makes no such branch by itself, but a server can have one.
 func TestFetchBaseOfBranchThatHoldsNoCommit(t *testing.T) {
 	t.Parallel()
@@ -562,6 +590,7 @@ func TestFetchBaseOfBranchThatHoldsNoCommit(t *testing.T) {
 	last := origin.Git("rev-parse", "HEAD")
 	origin.Git("tag", "--annotate", "--message=tag", "of-commit")
 	origin.Git("tag", "--annotate", "--message=tag", "of-tree", "HEAD^{tree}")
+	origin.Git("tag", "--annotate", "--message=tag", "of-tag", "of-tree")
 
 	store := opened(t, project)
 
@@ -573,11 +602,11 @@ func TestFetchBaseOfBranchThatHoldsNoCommit(t *testing.T) {
 	hold(origin, "heads/odd", "of-commit")
 	assertFresh(t, store, "odd", last)
 
-	for _, name := range []string{"of-tree", "HEAD^{tree}", "HEAD:womm.yml"} {
+	for name, kind := range map[string]string{"of-tree": "tree", "of-tag": "tree", "HEAD^{tree}": "tree", "HEAD:womm.yml": "blob"} {
 		hold(origin, "heads/odd", name)
 
-		if base, err := store.FetchBase(t.Context(), "odd"); !errors.Is(err, ErrBranchNotCommit) || base != (Base{}) || strings.Contains(err.Error(), "damaged") {
-			t.Errorf("a branch that holds %s: FetchBase = %+v, %v, want only ErrBranchNotCommit", name, base, err)
+		if base, err := store.FetchBase(t.Context(), "odd"); !errors.Is(err, ErrBranchNotCommit) || base != (Base{}) || !strings.HasPrefix(err.Error(), `"odd": it leads to a `+kind+": ") {
+			t.Errorf("a branch that holds %s: FetchBase = %+v, %v, want only ErrBranchNotCommit, for a %s", name, base, err, kind)
 		}
 	}
 

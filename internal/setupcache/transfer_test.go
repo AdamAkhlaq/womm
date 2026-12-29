@@ -247,7 +247,7 @@ func TestFilledInPrivate(t *testing.T) {
 	must(t, chmod(p.from+"/a/file", 0o644), chmod(p.from+"/a", 0o755))
 
 	copying := selecting(t, "a")
-	copying.copyContent = func(to, from *os.File) (int64, error) {
+	copying.copyContent = func(ctx context.Context, to, from *os.File) (int64, error) {
 		file, err := to.Stat()
 		must(t, err)
 
@@ -258,7 +258,7 @@ func TestFilledInPrivate(t *testing.T) {
 			t.Errorf("modes are %v and %v while the file is filled", file.Mode(), folder.Mode())
 		}
 
-		return copyContent(to, from)
+		return copyContent(ctx, to, from)
 	}
 
 	must(t, copying.run(t.Context(), p.from, p.to))
@@ -392,7 +392,7 @@ func TestFileIsOpenedWithoutWaiting(t *testing.T) {
 	write(t, p.from+"/a/file")
 
 	copying := selecting(t, "a")
-	copying.copyContent = func(to, from *os.File) (int64, error) {
+	copying.copyContent = func(ctx context.Context, to, from *os.File) (int64, error) {
 		raw, err := from.SyscallConn()
 		must(t, err, raw.Control(func(fd uintptr) {
 			flags, _, failed := syscall.Syscall(syscall.SYS_FCNTL, fd, syscall.F_GETFL, 0)
@@ -401,7 +401,7 @@ func TestFileIsOpenedWithoutWaiting(t *testing.T) {
 			}
 		}))
 
-		return copyContent(to, from)
+		return copyContent(ctx, to, from)
 	}
 
 	must(t, copying.run(t.Context(), p.from, p.to))
@@ -533,12 +533,16 @@ func TestContentCannotBeCopied(t *testing.T) {
 	t.Parallel()
 
 	for name, test := range map[string]struct {
-		copied func(to, from *os.File) (int64, error)
+		copied func(ctx context.Context, to, from *os.File) (int64, error)
 		side   string
 		cause  error
 	}{
-		"full disk": {func(*os.File, *os.File) (int64, error) { return 0, &fs.PathError{Op: "write", Err: syscall.ENOSPC} }, "writing", syscall.ENOSPC},
-		"bad disk":  {func(*os.File, *os.File) (int64, error) { return 0, &fs.PathError{Op: "read", Err: syscall.EIO} }, "reading", syscall.EIO},
+		"full disk": {func(context.Context, *os.File, *os.File) (int64, error) {
+			return 0, &fs.PathError{Op: "write", Err: syscall.ENOSPC}
+		}, "writing", syscall.ENOSPC},
+		"bad disk": {func(context.Context, *os.File, *os.File) (int64, error) {
+			return 0, &fs.PathError{Op: "read", Err: syscall.EIO}
+		}, "reading", syscall.EIO},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -628,14 +632,14 @@ func TestFileChangedDuringCopy(t *testing.T) {
 			}
 
 			copying := selecting(t, "a")
-			copying.copyContent = func(to, from *os.File) (int64, error) {
+			copying.copyContent = func(ctx context.Context, to, from *os.File) (int64, error) {
 				size, err := io.CopyN(to, from, 2)
 
 				if test.before {
 					change()
 				}
 
-				rest, restErr := copyContent(to, from)
+				rest, restErr := copyContent(ctx, to, from)
 
 				if !test.before {
 					change()
@@ -657,10 +661,10 @@ func TestCopiedFileLosesItsName(t *testing.T) {
 	write(t, p.from+"/a/file")
 
 	copying := selecting(t, "a")
-	copying.copyContent = func(to, from *os.File) (int64, error) {
+	copying.copyContent = func(ctx context.Context, to, from *os.File) (int64, error) {
 		must(t, os.Remove(p.to+"/a/file"), os.Link(p.outside+"/canary", p.to+"/a/file"))
 
-		return copyContent(to, from)
+		return copyContent(ctx, to, from)
 	}
 
 	before := tree(t, p.outside)
@@ -676,10 +680,10 @@ func TestCopiedFileIsGone(t *testing.T) {
 	write(t, p.from+"/a/file")
 
 	copying := selecting(t, "a")
-	copying.copyContent = func(to, from *os.File) (int64, error) {
+	copying.copyContent = func(ctx context.Context, to, from *os.File) (int64, error) {
 		must(t, os.Remove(p.to+"/a/file"))
 
-		return copyContent(to, from)
+		return copyContent(ctx, to, from)
 	}
 
 	assertFails(t, copying.run(t.Context(), p.from, p.to), "writing", "a/file", errChanged)
@@ -852,7 +856,7 @@ func TestLongPathsMakeShortErrors(t *testing.T) {
 	must(t, top.WriteFile("file", nil, 0o600), top.Close())
 
 	copying := newTransfer(nil)
-	copying.copyContent = func(to, _ *os.File) (int64, error) {
+	copying.copyContent = func(_ context.Context, to, _ *os.File) (int64, error) {
 		return 0, &fs.PathError{Op: "write", Path: to.Name(), Err: syscall.ENOSPC}
 	}
 

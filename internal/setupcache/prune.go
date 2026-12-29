@@ -21,7 +21,7 @@ var (
 )
 
 // Used marks the cache as the one used last. Then it removes all but this one and the
-// one used last before it, and what killed saves left. Save does the same by itself.
+// one used last before it, and what killed saves left. Save and Restore do the same.
 //
 // Hold the lock of the working folder, because a run may be using what this removes. An
 // error does not mean that this cache cannot be used, so the engine shows it as a
@@ -43,7 +43,7 @@ func (c *Cache) Used(ctx context.Context) ([]string, error) {
 	}
 	defer func() { _ = caches.Close() }()
 
-	_, err = usedAt(caches, c.Key)
+	_, err = c.usedAt(caches, c.Key)
 	if err != nil {
 		return nil, fmt.Errorf("womm removed no old setup cache in %q, because it found none to mark as used: %q: %w. Make sure that no other womm runs in this working folder", c.Folder, c.Key, reason(err))
 	}
@@ -114,7 +114,7 @@ func (c *Cache) others(caches *os.Root) (there entries, err error) {
 			continue
 		}
 
-		at, formErr := usedAt(caches, name)
+		at, formErr := c.usedAt(caches, name)
 
 		switch isKey := validKey.MatchString(name); {
 		case isKey && formErr == nil:
@@ -136,8 +136,8 @@ func (c *Cache) others(caches *os.Root) (there entries, err error) {
 // usedAt fails with errLink or errNoCache when the entry has not the form of a cache. It
 // does not read the record, so that a cache with a damaged one, or of another version,
 // grows old like any other.
-func usedAt(caches *os.Root, name string) (time.Time, error) {
-	folder, err := caches.Lstat(name)
+func (c *Cache) usedAt(caches *os.Root, name string) (time.Time, error) {
+	folder, err := c.lstat(caches, name)
 	if err != nil {
 		return time.Time{}, err
 	}
@@ -146,7 +146,7 @@ func usedAt(caches *os.Root, name string) (time.Time, error) {
 		return time.Time{}, errLink
 	}
 
-	file, err := caches.Lstat(name + "/" + recordName)
+	file, err := c.lstat(caches, name+"/"+recordName)
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || err == nil && !file.Mode().IsRegular() {
 		return time.Time{}, errNoCache
 	}
