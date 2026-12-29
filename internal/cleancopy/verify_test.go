@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -18,6 +19,7 @@ import (
 	"github.com/AdamAkhlaq/womm/internal/engine"
 	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/gittest"
+	"github.com/AdamAkhlaq/womm/internal/snapshot"
 )
 
 // The engine takes the method as it is.
@@ -361,6 +363,61 @@ func TestVerifyCannotRead(t *testing.T) {
 	}
 }
 
+// The limit is for the whole process, so this runs in one of its own.
+func TestCopyCannotBeOpenedForNow(t *testing.T) {
+	t.Parallel()
+
+	const alone = "WOMM_TEST_FEW_OPEN_FILES"
+
+	if os.Getenv(alone) == "" {
+		program, err := os.Executable()
+		must(t, err)
+
+		command := exec.CommandContext(t.Context(), program, "-test.run=^"+t.Name()+"$", "-test.v", "-test.timeout=1m") //nolint:gosec // It is this program.
+		command.Env = append(os.Environ(), alone+"=1", "GORACE=atexit_sleep_ms=0")
+
+		output, err := command.CombinedOutput()
+		if err != nil || !strings.Contains(string(output), "--- PASS: "+t.Name()) {
+			t.Errorf("%v\n%s", err, output)
+		}
+
+		return
+	}
+
+	made := handmade(t)
+
+	var limit syscall.Rlimit
+	must(t, syscall.Getrlimit(syscall.RLIMIT_NOFILE, &limit))
+
+	limit.Cur = 64
+	must(t, syscall.Setrlimit(syscall.RLIMIT_NOFILE, &limit))
+
+	var (
+		held []*os.File
+		err  error
+	)
+
+	for err == nil {
+		var file *os.File
+		if file, err = os.Open(os.DevNull); err == nil {
+			held = append(held, file)
+		}
+	}
+
+	changed, err := made.Verify(t.Context())
+
+	// The test needs some again to end.
+	for _, file := range held {
+		must(t, file.Close())
+	}
+
+	if !errors.Is(err, syscall.EMFILE) || len(changed) > 0 {
+		t.Errorf("Verify = %q, %v, want %v alone", changed, err, syscall.EMFILE)
+	}
+
+	assertVerifies(t, made)
+}
+
 func TestDifference(t *testing.T) {
 	t.Parallel()
 
@@ -501,13 +558,22 @@ func TestCommitThatIsTooDeep(t *testing.T) {
 	t.Parallel()
 
 	repo := sample(t)
-	repo.GitInput([]byte("commit refs/heads/deep\ncommitter A <a@example.invalid> 1 +0000\ndata 0\nM 100644 "+repo.Git("rev-parse", "HEAD:a")+" "+strings.Repeat("d/", 1024)+"f\n\n"), "fast-import", "--quiet")
-
 	source := sourceOf(t, repo)
 
-	_, err := Create(t.Context(), source, exact(t, source, repo.Git("rev-parse", "deep")))
+	deep := func(folders int) snapshot.Snapshot {
+		repo.GitInput([]byte("commit refs/heads/deep\ncommitter A <a@example.invalid> 1 +0000\ndata 0\nM 100644 "+repo.Git("rev-parse", "HEAD:a")+" "+strings.Repeat("d/", folders)+"f\n\n"), "fast-import", "--quiet", "--force")
+
+		return exact(t, source, repo.Git("rev-parse", "deep"))
+	}
+
+	_, err := Create(t.Context(), source, deep(1024))
 	assertSays(t, err, "inside 1024 folders or more", "further up")
 	assertNothingLeft(t, source)
+
+	// A path on macOS cannot be long enough to check this one out.
+	if entries, err := source.read(t.Context(), deep(1023)); err != nil || len(entries) != 1 {
+		t.Errorf("read = %d files, %v, want one file inside 1023 folders", len(entries), err)
+	}
 }
 
 // Such a disk lists a name in another way than the commit writes it.
