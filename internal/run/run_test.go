@@ -30,6 +30,7 @@ func TestChoose(t *testing.T) {
 	t.Run("a subject", chooseSubject)
 	t.Run("an error", chooseError)
 	t.Run("HEAD moves", headMoves)
+	t.Run("the project moves", projectMoves)
 	t.Run("stopped", stopped)
 	t.Run("not started", notStarted)
 }
@@ -298,6 +299,29 @@ func headMoves(t *testing.T) {
 	}
 }
 
+// The link that womm was started through leads to another repository when the base
+// is fetched. That must not look like an origin that cannot be reached.
+func projectMoves(t *testing.T) {
+	t.Parallel()
+
+	p, other := copyAt(t, onBranch("feature")), copyAt(t, onBranch("feature"))
+	link := filepath.Join(gittest.TempDir(t), "link")
+
+	if err := os.Symlink(p.repo.Dir(), link); err != nil {
+		t.Fatal(err)
+	}
+
+	p.options.Dir = link
+	p.useStandIn(t, " config --null --list ", "/bin/rm '"+link+"'; /bin/ln -s '"+other.repo.Dir()+"' '"+link+"'")
+
+	subject, err := run.Choose(t.Context(), &p.options)
+	if subject != nil || !errors.Is(err, git.ErrMoved) || run.ExitCode(err) != 4 {
+		t.Errorf("Choose = %v, %v, want git.ErrMoved", subject, err)
+	}
+
+	p.assertLockFree(t)
+}
+
 var errEnded = errors.New("ended by the test")
 
 func stopped(t *testing.T) {
@@ -473,6 +497,7 @@ func TestExitCode(t *testing.T) {
 		{nil, 4},
 		{errors.New("something new"), 4},
 		{git.ErrStillRunning, 4},
+		{git.ErrMoved, 4},
 		{&git.CommandError{ExitCode: 1}, 4},
 		{context.DeadlineExceeded, 4},
 		{git.ErrStopped, 130},

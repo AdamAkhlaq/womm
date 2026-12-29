@@ -30,6 +30,7 @@ These choices add to sections 5, 6 and 7 of the [build plan](../plan.md). None o
 - **`git.ErrStillRunning` is exit code 4,** since womm could not do its work and nobody interrupted it. If womm was also told to stop, it is 130. `errors.Is` finds it in both cases, and it must be shown in both. Neither code posts anything.
 - **No error at all is 4 too.** `ExitCode` is for runs that came to no result, and never says that checks passed or failed.
 - **An interruption always wins.** `Choose` looks at the context and the channel once more at the very end. If womm was told to stop by then, there is no `Subject`, even if every step had succeeded, and the error is `git.ErrStopped` with the step's own error behind it. So a fetch that was stopped can never lead to a run on an older base, whatever the fetch itself returned.
+- **`git.ErrMoved` is exit code 4 and never a stale base.** `FetchBase` takes it for a fetch that failed, so `Choose` looks for it in the reason. The project is then not the one that womm was started in, and the message says to go to its folder again.
 - **`RequiresUnchecked`** says of an error what `Config.RequiresUnchecked` says of a config. It also knows about a file that was fine when a later step failed. It does not know about one at HEAD that parsed when the run then ended before the snapshot had a file, such as with a conflict, because `base.Decision` does not say so.
 
 ## For the pull requests that follow
@@ -41,5 +42,4 @@ These choices add to sections 5, 6 and 7 of the [build plan](../plan.md). None o
 - **`--only`, `--keep` and `--json`** change nothing here. They act on the `Config` and on what follows.
 - **Passes** take the files from `Snapshot.Tree` and their folder from `Storage`.
 - **Marking** needs a snapshot of the kind `Exact`, taken again just before, and compares the trees itself. A method of `Subject` can also look whether the lock file is still in its place, which needs one on `lock.Lock` first.
-- **`git.ErrMoved`,** which a pull request that is still open adds, will be exit code 4 without a change here. Its message should say to run womm again from the project's folder.
 - **`base.Resolve` reads the `womm.yml` at HEAD whole,** without a limit on its size. A limit belongs in `git.Repository.ReadFile`, for every caller.
