@@ -12,8 +12,10 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/AdamAkhlaq/womm/internal/cleancopy"
+	"github.com/AdamAkhlaq/womm/internal/config"
 	"github.com/AdamAkhlaq/womm/internal/copyfiles"
 	"github.com/AdamAkhlaq/womm/internal/engine"
 	"github.com/AdamAkhlaq/womm/internal/git"
@@ -53,7 +55,7 @@ setup:
   files: [see]
   cache: [modules]
 before: [sh see before-1]
-after: [sh see after-1]
+after: ['sh see after-1 && WOMM_TEST_LOCK="$SEEN/ports/$WOMM_PORT_WEB" "$HELPER"']
 checks:
   - {name: unit, run: sh see unit}
   - {name: advice, run: sh see advice && exit 3, advisory: true}
@@ -79,16 +81,18 @@ func TestTest(t *testing.T) {
 		"one/not prepared":     notPrepared,
 		"one/stop in Create":   stopInCreate,
 		"one/stop in the copy": stopInCopy,
+		"one/stop at first":    stopAtFirst,
+		"one/not hidden":       notHidden,
 		"links":                onlyWarnings,
 		"fails":                keptAndPanics,
 		"waits":                stoppedOnce,
 		"waits twice":          stoppedTwice,
 	} {
-		config, _, _ := strings.Cut(name, "/")
+		commit, _, _ := strings.Cut(name, "/")
 
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			test(t, commandsAt(t, commits[config]))
+			test(t, commandsAt(t, commits[commit]))
 		})
 	}
 }
@@ -273,6 +277,10 @@ func fullRun(t *testing.T, c *commands) {
 	subject := c.choose(t)
 	subject.StaleBase = errEnded
 
+	if err := os.Symlink(ask(t, subject.Storage.PortsDir), filepath.Join(c.seen, "ports")); err != nil {
+		t.Fatal(err)
+	}
+
 	progress := make(chan engine.Result, 20)
 	outcome := c.test(t, t.Context(), subject, &run.TestOptions{Progress: progress}, 0)
 
@@ -389,10 +397,14 @@ func checkEdits(t *testing.T, c *commands) {
 	}
 
 	subject.Config.Checks[0].Run = `mv "$WOMM_ROOT" "$SEEN/moved"`
-	outcome = c.test(t, t.Context(), subject, &run.TestOptions{}, 1)
+	outcome = c.test(t, t.Context(), subject, &run.TestOptions{Keep: true}, 1)
 
 	assertCopy(t, subject.Storage, false)
 	assertWarnings(t, outcome)
+
+	if outcome.KeptCopy != "" {
+		t.Errorf("KeptCopy = %q, want none, because it was moved away", outcome.KeptCopy)
+	}
 
 	if changed := outcome.Record.Changed; len(changed) != 1 || !strings.Contains(changed[0], "the clean copy itself was removed or replaced") {
 		t.Errorf("Changed = %q, want the copy itself", changed)
@@ -418,6 +430,7 @@ func notPrepared(t *testing.T, c *commands) {
 
 		outcome := c.test(t, t.Context(), subject, &run.TestOptions{}, 4)
 		c.sawNothing(t, outcome)
+		assertWarnings(t, outcome)
 
 		if !strings.Contains(fmt.Sprint(outcome.Err), want) {
 			t.Errorf("Err = %v, want one that says %q", outcome.Err, want)
@@ -441,6 +454,12 @@ func notPrepared(t *testing.T, c *commands) {
 	}
 
 	subject.Config.Copy = listed
+
+	subject.Config.Env.Inherit = []string{"not a name"}
+	fails("not a name")
+	assertCopy(t, subject.Storage, false)
+
+	subject.Config.Env.Inherit = nil
 
 	logs := ask(t, subject.Storage.LogsDir)
 	c.spoil(t, logs)
@@ -483,7 +502,7 @@ func notPrepared(t *testing.T, c *commands) {
 	subject.Snapshot.Tree = tree
 
 	folder := filepath.Dir(path)
-	if err := errors.Join(os.Rename(folder, folder+"-moved"), os.Symlink(folder+"-moved", folder)); err != nil {
+	if err := errors.Join(os.Mkdir(path, 0o700), os.Rename(folder, folder+"-moved"), os.Symlink(folder+"-moved", folder)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -587,6 +606,74 @@ func (c *commands) stopGit(t *testing.T, step string) {
 		if outcome.Record != nil || !errors.Is(outcome.Err, git.ErrStopped) || errors.Is(outcome.Err, errEnded) == byChannel {
 			t.Errorf("by the channel: %t: Record = %v, Err = %v", byChannel, outcome.Record, outcome.Err)
 		}
+
+		if c.saw("git.pipe.finished") {
+			t.Fatalf("by the channel: %t: git was left to finish", byChannel)
+		}
+	}
+}
+
+// stopAtFirst stops womm before it removes what an earlier run left: by the context,
+// by the channel, and then by both.
+func stopAtFirst(t *testing.T, c *commands) {
+	t.Helper()
+
+	stop := make(chan struct{})
+	c.options.StopNow = stop
+	subject := c.choose(t)
+	path := ask(t, subject.Storage.CopyPath)
+
+	ended, cancel := context.WithCancelCause(t.Context())
+	cancel(errEnded)
+
+	interrupt := func(ctx context.Context, there, stays bool) {
+		t.Helper()
+
+		if there {
+			if err := errors.Join(os.MkdirAll(path, 0o700), os.WriteFile(filepath.Join(path, "old.env"), nil, 0o600)); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		outcome := c.test(t, ctx, subject, &run.TestOptions{}, 130)
+		c.sawNothing(t, outcome)
+		assertCopy(t, subject.Storage, stays)
+
+		text := fmt.Sprint(outcome.Warnings)
+		if warned := strings.Contains(text, "The next run") && strings.Contains(text, "secrets"); warned != stays || len(outcome.Warnings) > 1 || !stays && len(outcome.Warnings) > 0 {
+			t.Errorf("there was a copy: %t: warnings = %v, want one about the old copy: %t", there, outcome.Warnings, stays)
+		}
+	}
+
+	interrupt(ended, true, false)
+	close(stop)
+	interrupt(t.Context(), true, false)
+	interrupt(ended, false, false)
+
+	subject.Config.Copy = nil
+	interrupt(ended, true, true)
+}
+
+// notHidden has the exclude file fail, once the copy has been made.
+func notHidden(t *testing.T, c *commands) {
+	t.Helper()
+
+	script := filepath.Join(gittest.TempDir(t), "script")
+	c.useStandIn(t, " check-ignore ", ". '"+script+"'")
+	c.options.Environ = append(c.options.Environ, "SEEN="+c.seen)
+	subject := c.choose(t)
+
+	list := filepath.Join(ask(t, subject.Storage.CopyPath), ".git", "info")
+	if err := os.WriteFile(script, []byte("/bin/rm -rf '"+list+"'; : >'"+list+"'\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	outcome := c.test(t, t.Context(), subject, &run.TestOptions{Keep: true}, 4)
+	c.sawNothing(t, outcome)
+	assertCopy(t, subject.Storage, false)
+
+	if !strings.Contains(fmt.Sprint(outcome.Err), "exclude file") {
+		t.Errorf("Err = %v, want one about the exclude file", outcome.Err)
 	}
 }
 
@@ -699,5 +786,33 @@ func stoppedTwice(t *testing.T, c *commands) {
 
 	if c.saw("after.finished") {
 		t.Error("the command of after was left to finish")
+	}
+}
+
+// The commands get the commit that is tested, and not the one at HEAD.
+func mergeResult(t *testing.T) {
+	t.Parallel()
+
+	p := copyAt(t, onBranch("feature"))
+
+	subject, err := run.Choose(t.Context(), &p.options)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = subject.Release() })
+
+	seen := filepath.Join(gittest.TempDir(t), "commit")
+	subject.Config.Checks = []config.Check{{Name: "commit", Run: "echo $WOMM_COMMIT > '" + seen + "'", UsesGit: true, Timeout: time.Minute}}
+
+	outcome := subject.Test(t.Context(), &run.TestOptions{})
+
+	got, err := os.ReadFile(seen) //nolint:gosec // The path is in the test's own folder.
+	if err != nil || outcome.ExitCode() != 0 {
+		t.Fatalf("exit code %d, Err = %v, %v", outcome.ExitCode(), outcome.Err, err)
+	}
+
+	if commit := subject.Snapshot.Commit; strings.TrimSpace(string(got)) != commit || commit == subject.Decision.Head.Commit {
+		t.Errorf("WOMM_COMMIT = %q, want the merge %s of %s", got, commit, subject.Decision.Head.Commit)
 	}
 }
