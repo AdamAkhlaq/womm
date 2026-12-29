@@ -53,12 +53,18 @@ type transfer struct {
 	// at is the path that is being worked on.
 	at string
 
+	// onDevice is the device of the tree. Anything on another one is mounted there.
+	onDevice any
+
 	// The rest is replaced in tests.
 
+	device      func(info fs.FileInfo) any
 	copyContent func(to, from *os.File) (int64, error)
 	readNames   func(folder *os.File) ([]string, error)
 	setTime     func(handle *os.File, changed time.Time) error
 	setMode     func(handle *os.File, mode fs.FileMode) error
+	// flush is called for each file and folder that is complete, unless it is nil.
+	flush func(handle *os.File) error
 	// reached is called at each point where a test may stop womm, or do what
 	// another program could do at that moment.
 	reached func(point string)
@@ -66,7 +72,7 @@ type transfer struct {
 
 func newTransfer(choice *choice) *transfer {
 	return &transfer{
-		choice: choice, copyContent: copyContent, setTime: setTime, setMode: (*os.File).Chmod,
+		choice: choice, device: device, copyContent: copyContent, setTime: setTime, setMode: (*os.File).Chmod,
 		readNames: func(folder *os.File) ([]string, error) { return folder.Readdirnames(-1) },
 		reached:   func(string) {},
 	}
@@ -85,6 +91,7 @@ func (t *transfer) tree(ctx context.Context, from, to *os.Root) error {
 		return t.reading(err)
 	}
 
+	t.onDevice = t.device(info)
 	_, err = t.folder(ctx, from, to, "", info)
 
 	return err
@@ -95,6 +102,10 @@ func (t *transfer) tree(ctx context.Context, from, to *os.Root) error {
 func (t *transfer) folder(ctx context.Context, from, to *os.Root, below string, info fs.FileInfo) (bool, error) {
 	if strings.Count(below, "/") >= maxDepth {
 		return false, t.reading(errTooDeep)
+	}
+
+	if t.device(info) != t.onDevice {
+		return false, t.reading(errMounted)
 	}
 
 	found := false
@@ -296,7 +307,11 @@ func (t *transfer) settle(handle *os.File, parent *os.Root, name string, info fs
 		return err
 	}
 
-	return t.setMode(handle, info.Mode().Perm())
+	if err := t.setMode(handle, info.Mode().Perm()); err != nil || t.flush == nil {
+		return err
+	}
+
+	return t.flush(handle)
 }
 
 // setTime goes by the open handle and not by a name, which could lead to a hard link
@@ -312,8 +327,7 @@ func setTime(handle *os.File, changed time.Time) error {
 		}
 
 		// While it is open, no other file can get its number.
-		status := info.Sys().(*syscall.Stat_t) //nolint:errcheck,forcetypeassert // Always so on macOS.
-		place = fmt.Sprintf("/.vol/%d/%d", status.Dev, status.Ino)
+		place = fmt.Sprintf("/.vol/%d/%d", system(info).Dev, system(info).Ino)
 	}
 
 	if err := os.Chtimes(place, time.Time{}, changed); err != nil {
@@ -321,6 +335,14 @@ func setTime(handle *os.File, changed time.Time) error {
 	}
 
 	return nil
+}
+
+func device(info fs.FileInfo) any {
+	return system(info).Dev
+}
+
+func system(info fs.FileInfo) *syscall.Stat_t {
+	return info.Sys().(*syscall.Stat_t) //nolint:errcheck,forcetypeassert // Always so on Linux and macOS.
 }
 
 // open opens a folder in another, and nothing else: not a link to one either, even
