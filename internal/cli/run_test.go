@@ -1,0 +1,273 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/AdamAkhlaq/womm/internal/base"
+	"github.com/AdamAkhlaq/womm/internal/config"
+	"github.com/AdamAkhlaq/womm/internal/engine"
+	"github.com/AdamAkhlaq/womm/internal/run"
+	"github.com/AdamAkhlaq/womm/internal/runlog"
+	"github.com/AdamAkhlaq/womm/internal/snapshot"
+)
+
+func TestParse(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct{ args, names, base string }{
+		{"--base main", "", "main"},
+		{"-base=main one", "one", "main"},
+		{"one --base main - two", "one - two", "main"},
+		{"one -- --base main", "one --base main", ""},
+	} {
+		var chosen runFlags
+
+		flags := flag.NewFlagSet("test", flag.ContinueOnError)
+		chosen.addTo(flags)
+
+		names, err := parse(flags, strings.Fields(tt.args))
+		if chosen.base == nil {
+			chosen.base = new(string)
+		}
+
+		if err != nil || strings.Join(names, " ") != tt.names || *chosen.base != tt.base {
+			t.Errorf("%s: the names %q, the base %q and the error %v", tt.args, names, *chosen.base, err)
+		}
+	}
+
+	flags := flag.NewFlagSet("test", flag.ContinueOnError)
+	value := flags.String("name", "", "")
+
+	if names, err := parse(flags, []string{"--name", "--", "x"}); err != nil || *value != "--" || len(names) != 1 {
+		t.Errorf("a value of dashes gives %q, the names %q and the error %v", *value, names, err)
+	}
+}
+
+// stops returns a Stops that ends the context and closes the channel, each if asked
+// to, either before the run or only after it.
+func stops(early, late, atOnce bool) Stops {
+	return func(ctx context.Context) (context.Context, <-chan struct{}, func()) {
+		ctx, cancel := context.WithCancelCause(ctx)
+		channel := make(chan struct{})
+
+		stop := func(now bool) {
+			if now {
+				cancel(errors.New("test signal"))
+			}
+		}
+
+		stop(early)
+
+		if atOnce {
+			close(channel)
+		}
+
+		return ctx, channel, func() { stop(late) }
+	}
+}
+
+func TestStoppedRun(t *testing.T) {
+	t.Parallel()
+
+	p := newProject(t)
+	p.repo.Write("womm.yml", "version: 1\nrequires: \">=1.0.0\"\nbase: main\nchecks: [{name: unit, run: 'true'}]\n")
+	p.repo.Commit("checks")
+
+	const stopped = "womm: stopped (test signal), so no result counts. Run womm again to start over.\n"
+
+	for name, tt := range map[string]struct {
+		stops          Stops
+		stdout, stderr string
+	}{
+		"before":  {stops(true, false, false), "", "womm: stopping: waiting for what is running to end. Press Ctrl-C again to stop it at once.\n" + stopped},
+		"at once": {stops(true, false, true), "", "again to stop it at once.\nwomm: stopping at once. If womm does not end, "},
+		"at the last moment": {
+			stops(false, true, false), "Stopped after 0s, so no result counts\nNot marked: --no-mark was given\n",
+			"with `requires`, which this development build cannot check. Use a released womm if something in the file is not understood.\n" + stopped,
+		},
+	} {
+		// One after the other, because they share a working folder.
+		process := p.process(p.repo.Dir())
+		process.Stops = tt.stops
+
+		got := execute(t, process, "--no-mark")
+		got.assertCode(t, exitInterrupted, tt.stderr)
+
+		if !strings.HasSuffix(got.stdout, tt.stdout) || tt.stdout == "" && got.stdout != "" {
+			t.Errorf("%s: standard output %q, want the end %q", name, got.stdout, tt.stdout)
+		}
+	}
+}
+
+func TestRunWithoutCacheFolder(t *testing.T) {
+	t.Parallel()
+
+	process := &Process{CacheDir: func() (string, error) { return "", fmt.Errorf("no home%s", ".\n") }}
+
+	got := execute(t, process, "--no-mark")
+	got.assertCode(t, exitCouldNotRun)
+
+	if got.stderr != "womm: no home.\n" {
+		t.Errorf("standard error %q", got.stderr)
+	}
+}
+
+func TestSummaryCannotBeWritten(t *testing.T) {
+	t.Parallel()
+
+	p := newProject(t)
+	p.repo.Write("womm.yml", "version: 1\nchecks: [{name: unit, run: 'true'}]\n")
+	p.repo.Commit("checks")
+
+	for failure, want := range map[error]string{errors.New("disk full"): "womm: could not write all of the summary: disk full. ", syscall.EPIPE: ""} {
+		process := p.process(p.repo.Dir())
+		process.Stops, process.Stdout = stops(false, false, false), failingWriter{failure}
+
+		got := execute(t, process, "--no-mark", "--base", "none")
+		got.assertCode(t, exitOK, want)
+
+		if want == "" && got.stderr != "" {
+			t.Errorf("standard error %q", got.stderr)
+		}
+	}
+}
+
+func TestHear(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		signals []os.Signal
+		cause   string
+		atOnce  bool
+	}{
+		{nil, "", false},
+		{[]os.Signal{syscall.SIGTERM}, "terminated signal", false},
+		{[]os.Signal{syscall.SIGHUP, syscall.SIGHUP}, "hangup signal", false},
+		{[]os.Signal{syscall.SIGHUP, syscall.SIGHUP, os.Interrupt}, "hangup signal", true},
+		{[]os.Signal{os.Interrupt, syscall.SIGHUP}, "interrupt signal", true},
+		{[]os.Signal{os.Interrupt, os.Interrupt, os.Interrupt}, "interrupt signal", true},
+	} {
+		signals := make(chan os.Signal, len(tt.signals))
+		for _, each := range tt.signals {
+			signals <- each
+		}
+
+		close(signals)
+
+		ctx, cancel := context.WithCancelCause(t.Context())
+		atOnce := make(chan struct{})
+
+		hear(signals, cancel, atOnce)
+
+		cause := ""
+		if ctx.Err() != nil {
+			cause = context.Cause(ctx).Error()
+		}
+
+		if over := make(chan struct{}); cause != tt.cause || comes(atOnce, closed(over)) != tt.atOnce {
+			t.Errorf("%v: the cause %q, want %q, and at once %t", tt.signals, cause, tt.cause, tt.atOnce)
+		}
+	}
+}
+
+func closed(channel chan struct{}) <-chan struct{} {
+	close(channel)
+
+	return channel
+}
+
+const notMarked = "Not marked: --no-mark was given\n"
+
+func ended(command runlog.Command, state engine.State) engine.Result {
+	result := engine.Result{Command: command, State: state, Started: time.Unix(1, 0), Log: "a log"}
+	if state == engine.Failed {
+		result.ExitCode = 1
+	}
+
+	return result
+}
+
+func TestVerdict(t *testing.T) {
+	t.Parallel()
+
+	advisory := ended(runlog.Check("review"), engine.Failed)
+	advisory.Advisory = true
+	lint, unit := ended(runlog.Check("lint"), engine.Passed), ended(runlog.Check("unit"), engine.Failed)
+
+	for _, tt := range []struct {
+		record   engine.Record
+		code     int
+		ownFiles bool
+		want     string
+	}{
+		{engine.Record{Checks: []engine.Result{lint, advisory}, Duration: 9 * time.Second}, 0, true, "LGTM  1 check passed in 9s\n"},
+		{engine.Record{Checks: []engine.Result{lint, lint}}, 0, false, "LGTM  2 checks passed in 0s, for the merge result\n"},
+		{engine.Record{Checks: []engine.Result{lint, unit, advisory}, After: []engine.Result{unit}}, 1, true, "1 of 2 checks did not pass, after 0s\n"},
+		{
+			engine.Record{Setup: []engine.Result{ended(runlog.Setup(), engine.TimedOut)}, Checks: []engine.Result{unit}},
+			1, true,
+			"setup failed after 0s, so no check was started\n",
+		},
+		{
+			engine.Record{Setup: []engine.Result{lint}, Before: []engine.Result{ended(runlog.Before(1), engine.Failed)}},
+			1, true,
+			"before command 1 failed after 0s, so no check was started\n",
+		},
+		{engine.Record{Checks: []engine.Result{lint}}, 4, true, "womm could not find out whether the checks pass\n"},
+		{engine.Record{Checks: []engine.Result{lint}}, 130, true, "Stopped after 0s, so no result counts\n"},
+	} {
+		var out strings.Builder
+
+		subject := &run.Subject{Snapshot: snapshot.Snapshot{OwnFiles: tt.ownFiles}}
+		(&summary{out: &output{to: &out}, subject: subject}).verdict(&tt.record, tt.code)
+
+		if out.String() != tt.want+notMarked {
+			t.Errorf("%q, want %q", out.String(), tt.want+notMarked)
+		}
+	}
+}
+
+func TestWarnings(t *testing.T) {
+	t.Parallel()
+
+	stale := errors.New("no network")
+	lost := ended(runlog.Check("gone"), engine.Passed)
+	lost.Err = fmt.Errorf("something still runs%s", ".")
+
+	subject := &run.Subject{Config: &config.Config{RequiresUnchecked: true}, Decision: &base.Decision{Base: "main"}, StaleBase: stale}
+
+	var out strings.Builder
+
+	warn(&out, subject, &run.Outcome{
+		Warnings: []error{stale, errors.New("other")},
+		Record: &engine.Record{
+			Checks: []engine.Result{lost}, After: []engine.Result{ended(runlog.After(2), engine.Failed)},
+			Err: errors.New("broken"), Warning: errors.New("odd"), ChangedAtEnd: []string{"x", "y"},
+		},
+	})
+
+	want := "womm: womm.yml asks for a version of womm with `requires`, which this development build cannot check. Use a released womm if something in the file is not understood.\n" +
+		"womm: warning: the base \"main\" could not be fetched, so womm used what the project last fetched of it: no network.\n" +
+		"womm: warning: other.\nwomm: gone: something still runs.\n" +
+		"womm: warning: after command 2 failed, so something may be left to clear up by hand. It changes no result.\n" +
+		"womm: broken.\nwomm: warning: odd.\nwomm: warning: files that are in git changed after the last check had passed. " +
+		"It changes no result, but look at what the `after` commands and anything left running do:\n  x\n  y\n"
+	if out.String() != want {
+		t.Errorf("%q, want %q", out.String(), want)
+	}
+
+	out.Reset()
+	warn(&out, nil, &run.Outcome{Err: &config.ParseError{RequiresUnchecked: true}})
+
+	if !strings.HasPrefix(want, out.String()) || out.Len() == 0 {
+		t.Errorf("%q after an error in womm.yml", out.String())
+	}
+}

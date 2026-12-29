@@ -66,7 +66,16 @@ func TestUsageErrors(t *testing.T) {
 		problem string
 		help    string
 	}{
-		{"no arguments", nil, "cannot run checks yet", "`womm --help`"},
+		{"no arguments", nil, "cannot mark a commit yet", "`womm --no-mark`"},
+		{"no mark flag", []string{"--base", "main"}, "cannot mark a commit yet", "`womm --no-mark`"},
+		{"no value", []string{"--no-mark", "--base"}, "flag needs an argument: -base", "`womm --help`"},
+		{"empty value", []string{"--no-mark", "--base="}, "give the name of a branch", "`womm --help`"},
+		{"flag as a value", []string{"--base", "--no-mark"}, "give the name of a branch", "`womm --help`"},
+		{"dashes as a value", []string{"--no-mark", "--base", "--", "x"}, `"--" for flag -base: give the name of a branch`, "`womm --help`"},
+		{"value twice", []string{"--no-mark", "--base", "a", "--base=b"}, "the flag is given twice", "`womm --help`"},
+		{"flag twice", []string{"--no-mark", "--no-mark"}, "the flag is given twice", "`womm --help`"},
+		{"value for a flag without one", []string{"--no-mark=false"}, "the flag takes no value", "`womm --help`"},
+		{"argument after a value", []string{"--no-mark", "--base=main", "x"}, `unexpected argument "x"`, "`womm --help`"},
 		{"unknown flag", []string{"--nope"}, "-nope", "`womm --help`"},
 		{"unknown command", []string{"nope"}, `unknown command "nope"`, "`womm --help`"},
 		{"argument after a flag", []string{"--version", "nope"}, `unexpected argument "nope"`, "`womm --help`"},
