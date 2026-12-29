@@ -1,7 +1,6 @@
 package setupcache
 
 import (
-	"encoding/json"
 	"errors"
 	"os"
 	"slices"
@@ -51,12 +50,7 @@ func create(caches *os.Root, path string) (*os.File, error) {
 }
 
 // writeRecord makes a cache whole.
-func (c *Cache) writeRecord(caches *os.Root, name string, r *record) error {
-	text, err := json.Marshal(r)
-	if err != nil {
-		return err
-	}
-
+func (c *Cache) writeRecord(caches *os.Root, name string, text []byte) error {
 	file, err := c.create(caches, name+"/"+recordName)
 	if err != nil {
 		return err

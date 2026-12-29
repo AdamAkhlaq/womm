@@ -7,6 +7,7 @@ package setupcache
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -57,6 +58,8 @@ type Cache struct {
 	// create opens the record that is to be written.
 	create func(caches *os.Root, path string) (*os.File, error)
 	now    func() time.Time
+	// maxRecord is how large a record may be. The bound is for damaged ones.
+	maxRecord int64
 	// lstat looks at what may be a cache.
 	lstat func(caches *os.Root, path string) (os.FileInfo, error)
 	// transfer makes what copies and deletes trees.
@@ -102,7 +105,7 @@ func New(options *Options) (*Cache, error) {
 		return nil, fmt.Errorf("womm accepted a malformed \"cache\" in its config: %w. "+fault, err)
 	}
 
-	c := &Cache{Options: *options, sync: syncDisk, syncRecord: (*os.File).Sync, create: create, now: time.Now, lstat: (*os.Root).Lstat, transfer: newTransfer, reached: func(string) {}}
+	c := &Cache{Options: *options, sync: syncDisk, syncRecord: (*os.File).Sync, create: create, now: time.Now, maxRecord: 64 << 20, lstat: (*os.Root).Lstat, transfer: newTransfer, reached: func(string) {}}
 
 	switch runtime.GOOS {
 	case "linux":
@@ -126,6 +129,10 @@ func isWithin(path, folder string) bool {
 // Call it when setup has succeeded and its processes are stopped, before anything else
 // runs in the copy, and hold the lock of the working folder. Nothing may write in the
 // copy meanwhile, because nothing compares a cache with the copy again.
+//
+// Before that, make sure that the tracked files still match the snapshot and that the
+// copy files are as they were copied. A cache lacks what setup did to them, so a run
+// with it could pass where this one fails.
 //
 // The cache appears whole or not at all. No error says anything about the setup, so
 // the run can go on after one, with a warning.
@@ -237,6 +244,10 @@ func (c *Cache) build(ctx context.Context, caches *os.Root, copied, name string)
 		return Saved{}, err
 	}
 
+	if path := chosen.lost(from); path != "" {
+		return Saved{Why: whyLost(path)}, nil
+	}
+
 	err = errors.Join(caches.Mkdir(name, folderMode), caches.Mkdir(name+"/"+contentName, folderMode))
 	if err != nil {
 		return Saved{}, err
@@ -262,12 +273,33 @@ func (c *Cache) build(ctx context.Context, caches *os.Root, copied, name string)
 		}
 	}
 
-	if err := t.tree(ctx, from, to); err != nil {
+	err = t.tree(ctx, from, to)
+	if err != nil {
 		return Saved{}, err
 	}
 
 	saved := Saved{Why: chosen.whyNothing(t.total), Skipped: t.skipped}
 	if saved.Why != "" {
+		return saved, nil
+	}
+
+	// The walk also knows of a link above a file, or of another spelling.
+	if path, differs := chosen.differs(inBytes(chosen.leftOut)); differs {
+		saved.Why = whyLost(path)
+
+		return saved, nil
+	}
+
+	text, err := json.Marshal(&record{
+		Version: layoutVersion, Key: c.Key, Copy: []byte(c.Copy), Total: t.total, LeftOut: inBytes(chosen.leftOut), Relied: inBytes(chosen.relied),
+	})
+	if err != nil {
+		return Saved{}, err
+	}
+
+	if int64(len(text)) > c.maxRecord {
+		saved.Why = fmt.Sprintf(`what "cache" selects holds %d files and folders of the project, and womm cannot list so many`+noCache+`Name folders that hold only what setup creates`, len(chosen.leftOut)+len(chosen.relied))
+
 		return saved, nil
 	}
 
@@ -280,9 +312,7 @@ func (c *Cache) build(ctx context.Context, caches *os.Root, copied, name string)
 
 	c.reached("content on the disk")
 
-	return saved, c.writeRecord(caches, name, &record{
-		Version: layoutVersion, Key: c.Key, Copy: []byte(c.Copy), Total: t.total, LeftOut: inBytes(chosen.leftOut), Relied: inBytes(chosen.relied),
-	})
+	return saved, c.writeRecord(caches, name, text)
 }
 
 // uninterrupted repeats a system call that a signal interrupted, as Go itself does,
