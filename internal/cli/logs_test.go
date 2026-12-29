@@ -248,6 +248,33 @@ func TestRunIsRemovedWhileItIsShown(t *testing.T) {
 	}
 }
 
+func TestLogsThatCannotBeReadAreNotCalledRemoved(t *testing.T) {
+	t.Parallel()
+
+	run := newRun(t)
+	writeLog(t, run, runlog.Setup(), "installed\n")
+	writeLog(t, run, runlog.Check("unit"), "ok\n")
+
+	// Listing or opening anything in a file fails, also for root.
+	folder := filepath.Dir(logPath(t, run, runlog.Setup()))
+	stdout := &hook{before: func() {
+		if err := errors.Join(os.RemoveAll(folder), os.WriteFile(folder, nil, 0o600)); err != nil {
+			t.Error(err)
+		}
+	}}
+
+	for name, got := range map[string]result{
+		"before the second log": show(&Process{Stdout: stdout}, run),
+		"before the first log":  show(&Process{}, run),
+	} {
+		got.assertFailed(t, "could not be read: ", syscall.ENOTDIR.Error(), "then try again")
+
+		if strings.Contains(got.stderr, "removed") {
+			t.Errorf("%s: the message %q says that the logs were removed", name, got.stderr)
+		}
+	}
+}
+
 func TestLogGrowsWhileItIsShown(t *testing.T) {
 	t.Parallel()
 

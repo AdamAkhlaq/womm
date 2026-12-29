@@ -41,7 +41,7 @@ const (
 )
 
 var (
-	errRemoved       = errors.New("the logs of the last run were removed while womm was showing them, so what is above may not be all of it. Run `womm logs` again. If that finds no logs, run womm again")
+	errRemoved       = errors.New("the logs of the last run were removed while womm was showing them, so anything above may not be all of it. Run `womm logs` again. If that finds no logs, run womm again")
 	errNothingLogged = errors.New("the last run has no logs. If it is still going, wait for its first command to start and try again. Otherwise it ended before that, so run womm again")
 )
 

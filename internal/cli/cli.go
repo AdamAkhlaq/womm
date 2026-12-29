@@ -18,6 +18,9 @@ const (
 	exitInterrupted = 130
 	// exitReaderGone is what a shell reports for a program that SIGPIPE ended.
 	exitReaderGone = 128 + int(syscall.SIGPIPE)
+
+	// longestMessage is in bytes, and more than any ordinary message has.
+	longestMessage = 8 * 1024
 )
 
 const helpText = `womm - Works On My Machine
@@ -115,7 +118,13 @@ func usageError(stderr io.Writer, command, problem string) int {
 
 // report prints a message on standard error. Every message goes through it,
 // because one can hold what git printed, a path or an argument, and none of them
-// may drive a terminal.
+// may drive a terminal or flood it. The end of a long message is kept, because it
+// says what to do.
 func report(stderr io.Writer, format string, args ...any) {
-	_, _ = io.WriteString(stderr, visible("womm: "+fmt.Sprintf(format, args...)))
+	text := "womm: " + fmt.Sprintf(format, args...)
+	if len(text) > longestMessage {
+		text = text[:longestMessage/2] + "\n[...]\n" + text[len(text)-longestMessage/2:]
+	}
+
+	_, _ = io.WriteString(stderr, visible(text))
 }

@@ -3,6 +3,7 @@ package e2e
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -69,25 +70,20 @@ func womm(t *testing.T, repo *gittest.Repo, args ...string) *exec.Cmd {
 	return cmd
 }
 
-// readSource reads the source of womm once, because Go keeps the results of tests
-// and runs them again only after a change to something that they are known to
-// depend on, such as a file they read. An import would not do: the linker drops
-// what no test calls, and a change to that goes unnoticed.
+// readSource looks once at everything that womm is built from. Go keeps the results
+// of tests, and runs them again only after a change to something that they are
+// known to depend on. Listing a folder is enough: Go then remembers the size and
+// the time of everything in it. An import would not do: the linker drops what no
+// test calls, and a change to that goes unnoticed.
 var readSource = sync.OnceValue(func() error {
-	for _, folder := range []string{"../../../cmd", "../../../internal"} {
-		err := filepath.WalkDir(folder, func(path string, _ fs.DirEntry, err error) error {
-			if err == nil && strings.HasSuffix(path, ".go") && !strings.HasSuffix(path, "_test.go") {
-				_, err = os.ReadFile(path) //nolint:gosec // It is a file of this repository.
-			}
+	const top = "../../../"
 
-			return err
-		})
-		if err != nil {
-			return err
-		}
-	}
+	_, modErr := os.Stat(top + "go.mod")
+	_, sumErr := os.Stat(top + "go.sum")
 
-	return nil
+	pass := func(_ string, _ fs.DirEntry, err error) error { return err }
+
+	return errors.Join(modErr, sumErr, filepath.WalkDir(top+"cmd", pass), filepath.WalkDir(top+"internal", pass))
 })
 
 // addLog adds a run with a log of the check unit to the storage that womm finds

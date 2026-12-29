@@ -100,6 +100,17 @@ func TestUsageErrors(t *testing.T) {
 	}
 }
 
+func TestLongMessageIsCutInTheMiddle(t *testing.T) {
+	t.Parallel()
+
+	got := execute(t, &Process{}, "start"+strings.Repeat("x", 1<<20))
+	got.assertCode(t, exitUsage, `womm: unknown command "startxxx`, "xxx\n[...]\nxxx", "Run `womm --help` to see what womm accepts.\n")
+
+	if len(got.stderr) > 9000 {
+		t.Errorf("the message has %d bytes", len(got.stderr))
+	}
+}
+
 type failingWriter struct {
 	failure error
 }
