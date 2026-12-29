@@ -47,6 +47,12 @@ func (s *Source) conversion(ctx context.Context, entries []git.TreeEntry) (*conv
 		return nil, fmt.Errorf("attr.tree is %q, which can name something else in womm's clean copy than in the project. Put its rules in `.gitattributes` or in the project's `info/attributes`, and turn attr.tree off for this project with `git config --local attr.tree \"\"`: %w", shorten(tree), ErrSetting)
 	}
 
+	// From womm's copy this leads to another place than from the project.
+	path := strings.TrimPrefix(values[attributesFile], ":(optional)")
+	if path != "" && path[0] != '~' && !filepath.IsAbs(path) && !filepath.IsLocal(path) {
+		return nil, fmt.Errorf("core.attributesFile is %q, which leads out of the project's folder: %w", shorten(path), ErrSetting)
+	}
+
 	if values[attributesFile] != "" {
 		if fileErr := s.checkAttributesFile(ctx, entries); fileErr != nil {
 			return nil, fileErr
@@ -54,7 +60,7 @@ func (s *Source) conversion(ctx context.Context, entries []git.TreeEntry) (*conv
 	}
 
 	// Git reads this in the common directory, for a linked worktree too.
-	path := filepath.Join(s.Project.CommonDir, "info", "attributes")
+	path = filepath.Join(s.Project.CommonDir, "info", "attributes")
 
 	file, err := openAttributes(os.OpenFile, path)
 	if err != nil {
@@ -172,7 +178,7 @@ func openAttributes(open opener, path string) (*os.File, error) {
 // apply gives the copy the same settings. They all go into the copy's own
 // configuration, so that git commands of a check see the files as the checkout
 // did, also without womm's environment.
-func (c *conversion) apply(ctx context.Context, repository *git.Repository) error {
+func (c *conversion) apply(ctx context.Context, repository *git.Repository, top *os.Root) error {
 	for _, name := range slices.Sorted(maps.Keys(c.values)) {
 		value := c.values[name]
 		if len(value) > maxValue {
@@ -213,9 +219,7 @@ func (c *conversion) apply(ctx context.Context, repository *git.Repository) erro
 		return nil
 	}
 
-	info := filepath.Join(repository.GitDir, "info")
-
-	return errors.Join(os.MkdirAll(info, folderMode), writeNew(filepath.Join(info, "attributes"), c.attributes))
+	return errors.Join(top.MkdirAll(".git/info", folderMode), writeNew(top.OpenFile, ".git/info/attributes", c.attributes))
 }
 
 // different names a setting that is not the same in both, if there is one.
@@ -259,27 +263,108 @@ func (c *conversion) checkFilters(ctx context.Context, repository *git.Repositor
 		return nil
 	}
 
-	var paths strings.Builder
-
-	for _, entry := range entries {
-		if strings.HasPrefix(entry.Mode, "100") {
-			paths.WriteString(entry.Path + "\x00")
-		}
-	}
-
-	output, err := repository.Run(ctx, &git.Command{Args: []string{"check-attr", "--cached", "--stdin", "-z", "filter"}, Stdin: []byte(paths.String())})
+	given, err := attributesOf(ctx, repository, entries)
 	if err != nil {
 		return err
 	}
 
-	// Each file gives its path, the name of the attribute, and its value.
-	for fields := range slices.Chunk(strings.Split(string(output), "\x00"), 3) {
-		if len(fields) == 3 && unusable[fields[2]] {
-			return fmt.Errorf("%q has the filter %q: %w", fields[0], fields[2], ErrFilter)
+	for _, entry := range entries {
+		if filter := given[entry.Path].filter; isFile(entry) && isValue(filter) && unusable[filter] {
+			return fmt.Errorf("%q has the filter %q: %w", entry.Path, filter, ErrFilter)
 		}
 	}
 
 	return nil
+}
+
+// attributes are those that decide how a checkout converts a file.
+type attributes struct{ filter, encoding, ident, text, crlf, eol string }
+
+func isFile(entry git.TreeEntry) bool { return strings.HasPrefix(entry.Mode, "100") }
+
+// attributesOf asks git for the attributes that the checkout went by, for the
+// files among these entries.
+func attributesOf(ctx context.Context, repository *git.Repository, entries []git.TreeEntry) (map[string]attributes, error) {
+	var paths strings.Builder
+
+	for _, entry := range entries {
+		if isFile(entry) {
+			paths.WriteString(entry.Path + "\x00")
+		}
+	}
+
+	given := make(map[string]attributes)
+	if paths.Len() == 0 {
+		return given, nil
+	}
+
+	// The commit's own files were not on the disk yet when the checkout began. So
+	// git must not find one now that core.attributesFile names, and runs outside
+	// the working tree.
+	outside := *repository
+	outside.Root = ""
+
+	output, err := outside.Run(ctx, &git.Command{
+		Args:  []string{"check-attr", "--cached", "--stdin", "-z", "filter", "working-tree-encoding", "ident", "text", "crlf", "eol"},
+		Stdin: []byte(paths.String()),
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	// Each attribute of a file gives the path, its own name and its value.
+	for f := range slices.Chunk(strings.Split(string(output), "\x00"), 6*3) {
+		if len(f) == 6*3 {
+			given[f[0]] = attributes{f[2], f[5], f[8], f[11], f[14], f[17]}
+		}
+	}
+
+	return given, nil
+}
+
+// isValue says whether an attribute has a value of its own. Git shows one of the
+// other words also when that is the value, which nobody uses.
+func isValue(attribute string) bool {
+	return !slices.Contains([]string{"", "unspecified", "unset", "set"}, attribute)
+}
+
+// converts says whether git may write a file with other bytes than it stores. An
+// encoding counts even if git does not know it and leaves the file as it is.
+func (c *conversion) converts(given *attributes) bool {
+	filter := "filter." + given.filter
+	hasFilter := isValue(given.filter) && (c.values[filter+".smudge"] != "" || c.values[filter+".process"] != "")
+
+	encoding := strings.ToLower(given.encoding)
+	hasEncoding := isValue(encoding) && encoding != "utf-8" && encoding != "utf8"
+
+	return hasFilter || hasEncoding || given.ident == "set" || c.writesCRLF(given)
+}
+
+// writesCRLF says whether git may change line endings, by the rules of git's
+// convert.c for a system on which lines end with LF.
+func (c *conversion) writesCRLF(given *attributes) bool {
+	text := given.text
+	if text == "unspecified" {
+		text = given.crlf
+	}
+
+	switch {
+	case text == "unset" || given.eol == "lf":
+		return false
+	case given.eol == "crlf":
+		return true
+	case text == "input":
+		return false
+	}
+
+	switch strings.ToLower(c.values["core.autocrlf"]) {
+	case "input":
+		return false
+	case "", "false", "no", "off", "0":
+		return (text == "set" || text == "auto") && strings.EqualFold(c.values["core.eol"], "crlf")
+	default:
+		return true
+	}
 }
 
 // isOn reads a setting that is on or off, and on when nothing sets it.

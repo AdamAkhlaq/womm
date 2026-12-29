@@ -1,6 +1,11 @@
 // Package cleancopy makes the clean copy, in which every check runs, and removes
 // it with whatever checks left in it. The copy is a git repository of its own that
 // borrows objects from the project and from womm's store.
+//
+// It is not ready for the engine. Create compares every path of the commit with
+// what is on the disk, but still accepts other paths there, such as a named pipe
+// on which a check's git would wait. Nothing notices yet what changes after Create
+// has returned.
 package cleancopy
 
 import (
@@ -24,6 +29,9 @@ const (
 // Copy is the folder of a clean copy. Claim makes one.
 type Copy struct {
 	path string
+	// written holds every file and link of the commit, as Create found it on the
+	// disk after the checkout.
+	written map[string]state
 
 	// The rest is replaced in tests.
 
