@@ -42,12 +42,15 @@ type Input struct {
 	Commit string
 	Logs   runlog.Run
 	// Verify compares the tracked files in Root with what was prepared, and returns
-	// a line for each that has changed. An error means that it could not find out.
-	// Calls never overlap. It must return soon after its context ends. Without it
-	// no check runs, and the verdict is CouldNotRun.
+	// a line for each that has changed. A list without lines, nil or not, means that
+	// none has. An error means that it could not find out. Calls never overlap. It
+	// must return soon after its context ends. Without it no check runs, and the
+	// verdict is CouldNotRun.
 	Verify func(ctx context.Context) (changed []string, err error)
-	// StopNow, once closed, stops everything at once, after included. Cancel the
-	// context of the run first. See command.Command for how to make it.
+	// StopNow, once closed, stops every command at once, those of after included.
+	// Cancel the context of the run first: Verify hears only that, so without it Run
+	// waits until a verification has ended. See command.Command for how to make the
+	// channel.
 	StopNow <-chan struct{}
 	// Progress, if set, receives a copy of a command's Result when the command is
 	// about to start, as Running, and when it is over. It may turn out not to have
@@ -317,7 +320,7 @@ func (r *run) checks(ctx context.Context) {
 		return slices.IndexFunc(checks, func(check config.Check) bool { return check.Name == name })
 	}
 
-	parallel := max(runtime.NumCPU()/2, 1)
+	parallel := defaultParallel(runtime.NumCPU())
 	if r.Config.Parallel != nil {
 		parallel = *r.Config.Parallel
 	}
@@ -346,6 +349,8 @@ func (r *run) checks(ctx context.Context) {
 		}
 	}
 }
+
+func defaultParallel(cores int) int { return max(cores/2, 1) }
 
 // check runs one check. The scheduler ends limit when nothing more is to run.
 func (r *run) check(ctx, limit context.Context, i int) schedule.Verdict {
@@ -394,7 +399,7 @@ func (r *run) lookAt(dir string) (State, error) {
 		return NotStarted, fmt.Errorf("womm could not look at the check's dir %q. Run womm again: %w", dir, err)
 	}
 
-	return Failed, fmt.Errorf("the check's dir %q must be a folder inside the repository, and after setup and before it is not. Correct dir in womm.yml, or commit the folder: %w", dir, err)
+	return Failed, fmt.Errorf("the check's dir %q must be a folder inside the repository, and after setup and before it is not. Correct dir in womm.yml or commit the folder, and if there is a link on the way, make it relative: %w", dir, err)
 }
 
 // settle verifies the files after a check has ended, and reports whether to halt.
