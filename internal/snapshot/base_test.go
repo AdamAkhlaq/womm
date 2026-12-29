@@ -582,6 +582,27 @@ func TestFetchBaseWhenGitCannotStart(t *testing.T) {
 	}
 }
 
+// The project has a copy of the base, so to say that there is none would be wrong.
+func TestFetchBaseWhenSignalEndsGit(t *testing.T) {
+	t.Parallel()
+
+	installed, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	origin, project := cloned(t)
+	project.Git("config", "remote.origin.url", origin.Dir()+"-moved")
+
+	fake := script(t, "git", "case \" $* \" in *' refs/remotes/origin/main^'*) kill -KILL $$ ;; esac\nexec '"+installed+"' \"$@\"\n")
+	store := prepared(t, project, t.TempDir(), "PATH="+filepath.Dir(fake)+":/usr/bin:/bin").opened(t)
+
+	base, err := store.FetchBase(t.Context(), "main")
+	if err == nil || !strings.Contains(err.Error(), "ended by a signal") || errors.Is(err, ErrNoBase) || base != (Base{}) {
+		t.Errorf("FetchBase = %+v, %v, want only that a signal ended git, and no base", base, err)
+	}
+}
+
 // Git makes no such branch by itself, but a server can have one.
 func TestFetchBaseOfBranchThatHoldsNoCommit(t *testing.T) {
 	t.Parallel()

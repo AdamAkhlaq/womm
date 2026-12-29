@@ -38,9 +38,9 @@ var withoutSettings = []string{
 	"GIT_ATTR_NOSYSTEM=1",
 }
 
-// mergeIdentity is the author and committer of merge commits. No address can end
-// in .invalid.
-var mergeIdentity = []string{
+// ownIdentity is the author and committer of womm's own commits. No address can
+// end in .invalid.
+var ownIdentity = []string{
 	"GIT_AUTHOR_NAME=womm", "GIT_AUTHOR_EMAIL=womm@womm.invalid",
 	"GIT_COMMITTER_NAME=womm", "GIT_COMMITTER_EMAIL=womm@womm.invalid",
 }
@@ -141,26 +141,41 @@ func (s *Store) mergeCommit(ctx context.Context, commit, base string, shared []s
 		return Snapshot{}, err
 	}
 
+	merged, err := s.record(ctx, tree, date, fmt.Sprintf("Merge %s into %s\n\nThis is what the base would contain after the merge. womm made this commit to test it, and only womm's own storage has it.\n",
+		commit, base), base, commit)
+	if err != nil {
+		return Snapshot{}, fmt.Errorf("the merge of commit %s into base %s: %w", commit, base, err)
+	}
+
+	return merged, nil
+}
+
+// record makes a commit of womm's own and returns its snapshot, as Exact does.
+func (s *Store) record(ctx context.Context, tree, date, message string, parents ...string) (Snapshot, error) {
+	args := []string{"commit-tree"}
+	for _, parent := range parents {
+		args = append(args, "-p", parent)
+	}
+
 	output, err := s.Run(ctx, &git.Command{
-		Args: []string{"commit-tree", "-p", base, "-p", commit, tree},
-		Env:  slices.Concat(withoutSettings, mergeIdentity, []string{"GIT_AUTHOR_DATE=" + date, "GIT_COMMITTER_DATE=" + date}),
-		Stdin: fmt.Appendf(nil, "Merge %s into %s\n\nThis is what the base would contain after the merge. womm made this commit to test it, and only womm's own storage has it.\n",
-			commit, base),
+		Args:  append(args, tree),
+		Env:   slices.Concat(withoutSettings, ownIdentity, []string{"GIT_AUTHOR_DATE=" + date, "GIT_COMMITTER_DATE=" + date}),
+		Stdin: []byte(message),
 	})
 	if err != nil {
 		return Snapshot{}, err
 	}
 
-	merged, err := s.Exact(ctx, strings.TrimSpace(string(output)))
+	recorded, err := s.Exact(ctx, strings.TrimSpace(string(output)))
 	if err != nil {
-		return Snapshot{}, fmt.Errorf("the merge of commit %s into base %s: %w", commit, base, err)
+		return Snapshot{}, err
 	}
 
-	if merged.Tree != tree {
-		return Snapshot{}, fmt.Errorf("git made a commit with the top folder %s and not %s. Check that the git on PATH is an ordinary git, then try again", merged.Tree, tree)
+	if recorded.Tree != tree {
+		return Snapshot{}, fmt.Errorf("git made a commit with the top folder %s and not %s. Check that the git on PATH is an ordinary git, then try again", recorded.Tree, tree)
 	}
 
-	return merged, nil
+	return recorded, nil
 }
 
 // checkAncestors makes sure that git can read the top folder of each common
