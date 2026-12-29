@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -69,12 +68,9 @@ func TestFetchBaseThatIsStoppedIsNoBase(t *testing.T) {
 	// Every case uses this store, and none of them may leave anything in it.
 	prepared(t, project, cacheDir).opened(t)
 
-	pipe := filepath.Join(t.TempDir(), "pipe")
-	makePipe(t, pipe)
-
-	// This waits for the test to read the pipe, and then to be stopped. It ends by
-	// itself in case the test does not live to do that.
-	fake := script(t, "git", "[ -n \"$WOMM_TEST_AT\" ] && case \" $* \" in *\"$WOMM_TEST_AT\"*) echo started >'"+pipe+"'; exec /bin/sleep 30 ;; esac\nexec '"+installed+"' \"$@\"\n")
+	// This tells the test and then waits to be stopped. It ends by itself in case
+	// the test does not live to do that.
+	fake := script(t, "git", "[ -n \"$WOMM_TEST_AT\" ] && case \" $* \" in *\"$WOMM_TEST_AT\"*) echo started 1<>\"$WOMM_TEST_STARTED\"; exec /bin/sleep 30 ;; esac\nexec '"+installed+"' \"$@\"\n")
 
 	for _, test := range []struct {
 		// at is the command that runs when womm is told to stop. Without one that
@@ -108,21 +104,20 @@ func TestFetchBaseThatIsStoppedIsNoBase(t *testing.T) {
 
 		what := fmt.Sprintf("at %q, by %b", test.at, test.by)
 		stop := make(chan struct{})
-		run, store := openedToStop(t, project, cacheDir, stop, "PATH="+filepath.Dir(fake), "WOMM_TEST_AT="+test.at)
 		ctx, cancel := context.WithCancelCause(t.Context())
+		tellNow := func() { tell(test.by, stop, cancel) }
+		// If git never comes there, the fetch succeeds and the test fails.
+		started, over := whenStarted(t, tellNow)
+		run, store := openedToStop(t, project, cacheDir, stop, "PATH="+filepath.Dir(fake), "WOMM_TEST_AT="+test.at, "WOMM_TEST_STARTED="+started)
 
 		if test.at == "" {
-			tell(test.by, stop, cancel)
-		} else {
-			go func() {
-				// If git never comes here, the fetch succeeds and the test fails.
-				if content, err := os.ReadFile(pipe); err == nil && string(content) == "started\n" { //nolint:gosec // The test chose this path.
-					tell(test.by, stop, cancel)
-				}
-			}()
+			tellNow()
 		}
 
 		base, err := store.FetchBase(ctx, name)
+
+		over()
+
 		if !errors.Is(err, git.ErrStopped) || base != (Base{}) {
 			t.Fatalf("%s: FetchBase = %+v, %v, want git.ErrStopped and no base", what, base, err)
 		}

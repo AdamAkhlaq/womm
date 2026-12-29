@@ -175,6 +175,7 @@ func commitKinds(repo *gittest.Repo) {
 	add("named.id", "100644", "$Id$\n")
 	add("zero.auto", "100644", "one\n\x00two\n")
 	add("rules", "100644", "*.extra text eol=crlf\n")
+	add("no-text", "100644", "* -text\n")
 
 	repo.GitInput([]byte(stream.String()), "fast-import", "--quiet")
 }
@@ -350,6 +351,10 @@ func TestFilesAreAsInWorktree(t *testing.T) {
 			write(t, filepath.Join(repo.Dir(), "rules"), "*.extra text eol=crlf\n")
 			repo.Git("config", "core.attributesFile", "./rules")
 		},
+		// It is on the disk when womm looks, and was not when git looked.
+		"attributes file in the commit that converts nothing": func(_ *testing.T, repo *gittest.Repo) {
+			configure(t, repo, "[core]\n\tautocrlf = true\n\tattributesFile = no-text\n")
+		},
 		"project wins over the developer": func(_ *testing.T, repo *gittest.Repo) {
 			repo.Git("config", "--global", "core.autocrlf", "true")
 			repo.Git("config", "core.autocrlf", "false")
@@ -396,6 +401,11 @@ func TestFilesAreAsInWorktree(t *testing.T) {
 
 	for _, autocrlf := range []string{"true", "input", "false"} {
 		for _, eol := range []string{"lf", "crlf", "native"} {
+			// Git goes by the second setting only if the first is false.
+			if autocrlf != "false" && eol != "crlf" {
+				continue
+			}
+
 			cases["autocrlf "+autocrlf+", eol "+eol] = func(t *testing.T, repo *gittest.Repo) {
 				t.Helper()
 				configure(t, repo, "[core]\n\tautocrlf = "+autocrlf+"\n\teol = "+eol+"\n")
@@ -799,6 +809,12 @@ func TestSettingsThatCannotBeCarried(t *testing.T) {
 		}, "info/attributes"},
 		"attributes file is not in the commit": {inProject("untracked"), `"untracked"`},
 		"attributes file is in the git folder": {inProject(".git/attributes"), `".git/attributes"`},
+		"attributes file is outside": {func(_ *testing.T, repo *gittest.Repo) {
+			configure(t, repo, "[core]\n\tattributesFile = ../rules\n")
+		}, `"../rules"`},
+		"optional attributes file is outside": {func(_ *testing.T, repo *gittest.Repo) {
+			configure(t, repo, "[core]\n\tattributesFile = :(optional)src/../../rules\n")
+		}, `"src/../../rules"`},
 		"attributes file is a link to nothing": {func(t *testing.T, repo *gittest.Repo) {
 			t.Helper()
 			must(t, os.Symlink("nowhere", repo.Dir()+"/untracked"))
@@ -807,15 +823,7 @@ func TestSettingsThatCannotBeCarried(t *testing.T) {
 		"attributes file is a pipe at home": {func(t *testing.T, repo *gittest.Repo) {
 			t.Helper()
 
-			// Beside the global file, which is never in the real home folder.
-			global := repo.Git("config", "--global", "--show-origin", "--get", "maintenance.auto")
-			home := filepath.Dir(strings.TrimPrefix(strings.Fields(global)[0], "file:"))
-
-			if !strings.HasPrefix(home, os.TempDir()) {
-				t.Fatalf("the home folder is %q, which the test did not make", home)
-			}
-
-			pipe(t, filepath.Join(home, "pipe"))
+			pipe(t, filepath.Join(homeOf(t, repo), "pipe"))
 			repo.Git("config", "core.attributesFile", "~/pipe")
 		}, "/pipe"},
 		"attributes file is too large": {func(t *testing.T, repo *gittest.Repo) {
@@ -861,6 +869,38 @@ func TestSettingsThatCannotBeCarried(t *testing.T) {
 			}
 		})
 	}
+}
+
+// This leads out of the home folder and back, which is the same place from
+// everywhere.
+func TestAttributesFileAtHome(t *testing.T) {
+	t.Parallel()
+
+	repo := sample(t)
+	home := homeOf(t, repo)
+
+	write(t, filepath.Join(home, "rules"), "a -text\n")
+	repo.Git("config", "core.attributesFile", "~/../../"+filepath.Base(filepath.Dir(home))+"/"+filepath.Base(home)+"/rules")
+
+	source := sourceOf(t, repo)
+
+	if _, err := source.conversion(t.Context(), nil); err != nil {
+		t.Error(err)
+	}
+}
+
+// homeOf is the folder of the global file, which is never the real home folder.
+func homeOf(t *testing.T, repo *gittest.Repo) string {
+	t.Helper()
+
+	global := repo.Git("config", "--global", "--show-origin", "--get", "maintenance.auto")
+	home := filepath.Dir(strings.TrimPrefix(strings.Fields(global)[0], "file:"))
+
+	if !strings.HasPrefix(home, os.TempDir()) {
+		t.Fatalf("the home folder is %q, which the test did not make", home)
+	}
+
+	return home
 }
 
 func TestSettingsStopCreate(t *testing.T) {
@@ -966,7 +1006,7 @@ func TestUnusableFilterThatNothingUses(t *testing.T) {
 	head := repo.Commit("a link is never filtered")
 	// Only the attributes of the commit count.
 	configure(t, repo, "[filter \"changing\"]\n\tsmudge = \"mkdir -p src; echo '* filter=missing' >src/.gitattributes; cat\"\n")
-	configure(t, repo, "[filter \"missing\"]\n\trequired = true\n")
+	configure(t, repo, "[filter \"missing\"]\n\trequired = true\n[filter \"\"]\n\trequired = true\n[filter \"unspecified\"]\n\trequired = true\n")
 
 	_ = created(t, sourceOf(t, repo), head)
 }
@@ -1032,7 +1072,7 @@ func TestSettingCannotBeWritten(t *testing.T) {
 	carried := &conversion{values: map[string]string{"filter.a.clean": "secret"}}
 	copied := source.Git.Bare(filepath.Join(place.Dir(), ".git"))
 
-	err := carried.apply(t.Context(), copied)
+	err := carried.apply(t.Context(), copied, nil)
 	assertSays(t, err, "filter.a.clean")
 
 	if _, ok := errors.AsType[*git.CommandError](err); !ok || strings.Contains(err.Error(), "secret") {

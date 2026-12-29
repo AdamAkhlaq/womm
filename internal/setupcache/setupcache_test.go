@@ -460,6 +460,21 @@ func TestInterruptedAtEveryStep(t *testing.T) {
 	}
 }
 
+func TestStoppedBeforeTheSaveBegins(t *testing.T) {
+	t.Parallel()
+
+	c, p := prepareOld(t)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	c.reached = func(string) { cancel() }
+
+	gittest.AssertUnchanged(t, p.to, func() {
+		if _, err := c.Save(ctx); !errors.Is(err, context.Canceled) {
+			t.Errorf("error = %v, want context.Canceled", err)
+		}
+	})
+}
+
 // Without the lock, the first save may fail. A whole cache is there all the same, and
 // no other cache suffers.
 func TestAnotherSaveAtEveryStep(t *testing.T) {
@@ -522,7 +537,7 @@ func TestSaveFails(t *testing.T) {
 		says   []string
 	}{
 		"full disk": {func(t *transfer, _ places) error {
-			t.copyContent = func(*os.File, *os.File) (int64, error) { return 0, syscall.ENOSPC }
+			t.copyContent = func(context.Context, *os.File, *os.File) (int64, error) { return 0, syscall.ENOSPC }
 
 			return nil
 		}, syscall.ENOSPC, []string{"In its folder ", `writing "node_modules/`, "disk is not full"}},

@@ -34,8 +34,8 @@ var (
 	// ErrMalformedCommit means that git read other files from the commit than the
 	// commit lists.
 	ErrMalformedCommit = errors.New("git checked out something else than what this commit lists. Most likely one of the commit's folders holds its entries in the wrong order or one of them twice, which git itself never writes. `git fsck` in the project names the folder. Make the commit again with git and try again")
-	// ErrAltered means that something in the copy is of another kind than in the
-	// commit, that the copy's .git holds a link or a special file, or that a file
+	// ErrAltered means that something in the copy has another kind or content than
+	// in the commit, that the copy's .git holds a link or a special file, or that a file
 	// of womm's there has changed.
 	ErrAltered = errors.New("this is not as the checkout should have left it, although git reported no problem. Most likely a filter in your git configuration changed womm's clean copy while git wrote it. Correct or remove that filter and try again. If there is none, look for a path in the commit that differs from this one only in capitals or accents")
 	// ErrIncomplete means that the checkout left out a file, whatever git said.
@@ -43,6 +43,10 @@ var (
 	// ErrClash means that the file system takes two paths of the snapshot for
 	// one.
 	ErrClash = errors.New("the disk that holds womm's clean copy cannot keep these two files apart, most likely because their names differ only in capitals or accents. Checks would run with one of them missing. Rename one, commit that and try again")
+
+	// ErrDamaged means that git's storage holds something else under the name of a
+	// part of the commit.
+	ErrDamaged = errors.New("git stores something else than this name stands for, so it was damaged or changed after git wrote it. `git fsck` in the project shows what is wrong. Get it again, for example from a fresh clone, and try again")
 
 	errReplaced = errors.New("another program replaced it at that moment")
 )

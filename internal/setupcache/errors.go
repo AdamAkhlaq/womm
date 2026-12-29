@@ -11,9 +11,10 @@ import (
 )
 
 var (
-	errChanged = errors.New("another program changed it at that moment")
-	errTooDeep = errors.New("there are too many folders inside each other")
-	errMounted = errors.New("something is mounted there")
+	errChanged  = errors.New("another program changed it at that moment")
+	errTooDeep  = errors.New("there are too many folders inside each other")
+	errMounted  = errors.New("something is mounted there")
+	errInTheWay = errors.New("something is there already that setup did not make")
 )
 
 // failure is an error at one path of a tree, on the side that was read or the side
@@ -68,6 +69,8 @@ func (c *Cache) cannotSave(ctx context.Context, err error) error {
 		return fmt.Errorf(start+". It was stopped first: %w", context.Cause(ctx))
 	}
 
+	err = reason(err)
+
 	if failed, ok := errors.AsType[*failure](err); ok && !failed.writing {
 		return fmt.Errorf(start+". In its clean copy, %w. Make sure that setup leaves nothing running that writes there, and that womm may read what \"cache\" names, or exclude that path with a \"!\" entry", err)
 	}
@@ -76,15 +79,25 @@ func (c *Cache) cannotSave(ctx context.Context, err error) error {
 		return fmt.Errorf(start+": %w. This system or container lacks a call that womm needs to write a cache safely. Allow it, or remove \"cache\" from the setup in the config", err)
 	}
 
-	return fmt.Errorf(start+". In its folder %q: %w. Make sure that the disk is not full, that no other womm runs in this working folder, and that this is a real folder in which you may write. Unmount what is mounted in it. If that does not help, remove the folder, and womm makes it again", c.Folder, reason(err))
+	return fmt.Errorf(start+". In its folder %q: %w. Make sure that the disk is not full, that no other womm runs in this working folder, and that this is a real folder in which you may write. Unmount what is mounted in it. If that does not help, remove the folder, and womm makes it again", c.Folder, err)
 }
 
 func (c *Cache) cannotPrune(done string, err error) error {
 	return fmt.Errorf("%s, but could not remove what is too old. In its folder %q: %w. The next save tries again. Make sure that nothing is mounted there and that you may write there", done, c.Folder, reason(err))
 }
 
-// reason drops the paths that errors of the os package carry.
+// reason drops the paths that errors of the os package carry, from each part of a joined
+// error.
 func reason(err error) error {
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		var parts []error
+		for _, part := range joined.Unwrap() {
+			parts = append(parts, reason(part))
+		}
+
+		return errors.Join(parts...)
+	}
+
 	if failed, ok := errors.AsType[*fs.PathError](err); ok {
 		return failed.Err
 	}
