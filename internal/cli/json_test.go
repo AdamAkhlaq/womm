@@ -90,7 +90,7 @@ func TestObject(t *testing.T) {
 				RunID: "r1", KeptCopy: folder, Warnings: []error{merged.StaleBase}, Record: &engine.Record{
 					Versions: []engine.Result{result(runlog.Versions(1), engine.Passed, 0)}, Before: []engine.Result{result(runlog.Before(2), engine.TimedOut, -1)},
 					Checks: []engine.Result{killed, {Command: runlog.Check("lint"), State: engine.Blocked, By: runlog.Before(2)}}, After: []engine.Result{result(runlog.After(1), engine.Passed, 0)},
-					Changed: []string{`"x\n" is missing`, "and 3 more"}, ChangedAtEnd: []string{"z", "and 1 more"}, Cache: engine.CacheRecord{NotRestored: "none fits", NotSaved: "it is empty"}, Started: at, Duration: 61500 * time.Millisecond,
+					Changed: []string{`"x\n" is missing`, "and 3 more"}, ChangedAtEnd: []string{"z", "and 1 more"}, Cache: engine.CacheRecord{AskedToRestore: true, NotRestored: "none fits", AskedToSave: true, NotSaved: "it is empty"}, Started: at, Duration: 61500 * time.Millisecond,
 				},
 			}},
 			`{"version":1,"womm_version":"` + currentVersion() + `","result":"failed","exit_code":1,` + noError + `"run_id":"r1",` + times +
@@ -173,8 +173,12 @@ func TestObject(t *testing.T) {
 			`"warnings":["something is in the place of the clean copy, a folder: ` + folder + `\nIt can hold ` + "`copy`" + ` files and any secrets`,
 		},
 		"cache unusable": {
-			finished{subject: onBase, code: 4, outcome: &run.Outcome{Record: &engine.Record{Cache: engine.CacheRecord{Unusable: true}}}},
+			finished{subject: onBase, code: 4, outcome: &run.Outcome{Record: &engine.Record{Cache: engine.CacheRecord{AskedToRestore: true, Unusable: true}}}},
 			`"setup_cache":{"restored":false,"not_restored_reason":null,"saved":null,`,
+		},
+		"cache saved": {
+			finished{subject: onBase, outcome: &run.Outcome{Record: &engine.Record{Cache: engine.CacheRecord{AskedToRestore: true, NotRestored: "none yet", AskedToSave: true, Saved: true}}}},
+			`"setup_cache":{"restored":false,"not_restored_reason":"none yet","saved":true,"not_saved_reason":null}`,
 		},
 		"copy at a path with a line break": {
 			finished{subject: onBase, outcome: &run.Outcome{KeptCopy: broken, Record: &engine.Record{}}},

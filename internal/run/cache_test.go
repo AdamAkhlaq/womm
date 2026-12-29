@@ -1,0 +1,681 @@
+package run_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/AdamAkhlaq/womm/internal/engine"
+	"github.com/AdamAkhlaq/womm/internal/git"
+	"github.com/AdamAkhlaq/womm/internal/gittest"
+	"github.com/AdamAkhlaq/womm/internal/run"
+	"github.com/AdamAkhlaq/womm/internal/runlog"
+	"github.com/AdamAkhlaq/womm/internal/setupcache"
+)
+
+// cachedConfig has a setup that counts its starts. Each hook is a script that the test
+// writes, and that is in no key.
+const cachedConfig = `version: 1
+copy: [config/secret.env]
+env:
+  set: {MODE: fast}
+  inherit: [SEEN, REGION, HELPER]
+  inherit_untracked: [OTHER]
+versions: [cat "$SEEN/version", . "$SEEN/versions-hook"]
+setup:
+  run: echo x >> "$SEEN/starts" && mkdir modules && cat lock > modules/made && . "$SEEN/setup-hook"
+  files: [lock]
+  cache: [modules]
+checks: [{name: unit, run: cmp lock modules/made}]
+`
+
+// cached is a project whose setup is kept.
+type cached struct {
+	*commands
+	starts   int
+	progress chan engine.Result
+}
+
+func newCached(t *testing.T) *cached {
+	t.Helper()
+
+	repo := gittest.NewIn(t, filepath.Join(gittest.TempDir(t), "project"))
+	repo.Write(".gitignore", "secret.env\nmodules\n")
+	repo.Write("womm.yml", cachedConfig)
+	repo.Write("lock", "one\n")
+	repo.Write("config/tracked", "one\n")
+	repo.Commit("first")
+	repo.Write("config/secret.env", secret)
+
+	program, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	seen := gittest.TempDir(t)
+	c := &cached{commands: &commands{seen: seen, project: &project{repo: repo, options: run.Options{
+		Dir: repo.Dir(), CacheDir: gittest.TempDir(t), Version: development, Base: new("none"),
+		Environ: append(repo.Environ(), "SEEN="+seen, "HELPER="+program, "TMPDIR="+gittest.TempDir(t)),
+	}}}}
+	c.put(t, "version", "1")
+	c.put(t, "versions-hook", ":")
+	c.put(t, "setup-hook", ":")
+
+	return c
+}
+
+// put writes a file that the commands use.
+func (c *cached) put(t *testing.T, name, content string) {
+	t.Helper()
+
+	if err := os.WriteFile(filepath.Join(c.seen, name), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// setupStarted reports whether setup has started since the last call.
+func (c *cached) setupStarted(t *testing.T) bool {
+	t.Helper()
+
+	content, err := os.ReadFile(filepath.Join(c.seen, "starts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	before := c.starts
+	c.starts = strings.Count(string(content), "x")
+
+	return c.starts > before
+}
+
+// run tests the project once, from Choose to Release, and says whether setup started.
+func (c *cached) run(t *testing.T, ctx context.Context, wantCode int) (outcome *run.Outcome, started bool) { //nolint:revive // As in test.
+	t.Helper()
+
+	subject := c.choose(t) //nolint:contextcheck // Only the test itself may be stopped.
+	outcome = c.test(t, ctx, subject, &run.TestOptions{Progress: c.progress}, wantCode)
+	assertCopy(t, subject.Storage, false)
+
+	if err := subject.Release(); err != nil {
+		t.Error(err)
+	}
+
+	return outcome, c.setupStarted(t)
+}
+
+func (c *cached) mustRun(t *testing.T, name string, wantStarted bool) *run.Outcome {
+	t.Helper()
+
+	outcome, started := c.run(t, t.Context(), 0)
+	if started != wantStarted {
+		t.Errorf("%s: setup started: %t, want %t. Cache = %+v", name, started, wantStarted, outcome.Record.Cache)
+	}
+
+	if state := outcome.Record.Setup[0].State; (state == engine.SetupRestored) == wantStarted {
+		t.Errorf("%s: setup is %s", name, state)
+	}
+
+	assertWarnings(t, outcome)
+
+	if len(outcome.Record.Cache.Warnings) > 0 {
+		t.Errorf("%s: warnings = %v", name, outcome.Record.Cache.Warnings)
+	}
+
+	return outcome
+}
+
+// caches is the folder of all setup caches.
+func (c *cached) caches(t *testing.T) string {
+	t.Helper()
+
+	subject := c.choose(t)
+	defer func() { _ = subject.Release() }()
+
+	return ask(t, subject.Storage.SetupCachesDir)
+}
+
+func (c *cached) assertNoCache(t *testing.T) {
+	t.Helper()
+
+	entries, err := os.ReadDir(c.caches(t))
+	if err != nil || len(entries) != 0 {
+		t.Errorf("there is %v, %v, want no cache", entries, err)
+	}
+}
+
+func (c *cached) commit(t *testing.T, path, old, replacement string) {
+	t.Helper()
+
+	content, err := os.ReadFile(filepath.Join(c.repo.Dir(), path)) //nolint:gosec // The path is in the test's own folder.
+	if err != nil || !strings.Contains(string(content), old) {
+		t.Fatalf("%s does not have %q: %v", path, old, err)
+	}
+
+	c.repo.Write(path, strings.Replace(string(content), old, replacement, 1))
+	c.repo.Commit("change")
+}
+
+// Each input is changed alone, after a run that saved the setup before it.
+func TestSetupIsReused(t *testing.T) {
+	t.Parallel()
+
+	c := newCached(t)
+
+	first := c.mustRun(t, "first", true)
+	if got := first.Record.Cache.NotRestored; !strings.Contains(got, "there is no setup cache") {
+		t.Errorf("NotRestored = %q", got)
+	}
+
+	second := c.mustRun(t, "second", false)
+	if got := second.Record.Cache; got.NotRestored != "" || got.NotSaved != "" {
+		t.Errorf("Cache = %+v, want no reasons", got)
+	}
+
+	secretPath := filepath.Join(c.repo.Dir(), "config", "secret.env")
+	config := func(old, replacement string) func() { return func() { c.commit(t, "womm.yml", old, replacement) } }
+	environ := func(variable string) func() {
+		return func() { c.options.Environ = append(c.options.Environ, variable) }
+	}
+
+	for _, step := range []struct {
+		name   string
+		change func()
+		starts bool
+	}{
+		{"a file of setup.files", func() { c.commit(t, "lock", "one", "two") }, true},
+		{"its bytes in the clean copy", func() {
+			// No commit says so.
+			path := filepath.Join(c.repo.Dir(), ".git", "info", "attributes")
+			if err := errors.Join(os.MkdirAll(filepath.Dir(path), 0o700), os.WriteFile(path, []byte("lock text eol=crlf\n"), 0o600)); err != nil {
+				t.Fatal(err)
+			}
+		}, true},
+		{"its mode", func() {
+			if err := os.Chmod(filepath.Join(c.repo.Dir(), "lock"), 0o700); err != nil { //nolint:gosec // It has to be executable.
+				t.Fatal(err)
+			}
+
+			c.repo.Commit("mode")
+		}, true},
+		{"setup.run", config("run: echo x", "run: echo xy"), true},
+		{"setup.cache", config("cache: [modules]", "cache: [modules, '!modules/none']"), true},
+		{"an output", func() { c.put(t, "version", "2") }, true},
+		{"env.set", config("MODE: fast", "MODE: slow"), true},
+		{"a variable that is empty", environ("REGION="), true},
+		{"a variable that has a value", environ("REGION=eu"), true},
+		{"a copy file", func() { c.repo.Write("config/secret.env", secret+"2") }, true},
+		{"a copy file that can run", func() {
+			if err := os.Chmod(secretPath, 0o700); err != nil { //nolint:gosec // It has to be executable.
+				t.Fatal(err)
+			}
+		}, true},
+
+		{"a variable that is not tracked", environ("OTHER=1"), false},
+		{"a comment and a check", config("checks: [{name: unit,", "# no change\nchecks: [{name: unit, advisory: false,"), false},
+		{"a file that is not listed", func() { c.commit(t, "config/tracked", "one", "two") }, false},
+		{"the version before the last", func() { c.repo.Write("config/secret.env", secret+"3") }, true},
+		{"and back", func() { c.repo.Write("config/secret.env", secret+"2") }, false},
+	} {
+		step.change()
+		c.mustRun(t, step.name, step.starts)
+	}
+
+	// A folder of its own has caches of its own.
+	c.repo = c.repo.AddWorktree("other")
+	c.repo.Write("config/secret.env", secret+"2")
+	c.options.Dir = c.repo.Dir()
+
+	if err := os.Chmod(filepath.Join(c.repo.Dir(), "config", "secret.env"), 0o700); err != nil { //nolint:gosec // It has to be executable.
+		t.Fatal(err)
+	}
+
+	c.mustRun(t, "another worktree", true)
+	c.mustRun(t, "another worktree again", false)
+}
+
+// This is what must never happen: a setup that changes a file of the commit fails, and
+// its cache lets the next run pass.
+func TestSetupThatChangesTrackedFiles(t *testing.T) {
+	t.Parallel()
+
+	c := newCached(t)
+	c.put(t, "setup-hook", "echo changed > config/tracked")
+
+	for range 2 {
+		outcome, started := c.run(t, t.Context(), 1)
+		if record := outcome.Record; !started || record.Setup[0].State != engine.Unverified || len(record.Changed) != 1 {
+			t.Errorf("setup started: %t, and is %+v. Changed = %q", started, record.Setup[0], record.Changed)
+		}
+
+		c.assertNoCache(t)
+	}
+}
+
+func TestCopyFileThatChanged(t *testing.T) {
+	t.Parallel()
+
+	c := newCached(t)
+
+	for _, change := range []string{
+		"echo more >> config/secret.env",
+		"printf TOKEN=hash > config/secret.env",
+		"chmod u+x config/secret.env",
+		"rm config/secret.env",
+		"mv config/secret.env config/real && ln -s real config/secret.env",
+		"rm config/secret.env && mkdir config/secret.env",
+	} {
+		for _, hook := range []string{"setup-hook", "versions-hook"} {
+			c.put(t, hook, change)
+
+			outcome, started := c.run(t, t.Context(), 0)
+			if got := outcome.Record.Cache; !started || !strings.Contains(got.NotSaved, `"config/secret.env" is no longer as womm copied it`) || len(got.Warnings) > 0 {
+				t.Errorf("%s, %s: setup started: %t, Cache = %+v", hook, change, started, got)
+			}
+
+			c.assertNoCache(t)
+			c.put(t, hook, ":")
+		}
+	}
+
+	c.mustRun(t, "no change", true)
+}
+
+// spoils is a hook that changes a file of the commit once after there is a file spoil.
+const spoils = `if test -e "$SEEN/spoil"; then rm "$SEEN/spoil"; echo changed > config/tracked; : > "$SEEN/second"; fi`
+
+// The files of the commit are not as they were after a restore. Nobody can tell that a
+// versions command did it, so the cache goes and everything begins again.
+func TestCacheThatCannotBeUsed(t *testing.T) {
+	t.Parallel()
+
+	c := newCached(t)
+	c.put(t, "versions-hook", spoils)
+	c.mustRun(t, "first", true)
+
+	// Restore looks only at the record and at the content.
+	folder := c.caches(t)
+
+	mark := filepath.Join(folder, cacheIn(t, folder).Name(), "mark")
+	if err := os.WriteFile(mark, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	c.put(t, "spoil", "")
+	c.progress = make(chan engine.Result, 20)
+
+	outcome, started := c.run(t, t.Context(), 0)
+	assertWarnings(t, outcome, engine.ErrRestoreChanged)
+
+	if text := fmt.Sprint(outcome.Warnings); !strings.Contains(text, "config/tracked") || strings.Contains(text, "Run womm again") {
+		t.Errorf("warnings = %s, want the file and no advice to try again", text)
+	}
+
+	record := outcome.Record
+	if !started || record.Setup[0].State != engine.Passed || record.Cache.Unusable || !strings.Contains(record.Cache.NotRestored, "a warning says") {
+		t.Errorf("setup started: %t, record = %+v", started, record)
+	}
+
+	if after := cacheIn(t, folder).Name(); after != filepath.Base(filepath.Dir(mark)) {
+		t.Errorf("the key is now %q", after)
+	}
+
+	if _, err := os.Lstat(mark); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the cache is still the one that could not be used: %v", err)
+	}
+
+	// The logs that count are those of the last id.
+	subject := c.choose(t)
+	defer func() { _ = subject.Release() }()
+
+	runs, err := runlog.Runs(ask(t, subject.Storage.LogsDir))
+	if err != nil || len(runs) != 3 || runs[0].ID != outcome.RunID || !strings.Contains(record.Versions[0].Log, outcome.RunID) {
+		t.Errorf("Runs = %v, %v, and the id is %q", runs, err, outcome.RunID)
+	}
+
+	// Both times count.
+	first, last := (<-c.progress).Started, record.Versions[0].Started
+	if !first.Before(last) || first.Before(record.Started) || record.Duration < last.Sub(first) {
+		t.Errorf("the run started at %v and took %v. The versions commands began at %v and %v", record.Started, record.Duration, first, last)
+	}
+}
+
+// cacheIn returns the only cache.
+func cacheIn(t *testing.T, folder string) os.DirEntry {
+	t.Helper()
+
+	entries, err := os.ReadDir(folder)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("there is %v, %v, want one cache", entries, err)
+	}
+
+	return entries[0]
+}
+
+// If the second setup fails, the run fails, and the cache that was bad is gone.
+func TestSecondSetupFails(t *testing.T) {
+	t.Parallel()
+
+	c := newCached(t)
+	c.put(t, "versions-hook", spoils)
+	c.mustRun(t, "first", true)
+	c.put(t, "spoil", "")
+	c.put(t, "setup-hook", "exit 3")
+
+	outcome, started := c.run(t, t.Context(), 1)
+	assertWarnings(t, outcome, engine.ErrRestoreChanged)
+	c.assertNoCache(t)
+
+	if !started || outcome.Record.Setup[0].ExitCode != 3 {
+		t.Errorf("setup started: %t, and is %+v", started, outcome.Record.Setup[0])
+	}
+}
+
+// Root may read and remove everything.
+func TestCacheThatIsStuck(t *testing.T) {
+	t.Parallel()
+
+	if os.Geteuid() == 0 && canReadAll(t) {
+		t.Skip("this needs a user whom permission bits stop")
+	}
+
+	c := newCached(t)
+	c.put(t, "versions-hook", spoils)
+	c.mustRun(t, "first", true)
+
+	folder := c.caches(t)
+	name := cacheIn(t, folder).Name()
+	chmod := func(path string, mode os.FileMode) {
+		t.Helper()
+
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// A file that cannot be read shows only when a part was restored. The save after the
+	// new setup replaces the cache.
+	chmod(filepath.Join(folder, name, "content", "modules", "made"), 0)
+
+	outcome, started := c.run(t, t.Context(), 0)
+	assertWarnings(t, outcome, setupcache.ErrHalfRestored)
+
+	if !started {
+		t.Error("setup did not start after half a restore")
+	}
+
+	c.mustRun(t, "after half a restore", false)
+
+	c.put(t, "spoil", "")
+	chmod(folder, 0o500)
+	t.Cleanup(func() { _ = os.Chmod(folder, 0o700) }) //nolint:gosec // The test's own folder can now be removed.
+
+	outcome, _ = c.run(t, t.Context(), 0)
+	assertWarnings(t, outcome, setupcache.ErrNotRemoved, engine.ErrRestoreChanged)
+
+	if text := outcome.Warnings[0].Error(); !strings.Contains(text, name) {
+		t.Errorf("warning = %s, want the place of the cache", text)
+	}
+
+	if len(outcome.Record.Cache.Warnings) != 1 {
+		t.Errorf("warnings = %v, want that the save failed", outcome.Record.Cache.Warnings)
+	}
+}
+
+func canReadAll(t *testing.T) bool {
+	t.Helper()
+
+	path := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(path, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := os.ReadFile(path) //nolint:gosec // The test made it.
+
+	return err == nil
+}
+
+// womm is stopped while it makes the second copy, and then while the second setup runs.
+func TestStoppedAfterACacheWasUnusable(t *testing.T) {
+	t.Parallel()
+
+	c := newCached(t)
+	started := c.pipe(t, "again")
+	wait := fmt.Sprintf(waits, "again")
+	c.put(t, "versions-hook", spoils)
+	c.useStandIn(t, " read-tree ", "if test -e '"+c.seen+"/hold' && test -e '"+c.seen+"/second'; then "+
+		fmt.Sprintf("%s='%s' %s='%s' exec '%s'", startedVariable, started, finishedVariable, started+".finished", c.helper())+"; fi")
+	// The stand-in leaves only git's own environment.
+	c.options.Environ = append(c.options.Environ, "SEEN="+c.seen, "HELPER="+c.helperPath(t), "PATH="+standInPath(c)+":"+os.Getenv("PATH"))
+
+	for _, inSetup := range []bool{false, true} {
+		c.mustRun(t, "first", true)
+		c.put(t, "spoil", "")
+
+		if inSetup {
+			c.put(t, "setup-hook", wait)
+		} else {
+			c.put(t, "hold", "")
+		}
+
+		ctx, cancel := context.WithCancelCause(t.Context())
+
+		go func() {
+			if waitFor(started) == nil {
+				cancel(errEnded)
+			}
+		}()
+
+		outcome, _ := c.run(t, ctx, 130)
+		cancel(nil)
+		assertWarnings(t, outcome, engine.ErrRestoreChanged)
+		c.assertNoCache(t)
+
+		if (outcome.Record != nil) != inSetup || !errors.Is(outcome.Err, git.ErrStopped) || c.saw("again.finished") {
+			t.Errorf("in setup: %t: Record = %+v, Err = %v", inSetup, outcome.Record, outcome.Err)
+		}
+
+		for _, name := range []string{"hold", "second"} {
+			if err := os.RemoveAll(filepath.Join(c.seen, name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
+// --keep leaves the copy that the last commands ran in, or the half of a restore.
+func TestKeptWithACache(t *testing.T) {
+	t.Parallel()
+
+	c := newCached(t)
+	c.put(t, "versions-hook", spoils)
+	c.put(t, "setup-hook", `mkdir modules/z && touch modules/z/1 modules/z/2; test ! -e "$SEEN/second" || echo again >> modules/made`)
+	c.mustRun(t, "first", true)
+	c.put(t, "spoil", "")
+
+	kept := func(ctx context.Context, wantCode int) *run.Outcome {
+		t.Helper()
+
+		subject := c.choose(t) //nolint:contextcheck // Only the test itself may be stopped.
+		defer func() { _ = subject.Release() }()
+
+		outcome := c.test(t, ctx, subject, &run.TestOptions{Keep: true}, wantCode)
+
+		content, err := os.ReadFile(filepath.Join(outcome.KeptCopy, "config", "secret.env"))
+		if outcome.KeptCopy != ask(t, subject.Storage.CopyPath) || err != nil || string(content) != secret {
+			t.Fatalf("KeptCopy = %q, with %q, %v", outcome.KeptCopy, content, err)
+		}
+
+		return outcome
+	}
+
+	// The check compares what setup made, so it fails too.
+	outcome := kept(t.Context(), 1)
+	assertWarnings(t, outcome, engine.ErrRestoreChanged)
+
+	for name, want := range map[string]string{"config/tracked": "one\n", "modules/made": "one\nagain\n"} {
+		content, err := os.ReadFile(filepath.Join(outcome.KeptCopy, name)) //nolint:gosec // The path is in the test's own folder.
+		if err != nil || string(content) != want {
+			t.Errorf("%s holds %q, %v, want %q as in the second copy", name, content, err, want)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	// The next run removes the copy before anything asks for this folder.
+	top := outcome.KeptCopy
+	outcome = kept(&endsWhenThere{Context: ctx, end: cancel, path: filepath.Join(top, "modules", "made"), gone: filepath.Join(top, "modules")}, 130)
+	assertWarnings(t, outcome)
+
+	if !c.setupStarted(t) {
+		t.Error("the second setup did not start")
+	}
+
+	if setup := outcome.Record.Setup[0]; setup.State != engine.Interrupted || !errors.Is(setup.Err, setupcache.ErrHalfRestored) {
+		t.Errorf("setup is %+v, want half a restore", setup)
+	}
+
+	if _, err := os.Lstat(filepath.Join(top, "modules", "z", "2")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("all of the cache was restored: %v", err)
+	}
+
+	// Half a copy is in nobody's way, and the cache is still good.
+	if outcome, started := c.run(t, t.Context(), 1); started || outcome.Record.Setup[0].State != engine.SetupRestored {
+		t.Errorf("setup started: %t, and is %+v", started, outcome.Record.Setup[0])
+	}
+}
+
+// endsWhenThere ends when somebody asks for it once a path is there, after it was gone.
+type endsWhenThere struct {
+	context.Context //nolint:containedctx // It is one.
+
+	end        func()
+	path, gone string
+	wasGone    atomic.Bool
+}
+
+func (c *endsWhenThere) Err() error {
+	if _, err := os.Lstat(c.gone); err != nil {
+		c.wasGone.Store(true)
+	}
+
+	if _, err := os.Lstat(c.path); err == nil && c.wasGone.Load() {
+		c.end()
+	}
+
+	return c.Context.Err()
+}
+
+func (c *cached) helperPath(t *testing.T) string {
+	t.Helper()
+
+	program, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return program
+}
+
+func standInPath(c *cached) string {
+	path := ""
+	for _, variable := range c.options.Environ {
+		if value, found := strings.CutPrefix(variable, "PATH="); found {
+			path = value
+		}
+	}
+
+	return path
+}
+
+// Without a key nothing is restored or saved, and the run goes on.
+func TestSetupWithoutAKey(t *testing.T) {
+	t.Parallel()
+
+	c := newCached(t)
+	folder := c.caches(t)
+
+	if err := errors.Join(os.Remove(folder), os.WriteFile(folder, nil, 0o600)); err != nil {
+		t.Fatal(err)
+	}
+
+	outcome, started := c.run(t, t.Context(), 0)
+	if got := outcome.Record.Cache; !started || len(got.Warnings) != 1 || !strings.Contains(got.Warnings[0].Error(), folder) || got.NotSaved == "" {
+		t.Errorf("setup started: %t, Cache = %+v", started, got)
+	}
+}
+
+func TestSetupFilesAreAskedFirst(t *testing.T) {
+	t.Parallel()
+
+	c := newCached(t)
+	c.commit(t, "womm.yml", "files: [lock]", "files: [lcok]")
+
+	_, err := run.Choose(t.Context(), &c.options)
+	if _, refused := errors.AsType[*run.ConfigError](err); !refused || run.ExitCode(err) != 2 || !strings.Contains(err.Error(), "lcok") || run.RequiresUnchecked(err) {
+		t.Errorf("Choose = %v, want that womm.yml is refused", err)
+	}
+
+	c.assertLockFree(t)
+	c.commit(t, "womm.yml", "version: 1\n", "version: 1\nrequires: \">=9.0.0\"\n")
+
+	if _, err = run.Choose(t.Context(), &c.options); !run.RequiresUnchecked(err) || run.ExitCode(err) != 2 {
+		t.Errorf("Choose = %v, want that the version was not checked", err)
+	}
+
+	// Without a cache, nothing depends on what the entries select.
+	c.commit(t, "womm.yml", "  cache: [modules]\n", "")
+
+	outcome, started := c.run(t, t.Context(), 0)
+	if got := outcome.Record.Cache; !started || fmt.Sprint(got) != fmt.Sprint(engine.CacheRecord{}) {
+		t.Errorf("setup started: %t, Cache = %+v, want nothing", started, got)
+	}
+}
+
+func TestWarningsAboutTheCache(t *testing.T) {
+	t.Parallel()
+
+	c := newCached(t)
+	folder := c.caches(t)
+	c.put(t, "setup-hook", "mkfifo modules/pipe")
+
+	for _, name := range []string{".DS_Store", "notes"} {
+		if err := os.WriteFile(filepath.Join(folder, name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, want := range [][]string{{`"modules/pipe"`, `"notes"`}, {`"notes"`}} {
+		outcome, _ := c.run(t, t.Context(), 0)
+
+		text := fmt.Sprint(outcome.Record.Cache.Warnings)
+		if len(outcome.Record.Cache.Warnings) != 1 || strings.Contains(text, "pipe") != (len(want) == 2) || !strings.Contains(text, `"notes"`) || strings.Contains(text, "DS_Store") {
+			t.Errorf("warnings = %s, want one with %q", text, want)
+		}
+	}
+}
+
+// The project's own files are not in the cache of a folder that holds both.
+func TestCacheWithoutTheProjectsFiles(t *testing.T) {
+	t.Parallel()
+
+	c := newCached(t)
+	c.commit(t, "womm.yml", "cache: [modules]", "cache: [modules, config]")
+	c.put(t, "setup-hook", "echo made > config/made")
+	c.mustRun(t, "first", true)
+
+	content := filepath.Join(c.caches(t), cacheIn(t, c.caches(t)).Name(), "content", "config")
+
+	entries, err := os.ReadDir(content)
+	if err != nil || len(entries) != 1 || entries[0].Name() != "made" {
+		t.Errorf("the cache has %v, %v, want only what setup made", entries, err)
+	}
+
+	c.mustRun(t, "second", false)
+}

@@ -93,8 +93,13 @@ func TestProgress(t *testing.T) {
 		shown.progress(&engine.Result{Command: runlog.After(1), State: state})
 	}
 
+	for _, state := range []engine.State{engine.NotStarted, engine.Restoring, engine.NotStarted, engine.Restoring, engine.Running} {
+		shown.progress(&engine.Result{Command: runlog.Setup(), State: state})
+	}
+
 	want := "  setup is being restored from an earlier run\n  setup reused\n  setup started\n  setup is being saved for later runs\n  setup ended: 0s\n" +
-		"  after command 1: failed before it started\n  after command 1: not started, interrupted\n"
+		"  after command 1: failed before it started\n  after command 1: not started, interrupted\n" +
+		"  setup: could not be started\n  setup is being restored from an earlier run\n  setup could not be reused, so womm begins again\n  setup started\n"
 	if out.String() != want {
 		t.Errorf("%q, want %q", out.String(), want)
 	}

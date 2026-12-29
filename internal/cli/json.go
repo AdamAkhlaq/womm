@@ -163,13 +163,12 @@ func setupCacheOf(record *engine.Record) setupCache {
 	switch {
 	case len(record.Setup) > 0 && record.Setup[0].State == engine.SetupRestored:
 		made.Restored = new(true)
-	case cache.NotRestored != "" || cache.Unusable:
+	case cache.AskedToRestore:
 		made.Restored = new(false)
 	}
 
-	// Nothing in the record says yet that something was saved.
-	if cache.NotSaved != "" {
-		made.Saved = new(false)
+	if cache.AskedToSave {
+		made.Saved = &cache.Saved
 	}
 
 	return made

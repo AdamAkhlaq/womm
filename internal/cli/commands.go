@@ -62,6 +62,16 @@ func (s *summary) progress(result *engine.Result) {
 		}
 	}
 
+	if s.restoring && result.State == engine.NotStarted {
+		what = " could not be reused, so womm begins again"
+		s.again = true
+	}
+
+	s.restoring = result.State == engine.Restoring
+	if s.restoring && s.again {
+		return
+	}
+
 	s.print("  %s%s\n", label(result.Command), what)
 }
 

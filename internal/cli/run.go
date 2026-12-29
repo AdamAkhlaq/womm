@@ -110,8 +110,9 @@ func conduct(ctx context.Context, flags *runFlags, process *Process, text io.Wri
 	outcome := &run.Outcome{Err: err}
 	if err == nil {
 		summary.subject = subject
-		// With this much room the engine never drops a result.
-		progress := make(chan engine.Result, 2*countCommands(subject.Config)+2)
+		// With this much room the engine never drops a result, even if all commands
+		// have to run once more after a restore.
+		progress := make(chan engine.Result, 2*(2*countCommands(subject.Config)+2))
 
 		printing.Go(func() {
 			summary.header()
