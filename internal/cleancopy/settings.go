@@ -88,7 +88,7 @@ func carriedIn(ctx context.Context, repository *git.Repository, where ...string)
 	values := make(map[string]string)
 
 	output, err := repository.Run(ctx, &git.Command{Args: append(append([]string{"config"}, where...), "--null", "--get-regexp", carriedNames)})
-	if failure, ok := errors.AsType[*git.CommandError](err); ok && failure.ExitCode == 1 {
+	if isNo(err) {
 		return values, nil
 	}
 
@@ -118,7 +118,7 @@ func carriedIn(ctx context.Context, repository *git.Repository, where ...string)
 // that is only in the project and that git would not find from the copy.
 func (s *Source) checkAttributesFile(ctx context.Context, entries []git.TreeEntry) error {
 	output, err := s.Project.Run(ctx, &git.Command{Args: []string{"config", "--null", "--type=path", "--get", attributesFile}})
-	if failure, ok := errors.AsType[*git.CommandError](err); ok && failure.ExitCode == 1 {
+	if isNo(err) {
 		// Newer versions know optional paths, and this one is not there.
 		return nil
 	}
@@ -328,25 +328,29 @@ func isValue(attribute string) bool {
 	return !slices.Contains([]string{"", "unspecified", "unset", "set"}, attribute)
 }
 
-// converts says whether git may write a file with other bytes than it stores. An
-// encoding counts even if git does not know it and leaves the file as it is.
-func (c *conversion) converts(given *attributes) bool {
+// hasFilter says whether a command writes the file.
+func (c *conversion) hasFilter(given *attributes) bool {
 	filter := "filter." + given.filter
-	hasFilter := isValue(given.filter) && (c.values[filter+".smudge"] != "" || c.values[filter+".process"] != "")
 
-	encoding := strings.ToLower(given.encoding)
-	hasEncoding := isValue(encoding) && encoding != "utf-8" && encoding != "utf8"
+	return isValue(given.filter) && (c.values[filter+".smudge"] != "" || c.values[filter+".process"] != "")
+}
 
-	return hasFilter || hasEncoding || given.ident == "set" || c.writesCRLF(given)
+// isEncoded says whether the file has another encoding on the disk than in git.
+func (a *attributes) isEncoded() bool {
+	encoding := strings.ToLower(a.encoding)
+
+	return isValue(encoding) && encoding != "utf-8" && encoding != "utf8"
+}
+
+// isOpaque says whether git converts the file in a way that womm does not undo.
+func (c *conversion) isOpaque(given *attributes) bool {
+	return c.hasFilter(given) || given.isEncoded()
 }
 
 // writesCRLF says whether git may change line endings, by the rules of git's
 // convert.c for a system on which lines end with LF.
 func (c *conversion) writesCRLF(given *attributes) bool {
-	text := given.text
-	if text == "unspecified" {
-		text = given.crlf
-	}
+	text := given.textOrCRLF()
 
 	switch {
 	case text == "unset" || given.eol == "lf":
@@ -367,11 +371,35 @@ func (c *conversion) writesCRLF(given *attributes) bool {
 	}
 }
 
+// textOrCRLF is the rule about line endings, which had another name once.
+func (a *attributes) textOrCRLF() string {
+	if a.text == "unspecified" {
+		return a.crlf
+	}
+
+	return a.text
+}
+
+// isAuto says whether git looks at the file before it writes CRLF.
+func isAuto(given *attributes) bool {
+	text := given.textOrCRLF()
+
+	return text == "auto" || text != "set" && given.eol != "crlf"
+}
+
 // isOn reads a setting that is on or off, and on when nothing sets it.
 func isOn(ctx context.Context, repository *git.Repository, args ...string) (bool, error) {
 	value, err := repository.Run(ctx, &git.Command{Args: append([]string{"config", "--type=bool", "--default=true", "--get"}, args...)})
 
 	return string(value) == "true\n", err
+}
+
+// isNo says whether git ended with 1, by which some commands mean that they found
+// nothing.
+func isNo(err error) bool {
+	failure, ok := errors.AsType[*git.CommandError](err)
+
+	return ok && failure.ExitCode == 1
 }
 
 func (c *conversion) has(name string) bool {

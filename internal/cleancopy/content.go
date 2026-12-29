@@ -41,10 +41,43 @@ type state struct {
 }
 
 // confirmContent compares the bytes of every file and link with the commit. It
-// returns what is on the disk, by path. Only a file that git converts on checkout
-// may differ, and then what git stores for it has to be right.
+// returns what is on the disk, by path. Only a file that git converts in a way that
+// womm cannot undo may differ, and then what git stores for it has to be right.
 func (o *observation) confirmContent(ctx context.Context, commit string, repository *git.Repository, top *os.Root, entries []git.TreeEntry, carried *conversion) (map[string]state, error) {
-	states, err := readFiles(ctx, top, entries, hashFor(commit), func(i int, err error) error { return cannotRead(entries[i].Path, err) })
+	given, err := attributesOf(ctx, repository, entries)
+	if err != nil {
+		return nil, err
+	}
+
+	if unknownErr := carried.forgetUnknown(ctx, repository, given); unknownErr != nil {
+		return nil, unknownErr
+	}
+
+	// Unlike the content, the size comes from the header of the object.
+	stored, err := repository.Run(ctx, &git.Command{Args: []string{"ls-tree", "-r", "-t", "-l", "-z", commit}})
+	if err != nil {
+		return nil, err
+	}
+
+	sizes := make(map[string]string, len(entries))
+
+	for line := range strings.SplitSeq(string(stored), "\x00") {
+		facts, path, _ := strings.Cut(line, "\t")
+		sizes[path] = facts[strings.LastIndex(facts, " ")+1:]
+	}
+
+	undoings := make([]*undoing, len(entries))
+
+	states, err := readFiles(ctx, top, entries, func(i int) hash.Hash {
+		rules := given[entries[i].Path]
+		if !isFile(entries[i]) || !carried.isUndone(&rules) {
+			return hashFor(commit)
+		}
+
+		undoings[i] = carried.undoing(commit, entries[i].Hash, sizes[entries[i].Path], &rules)
+
+		return undoings[i]
+	}, func(i int, err error) error { return cannotRead(entries[i].Path, err) })
 	if err != nil {
 		return nil, err
 	}
@@ -65,25 +98,30 @@ func (o *observation) confirmContent(ctx context.Context, commit string, reposit
 
 		written[entry.Path] = states[i]
 
+		right := states[i].hash == entry.Hash
+		if undoings[i] != nil {
+			right = undoings[i].right
+		}
+
 		if !o.disk.match(entry.Mode, states[i].mode) {
 			altered = append(altered, entry.Path)
-		} else if states[i].hash != entry.Hash {
+		} else if !right {
 			different = append(different, entry)
 		}
 	}
 
 	// A wrong object explains a wrong file, so it comes first.
-	if damageErr := confirmObjects(ctx, commit, repository, entries, different, written); damageErr != nil {
+	if damageErr := confirmObjects(ctx, commit, repository, string(stored), entries, different, written); damageErr != nil {
 		return nil, damageErr
 	}
 
-	given, err := attributesOf(ctx, repository, different)
+	uncertain, err := carried.uncertain(ctx, repository, different, given)
 	if err != nil {
 		return nil, err
 	}
 
 	for _, entry := range different {
-		if attributes := given[entry.Path]; !isFile(entry) || !carried.converts(&attributes) {
+		if !uncertain[entry.Path] {
 			altered = append(altered, entry.Path)
 		}
 	}
@@ -96,9 +134,9 @@ func (o *observation) confirmContent(ctx context.Context, commit string, reposit
 }
 
 // readFiles looks at these files and links, several at a time. Their states have
-// the places of their entries. When one cannot be read, failed gets its place, and
-// what that returns ends the others.
-func readFiles(ctx context.Context, top *os.Root, entries []git.TreeEntry, newHash func() hash.Hash, failed func(i int, err error) error) ([]state, error) {
+// the places of their entries. newHash gets each place, and so does failed when a
+// file cannot be read. What failed returns ends the others.
+func readFiles(ctx context.Context, top *os.Root, entries []git.TreeEntry, newHash func(i int) hash.Hash, failed func(i int, err error) error) ([]state, error) {
 	var (
 		next    atomic.Int64
 		readers sync.WaitGroup
@@ -120,7 +158,7 @@ func readFiles(ctx context.Context, top *os.Root, entries []git.TreeEntry, newHa
 				}
 
 				var err error
-				if states[i], err = readFile(ctx, top, entries[i].Path, newHash(), buffer); err != nil {
+				if states[i], err = readFile(ctx, top, entries[i].Path, newHash(int(i)), buffer); err != nil {
 					if err = failed(int(i), err); err != nil {
 						fail(err)
 					}
@@ -197,25 +235,20 @@ func readContent(ctx context.Context, open opener, name string, seen fs.FileInfo
 }
 
 // hashFor returns the hash that a repository with a commit of this name uses.
-func hashFor(commit string) func() hash.Hash {
+func hashFor(commit string) hash.Hash {
 	if len(commit) == sha256Length {
-		return sha256.New
+		return sha256.New()
 	}
 
-	return sha1.New
+	return sha1.New() //nolint:gosec // Git names what it stores with it.
 }
 
 // confirmObjects makes sure that git stores the commit, its folders and the files
-// that differ under the right names. Git itself compares the two in few of its
-// commands, and a checkout is none of them. The entries come from womm's store,
-// which may read other objects than the copy, so they have to be the same here.
-func confirmObjects(ctx context.Context, commit string, repository *git.Repository, entries, different []git.TreeEntry, written map[string]state) error {
-	// Unlike the content, the size comes from the header of the object.
-	output, err := repository.Run(ctx, &git.Command{Args: []string{"ls-tree", "-r", "-t", "-l", "-z", commit}})
-	if err != nil {
-		return err
-	}
-
+// that are given here under the right names. Git itself compares the two in few of
+// its commands, and a checkout is none of them. The entries come from womm's store,
+// which may read other objects than the copy, so they have to be the same as in
+// what git ls-tree -l says here.
+func confirmObjects(ctx context.Context, commit string, repository *git.Repository, stored string, entries, files []git.TreeEntry, written map[string]state) error {
 	missing := make(map[git.TreeEntry]bool, len(entries))
 	for _, entry := range entries {
 		missing[entry] = true
@@ -225,7 +258,7 @@ func confirmObjects(ctx context.Context, commit string, repository *git.Reposito
 
 	objects := []object{{commit, "the commit itself"}, {commit + "^{tree}", "the top folder"}}
 
-	for line := range strings.SplitSeq(string(output), "\x00") {
+	for line := range strings.SplitSeq(stored, "\x00") {
 		facts, path, _ := strings.Cut(line, "\t")
 
 		f := strings.Fields(facts)
@@ -252,11 +285,11 @@ func confirmObjects(ctx context.Context, commit string, repository *git.Reposito
 		disputed = append(disputed, entry.Path)
 	}
 
-	for _, file := range different {
+	for _, file := range files {
 		objects = append(objects, object{file.Hash, strconv.Quote(shorten(file.Path))})
 	}
 
-	err = findDamaged(objects, func(objects []object) error {
+	err := findDamaged(objects, func(objects []object) error {
 		var names strings.Builder
 		for _, object := range objects {
 			names.WriteString(object.hash + "\n")

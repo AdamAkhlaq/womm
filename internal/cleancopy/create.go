@@ -219,7 +219,7 @@ func (s *Source) fill(ctx context.Context, commit string, entries []git.TreeEntr
 // confirmIndex makes sure that git read from the commit what it lists.
 func confirmIndex(ctx context.Context, commit string, repository *git.Repository) error {
 	_, err := repository.Run(ctx, &git.Command{Args: []string{"diff-index", "--cached", "--quiet", commit, "--"}})
-	if failure, ok := errors.AsType[*git.CommandError](err); ok && failure.ExitCode == 1 {
+	if isNo(err) {
 		return fmt.Errorf("commit %s: %w", commit, ErrMalformedCommit)
 	}
 

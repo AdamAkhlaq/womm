@@ -8,12 +8,18 @@ git does not compare an object with its name when it checks it out. An object th
 
 ## What the copy may be used for
 
-Two gaps are left, and the next pull request closes them:
+One gap is left, and the next pull request closes it: a Git LFS pointer that only the checkout makes visible is not noticed. A check then gets a file that the developer does not see.
 
-- A Git LFS pointer that only the checkout makes visible is not noticed. A check then gets a file that the developer does not see.
-- `Create` does not compare a file that git converts with the commit on the disk, so a filter for another file can change it. The section on files that git converts says more.
+What stays as it is, because womm cannot undo what git did to these files:
 
-**`womm --no-mark` may use the copy now,** because it records and posts nothing. It can still print a pass for files that are not quite the commit's. **Nothing may record or mark a pass before both gaps are closed.** The other notes point here.
+- **A file with a filter that has a command,** such as git-crypt or Git LFS.
+- **A file with a `working-tree-encoding` that git knows,** other than UTF-8.
+- **A file with `eol=crlf`, or with `text` and `core.eol=crlf`, that was committed with both CRLF and LF, or that git takes for binary.** Which of the CRLF on the disk were in the commit cannot be seen there. A rule that lets git look at the file first, as `core.autocrlf` and `text=auto` do, has no such case.
+- **A file with `ident` that was committed with an `$Id: ...$` written out,** or in which `$Id$` follows directly on `$` or `$I`. What git replaced cannot be seen on the disk either.
+
+For these four, `Create` compares the object that git stores with its name, but takes what it finds on the disk right after the checkout for what git wrote. So if a filter for another file, another program or a fault changes one of them in the moment between, womm tests the changed file and says nothing. **A check that changes one of them is noticed like any other,** because `Verify` compares every file with what `Create` found. Reading the stored files as well would close the last two. That is left out because only a file that nobody has normalised is in this state, and for nearly all of them `git add --renormalize .` ends it.
+
+**`womm --no-mark` may use the copy now,** because it records and posts nothing. It can still print a pass for files that are not quite the commit's. **Nothing may record or mark a pass before the gap is closed.** The other notes point here.
 
 ## What is compared
 
@@ -24,11 +30,13 @@ Two gaps are left, and the next pull request closes them:
 
 ## Files that git converts
 
-- **A file with another name is accepted only if git converts it on checkout:** it has a filter with a command, an encoding other than UTF-8, `ident`, or line endings that become CRLF. A link is never converted.
-- **For these files only the stored object is compared with its name, and not the bytes on the disk.** One setting is enough to take every file to which it applies out of the comparison on the disk: `core.autocrlf=true`, `* eol=crlf`, `* text=auto` with `core.eol=crlf`, `* ident`, an encoding, or `* filter=x` with a command. Another filter can then change such a file without notice.
-- **What is still owed:** if line endings are the only conversion, the next pull request takes the CR before each LF away and names the content again. The right name then proves both the file and the object, and git need not read the object again. It also finds out which encodings git knows. Until then a file with an encoding that git does not know counts as converted, although git leaves it as it is stored, and binary files, empty files and files that already have CRLF also count as converted where a rule for line endings applies to them.
+- **womm undoes line endings and `ident` itself,** while it reads the file. It takes the CR before each LF away, and puts `$Id$` where git wrote the name of the object. If the result has the name from the commit, that proves both the file and the object, and git need not read the object again.
+- **The bytes have to be the ones that git writes, and no others.** womm also applies git's rules to the result: with `text=auto` or `core.autocrlf` git leaves a file alone that is binary or has any CR, and it never writes a second CR. So a file is refused with `ErrAltered` if one CR is missing or one too many is there, if an `$Id$` was not replaced, and also if the file is exactly as git stores it although git would convert it. A test compares this with git for 49 contents under five rules, with about 20 changes to each.
+- **git is not asked to undo encodings and filters.** `git hash-object` could, but it took 12 to 16 seconds for 5,000 files with 2.38.0 and 2.43.0, and 0.3 seconds with 2.56.1. It goes by the `.gitattributes` on the disk, which can have an encoding of its own. It did not give the stored bytes back for `UTF-16BE-BOM`. And it would run the developer's `clean` commands on files that are to be tested.
+- **For these files only the stored object is compared with its name.** The section above says what follows from that. To find those with mixed line endings or an old `$Id: ...$`, womm asks `git ls-files --eol` and `git grep`, and only when a file with such a rule is not as expected.
+- **A file with an encoding that git does not know is compared.** All three versions print an error, leave the bytes as they are stored and report success. womm has git read four bytes in each encoding that it meets, once, and looks for that error. No byte sequence is valid in every encoding, so it tries two. If git ever words the error in another way, the encoding counts as known.
 - **What git does not convert is compared:** a file with the encoding UTF-8 and one whose filter has an empty command. `git check-attr` shows a file without a filter as `unspecified`, so a filter that is really named `unspecified`, `unset` or `set` does not count.
-- **womm's rule for line endings** is compared with what git does in 864 cases by a test.
+- **womm's rule for line endings** is compared with what git does in 864 cases by another test.
 - **The attributes are those that the checkout went by.** A relative `core.attributesFile` names a file of the commit, which was not on the disk when the checkout began. So womm asks git from outside the copy's files, or it would take a converted file for an altered one. The search for filters without a command does the same. A relative path that leads out of the project is refused with `ErrSetting`, because it would lead to another place from the copy.
 
 ## Paths that are not in the commit
@@ -68,7 +76,15 @@ Four files are read at a time, and more did not make it faster. womm looks at th
 | One file of 300 MB | 0.25 s | 0.5 s |
 | The same with `eol=crlf` | 0.6 s | 1.9 s |
 
-With `core.autocrlf=true` git reads every object once more. The project of this test was packed by `git fast-import`, which is slow to read. After `git repack -adf` that step took 1.4 seconds instead of 4.7. There is no number for a cold cache: the files were written a moment before, so the system still holds them.
+The table is from before womm undid line endings, when git read every object once more with `core.autocrlf=true`. Both were then measured again, one after the other on a quiet machine:
+
+| `Create` | git reads the objects again | womm undoes line endings |
+|---|---|---|
+| 50,000 files, 350 MB | 4.9 to 5.0 s | 4.9 to 5.1 s |
+| The same with `core.autocrlf=true` | 9.8 to 10.1 s | 6.4 to 6.8 s |
+| One file of 300 MB with `eol=crlf` | 1.9 s | 2.2 s |
+
+A large file takes a little longer, because womm works on one file with one processor, and names both the bytes on the disk and those without CR. There is no number for a cold cache: the files were written a moment before, so the system still holds them.
 
 `Verify` and the look for other paths were measured while other programs kept the machine busy:
 

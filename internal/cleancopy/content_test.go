@@ -152,7 +152,7 @@ func TestStoreHidesFile(t *testing.T) {
 		entries = append(entries, git.TreeEntry{Path: path})
 	}
 
-	err = confirmObjects(t.Context(), commit, source.Project, entries, nil, nil)
+	err = confirmObjects(t.Context(), commit, source.Project, repo.Git("ls-tree", "-r", "-t", "-l", "-z", commit), entries, nil, nil)
 	assertSays(t, err, `"1", "2", "3", "4", "5", "a", "link", "src/deep/b", "src/deep/c": womm's`)
 }
 
@@ -305,14 +305,16 @@ func TestWritesCRLF(t *testing.T) {
 
 			// Each file comes with an empty line before it and after it.
 			for i, content := range strings.Split(strings.TrimSuffix(string(output), "\n"), "\n\n") {
-				attributes := given[names[i]]
-				if got, want := settings.converts(&attributes), strings.Contains(content, "\r"); got != want {
-					t.Errorf("autocrlf %q, eol %q, attributes %+v: converts = %v, want %v", autocrlf, eol, attributes, got, want)
+				applied := given[names[i]]
+				if got, want := settings.writesCRLF(&applied), strings.Contains(content, "\r"); got != want {
+					t.Errorf("autocrlf %q, eol %q, attributes %+v: writesCRLF = %v, want %v", autocrlf, eol, applied, got, want)
 				}
 			}
 		}
 	}
 }
+
+func newHash(int) hash.Hash { return hashFor("") }
 
 // actingHash does something before womm reads the first byte of a file.
 type actingHash struct {
@@ -360,7 +362,7 @@ func TestFileChangesWhileItIsRead(t *testing.T) {
 	} {
 		write(t, path, "content")
 
-		_, err := readFile(ctx, top, "file", &actingHash{hashFor("")(), test.act}, make([]byte, len("content")))
+		_, err := readFile(ctx, top, "file", &actingHash{hashFor(""), test.act}, make([]byte, len("content")))
 		if !errors.Is(err, test.want) {
 			t.Errorf("%s: error = %v, want %v", name, err, test.want)
 		}
@@ -368,7 +370,7 @@ func TestFileChangesWhileItIsRead(t *testing.T) {
 
 	// This one grows as fast as womm reads it.
 	written := 0
-	growing := &growingHash{hashFor("")(), func() {
+	growing := &growingHash{hashFor(""), func() {
 		written++
 		if written < 100 {
 			write(t, path, strings.Repeat("content", written+1))
@@ -379,12 +381,12 @@ func TestFileChangesWhileItIsRead(t *testing.T) {
 		t.Errorf("error = %v after %d reads, want %v at once", err, written, errReplaced)
 	}
 
-	_, err := readFile(ctx, top, "file", &actingHash{hashFor("")(), func() { cancel(cause) }}, make([]byte, len("content")))
+	_, err := readFile(ctx, top, "file", &actingHash{hashFor(""), func() { cancel(cause) }}, make([]byte, len("content")))
 	if !errors.Is(err, cause) {
 		t.Errorf("error = %v, want the cause", err)
 	}
 
-	if _, err = readFiles(ctx, top, []git.TreeEntry{{Path: "file"}}, hashFor(""), func(_ int, err error) error { return err }); !errors.Is(err, cause) {
+	if _, err = readFiles(ctx, top, []git.TreeEntry{{Path: "file"}}, newHash, func(_ int, err error) error { return err }); !errors.Is(err, cause) {
 		t.Errorf("error = %v, want the cause", err)
 	}
 }
@@ -396,7 +398,7 @@ func TestCannotReadFile(t *testing.T) {
 	pipe(t, folder+"/pipe")
 
 	for path, want := range map[string]error{"pipe": errNotRegular, "missing": fs.ErrNotExist} {
-		_, err := readFiles(t.Context(), topOf(t, folder), []git.TreeEntry{{Path: path}}, hashFor(""), func(_ int, err error) error { return cannotRead(path, err) })
+		_, err := readFiles(t.Context(), topOf(t, folder), []git.TreeEntry{{Path: path}}, newHash, func(_ int, err error) error { return cannotRead(path, err) })
 		if !errors.Is(err, want) || !errors.Is(err, ErrAltered) {
 			t.Errorf("%s: error = %v, want %v and %v", path, err, want, ErrAltered)
 		}
@@ -408,7 +410,7 @@ func TestCannotReadFile(t *testing.T) {
 	seen, err := top.Lstat("pipe")
 	must(t, err)
 
-	if now, err := readContent(t.Context(), top.OpenFile, "pipe", seen, hashFor("")(), make([]byte, 1)); !errors.Is(err, errNotRegular) || now.mode != fs.ModeNamedPipe {
+	if now, err := readContent(t.Context(), top.OpenFile, "pipe", seen, hashFor(""), make([]byte, 1)); !errors.Is(err, errNotRegular) || now.mode != fs.ModeNamedPipe {
 		t.Errorf("readContent = %v, %v, want a pipe and %v", now, err, errNotRegular)
 	}
 
@@ -428,7 +430,7 @@ func TestCannotReadFile(t *testing.T) {
 
 	// This can be opened, and reading its first byte is such a failure.
 	if _, err := os.Lstat("/proc/self/mem"); err == nil {
-		_, err = readFiles(t.Context(), topOf(t, "/proc/self"), []git.TreeEntry{{Path: "mem"}}, hashFor(""), func(_ int, err error) error { return cannotRead("mem", err) })
+		_, err = readFiles(t.Context(), topOf(t, "/proc/self"), []git.TreeEntry{{Path: "mem"}}, newHash, func(_ int, err error) error { return cannotRead("mem", err) })
 		if !errors.Is(err, syscall.EIO) || errors.Is(err, ErrAltered) {
 			t.Errorf("error = %v, want %v alone", err, syscall.EIO)
 		}
@@ -572,7 +574,7 @@ func TestObjectsCannotBeCompared(t *testing.T) {
 
 	close(stop)
 
-	if err := confirmObjects(t.Context(), plain.commit, source.Project, nil, nil, nil); !errors.Is(err, git.ErrStopped) {
+	if err := confirmObjects(t.Context(), plain.commit, source.Project, "", nil, nil, nil); !errors.Is(err, git.ErrStopped) {
 		t.Errorf("confirmObjects = %v, want %v", err, git.ErrStopped)
 	}
 
