@@ -199,10 +199,6 @@ func (s *Subject) take(ctx context.Context, options *Options, fetch fetcher) err
 
 // readConfig loads womm.yml from the snapshot.
 func (s *Subject) readConfig(ctx context.Context, running string) (*config.Config, error) {
-	refused := func(err error) error {
-		return &ConfigError{Head: s.Decision.Head.Commit, Snapshot: s.Snapshot, Err: err}
-	}
-
 	commit := s.Snapshot.Commit
 
 	size, err := s.Store.Run(ctx, &git.Command{
@@ -215,14 +211,14 @@ func (s *Subject) readConfig(ctx context.Context, running string) (*config.Confi
 	// Git prints no number when there is no such file, which gives 0 here and an
 	// error from ReadFile.
 	if bytes, _ := strconv.ParseInt(strings.TrimSpace(string(size)), 10, 64); bytes > longestRead {
-		return nil, refused(errHuge)
+		return nil, s.refused(errHuge)
 	}
 
 	content, err := s.Store.ReadFile(ctx, commit, configFile)
 
 	for _, reason := range []error{git.ErrFileNotInCommit, git.ErrNotRegularFile} {
 		if errors.Is(err, reason) {
-			return nil, refused(reason)
+			return nil, s.refused(reason)
 		}
 	}
 
@@ -232,10 +228,14 @@ func (s *Subject) readConfig(ctx context.Context, running string) (*config.Confi
 
 	settings, err := config.Parse(content, running)
 	if err != nil {
-		return nil, refused(err)
+		return nil, s.refused(err)
 	}
 
 	return settings, nil
+}
+
+func (s *Subject) refused(err error) error {
+	return &ConfigError{Head: s.Decision.Head.Commit, Snapshot: s.Snapshot, Err: err}
 }
 
 // checkSupported looks in womm's own storage, because the project does not have
