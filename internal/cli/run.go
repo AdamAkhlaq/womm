@@ -21,13 +21,14 @@ var (
 
 // runFlags are the flags of a run.
 type runFlags struct {
-	noMark bool
+	noMark, keep bool
 	// base is nil if the flag was not given.
 	base *string
 }
 
 func (f *runFlags) addTo(flags *flag.FlagSet) {
 	onOff(flags, "no-mark", &f.noMark)
+	onOff(flags, "keep", &f.keep)
 	flags.Func("base", errBase.Error(), func(value string) error {
 		switch {
 		case f.base != nil:
@@ -99,7 +100,7 @@ func runChecks(ctx context.Context, flags *runFlags, process *Process) int {
 			}
 		})
 
-		outcome = test(ctx, subject, progress)
+		outcome = test(ctx, subject, &run.TestOptions{Keep: flags.keep, Progress: progress})
 
 		close(progress)
 	}
@@ -126,6 +127,10 @@ func runChecks(ctx context.Context, flags *runFlags, process *Process) int {
 		summary.verdict(outcome.Record, code)
 	}
 
+	if flags.keep && subject != nil {
+		summary.kept(process.Stderr, outcome)
+	}
+
 	// The exit code is about the checks, whoever reads the summary.
 	if summary.out.err != nil && !errors.Is(summary.out.err, syscall.EPIPE) {
 		report(process.Stderr, "could not write all of the summary: %v. Check where the output is being sent. The exit code still says how the run ended.\n", summary.out.err)
@@ -135,10 +140,10 @@ func runChecks(ctx context.Context, flags *runFlags, process *Process) int {
 }
 
 // test tests the subject and gives up its lock, also after a panic.
-func test(ctx context.Context, subject *run.Subject, progress chan<- engine.Result) (outcome *run.Outcome) {
+func test(ctx context.Context, subject *run.Subject, options *run.TestOptions) (outcome *run.Outcome) {
 	defer func() { release(subject, outcome) }()
 
-	return subject.Test(ctx, &run.TestOptions{Progress: progress})
+	return subject.Test(ctx, options)
 }
 
 // release gives up a lock. The outcome is nil after a panic.
