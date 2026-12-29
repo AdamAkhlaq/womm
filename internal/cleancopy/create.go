@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/snapshot"
@@ -58,7 +59,8 @@ type Source struct {
 // work in the copy, ErrCheckout, ErrMalformedCommit, ErrIncomplete, ErrAltered or
 // ErrClash when the files are not all there as in the commit, and those of
 // snapshot.Store.Exact when the project has lost some of the commit. It then
-// removes what it had made, also when the context has ended. If womm is killed
+// removes what it had made, also when the context has ended or something that git
+// started is still running, which git.ErrStillRunning says. If womm is killed
 // instead, a later Create does that, but not while a git command of the killed
 // womm is still running.
 //
@@ -100,7 +102,23 @@ func stopped(ctx context.Context, err error) error {
 		return err
 	}
 
-	return fmt.Errorf("womm was stopped before its clean copy was ready: %w. The next run makes a new one", context.Cause(ctx))
+	reason := fmt.Errorf("womm was stopped before its clean copy was ready: %w. The next run makes a new one", context.Cause(ctx))
+
+	switch {
+	case errors.Is(err, git.ErrStillRunning):
+		return fmt.Errorf("%w\n%w", reason, err)
+	case errors.Is(err, git.ErrStopped):
+		return &stoppedError{reason}
+	default:
+		return reason
+	}
+}
+
+// stoppedError is git.ErrStopped too, without its words, which say the same.
+type stoppedError struct{ error }
+
+func (e *stoppedError) Unwrap() []error {
+	return []error{e.error, git.ErrStopped}
 }
 
 // read lists the files of a snapshot. It refuses one without a full hash.
@@ -226,12 +244,21 @@ func (s *Source) initialise(ctx context.Context, commit string, repository *git.
 	}
 	defer func() { _ = file.Close() }()
 
-	shallow, err := io.ReadAll(io.LimitReader(file, maxFile))
+	facts, err := file.Stat()
 	if err != nil {
 		return err
 	}
 
-	if len(shallow) == maxFile {
+	var shallow []byte
+	if facts.Size() < maxFile {
+		shallow, err = io.ReadAll(io.LimitReader(file, maxFile))
+	}
+
+	if err != nil {
+		return err
+	}
+
+	if facts.Size() >= maxFile || len(shallow) == maxFile {
 		return fmt.Errorf("%q has 100 MiB or more, and womm reads less. `git fetch --unshallow` in the project does away with it", path)
 	}
 
@@ -300,7 +327,7 @@ func (o *observation) confirm(ctx context.Context, commit string, repository *gi
 	defer func() { _ = top.Close() }()
 
 	// These come before git runs again.
-	if err := confirmPlain(top, maxEntries, maxDepth); err != nil {
+	if err := confirmPlain(ctx, top, maxEntries, maxDepth); err != nil {
 		return err
 	}
 
@@ -317,7 +344,7 @@ func (o *observation) confirm(ctx context.Context, commit string, repository *gi
 
 // confirmPlain refuses everything in the copy's .git but files and real folders.
 // Git would wait for ever on a named pipe, and could write through a link.
-func confirmPlain(top *os.Root, most, deepest int) error {
+func confirmPlain(ctx context.Context, top *os.Root, most, deepest int) error {
 	if err := confirmFolders(top, ".git/", make(map[string]bool)); err != nil {
 		return err
 	}
@@ -327,6 +354,10 @@ func confirmPlain(top *os.Root, most, deepest int) error {
 	for folders := []string{".git"}; len(folders) > 0; {
 		folder := folders[len(folders)-1]
 		folders = folders[:len(folders)-1]
+
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
 
 		if strings.Count(folder, "/") >= deepest {
 			return fmt.Errorf("%q is in more than %d folders: %w", shorten(folder), deepest, ErrAltered)
@@ -362,7 +393,9 @@ func confirmPlain(top *os.Root, most, deepest int) error {
 
 // namesIn lists a folder, but not more than the given number of names.
 func namesIn(top *os.Root, folder string, most int) ([]string, error) {
-	opened, err := top.Open(folder)
+	// Something else can be there by now. Without these flags a named pipe would
+	// make womm wait.
+	opened, err := top.OpenFile(folder, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -495,6 +528,10 @@ func (d abilities) match(mode string, found fs.FileMode) bool {
 // explain says why a checkout failed, as far as womm can find out for itself.
 // Git gives every reason the same exit code and only words tell them apart.
 func (s *Source) explain(ctx context.Context, commit string, err error) error {
+	if isStop(err) {
+		return err
+	}
+
 	// An object can vanish after the snapshot was taken.
 	if _, lost := s.Store.Exact(ctx, commit); lost != nil {
 		return lost

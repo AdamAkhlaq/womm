@@ -47,7 +47,7 @@ func (s *Source) conversion(ctx context.Context, entries []git.TreeEntry) (*conv
 
 	// HEAD, for one, is another commit in the project than in a new checkout.
 	if tree := values[attributesTree]; tree != "" {
-		return nil, fmt.Errorf("attr.tree is %q, which can name something else in womm's clean copy than in the project. Put its rules in `.gitattributes` or in the project's `info/attributes`, and remove attr.tree or set it to nothing: %w", shorten(tree), ErrSetting)
+		return nil, fmt.Errorf("attr.tree is %q, which can name something else in womm's clean copy than in the project. Put its rules in `.gitattributes` or in the project's `info/attributes`, and turn attr.tree off for this project with `git config --local attr.tree \"\"`: %w", shorten(tree), ErrSetting)
 	}
 
 	if values[attributesFile] != "" {
