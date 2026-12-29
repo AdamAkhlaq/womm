@@ -10,18 +10,27 @@ import (
 func TestHelp(t *testing.T) {
 	t.Parallel()
 
-	for _, arg := range []string{"--help", "-h"} {
-		t.Run(arg, func(t *testing.T) {
+	tests := []struct {
+		args string
+		want string
+	}{
+		{"--help", "womm - Works On My Machine"},
+		{"-h", "womm - Works On My Machine"},
+		{"logs --help", "womm logs - show the output of the last run in this folder"},
+		{"logs unit -h", "womm logs - show the output of the last run in this folder"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.args, func(t *testing.T) {
 			t.Parallel()
 
 			var stdout, stderr bytes.Buffer
-			if code := Main([]string{arg}, &stdout, &stderr); code != 0 {
+			if code := Main(t.Context(), strings.Fields(tt.args), &Process{Stdout: &stdout, Stderr: &stderr}); code != 0 {
 				t.Errorf("exit code %d, want 0", code)
 			}
 
 			firstLine, _, _ := strings.Cut(stdout.String(), "\n")
-			if want := "womm - Works On My Machine"; firstLine != want {
-				t.Errorf("first line %q, want %q", firstLine, want)
+			if firstLine != tt.want {
+				t.Errorf("first line %q, want %q", firstLine, tt.want)
 			}
 
 			if stderr.Len() > 0 {
@@ -35,7 +44,7 @@ func TestVersion(t *testing.T) {
 	t.Parallel()
 
 	var stdout, stderr bytes.Buffer
-	if code := Main([]string{"--version"}, &stdout, &stderr); code != 0 {
+	if code := Main(t.Context(), []string{"--version"}, &Process{Stdout: &stdout, Stderr: &stderr}); code != 0 {
 		t.Errorf("exit code %d, want 0", code)
 	}
 
@@ -55,19 +64,24 @@ func TestUsageErrors(t *testing.T) {
 		name    string
 		args    []string
 		problem string
+		help    string
 	}{
-		{"no arguments", nil, "cannot run checks yet"},
-		{"unknown flag", []string{"--nope"}, "-nope"},
-		{"unknown command", []string{"nope"}, `unexpected argument "nope"`},
-		{"argument after a flag", []string{"--version", "nope"}, `unexpected argument "nope"`},
-		{"invalid flag value", []string{"--version=nope"}, "nope"},
+		{"no arguments", nil, "cannot run checks yet", "`womm --help`"},
+		{"unknown flag", []string{"--nope"}, "-nope", "`womm --help`"},
+		{"unknown command", []string{"nope"}, `unknown command "nope"`, "`womm --help`"},
+		{"argument after a flag", []string{"--version", "nope"}, `unexpected argument "nope"`, "`womm --help`"},
+		{"command after a flag", []string{"--version", "logs"}, `unexpected argument "logs"`, "`womm --help`"},
+		{"invalid flag value", []string{"--version=nope"}, "nope", "`womm --help`"},
+		{"unknown flag of a command", []string{"logs", "--nope"}, "-nope", "`womm logs --help`"},
+		{"unknown flag after a name", []string{"logs", "unit", "--nope"}, "-nope", "`womm logs --help`"},
+		{"two names", []string{"logs", "unit", "lint"}, `unexpected argument "lint"`, "`womm logs --help`"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
 			var stdout, stderr bytes.Buffer
-			if code := Main(tt.args, &stdout, &stderr); code != 2 {
+			if code := Main(t.Context(), tt.args, &Process{Stdout: &stdout, Stderr: &stderr}); code != 2 {
 				t.Errorf("exit code %d, want 2", code)
 			}
 
@@ -75,7 +89,7 @@ func TestUsageErrors(t *testing.T) {
 				t.Errorf("unexpected standard output: %q", stdout.String())
 			}
 
-			for _, want := range []string{tt.problem, "womm --help"} {
+			for _, want := range []string{tt.problem, tt.help} {
 				if !strings.Contains(stderr.String(), want) {
 					t.Errorf("standard error %q does not contain %q", stderr.String(), want)
 				}
@@ -84,17 +98,19 @@ func TestUsageErrors(t *testing.T) {
 	}
 }
 
-type failingWriter struct{}
+type failingWriter struct {
+	failure error
+}
 
-func (failingWriter) Write([]byte) (int, error) {
-	return 0, errors.New("disk full")
+func (w failingWriter) Write([]byte) (int, error) {
+	return 0, w.failure
 }
 
 func TestOutputCannotBeWritten(t *testing.T) {
 	t.Parallel()
 
 	var stderr bytes.Buffer
-	if code := Main([]string{"--version"}, failingWriter{}, &stderr); code != 4 {
+	if code := Main(t.Context(), []string{"--version"}, &Process{Stdout: failingWriter{errors.New("disk full")}, Stderr: &stderr}); code != 4 {
 		t.Errorf("exit code %d, want 4", code)
 	}
 
