@@ -257,27 +257,99 @@ func (c *conversion) checkFilters(ctx context.Context, repository *git.Repositor
 		return nil
 	}
 
-	var paths strings.Builder
-
-	for _, entry := range entries {
-		if strings.HasPrefix(entry.Mode, "100") {
-			paths.WriteString(entry.Path + "\x00")
-		}
-	}
-
-	output, err := repository.Run(ctx, &git.Command{Args: []string{"check-attr", "--cached", "--stdin", "-z", "filter"}, Stdin: []byte(paths.String())})
+	given, err := attributesOf(ctx, repository, entries)
 	if err != nil {
 		return err
 	}
 
-	// Each file gives its path, the name of the attribute, and its value.
-	for fields := range slices.Chunk(strings.Split(string(output), "\x00"), 3) {
-		if len(fields) == 3 && unusable[fields[2]] {
-			return fmt.Errorf("%q has the filter %q: %w", fields[0], fields[2], ErrFilter)
+	for _, entry := range entries {
+		if filter := given[entry.Path].filter; isFile(entry) && unusable[filter] {
+			return fmt.Errorf("%q has the filter %q: %w", entry.Path, filter, ErrFilter)
 		}
 	}
 
 	return nil
+}
+
+// attributes are those that decide how a checkout converts a file.
+type attributes struct{ filter, encoding, ident, text, crlf, eol string }
+
+func isFile(entry git.TreeEntry) bool { return strings.HasPrefix(entry.Mode, "100") }
+
+// attributesOf asks git for the attributes that the checkout went by, for the
+// files among these entries.
+func attributesOf(ctx context.Context, repository *git.Repository, entries []git.TreeEntry) (map[string]attributes, error) {
+	var paths strings.Builder
+
+	for _, entry := range entries {
+		if isFile(entry) {
+			paths.WriteString(entry.Path + "\x00")
+		}
+	}
+
+	given := make(map[string]attributes)
+	if paths.Len() == 0 {
+		return given, nil
+	}
+
+	// The commit's own files were not on the disk yet when the checkout began. So
+	// git must not find one now that core.attributesFile names, and runs outside
+	// the working tree.
+	outside := *repository
+	outside.Root = ""
+
+	output, err := outside.Run(ctx, &git.Command{
+		Args:  []string{"check-attr", "--cached", "--stdin", "-z", "filter", "working-tree-encoding", "ident", "text", "crlf", "eol"},
+		Stdin: []byte(paths.String()),
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	// Each attribute of a file gives the path, its own name and its value.
+	for f := range slices.Chunk(strings.Split(string(output), "\x00"), 6*3) {
+		if len(f) == 6*3 {
+			given[f[0]] = attributes{f[2], f[5], f[8], f[11], f[14], f[17]}
+		}
+	}
+
+	return given, nil
+}
+
+// converts says whether git may write a file with other bytes than it stores.
+func (c *conversion) converts(given *attributes) bool {
+	filter := "filter." + given.filter
+	hasFilter := c.values[filter+".smudge"] != "" || c.values[filter+".process"] != ""
+	hasEncoding := !slices.Contains([]string{"", "unspecified", "unset", "set"}, given.encoding)
+
+	return hasFilter || hasEncoding || given.ident == "set" || c.writesCRLF(given)
+}
+
+// writesCRLF says whether git may change line endings, by the rules of git's
+// convert.c for a system on which lines end with LF.
+func (c *conversion) writesCRLF(given *attributes) bool {
+	text := given.text
+	if text == "unspecified" {
+		text = given.crlf
+	}
+
+	switch {
+	case text == "unset" || given.eol == "lf":
+		return false
+	case given.eol == "crlf":
+		return true
+	case text == "input":
+		return false
+	}
+
+	switch strings.ToLower(c.values["core.autocrlf"]) {
+	case "input":
+		return false
+	case "", "false", "no", "off", "0":
+		return (text == "set" || text == "auto") && strings.EqualFold(c.values["core.eol"], "crlf")
+	default:
+		return true
+	}
 }
 
 // isOn reads a setting that is on or off, and on when nothing sets it.

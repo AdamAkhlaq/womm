@@ -64,8 +64,7 @@ So when `Create` returns there is no special file and no link anywhere in the co
 
 Whether modes count when womm looks at the files is what git found out about the disk, read from the copy's own configuration before the checkout. No setting of the developer's, in a file or in the environment, turns that off. For links the developer's `core.symlinks` counts, because git goes by it and writes files instead of links.
 
-What stays open until the content is compared with the commit, with `Create` succeeding:
+What stays open, with `Create` succeeding:
 
 - Other ordinary files in `.git`. Tools such as git-lfs keep some there. `http-alternates` is one that git reads only for a server that it fetches from, so it does no harm.
-- A changed file, another target for a link, and a file that is not in the commit.
-- A named pipe or a link at a path that is not in the commit. A pipe at `src/.gitattributes` made `git commit` in a check wait for ever.
+- Any path that is not in the commit, until the pull request that adds `Verify`. A pipe at `src/.gitattributes` made `git commit` in a check wait for ever.

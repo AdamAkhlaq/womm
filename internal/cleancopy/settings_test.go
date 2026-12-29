@@ -175,6 +175,7 @@ func commitKinds(repo *gittest.Repo) {
 	add("named.id", "100644", "$Id$\n")
 	add("zero.auto", "100644", "one\n\x00two\n")
 	add("rules", "100644", "*.extra text eol=crlf\n")
+	add("no-text", "100644", "* -text\n")
 
 	repo.GitInput([]byte(stream.String()), "fast-import", "--quiet")
 }
@@ -349,6 +350,10 @@ func TestFilesAreAsInWorktree(t *testing.T) {
 			t.Helper()
 			write(t, filepath.Join(repo.Dir(), "rules"), "*.extra text eol=crlf\n")
 			repo.Git("config", "core.attributesFile", "./rules")
+		},
+		// It is on the disk when womm looks, and was not when git looked.
+		"attributes file in the commit that converts nothing": func(_ *testing.T, repo *gittest.Repo) {
+			configure(t, repo, "[core]\n\tautocrlf = true\n\tattributesFile = no-text\n")
 		},
 		"project wins over the developer": func(_ *testing.T, repo *gittest.Repo) {
 			repo.Git("config", "--global", "core.autocrlf", "true")
@@ -966,7 +971,7 @@ func TestUnusableFilterThatNothingUses(t *testing.T) {
 	head := repo.Commit("a link is never filtered")
 	// Only the attributes of the commit count.
 	configure(t, repo, "[filter \"changing\"]\n\tsmudge = \"mkdir -p src; echo '* filter=missing' >src/.gitattributes; cat\"\n")
-	configure(t, repo, "[filter \"missing\"]\n\trequired = true\n")
+	configure(t, repo, "[filter \"missing\"]\n\trequired = true\n[filter \"\"]\n\trequired = true\n")
 
 	_ = created(t, sourceOf(t, repo), head)
 }

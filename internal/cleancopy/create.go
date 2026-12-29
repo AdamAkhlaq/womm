@@ -55,15 +55,15 @@ type Source struct {
 //
 // Besides the errors of Claim it returns ErrSnapshot when the snapshot does not
 // agree with itself, ErrSetting or ErrFilter when the project's settings do not
-// work in the copy, ErrCheckout, ErrMalformedCommit, ErrIncomplete, ErrAltered or
-// ErrClash when the files are not all there as in the commit, and those of
-// snapshot.Store.Exact when the project has lost some of the commit. It then
-// removes what it had made, also when the context has ended or something that git
-// started is still running, which git.ErrStillRunning says. If womm is killed
+// work in the copy, ErrCheckout, ErrMalformedCommit, ErrIncomplete, ErrAltered,
+// ErrClash or ErrDamaged when the files are not all there as in the commit, and
+// those of snapshot.Store.Exact when the project has lost some of the commit. It
+// then removes what it had made, also when the context has ended or something that
+// git started is still running, which git.ErrStillRunning says. If womm is killed
 // instead, a later Create does that, but not while a git command of the killed
 // womm is still running.
 //
-// It does not notice an object whose content does not match its name.
+// It does not notice a path that is not in the commit.
 func Create(ctx context.Context, source *Source, tested snapshot.Snapshot) (*Copy, error) {
 	entries, err := source.read(ctx, tested)
 	if err != nil {
@@ -186,11 +186,20 @@ func (s *Source) fill(ctx context.Context, commit string, entries []git.TreeEntr
 
 	folder.reached("checked out")
 
-	if err := before.confirm(ctx, commit, repository, top, entries); err != nil {
+	if confirmErr := before.confirm(ctx, commit, repository, top, entries); confirmErr != nil {
+		return s.explain(ctx, commit, confirmErr)
+	}
+
+	if filterErr := carried.checkFilters(ctx, repository, entries); filterErr != nil {
+		return filterErr
+	}
+
+	folder.written, err = before.confirmContent(ctx, commit, repository, top, entries, carried)
+	if err != nil {
 		return s.explain(ctx, commit, err)
 	}
 
-	return carried.checkFilters(ctx, repository, entries)
+	return nil
 }
 
 // confirmIndex makes sure that git read from the commit what it lists.
