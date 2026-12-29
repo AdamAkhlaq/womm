@@ -614,7 +614,7 @@ func (c *commands) stopGit(t *testing.T, step string) {
 }
 
 // stopAtFirst stops womm before it removes what an earlier run left: by the context,
-// by the channel, and then by both.
+// by the channel, and then by both. What cannot be removed is a warning each time.
 func stopAtFirst(t *testing.T, c *commands) {
 	t.Helper()
 
@@ -622,36 +622,60 @@ func stopAtFirst(t *testing.T, c *commands) {
 	c.options.StopNow = stop
 	subject := c.choose(t)
 	path := ask(t, subject.Storage.CopyPath)
+	folder := filepath.Dir(path)
 
 	ended, cancel := context.WithCancelCause(t.Context())
 	cancel(errEnded)
 
-	interrupt := func(ctx context.Context, there, stays bool) {
+	// interrupt wants a warning with the text, or none and no copy.
+	interrupt := func(ctx context.Context, want string) {
 		t.Helper()
-
-		if there {
-			if err := errors.Join(os.MkdirAll(path, 0o700), os.WriteFile(filepath.Join(path, "old.env"), nil, 0o600)); err != nil {
-				t.Fatal(err)
-			}
-		}
 
 		outcome := c.test(t, ctx, subject, &run.TestOptions{}, 130)
 		c.sawNothing(t, outcome)
-		assertCopy(t, subject.Storage, stays)
+		assertCopy(t, subject.Storage, want != "")
 
-		text := fmt.Sprint(outcome.Warnings)
-		if warned := strings.Contains(text, "The next run") && strings.Contains(text, "secrets"); warned != stays || len(outcome.Warnings) > 1 || !stays && len(outcome.Warnings) > 0 {
-			t.Errorf("there was a copy: %t: warnings = %v, want one about the old copy: %t", there, outcome.Warnings, stays)
+		if len(outcome.Warnings) > 1 || (len(outcome.Warnings) == 1) != (want != "") {
+			t.Fatalf("warnings = %v, want one that says %q, or none for none", outcome.Warnings, want)
+		}
+
+		if text := fmt.Sprint(outcome.Warnings); want != "" && (!strings.Contains(text, want) || !strings.Contains(text, "secrets")) {
+			t.Errorf("warnings = %s, want %q and the secrets", text, want)
+		}
+	}
+	old := func() {
+		t.Helper()
+
+		if err := errors.Join(os.MkdirAll(path, 0o700), os.WriteFile(filepath.Join(path, "old.env"), nil, 0o600)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Not even root removes a copy when their folder is a link.
+	stuck := func(ctx context.Context) {
+		t.Helper()
+		old()
+
+		if err := errors.Join(os.Rename(folder, folder+"-moved"), os.Symlink(folder+"-moved", folder)); err != nil {
+			t.Fatal(err)
+		}
+
+		interrupt(ctx, cleancopy.ErrLinkedFolder.Error())
+
+		if err := errors.Join(os.Remove(folder), os.Rename(folder+"-moved", folder)); err != nil {
+			t.Fatal(err)
 		}
 	}
 
-	interrupt(ended, true, false)
+	stuck(ended)
+	interrupt(ended, "")
 	close(stop)
-	interrupt(t.Context(), true, false)
-	interrupt(ended, false, false)
+	stuck(t.Context())
+	interrupt(t.Context(), "")
+	interrupt(ended, "")
+	old()
 
 	subject.Config.Copy = nil
-	interrupt(ended, true, true)
+	interrupt(ended, "The next run")
 }
 
 // notHidden has the exclude file fail, once the copy has been made.
@@ -753,7 +777,8 @@ func stoppedOnce(t *testing.T, c *commands) {
 	}
 }
 
-// The second stop comes while a command of after runs.
+// The second stop comes while a command of after runs. There are no copied files, so
+// the warning names no secrets.
 func stoppedTwice(t *testing.T, c *commands) {
 	t.Helper()
 
@@ -761,6 +786,7 @@ func stoppedTwice(t *testing.T, c *commands) {
 	stop := make(chan struct{})
 	c.options.StopNow = stop
 	subject := c.choose(t)
+	subject.Config.Copy = nil
 
 	ctx, cancel := context.WithCancelCause(t.Context())
 	defer cancel(nil)
@@ -780,8 +806,8 @@ func stoppedTwice(t *testing.T, c *commands) {
 	outcome := c.test(t, ctx, subject, &run.TestOptions{}, 130)
 	assertCopy(t, subject.Storage, true)
 
-	if len(outcome.Warnings) != 1 || !strings.Contains(outcome.Warnings[0].Error(), "The next run") {
-		t.Errorf("warnings = %v, want that the next run removes the copy", outcome.Warnings)
+	if len(outcome.Warnings) != 1 || !strings.Contains(outcome.Warnings[0].Error(), "The next run") || strings.Contains(outcome.Warnings[0].Error(), "secrets") {
+		t.Errorf("warnings = %v, want only that the next run removes the copy", outcome.Warnings)
 	}
 
 	if c.saw("after.finished") {
