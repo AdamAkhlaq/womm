@@ -746,6 +746,45 @@ func TestInsideEachOther(t *testing.T) {
 	}
 }
 
+// Another program moves a link above one of the two folders after they were compared.
+func TestLinkMovedAfterTheComparison(t *testing.T) {
+	t.Parallel()
+
+	for name, move := range map[string]func(c *Cache, p places, link string) error{
+		"above the caches": func(c *Cache, p places, link string) error {
+			c.Folder = link + "/to"
+
+			return os.Mkdir(p.from+"/to", 0o700)
+		},
+		"above the copy": func(c *Cache, p places, link string) error {
+			c.Copy = link + "/from"
+
+			return errors.Join(os.Mkdir(p.from+"/from", 0o700), os.Mkdir(p.from+"/from/node_modules", 0o700), os.WriteFile(p.from+"/from/node_modules/wrong", nil, 0o600))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			c, p := caching(t)
+			link := p.outside + "/link"
+			must(t, os.Symlink(filepath.Dir(p.to), link), move(c, p, link))
+
+			c.reached = func(point string) {
+				if point == "places compared" {
+					must(t, os.Remove(link), os.Symlink(p.from, link))
+				}
+			}
+
+			gittest.AssertUnchanged(t, p.from, func() { c.mustSave(t) })
+			assertKeys(t, p.to, key)
+
+			if _, err := os.Lstat(p.to + "/" + key + "/" + contentName + "/node_modules/wrong"); err == nil {
+				t.Error("the cache holds what is in another folder")
+			}
+		})
+	}
+}
+
 func TestCapitalsLeadToTheSameFolder(t *testing.T) {
 	t.Parallel()
 

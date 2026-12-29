@@ -125,11 +125,14 @@ func (c *Cache) Save(ctx context.Context) (Saved, error) {
 		return Saved{Why: `"cache" lists nothing`}, nil
 	}
 
-	if err := c.checkPlaces(ctx); err != nil {
-		return Saved{}, err
+	folder, copied, err := c.checkPlaces()
+	if err != nil {
+		return Saved{}, fmt.Errorf("womm saved no setup cache, because %w", err)
 	}
 
-	saved, err := c.save(ctx)
+	c.reached("places compared")
+
+	saved, err := c.save(ctx, folder, copied)
 	if err != nil {
 		return saved, c.cannotSave(ctx, err)
 	}
@@ -137,8 +140,8 @@ func (c *Cache) Save(ctx context.Context) (Saved, error) {
 	return saved, nil
 }
 
-func (c *Cache) save(ctx context.Context) (Saved, error) {
-	caches, err := openTop(c.Folder)
+func (c *Cache) save(ctx context.Context, folder, copied string) (Saved, error) {
+	caches, err := openTop(folder)
 	if err != nil {
 		return Saved{}, err
 	}
@@ -151,7 +154,7 @@ func (c *Cache) save(ctx context.Context) (Saved, error) {
 
 	name := unfinishedName()
 
-	saved, err := c.build(ctx, caches, name)
+	saved, err := c.build(ctx, caches, copied, name)
 	if err == nil && saved.Why == "" {
 		var old string
 
@@ -205,8 +208,8 @@ func (c *Cache) publish(ctx context.Context, caches *os.Root, name string) (stri
 }
 
 // build makes a whole cache under a name that no reader takes for one.
-func (c *Cache) build(ctx context.Context, caches *os.Root, name string) (Saved, error) {
-	from, err := openTop(c.Copy)
+func (c *Cache) build(ctx context.Context, caches *os.Root, copied, name string) (Saved, error) {
+	from, err := openTop(copied)
 	if err != nil {
 		return Saved{}, &failure{path: ".", cause: reason(err)}
 	}
