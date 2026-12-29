@@ -151,15 +151,16 @@ func oracle(list *pattern.List, files, folders, leaveOut []string) []string {
 	return slices.Compact(want)
 }
 
+// someEntries match some of the paths that are made of a, b and c.
+var someEntries = []string{
+	"a", "a/", "a/**", "*", "a/*", "**/a", "**/b", "**/b/", "a/b", "a/*/c", "**/c/**", "?", "[ab]/c", "b/c/a", "**",
+	"!a", "!a/", "!a/*", "!**/b", "!a/b", "!*", "!**/c/**", "!b/**", "!a/**/c", "!?/b", "!.git",
+}
+
 func TestRandomTrees(t *testing.T) {
 	t.Parallel()
 
 	const trees = 40
-
-	entries := []string{
-		"a", "a/", "a/**", "*", "a/*", "**/a", "**/b", "a/b", "a/*/c", "**/c/**", "?", "[ab]/c", "b/c/a", "**",
-		"!a", "!a/", "!a/*", "!**/b", "!a/b", "!*", "!**/c/**", "!b/**", "!a/**/c", "!?/b", "!.git",
-	}
 
 	random := rand.New(rand.NewPCG(1, 2)) //nolint:gosec // The same trees every time.
 
@@ -196,7 +197,7 @@ func TestRandomTrees(t *testing.T) {
 		}
 
 		for range 1 + random.IntN(4) {
-			chosen = append(chosen, entries[random.IntN(len(entries))])
+			chosen = append(chosen, someEntries[random.IntN(len(someEntries))])
 		}
 
 		c, err := choose(chosen, leaveOut)

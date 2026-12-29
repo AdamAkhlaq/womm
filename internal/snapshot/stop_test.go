@@ -273,6 +273,7 @@ exec '`+installed+`' "$@"
 `)
 
 	var group sync.WaitGroup
+	defer group.Wait()
 
 	for at, name := range map[string]string{
 		" refs/remotes/origin/main^": "main",
@@ -298,8 +299,6 @@ exec '`+installed+`' "$@"
 			}
 		})
 	}
-
-	group.Wait()
 }
 
 func TestFetchBaseWhenProjectMoves(t *testing.T) {

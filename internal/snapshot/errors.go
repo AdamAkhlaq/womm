@@ -35,6 +35,13 @@ var (
 	// ErrNoSharedHistory means that a commit and its base have no common ancestor,
 	// or that the project is too shallow to find it.
 	ErrNoSharedHistory = errors.New("git cannot find the history that both have in common, so it cannot merge them. If the project is a shallow clone, made with --depth, run `git fetch --unshallow origin` in it and try again. Otherwise check that the base is the right one, or use --base none to test the commit exactly as it is")
+	// ErrNotTakenIn means that git could not take in the working files.
+	ErrNotTakenIn = errors.New("git could not take in the working files as they are. Correct what git reports, or have git ignore the file, and try again")
+	// ErrLFSFile means that git had to read a file that belongs to Git LFS.
+	ErrLFSFile = errors.New("a working file belongs to Git LFS, as the attribute `filter=lfs` says, and womm cannot test such files. Take `filter=lfs` off its line in .gitattributes, so that git itself stores the file, and try again. If the repository needs Git LFS, run its checks in cloud CI instead")
+	// ErrNestedRepository means that an untracked folder is a repository of its
+	// own.
+	ErrNestedRepository = errors.New("this untracked folder is a git repository of its own, so git would record which commit it is at and not its files. If the checks do not need it, add it to .gitignore, or to .git/info/exclude to ignore it only here. If they do, add its files without its .git. Then try again")
 
 	errNoOrigin       = errors.New("the project has no remote called origin with an address. Add one with `git remote add origin` and the address")
 	errNoFolder       = errors.New("womm could not make the folder that it fetches in. Make sure that you may write where it lies and that the disk is not full, then try again")
