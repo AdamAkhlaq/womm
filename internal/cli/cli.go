@@ -80,43 +80,50 @@ func Main(ctx context.Context, args []string, process *Process) int {
 // it also accepts flags after them, up to an argument "--" that is not the value
 // of a flag.
 func parse(flags *flag.FlagSet, args []string) (names []string, err error) {
-	flags.SetOutput(io.Discard)
-
 	for len(args) > 0 {
-		switch {
-		case args[0] == "--":
-			return append(names, args[1:]...), nil
-		case !strings.HasPrefix(args[0], "-") || args[0] == "-":
-			names, args = append(names, args[0]), args[1:]
+		arg := args[0]
+		args = args[1:]
+
+		if arg == "--" {
+			return append(names, args...), nil
+		}
+
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			names = append(names, arg)
 
 			continue
 		}
 
-		size := 1
-		if takesNext(flags, args[0]) {
-			size = min(2, len(args))
+		name, value, given := strings.Cut(strings.TrimPrefix(arg[1:], "-"), "=")
+		found := flags.Lookup(name)
+
+		switch {
+		case name == "help" || name == "h":
+			return nil, flag.ErrHelp
+		case found == nil:
+			return nil, fmt.Errorf("there is no flag %q", arg)
+		case isOnOff(found) && given:
+			return nil, fmt.Errorf("--%s takes no value. Give it as --%[1]s alone", name)
+		case isOnOff(found):
+			value = "true"
+		case !given && len(args) == 0:
+			return nil, fmt.Errorf("--%s has no value: %s", name, found.Usage)
+		case !given:
+			value, args = args[0], args[1:]
 		}
 
-		if err := flags.Parse(args[:size]); err != nil {
-			return nil, err
+		if err := found.Value.Set(value); err != nil {
+			return nil, fmt.Errorf("--%s: %w", name, err)
 		}
-
-		args = args[size:]
 	}
 
 	return names, nil
 }
 
-// takesNext reports whether the value of a flag is the argument after it.
-func takesNext(flags *flag.FlagSet, arg string) bool {
-	found := flags.Lookup(strings.TrimPrefix(arg[1:], "-"))
-	if found == nil {
-		return false
-	}
+func isOnOff(found *flag.Flag) bool {
+	value, ok := found.Value.(interface{ IsBoolFlag() bool })
 
-	onOff, ok := found.Value.(interface{ IsBoolFlag() bool })
-
-	return !ok || !onOff.IsBoolFlag()
+	return ok && value.IsBoolFlag()
 }
 
 func printResult(stdout, stderr io.Writer, text string) int {

@@ -3,6 +3,7 @@ package cigate
 import (
 	"fmt"
 	"os/exec"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -12,7 +13,12 @@ const (
 	testJob         = "test"
 	testFlags       = "-race -shuffle=on -timeout 7m"
 	unlessCancelled = "${{ !cancelled() }}"
+	eachRunner      = "${{ matrix.os }}"
 )
+
+// goSettings finds what a script can use to change what the go commands after it
+// do. Such a change does not show in the stand-in for go.
+var goSettings = regexp.MustCompile(`GITHUB_ENV|GITHUB_PATH|GOFLAGS|GOENV|GOWORK|\bgo\s+env\b`)
 
 func TestEveryPackageIsTested(t *testing.T) {
 	t.Parallel()
@@ -35,8 +41,7 @@ func TestEveryPackageIsTested(t *testing.T) {
 		module, packages = root, append(packages, name)
 	}
 
-	tests := parse(t, readWorkflows(t)[gateFile]).Jobs[testJob]
-	for _, problem := range checkTests(t, tests.Steps, module, packages) {
+	for _, problem := range checkTests(t, parse(t, readWorkflows(t)[gateFile]), module, packages) {
 		t.Error(problem)
 	}
 }
@@ -45,8 +50,15 @@ func TestCheckTestsFindsEachWeakness(t *testing.T) {
 	t.Parallel()
 
 	const sound = `
+defaults:
+  run:
+    shell: bash
 jobs:
   test:
+    strategy:
+      matrix:
+        os: [ubuntu-1, macos-2]
+    runs-on: ${{ matrix.os }}
     steps:
       - run: go build ./...
       - name: one
@@ -58,23 +70,24 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           all=$(go list ./...)
-          others=$(grep -vxE '.*/internal/(a|b|c)' <<< "$all")
-          go test -race -shuffle=on -timeout 7m $others
+          others=$(grep -vxE 'host/m/internal/(a|b|c)' <<< "$all")
+          go test -race -shuffle=on -timeout 7m ${others:?none}
 `
 
-	packages := []string{"host/m/cmd", "host/m/internal/a", "host/m/internal/a/deep", "host/m/internal/b", "host/m/internal/c", "host/m/other/internal"}
+	packages := []string{"host/m/cmd", "host/m/internal/a", "host/m/internal/a/deep", "host/m/internal/b", "host/m/internal/c", "host/m/internal/x/internal/a", "host/m/other"}
 
 	check := func(t *testing.T, content string) []string {
 		t.Helper()
 
-		return checkTests(t, parse(t, []byte(content)).Jobs[testJob].Steps, "host/m", packages)
+		return checkTests(t, parse(t, []byte(content)), "host/m", packages)
 	}
 
 	if problems := check(t, sound); len(problems) > 0 {
 		t.Fatalf("the sound steps were rejected: %q", problems)
 	}
 
-	if problems := check(t, "jobs:\n  test:\n    steps:\n      - run: go test -race -shuffle=on -timeout 7m ./...\n"); len(problems) > 0 {
+	start, _, _ := strings.Cut(sound, "      - run:")
+	if problems := check(t, start+"      - run: go test -race -shuffle=on -timeout 7m ./...\n"); len(problems) > 0 {
 		t.Fatalf("a single step for every package was rejected: %q", problems)
 	}
 
@@ -84,21 +97,41 @@ jobs:
 		{"package in no step", " ./internal/b ./internal/c", " ./internal/b", `test "host/m/internal/c" 0 times`},
 		{"package left out of the rest", "(a|b|c)", "(a|b|c|a/deep)", `test "host/m/internal/a/deep" 0 times`},
 		{"every package below a group left out", "(a|b|c)'", "(a|b|c).*'", `test "host/m/internal/a/deep" 0 times`},
+		{"package with the name of a group", "'host/m/", "'.*/", `test "host/m/internal/x/internal/a" 0 times`},
 		{"package in two steps", "(a|b|c)", "(a|b)", `test "host/m/internal/c" 2 times`},
 		{"package that does not exist", " ./internal/a\n", " ./internal/a ./internal/gone\n", `"host/m/internal/gone", which is no package`},
-		{"rest written out", "$others", "./other/internal ./internal/a/deep", `test "host/m/cmd" 0 times`},
+		{"rest written out", "${others:?none}", "./other ./internal/a/deep", `test "host/m/cmd" 0 times`},
 		{"no race detector", "-race -shuffle=on -timeout 7m ./internal/a", "-shuffle=on -timeout 7m ./internal/a", `step 2 ("one")`},
 		{"fixed order", "-race -shuffle=on -timeout 7m ./internal/b", "-race -timeout 7m ./internal/b", `step 3 ("two")`},
-		{"no limit", "-timeout 7m $others", "$others", `step 4 ("rest")`},
-		{"another limit", "-timeout 7m $others", "-timeout 70m $others", `step 4 ("rest")`},
+		{"no limit", "-timeout 7m ${others:?none}", "${others:?none}", `step 4 ("rest")`},
+		{"another limit", "-timeout 7m ${others:?none}", "-timeout 70m ${others:?none}", `step 4 ("rest")`},
+		{"limit that starts like the right one", "-timeout 7m ./internal/a", "-timeout 7m59s ./internal/a", "runs go test -race -shuffle=on -timeout 7m59s"},
 		{"only some tests", "7m ./internal/a", "7m -short ./internal/a", `step 2 ("one")`},
-		{"flag after the packages", "$others", "$others -short", `step 4 ("rest")`},
+		{"one test by its path", "7m ./internal/a", "7m -run=Test/part ./internal/a", `step 2 ("one")`},
+		{"flag after the packages", "${others:?none}", "${others:?none} -short", `step 4 ("rest")`},
 		{"no package named", "7m ./internal/a", "7m", "names no package"},
 		{"step that never runs", "      - name: one\n", "      - name: one\n        if: false\n", "has the if \"false\""},
 		{"step hidden by an earlier failure", "      - name: rest\n        if: ${{ !cancelled() }}\n", "      - name: rest\n", "has the if \"\""},
+		{"script that always fails", " ./internal/a\n", " ./internal/a && false\n", "fails although every test passed"},
 		{"failure hidden", " ./internal/a\n", " ./internal/a || true\n", "passes when go test fails"},
 		{"failed list hidden", "all=$(go list ./...)", "all=$(go list ./... || true)", "passes when go list fails"},
-		{"nothing left to test", "others=$(grep -vxE '.*/internal/(a|b|c)' <<< \"$all\")", "others=$(grep -vxE '.*/internal/(a|b|c)' <<< \"$all\" || true)", "passes when go list leaves it no package"},
+		{"nothing left to test", "<<< \"$all\")\n          go test -race -shuffle=on -timeout 7m ${others:?none}", "<<< \"$all\" || true)\n          go test -race -shuffle=on -timeout 7m $others", "passes when go list leaves it no package"},
+		{"empty list", "${others:?none}", "$others", "passes when go list finds no package"},
+		{"step in another folder", "      - name: one\n", "      - name: one\n        working-directory: internal\n", `step 2 ("one") of the test job sets a working-directory`},
+		{"job in another folder", "    steps:\n", "    defaults:\n      run:\n        working-directory: internal\n    steps:\n", "the test job sets a working-directory"},
+		{"workflow in another folder", "    shell: bash\n", "    shell: bash\n    working-directory: internal\n", "the workflow sets a working-directory"},
+		{"flags for later steps", "go build ./...", "echo GOFLAGS=-short >> $GITHUB_ENV", `step 1 ("") of the test job uses GOFLAGS`},
+		{"file of variables", "go build ./...", "cat more >> $GITHUB_ENV", "uses GITHUB_ENV"},
+		{"file of paths", "go build ./...", "cat more >> $GITHUB_PATH", "uses GITHUB_PATH"},
+		{"another settings file", "go build ./...", "export GOENV=more", "uses GOENV"},
+		{"another workspace", "go build ./...", "export GOWORK=more", "uses GOWORK"},
+		{"settings that stay", "go build ./...", "go  env -w $MORE", "uses go  env"},
+		{"no macOS", "[ubuntu-1, macos-2]", "[ubuntu-1]", "no runner whose name starts with macos-"},
+		{"no Linux", "[ubuntu-1, macos-2]", "[macos-2]", "no runner whose name starts with ubuntu-"},
+		{"runner excluded", "        os: [ubuntu-1, macos-2]\n", "        os: [ubuntu-1, macos-2]\n        exclude: [{os: macos-2}]\n", "write it as a list called os and nothing else"},
+		{"matrix from an expression", "\n        os: [ubuntu-1, macos-2]\n", " ${{ fromJSON(vars.MATRIX) }}\n", "write it as a list called os and nothing else"},
+		{"no matrix", "    strategy:\n      matrix:\n        os: [ubuntu-1, macos-2]\n", "", "write it as a list called os and nothing else"},
+		{"same runner for both", "runs-on: ${{ matrix.os }}", "runs-on: ubuntu-1", "write `runs-on: ${{ matrix.os }}`"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -112,16 +145,27 @@ jobs:
 			if len(problems) == 0 || !strings.Contains(strings.Join(problems, "\n"), tt.want) {
 				t.Errorf("problems %q, want one containing %q", problems, tt.want)
 			}
+
+			// A flag or its value is not a package with a wrong name.
+			const misnamed = "which is no package"
+			if strings.Contains(strings.Join(problems, "\n"), misnamed) && !strings.Contains(tt.want, misnamed) {
+				t.Errorf("problems %q, want none about a name", problems)
+			}
 		})
 	}
 }
 
 // checkTests runs the steps of the test job with a stand-in for go, and checks
-// that together they would test each package of a module exactly once.
-func checkTests(t *testing.T, steps []step, module string, packages []string) []string {
+// that together they would test each package of a module exactly once, on both
+// systems.
+func checkTests(t *testing.T, flow *workflow, module string, packages []string) []string {
 	t.Helper()
 
-	var problems, tested []string
+	tests := flow.Jobs[testJob]
+	steps := tests.Steps
+	problems := append(checkRunners(&tests), checkSurroundings(flow, &tests)...)
+
+	var tested []string
 
 	seen := 0
 
@@ -169,6 +213,59 @@ func checkTests(t *testing.T, steps []step, module string, packages []string) []
 	return problems
 }
 
+func checkRunners(tests *job) []string {
+	var problems []string
+
+	where := fmt.Sprintf("%s: the %s job", gateFile, testJob)
+
+	matrix, _ := tests.Strategy.Matrix.(map[string]any)
+	runners, isList := matrix["os"].([]any)
+
+	if !isList || len(matrix) != 1 {
+		return []string{fmt.Sprintf("%s has the matrix %v: write it as a list called os and nothing else, so that this test sees every runner", where, tests.Strategy.Matrix)}
+	}
+
+	for _, system := range []string{"ubuntu-", "macos-"} {
+		if !slices.ContainsFunc(runners, func(runner any) bool { return strings.HasPrefix(fmt.Sprint(runner), system) }) {
+			problems = append(problems, fmt.Sprintf("%s has no runner whose name starts with %s: add one, because womm has to work on both systems", where, system))
+		}
+	}
+
+	if tests.RunsOn != eachRunner {
+		problems = append(problems, fmt.Sprintf("%s runs on %v: write `runs-on: %s`, so that it runs on each runner of its matrix", where, tests.RunsOn, eachRunner))
+	}
+
+	return problems
+}
+
+// checkSurroundings looks for what changes the effect of a go command without
+// being part of it.
+func checkSurroundings(flow *workflow, tests *job) []string {
+	var problems []string
+
+	checkFolder := func(where, folder string) {
+		if folder != "" {
+			problems = append(problems, fmt.Sprintf("%s: %s sets a working-directory, and go would list and test only what is in it: remove it", gateFile, where))
+		}
+	}
+
+	checkFolder("the workflow", flow.Defaults.Run.WorkingDirectory)
+	checkFolder(fmt.Sprintf("the %s job", testJob), tests.Defaults.Run.WorkingDirectory)
+
+	for i := range tests.Steps {
+		current := &tests.Steps[i]
+		where := fmt.Sprintf("step %d (%q) of the %s job", i+1, current.Name, testJob)
+
+		checkFolder(where, current.WorkingDirectory)
+
+		if found := goSettings.FindString(current.Run); found != "" {
+			problems = append(problems, fmt.Sprintf("%s: %s uses %s, which can change what later go commands do, such as which tests they run: remove it", gateFile, where, found))
+		}
+	}
+
+	return problems
+}
+
 // checkTestFailures checks that a step fails with go test and with go list, and
 // when what it tests is gone from the list.
 func checkTestFailures(t *testing.T, where, script string, packages, tested []string) []string {
@@ -182,6 +279,10 @@ func checkTestFailures(t *testing.T, where, script string, packages, tested []st
 
 	if run := runTestStep(t, script, packages, "list"); run.lists && run.passed {
 		problems = append(problems, where+" passes when go list fails: give its output to a variable first, so that the script stops")
+	}
+
+	if run := runTestStep(t, script, nil, ""); run.lists && run.passed {
+		problems = append(problems, where+" passes when go list finds no package: make the script fail then, because go test would test only the current folder")
 	}
 
 	others := slices.DeleteFunc(slices.Clone(packages), func(name string) bool { return slices.Contains(tested, name) })
@@ -226,12 +327,13 @@ func runTestStep(t *testing.T, script string, packages []string, fails string) t
 	return run
 }
 
-// packages returns the full names of what a script tested.
+// packages returns the full names of what a script tested. Every name of a package
+// here has a slash, and no value of the flags has one.
 func (r *testRun) packages(module string, all []string) []string {
 	var tested []string
 
 	for _, arguments := range r.tests {
-		for argument := range strings.FieldsSeq(strings.TrimPrefix(arguments, testFlags)) {
+		for argument := range strings.FieldsSeq(arguments) {
 			folder, isFolder := strings.CutPrefix(argument, "./")
 
 			switch {
@@ -239,7 +341,7 @@ func (r *testRun) packages(module string, all []string) []string {
 				tested = append(tested, all...)
 			case isFolder:
 				tested = append(tested, module+"/"+folder)
-			case !strings.HasPrefix(argument, "-"):
+			case strings.Contains(argument, "/") && !strings.HasPrefix(argument, "-"):
 				tested = append(tested, argument)
 			}
 		}
