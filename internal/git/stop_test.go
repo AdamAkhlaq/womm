@@ -435,13 +435,40 @@ func TestSuccessDoesNotHideRequestToStop(t *testing.T) {
 		t.Errorf("context: got %q and %v, want the output and ErrStopped", output, err)
 	}
 
+	closeOnce := sync.OnceFunc(func() { close(stopNow) })
 	closing := &lateContext{Context: t.Context(), late: func() error {
-		close(stopNow)
+		closeOnce()
 
 		return nil
 	}}
 	if output, err := git.Run(closing, command); !errors.Is(err, ErrStopped) || string(output) != "done\n" {
 		t.Errorf("channel: got %q and %v, want the output and ErrStopped", output, err)
+	}
+}
+
+// Both happen just after womm has asked for the context.
+func TestCauseIsThereWhenChannelIsSeenFirst(t *testing.T) {
+	t.Parallel()
+
+	stopNow := make(chan struct{})
+	git := newStandIn(t, "echo done", StopNow(stopNow))
+
+	var cause error
+
+	both := &lateContext{Context: t.Context(), late: func() error {
+		before := cause
+		if cause == nil {
+			cause = context.Canceled
+
+			close(stopNow)
+		}
+
+		return before
+	}}
+
+	_, err := git.Run(both, &Command{Dir: t.TempDir(), Args: []string{"work"}})
+	if !errors.Is(err, ErrStopped) || !errors.Is(err, context.Canceled) {
+		t.Errorf("error = %v, want ErrStopped with the context's cause", err)
 	}
 }
 
@@ -531,6 +558,30 @@ func TestLeftoverOfKilledGitIsStopped(t *testing.T) {
 
 	if !exitedWith(got.err, -1) || errors.Is(got.err, ErrStopped) {
 		t.Errorf("error = %v, want a CommandError about a signal", got.err)
+	}
+}
+
+// A fetch that fails can have started the developer's credential cache.
+func TestLeftoverOfFailedNetworkCommandLivesOn(t *testing.T) {
+	t.Parallel()
+
+	for _, code := range []int{1, 128} {
+		t.Run(strconv.Itoa(code), func(t *testing.T) {
+			t.Parallel()
+
+			start, letGo := background(t)
+			git := newStandIn(t, fmt.Sprintf("%s\nexit %d", start, code))
+
+			if _, err := git.Run(t.Context(), &Command{Dir: t.TempDir(), Args: []string{"work"}, Network: true}); !exitedWith(err, code) {
+				t.Errorf("error = %v, want exit code %d", err, code)
+			}
+
+			if git.group.asked.Load() || git.group.killed.Load() {
+				t.Error("womm sent a signal to what git left behind")
+			}
+
+			letGo()
+		})
 	}
 }
 

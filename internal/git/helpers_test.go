@@ -63,12 +63,17 @@ func script(t *testing.T, name, body string) string {
 }
 
 // waitOrLetGo waits until done is closed. If nothing comes of it, it lets go of
-// what the test holds, so that done can be closed at all. It never judges: the
-// test fails because of what was then able to happen, such as a marker file that
-// a script writes when it is let go. It counts its own turns and not the time, so
-// a machine that stands still does not use them up.
+// what the test holds, so that done can be closed at all. The test then fails
+// because of what was able to happen, such as a marker file that a script writes
+// when it is let go.
+//
+// It cannot make broken code pass. It can fail a correct run, but only one that
+// needs more than all the turns, which take at least 30 seconds. The most that a
+// correct run was seen to use is 236, on Linux with 32 copies of the tests at
+// once. It counts its own turns and not the time, so a machine that stands still
+// does not use them up.
 func waitOrLetGo(done <-chan struct{}, letGo func()) {
-	const turns = 500
+	const turns = 3000
 
 	tick := time.NewTicker(10 * time.Millisecond)
 	defer tick.Stop()

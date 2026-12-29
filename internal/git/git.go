@@ -293,6 +293,12 @@ func (g *Git) interruption(ctx context.Context, known bool) (atOnce bool, err er
 	ended := ctx.Err() != nil
 	atOnce = known || received(g.stopNow)
 
+	// A caller ends the context before it closes the channel, and may have done
+	// both since the first look.
+	if atOnce {
+		ended = ctx.Err() != nil
+	}
+
 	switch {
 	case ended:
 		return atOnce, fmt.Errorf("%w (%w)", ErrStopped, context.Cause(ctx))
