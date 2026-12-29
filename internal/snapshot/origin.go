@@ -82,20 +82,24 @@ func (s *Store) wayToOrigin(ctx context.Context) (*wayToOrigin, error) {
 	return &wayToOrigin{settings: settings, hidden: secretsIn(known)}, nil
 }
 
+// objects makes a command in another repository use the objects of the store.
+func (s *Store) objects() []string {
+	return []string{"GIT_OBJECT_DIRECTORY=" + filepath.Join(s.repository.GitDir, "objects")}
+}
+
 // atOrigin runs a git command that contacts origin, in one of womm's own
 // repositories. New objects go to the store. The given settings take the place
 // of the developer's: all of those are among them, and reading a file again
 // would give some twice. Relative paths in them start from the project. An error
 // from git is in words that can be printed.
 func (s *Store) atOrigin(ctx context.Context, repository *git.Repository, way *wayToOrigin, args ...string) ([]byte, error) {
-	environment := []string{
-		"GIT_OBJECT_DIRECTORY=" + filepath.Join(s.repository.GitDir, "objects"),
-		"GIT_CONFIG_GLOBAL=" + os.DevNull,
-		"GIT_CONFIG_SYSTEM=" + os.DevNull,
+	environment := append(s.objects(),
+		"GIT_CONFIG_GLOBAL="+os.DevNull,
+		"GIT_CONFIG_SYSTEM="+os.DevNull,
 		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_CONFIG_PARAMETERS=",
 		fmt.Sprintf("GIT_CONFIG_COUNT=%d", len(way.settings)),
-	}
+	)
 
 	for i, entry := range way.settings {
 		environment = append(environment,
