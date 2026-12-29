@@ -46,7 +46,7 @@ func (c *Cache) mustSave(t *testing.T) Saved {
 	t.Helper()
 
 	saved, err := c.Save(t.Context())
-	must(t, err)
+	must(t, err, saved.Left)
 
 	if saved.Why != "" {
 		t.Fatalf("nothing was saved: %s", saved.Why)
@@ -1017,7 +1017,7 @@ func TestUnknownMounts(t *testing.T) {
 	for name, content := range map[string]string{
 		"missing":        "none",
 		"empty":          "",
-		"endless line":   strings.Repeat("x", maxMountLine+1),
+		"endless line":   "1 1 1:1 / / rw - ext4 /dev/vda rw\n" + strings.Repeat("x", maxMountLine+1),
 		"garbage":        "garbage\n",
 		"too short":      "1 1 1:1 / /",
 		"tabs":           "1\t1\t1:1\t/\t/\trw\t-\text4\t/dev/vda\trw\n",
@@ -1038,6 +1038,32 @@ func TestUnknownMounts(t *testing.T) {
 		}
 
 		assertKeys(t, p.to)
+	}
+}
+
+// Another program writes in the old cache when nothing but its own folder is left.
+func TestOldCacheIsFilledAgain(t *testing.T) {
+	t.Parallel()
+
+	c, p := caching(t)
+	c.mustSave(t)
+
+	c.transfer = func(chosen *choice) *transfer {
+		deleting := newTransfer(chosen)
+		deleting.reached = func(point string) {
+			if left := names(t, p.to); chosen == nil && point == "entry looked at" && strings.HasPrefix(left[len(left)-1], unfinished) && strings.Count(left[len(left)-1], "/") == 1 {
+				write(t, p.to+"/"+left[len(left)-1]+"late")
+			}
+		}
+
+		return deleting
+	}
+
+	saved, err := c.Save(t.Context())
+	must(t, err)
+
+	if !errors.Is(saved.Left, syscall.ENOTEMPTY) {
+		t.Errorf("left = %v, want that the folder is not empty", saved.Left)
 	}
 }
 
@@ -1073,7 +1099,9 @@ func TestOldCacheOnAnotherDevice(t *testing.T) {
 		}
 	}
 
-	saved := c.mustSave(t)
+	saved, err := c.Save(t.Context())
+	must(t, err)
+
 	if !errors.Is(saved.Left, errMounted) || !strings.Contains(saved.Left.Error(), "womm saved the setup cache") {
 		t.Errorf("left = %v, want errMounted", saved.Left)
 	}
