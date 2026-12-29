@@ -69,7 +69,8 @@ func (c *concurrency) UnmarshalYAML(node *yaml.Node) error {
 
 type defaults struct {
 	Run struct {
-		Shell string `yaml:"shell"`
+		Shell            string `yaml:"shell"`
+		WorkingDirectory string `yaml:"working-directory"`
 	} `yaml:"run"`
 }
 
@@ -79,6 +80,7 @@ type job struct {
 	Needs           names             `yaml:"needs"`
 	ContinueOnError yaml.Node         `yaml:"continue-on-error"`
 	Strategy        strategy          `yaml:"strategy"`
+	RunsOn          any               `yaml:"runs-on"`
 	Env             map[string]string `yaml:"env"`
 	Defaults        defaults          `yaml:"defaults"`
 	Steps           []step            `yaml:"steps"`
@@ -86,6 +88,7 @@ type job struct {
 
 type strategy struct {
 	ContinueOnError yaml.Node `yaml:"continue-on-error"`
+	Matrix          any       `yaml:"matrix"`
 }
 
 // UnmarshalYAML accepts an expression in place of the whole strategy. GitHub
@@ -101,12 +104,13 @@ func (s *strategy) UnmarshalYAML(node *yaml.Node) error {
 }
 
 type step struct {
-	Name            string            `yaml:"name"`
-	If              string            `yaml:"if"`
-	ContinueOnError yaml.Node         `yaml:"continue-on-error"`
-	Shell           string            `yaml:"shell"`
-	Env             map[string]string `yaml:"env"`
-	Run             string            `yaml:"run"`
+	Name             string            `yaml:"name"`
+	If               string            `yaml:"if"`
+	ContinueOnError  yaml.Node         `yaml:"continue-on-error"`
+	Shell            string            `yaml:"shell"`
+	WorkingDirectory string            `yaml:"working-directory"`
+	Env              map[string]string `yaml:"env"`
+	Run              string            `yaml:"run"`
 }
 
 // names is a list that GitHub also accepts as a single string.
@@ -290,6 +294,12 @@ jobs:
 		{"start-up file for every job", "defaults:\n", "env:\n  BASH_ENV: other.sh\ndefaults:\n", "the workflow sets BASH_ENV"},
 		{"start-up file for a job", "  test:\n", "  test:\n    env:\n      BASH_ENV: other.sh\n", "the test job sets BASH_ENV"},
 		{"shell options for a step", "        run: run-tests\n", "        run: run-tests\n        env:\n          SHELLOPTS: noexec\n", "of the test job sets SHELLOPTS"},
+		{"flags for go for every job", "defaults:\n", "env:\n  GOFLAGS: -short\ndefaults:\n", "the workflow sets GOFLAGS"},
+		{"flags for go for a job", "  test:\n", "  test:\n    env:\n      GOFLAGS: -short\n", "the test job sets GOFLAGS"},
+		{"flags for go for a step", "        run: run-tests\n", "        run: run-tests\n        env:\n          GOFLAGS: -short\n", "of the test job sets GOFLAGS"},
+		{"settings file for go", "  test:\n", "  test:\n    env:\n      GOENV: other\n", "the test job sets GOENV"},
+		{"workspace for go", "  test:\n", "  test:\n    env:\n      GOWORK: other\n", "the test job sets GOWORK"},
+		{"another go", "  test:\n", "  test:\n    env:\n      PATH: other\n", "the test job sets PATH"},
 		{"second document", "        run: check-needs\n", "        run: check-needs\n---\njobs: {}\n", "more than one YAML document"},
 		{"title from the event by index", "check-title", "PR_TITLE=\"${{ github.event.pull_request['title'] }}\" check-title", "read the title from the GitHub API"},
 		{"title from the event file", "check-title", "PR_TITLE=$(jq -r .pull_request.title $GITHUB_EVENT_PATH) check-title", "read the title from the GitHub API"},
@@ -524,6 +534,12 @@ func checkSettings(where string, continueOnError *yaml.Node, shell string, env m
 	for _, variable := range []string{"BASH_ENV", "SHELLOPTS"} {
 		if _, set := env[variable]; set {
 			problems = append(problems, fmt.Sprintf("%s: %s sets %s, which changes how bash runs every script and can hide a failure: remove it", gateFile, where, variable))
+		}
+	}
+
+	for _, variable := range []string{"GOFLAGS", "GOENV", "GOWORK", "PATH"} {
+		if _, set := env[variable]; set {
+			problems = append(problems, fmt.Sprintf("%s: %s sets %s, which can change what every go command does, such as which tests it runs: remove it", gateFile, where, variable))
 		}
 	}
 
