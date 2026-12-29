@@ -387,6 +387,16 @@ func checkEdits(t *testing.T, c *commands) {
 	if changed := outcome.Record.Changed; len(changed) != 1 || !strings.Contains(changed[0], "src/a.txt") {
 		t.Errorf("Changed = %q, want src/a.txt", changed)
 	}
+
+	subject.Config.Checks[0].Run = `mv "$WOMM_ROOT" "$SEEN/moved"`
+	outcome = c.test(t, t.Context(), subject, &run.TestOptions{}, 1)
+
+	assertCopy(t, subject.Storage, false)
+	assertWarnings(t, outcome)
+
+	if changed := outcome.Record.Changed; len(changed) != 1 || !strings.Contains(changed[0], "the clean copy itself was removed or replaced") {
+		t.Errorf("Changed = %q, want the copy itself", changed)
+	}
 }
 
 // spoil puts a file in the place of an empty folder.

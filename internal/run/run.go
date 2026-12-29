@@ -191,11 +191,6 @@ func (s *Subject) take(ctx context.Context, options *Options, fetch fetcher) err
 		return err
 	}
 
-	// The fetch did not fail. It asked in a folder that is no longer the project.
-	if errors.Is(tip.Stale, git.ErrMoved) {
-		return tip.Stale
-	}
-
 	s.StaleBase = tip.Stale
 	s.Snapshot, err = s.Store.Merge(ctx, commit, tip.Commit)
 

@@ -30,7 +30,7 @@ These choices add to sections 5, 6 and 7 of the [build plan](../plan.md). None o
 - **`git.ErrStillRunning` is exit code 4,** since womm could not do its work and nobody interrupted it. If womm was also told to stop, it is 130. `errors.Is` finds it in both cases, and it must be shown in both. Neither code posts anything.
 - **No error at all is 4 too.** `ExitCode` is for runs that came to no result, and never says that checks passed or failed.
 - **An interruption always wins.** `Choose` looks at the context and the channel once more at the very end. If womm was told to stop by then, there is no `Subject`, even if every step had succeeded, and the error is `git.ErrStopped` with the step's own error behind it. So a fetch that was stopped can never lead to a run on an older base, whatever the fetch itself returned. `FetchBase` now says so by itself, but the last look is still needed for the steps that do not run git, for a step that fails in the moment when womm is told to stop, and for a stop just after the last command.
-- **`git.ErrMoved` is exit code 4 and never a stale base.** `FetchBase` takes it for a fetch that failed, so `Choose` looks for it in the reason. That look can go once `FetchBase` returns it as an error, which `Choose` already passes on. The project is then not the one that womm was started in, and the message says to go to its folder again.
+- **`git.ErrMoved` is exit code 4 and never a stale base.** `FetchBase` returns it as an error, and `Choose` passes it on. The project is then not the one that womm was started in, and the message says to go to its folder again.
 - **`RequiresUnchecked`** says of an error what `Config.RequiresUnchecked` says of a config. It also knows about a file that was fine when a later step failed. It does not know about one at HEAD that parsed when the run then ended before the snapshot had a file, such as with a conflict, because `base.Decision` does not say so.
 
 ## Testing it
@@ -53,6 +53,8 @@ The first two happen also when the engine panics, and the panic goes on to the c
 
 **The first stop does not stop the removal,** whether it is the end of the context or the closed channel. Only when both have ended does womm leave the rest of the copy. It can hold the `copy` files, and the warning says so. The next run removes it. `cleancopy.Create` removes an unfinished copy of its own whatever has ended.
 
+**A check that moves the copy away** fails the run, because `Verify` then says that the copy itself was removed or replaced. womm removes only what is at the copy's own path, so what the check moved stays where it put it, with the `copy` files.
+
 ### The exit code of an outcome
 
 `Outcome.ExitCode` is `ExitCode` of `Outcome.Err` if there is one, and otherwise follows the verdict: 0, 1, 4 or 130.
@@ -67,9 +69,9 @@ The first two happen also when the engine panics, and the panic goes on to the c
 - **The setup cache** goes into the engine, between `versions` and `setup`. `Test` only has to hand it over.
 - **The fingerprint** takes the content of the `copy` files from what `copyfiles.Copy` returns. `Test` drops that today.
 - **The command line** fills `Options`, and prints `Decision.Reason`, `Snapshot.Base`, `StaleBase` and `Snapshot.OwnFiles` in the summary. It quotes `Decision.Base`, says when `requires` was not checked, prints a failed `Release` as a warning, shows `Outcome.Err`, every warning and every `Err` in the record, ends with `Outcome.ExitCode`, and passes all text through `report` in `internal/cli`.
-- **Signals:** the first cancels the context, and the second closes `StopNow`. A third should end womm itself, because a file system that hangs can hold up even the second. That channel must not come from the run's own context.
+- **Signals:** the first cancels the context, and the second closes `StopNow`. That channel must not come from the run's own context. A third signal should end womm itself, because a file system that hangs can hold up even the second.
 - **`--wip`** is a further field of `Options`. `take` then reads HEAD itself, does not call `base.Resolve`, and records a snapshot of a third kind.
 - **`--keep`** is `TestOptions.Keep`. **`--only` and `--json`** change nothing here. They act on the `Config` and on what follows.
-- **Passes** take the files from `Snapshot.Tree` and their folder from `Storage`.
+- **Passes** take the files from `Snapshot.Tree` and their folder from `Storage`. None may be recorded before the two gaps are closed that the note on the [content of the clean copy](2026-12-29-clean-copy-content.md) names.
 - **Marking** needs a snapshot of the kind `Exact`, taken again just before, and compares the trees itself, without trusting `OwnFiles`. A method of `Subject` can also look whether the lock file is still in its place, which needs one on `lock.Lock` first.
 - **`base.Resolve` reads the `womm.yml` at HEAD whole,** without a limit on its size. A limit belongs in `git.Repository.ReadFile`, for every caller.

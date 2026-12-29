@@ -339,18 +339,17 @@ func fetchEndsBadly(t *testing.T) {
 	t.Parallel()
 
 	for name, test := range map[string]struct {
-		stale, err, want error
+		err, want error
 	}{
-		"something still runs":            {err: fmt.Errorf("fetching: %w", git.ErrStillRunning), want: git.ErrStillRunning},
-		"the project moved":               {err: fmt.Errorf("fetching: %w", git.ErrMoved), want: git.ErrMoved},
-		"the project moved, in the stale": {stale: fmt.Errorf("fetching: %w", git.ErrMoved), want: git.ErrMoved},
+		"something still runs": {err: fmt.Errorf("fetching: %w", git.ErrStillRunning), want: git.ErrStillRunning},
+		"the project moved":    {err: fmt.Errorf("fetching: %w", git.ErrMoved), want: git.ErrMoved},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
 			p := copyAt(t, onBranch("feature"))
 			fetch := func(*snapshot.Store, context.Context, string) (snapshot.Base, error) {
-				return snapshot.Base{Commit: made.commits["main"], Stale: test.stale}, test.err
+				return snapshot.Base{Commit: made.commits["main"]}, test.err
 			}
 
 			subject, err := run.ChooseFetching(t.Context(), &p.options, fetch)
