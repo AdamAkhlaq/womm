@@ -1,5 +1,5 @@
 // Package engine runs the commands of a womm.yml in a folder that was prepared
-// for them, and records what happened to each. It does not run the checks yet.
+// for them, and records what happened to each.
 package engine
 
 import (
@@ -9,12 +9,20 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"runtime/debug"
+	"slices"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/AdamAkhlaq/womm/internal/command"
 	"github.com/AdamAkhlaq/womm/internal/config"
 	"github.com/AdamAkhlaq/womm/internal/runenv"
 	"github.com/AdamAkhlaq/womm/internal/runlog"
+	"github.com/AdamAkhlaq/womm/internal/schedule"
 )
 
 // shortTimeout is for the commands that have no timeout setting: those of
@@ -29,9 +37,20 @@ type Input struct {
 	// for the same one, because WOMM_ROOT comes from there and is not compared.
 	Root string
 	Env  *runenv.Environment
-	Logs runlog.Run
-	// StopNow, once closed, stops everything at once, after included. Cancel the
-	// context of the run first. See command.Command for how to make it.
+	// Commit is the full hash of the commit that is tested. Only checks with
+	// uses_git are told.
+	Commit string
+	Logs   runlog.Run
+	// Verify compares the tracked files in Root with what was prepared, and returns
+	// a line for each that has changed. A list without lines, nil or not, means that
+	// none has. An error means that it could not find out. Calls never overlap. It
+	// must return soon after its context ends. Without it no check runs, and the
+	// verdict is CouldNotRun.
+	Verify func(ctx context.Context) (changed []string, err error)
+	// StopNow, once closed, stops every command at once, those of after included.
+	// Cancel the context of the run first: Verify hears only that, so without it Run
+	// waits until a verification has ended. See command.Command for how to make the
+	// channel.
 	StopNow <-chan struct{}
 	// Progress, if set, receives a copy of a command's Result when the command is
 	// about to start, as Running, and when it is over. It may turn out not to have
@@ -43,14 +62,15 @@ type Input struct {
 	Progress chan<- Result
 }
 
-// Run runs the versions commands, setup, before and after. The checks are left
-// NotStarted, so the verdict is never RunPassed. Run returns when the process group
-// of every command is empty, or the Err of its Result says that it may not be. A
-// process that left its group is for the project's after to stop.
+// Run runs the versions commands, setup, before, the checks and after. It returns
+// when the process group of every command is empty, or the Err of its Result says
+// that it may not be. A process that left its group is for the project's after to
+// stop. No goroutine is left either.
 //
 // When ctx ends, the running commands are stopped, and after still runs if before
 // had begun. The caller must look at ctx again before it acts on the record. Every
-// field of in but Progress and StopNow must be set, or Run can panic.
+// field of in but Progress and StopNow must be set, or Run can panic. A Verify that
+// panics or is nil is an error in the Record.
 func Run(ctx context.Context, in Input) *Record { //nolint:gocritic // a copy cannot change during the run
 	return newRun(&in, command.Run).run(ctx)
 }
@@ -61,8 +81,16 @@ type run struct {
 	execute func(context.Context, command.Command) command.Result
 	record  *Record
 	env     []string
-	// cause is the command whose failure kept later ones from starting.
+	// cause is the command that did not pass before the checks could begin.
 	cause runlog.Command
+
+	// verifying is held from the start of a verification until its answer has been
+	// applied to the check that asked for it, and guards clean and what the record
+	// says about the files.
+	verifying sync.Mutex
+	// clean says that the last verification found every file as it was. Once one has
+	// not, there is no other, so it stays false.
+	clean bool
 }
 
 func newRun(in *Input, execute func(context.Context, command.Command) command.Result) *run {
@@ -99,8 +127,13 @@ func (r *run) run(ctx context.Context) *Record {
 	record := r.record
 
 	begun := r.prepare(ctx) && !r.interrupted(ctx)
-	if begun {
-		r.inOrder(ctx, record.Before, r.Config.Before, nil)
+	if begun && r.inOrder(ctx, record.Before, r.Config.Before, nil) {
+		r.verify(ctx)
+		record.ChangedBefore = len(record.Changed) > 0
+
+		if r.clean {
+			r.checks(ctx)
+		}
 	}
 
 	r.explain(ctx, record.Versions, record.Setup, record.Before, record.Checks)
@@ -110,6 +143,11 @@ func (r *run) run(ctx context.Context) *Record {
 	}
 
 	r.explain(ctx, record.After)
+
+	// By now every check that passed has a clean verification of its own.
+	if r.clean && record.Err == nil && !r.interrupted(ctx) {
+		record.ChangedAtEnd, _, record.Warning = r.ask(ctx)
+	}
 
 	record.Interrupted = r.interrupted(ctx)
 	record.Duration = time.Since(record.Started)
@@ -127,7 +165,7 @@ func (r *run) prepare(ctx context.Context) bool {
 		return true
 	}
 
-	r.one(ctx, &r.record.Setup[0], command.Command{Text: r.Config.Setup.Run, Dir: r.Root, Env: r.env, Timeout: r.Config.Setup.Timeout}, nil)
+	r.one(ctx, ctx, &r.record.Setup[0], command.Command{Text: r.Config.Setup.Run, Dir: r.Root, Env: r.env, Timeout: r.Config.Setup.Timeout}, nil)
 
 	return r.passed(&r.record.Setup[0])
 }
@@ -135,7 +173,7 @@ func (r *run) prepare(ctx context.Context) bool {
 // inOrder runs commands until one does not pass.
 func (r *run) inOrder(ctx context.Context, results []Result, texts []string, finish finisher) bool {
 	for i := range results {
-		r.one(ctx, &results[i], r.short(texts[i]), finish)
+		r.one(ctx, ctx, &results[i], r.short(texts[i]), finish)
 
 		if !r.passed(&results[i]) {
 			return false
@@ -148,7 +186,7 @@ func (r *run) inOrder(ctx context.Context, results []Result, texts []string, fin
 // after runs every command, because each may clear up something of its own.
 func (r *run) after(ctx context.Context) {
 	for i := range r.record.After {
-		r.one(ctx, &r.record.After[i], r.short(r.Config.After[i]), nil)
+		r.one(ctx, ctx, &r.record.After[i], r.short(r.Config.After[i]), nil)
 	}
 }
 
@@ -167,9 +205,10 @@ func (r *run) passed(result *Result) bool {
 // finisher ends the work on a command that has ended, and can change its result.
 type finisher func(context.Context, *Result)
 
-// one runs a command and fills in its result. If set, finish is called before
+// one runs a command until limit ends, and fills in its result. The context of the
+// run is ctx, and only its end is an interruption. If set, finish is called before
 // anybody is told that the command is over.
-func (r *run) one(ctx context.Context, result *Result, c command.Command, finish finisher) { //nolint:gocritic // the copy is filled in here
+func (r *run) one(ctx, limit context.Context, result *Result, c command.Command, finish finisher) { //nolint:gocritic // the copy is filled in here
 	path, err := r.Logs.LogPath(result.Command)
 	if err != nil {
 		result.Err = err
@@ -180,13 +219,13 @@ func (r *run) one(ctx context.Context, result *Result, c command.Command, finish
 	c.LogPath, c.StopNow = path, r.StopNow
 	started := time.Now()
 
-	if !r.interrupted(ctx) {
+	if !r.interrupted(limit) {
 		announced := *result
 		announced.State, announced.Started, announced.Log = Running, started, path
 		r.tell(&announced)
 	}
 
-	ended := r.execute(ctx, c)
+	ended := r.execute(limit, c)
 	result.State = stateOf(ended)
 	result.ExitCode, result.Signal, result.Err = ended.ExitCode, ended.Signal, ended.Err
 
@@ -239,8 +278,8 @@ func (r *run) interrupted(ctx context.Context) bool {
 	}
 }
 
-// keepOutput keeps a hash, because the text has no limit. When the run is being
-// stopped it gives up, and one then makes the pass an interruption.
+// keepOutput keeps a hash, because the text has no limit. One of a part of the
+// text is worth nothing, so a log that was not read to its end leaves none.
 func (r *run) keepOutput(ctx context.Context, result *Result) {
 	if result.State != Passed {
 		return
@@ -250,25 +289,176 @@ func (r *run) keepOutput(ctx context.Context, result *Result) {
 
 	log, err := r.Logs.Open(result.Command)
 	if err == nil {
+		defer log.Close() //nolint:errcheck // it was only read
+
 		for err == nil && !r.interrupted(ctx) {
 			_, err = io.CopyN(hash, log, 1<<20)
 		}
-
-		if errors.Is(err, io.EOF) {
-			err = nil
-		}
-
-		err = errors.Join(err, log.Close())
 	}
 
-	if err != nil {
+	switch {
+	case errors.Is(err, io.EOF):
+		result.Output = hex.EncodeToString(hash.Sum(nil))
+	case err == nil:
+		result.State = Interrupted
+	default:
 		result.State = Failed
 		result.Err = fmt.Errorf("what %s printed could not be read, and passes depend on it. Run womm again: %w", result.Command, err)
+	}
+}
 
+// checks runs the checks. Verify has just found every file as it was.
+func (r *run) checks(ctx context.Context) {
+	checks, results := r.Config.Checks, r.record.Checks
+	tasks := make([]schedule.Task, len(checks))
+
+	for i := range checks {
+		tasks[i] = schedule.Task{Name: checks[i].Name, Needs: checks[i].Needs}
+	}
+
+	index := func(name string) int {
+		return slices.IndexFunc(checks, func(check config.Check) bool { return check.Name == name })
+	}
+
+	parallel := defaultParallel(runtime.NumCPU())
+	if r.Config.Parallel != nil {
+		parallel = *r.Config.Parallel
+	}
+
+	outcomes, err := schedule.Run(ctx, tasks, schedule.Options{Limit: parallel}, func(limit context.Context, name string) schedule.Verdict {
+		return r.check(ctx, limit, index(name))
+	})
+	if err != nil {
+		// Telling somebody may be what panicked, and after must still run.
+		r.record.Err, r.Progress = errors.Join(r.record.Err, err), nil
+	}
+
+	for i := range outcomes {
+		first := i
+		for outcomes[first].State == schedule.Blocked {
+			first = index(outcomes[first].Need)
+		}
+
+		switch {
+		case first == i:
+		case results[first].State == Interrupted:
+			// What the need would have come to is not known.
+			results[i].State = Interrupted
+		default:
+			results[i].State, results[i].By = Blocked, runlog.Check(outcomes[i].Need)
+		}
+	}
+}
+
+func defaultParallel(cores int) int { return max(cores/2, 1) }
+
+// check runs one check. The scheduler ends limit when nothing more is to run.
+func (r *run) check(ctx, limit context.Context, i int) schedule.Verdict {
+	check, result := &r.Config.Checks[i], &r.record.Checks[i]
+	c := command.Command{Text: check.Run, Dir: filepath.Join(r.Root, check.Dir), Env: r.env, Timeout: check.Timeout}
+
+	result.State, result.Err = r.lookAt(check.Dir)
+	if result.Err == nil && check.UsesGit {
+		c.Env, result.Err = r.Env.VariablesWithCommit(r.Commit)
+	}
+
+	if result.Err != nil {
+		r.tell(result)
+
+		return schedule.Verdict{}
+	}
+
+	halt := false
+
+	r.one(ctx, limit, result, c, func(ctx context.Context, result *Result) { halt = r.settle(ctx, result) })
+
+	return schedule.Verdict{Passed: result.State == Passed, Halt: halt}
+}
+
+// lookAt returns the state of a check that is to run in dir. One whose folder the
+// project does not have has failed.
+func (r *run) lookAt(dir string) (State, error) {
+	root, err := os.OpenRoot(r.Root)
+	if err != nil {
+		return NotStarted, fmt.Errorf("the folder of the run could not be opened. Run womm again: %w", err)
+	}
+	defer root.Close() //nolint:errcheck // nothing is written through it
+
+	info, err := root.Stat(filepath.Clean(dir))
+	if err == nil && info.IsDir() {
+		return NotStarted, nil
+	}
+
+	if err == nil {
+		err = syscall.ENOTDIR
+	}
+
+	// Any other number is a fault of the machine. A path that leads out of the
+	// folder has none.
+	if number, found := errors.AsType[syscall.Errno](err); found && !slices.Contains([]syscall.Errno{syscall.ENOENT, syscall.ENOTDIR, syscall.ELOOP, syscall.ENAMETOOLONG}, number) {
+		return NotStarted, fmt.Errorf("womm could not look at the check's dir %q. Run womm again: %w", dir, err)
+	}
+
+	return Failed, fmt.Errorf("the check's dir %q must be a folder inside the repository, and after setup and before it is not. Correct dir in womm.yml or commit the folder, and if there is a link on the way, make it relative: %w", dir, err)
+}
+
+// settle verifies the files after a check has ended, and reports whether to halt.
+// It begins after the end of the check, so a clean answer covers all of it.
+func (r *run) settle(ctx context.Context, result *Result) bool {
+	r.verifying.Lock()
+	defer r.verifying.Unlock()
+
+	own := result.State
+	if own == Passed || own == Interrupted {
+		// This is what stands if the verification panics.
+		result.State = Unverified
+	}
+
+	if r.clean {
+		r.verify(ctx)
+	}
+
+	switch {
+	case r.clean:
+		result.State = own
+	case result.State == Unverified && r.interrupted(ctx):
+		result.State = Interrupted
+	}
+
+	return !r.clean
+}
+
+// verify asks whether the files are as they were, and keeps the answer. One that
+// was not given, for whatever reason, is not clean.
+func (r *run) verify(ctx context.Context) {
+	r.clean = false
+
+	if r.interrupted(ctx) {
 		return
 	}
 
-	result.Output = hex.EncodeToString(hash.Sum(nil))
+	r.record.Changed, r.clean, r.record.Err = r.ask(ctx)
+}
+
+// ask calls Verify, and says whether the answer is clean. When it is not, and err
+// is nil too, files have changed or the run was interrupted.
+func (r *run) ask(ctx context.Context) (changed []string, clean bool, err error) {
+	defer func() {
+		if value := recover(); value != nil {
+			err = &schedule.PanicError{Task: "the verification of the files", Value: value, Stack: debug.Stack()}
+		}
+	}()
+
+	changed, err = r.Verify(ctx)
+
+	switch {
+	case err == nil:
+		return changed, len(changed) == 0, nil
+	case errors.Is(err, context.Cause(ctx)):
+		return changed, false, nil
+	default:
+		return changed, false, fmt.Errorf("womm could not find out whether the project's files are still as they were. Run womm again: %w", err)
+	}
 }
 
 // explain says why commands did not start, as far as that is not known yet.
@@ -281,6 +471,8 @@ func (r *run) explain(ctx context.Context, lists ...[]Result) {
 				result.State, result.By = Blocked, r.cause
 			case r.interrupted(ctx):
 				result.State = Interrupted
+			case !r.clean:
+				result.State = Unverified
 			}
 		}
 	}
