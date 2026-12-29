@@ -891,6 +891,10 @@ func TestStoppedInALargeFile(t *testing.T) {
 
 		must(t, to.Close())
 
+		// At the end of the file there would be nothing to write.
+		_, seekErr := from.Seek(0, 0)
+		must(t, seekErr)
+
 		if _, err := copyContent(t.Context(), to, from); !errors.Is(err, fs.ErrClosed) {
 			t.Errorf("error = %v for a closed file, want that it is closed", err)
 		}
