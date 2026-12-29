@@ -2,9 +2,11 @@ package snapshot
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -16,16 +18,37 @@ import (
 	"github.com/AdamAkhlaq/womm/internal/gittest"
 )
 
+var littleHistory = &template{make: func(repo *gittest.Repo) {
+	firstCommit(repo)
+
+	for i := range 20 {
+		addFile(repo, fmt.Sprintf("file%d", i))
+	}
+}}
+
+// clonedHistory is a clone of littleHistory, which has to be made first.
+var clonedHistory = &template{make: func(repo *gittest.Repo) {
+	repo.Git("remote", "add", "origin", "file://"+littleHistory.dir)
+	repo.Git("fetch", "--quiet", "origin")
+	repo.Git("reset", "--quiet", "--hard", "origin/main")
+	repo.Git("branch", "--quiet", "--set-upstream-to=origin/main")
+}}
+
 // cloned returns a repository with a little history, and a clone of it.
 func cloned(t *testing.T) (origin, project *gittest.Repo) {
 	t.Helper()
 
-	origin, _ = committed(t)
-	for i := range 20 {
-		addFile(origin, fmt.Sprintf("file%d", i))
+	origin, _ = littleHistory.copy(t)
+	project, _ = clonedHistory.copy(t)
+
+	config := filepath.Join(project.Dir(), ".git", "config")
+
+	content, err := os.ReadFile(config) //nolint:gosec // The file is in the test's own folder.
+	if err != nil {
+		t.Fatal(err)
 	}
 
-	project = origin.Clone()
+	write(t, config, strings.ReplaceAll(string(content), littleHistory.dir, origin.Dir()))
 
 	return origin, project
 }
@@ -47,9 +70,7 @@ func assertFresh(t *testing.T, store *Store, name, want string) {
 		return
 	}
 
-	if _, err := store.Exact(t.Context(), want); err != nil {
-		t.Errorf("the store cannot use %s: %v", want, err)
-	}
+	assertUsable(t, store, want)
 }
 
 func assertStale(t *testing.T, store *Store, want string) Base {
@@ -251,7 +272,7 @@ func TestFetchBaseDownloadsOnlyWhatIsNew(t *testing.T) {
 
 	// One commit with one new file is 3 objects. Git may add the 2 that it stored
 	// the first as a difference from.
-	const oneCommit = 5
+	const wholeCommit = 5
 
 	for name, change := range map[string]func(project *gittest.Repo){
 		"fetched before": func(project *gittest.Repo) { project.Git("checkout", "--quiet", "--orphan", "empty") },
@@ -283,8 +304,8 @@ func TestFetchBaseDownloadsOnlyWhatIsNew(t *testing.T) {
 				before := packedObjects(t, store)
 				assertFresh(t, store, "main", addFile(origin, fmt.Sprintf("next%d", i)))
 
-				if got := packedObjects(t, store) - before; got < 3 || got > oneCommit {
-					t.Errorf("fetch %d received %d objects, want 3 to %d", i, got, oneCommit)
+				if got := packedObjects(t, store) - before; got < 3 || got > wholeCommit {
+					t.Errorf("fetch %d received %d objects, want 3 to %d", i, got, wholeCommit)
 				}
 			}
 		})
@@ -310,11 +331,14 @@ func TestFetchBaseKeepsWhatItFetched(t *testing.T) {
 		t.Errorf("after another fetch the references are %q, want one that keeps %s", got, commit)
 	}
 
-	origin.Git("branch", "other", "HEAD~1")
-	assertFresh(t, store, "other", origin.Git("rev-parse", "other"))
+	origin.Git("branch", "Other", "HEAD~1")
+	assertFresh(t, store, "Other", origin.Git("rev-parse", "Other"))
 
-	if got := references(t, store); strings.Count(got, baseRefs) != 2 {
-		t.Errorf("the store's references are %q, want one for each base", got)
+	got := references(t, store)
+	for _, name := range []string{"main", "Other"} {
+		if want := fmt.Sprintf("%s%x", baseRefs, sha256.Sum256([]byte(name))); strings.Count(got, want) != 1 {
+			t.Errorf("the store's references are %q, want one %s for %s", got, want, name)
+		}
 	}
 
 	gitOutput(t, store, &git.Command{Args: []string{"prune", "--expire=now"}})
@@ -479,6 +503,108 @@ func TestFetchBaseIntoDamagedStore(t *testing.T) {
 	if !strings.Contains(reason, fmt.Sprintf("when no womm is running, remove %q", run.snapshots)) {
 		t.Errorf("the reason is %q, want it to say how to make the store anew", reason)
 	}
+}
+
+func TestFetchBaseWhenStorageCannotBeUsed(t *testing.T) {
+	t.Parallel()
+
+	installed, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for name, test := range map[string]struct {
+		// Before this command the shell runs action.
+		command, action string
+		want            error
+		fetches         bool
+	}{
+		"no place for the folder":      {" config --null --list ", `mv "$folder" "$folder-moved"`, errNoFolder, false},
+		"no repository in the folder":  {" init ", "echo reason >&2; exit 1", errNoFolder, false},
+		"files that cannot be read":    {" --missing=print ", "echo reason >&2; exit 1", ErrUnreadable, true},
+		"a commit that cannot be read": {" " + tipRef + "^", "echo reason >&2; exit 1", nil, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			origin, project := cloned(t)
+			last := project.Git("rev-parse", "HEAD")
+			addFile(origin, "next")
+
+			// The store is opened before this file says where it is.
+			place := filepath.Join(t.TempDir(), "place")
+			fetched := filepath.Join(t.TempDir(), "fetched")
+			fake := script(t, "git", "PATH='"+os.Getenv("PATH")+"'\nexport PATH\nfolder=$(cat '"+place+"' 2>/dev/null) && case \" $* \" in\n*'"+test.command+"'*) "+test.action+" ;;\n"+
+				"*' fetch '*|*' ls-remote '*) echo x >'"+fetched+"' ;;\nesac\nexec '"+installed+"' \"$@\"\n")
+			run := prepared(t, project, t.TempDir(), "PATH="+filepath.Dir(fake))
+			store := run.opened(t)
+
+			write(t, place, filepath.Dir(run.snapshots))
+
+			reason := assertStale(t, store, last).Stale
+			// Only what went wrong twice, after a fetch, can come from a damaged store.
+			if damaged := strings.Contains(reason.Error(), "womm's own storage is damaged"); (test.want != nil && !errors.Is(reason, test.want)) || test.fetches != strings.Contains(reason.Error(), "printed: reason\n") || damaged != test.fetches || strings.Contains(reason.Error(), "--filter") {
+				t.Errorf("the reason is %q, want %v, and that the storage is damaged: %t", reason, test.want, test.fetches)
+			}
+
+			if !test.fetches {
+				assertMissing(t, fetched, "womm asked origin all the same")
+			}
+		})
+	}
+}
+
+// Git makes no such branch by itself, but a server can have one.
+func TestFetchBaseOfBranchThatHoldsNoCommit(t *testing.T) {
+	t.Parallel()
+
+	origin, project := cloned(t)
+	last := origin.Git("rev-parse", "HEAD")
+	origin.Git("tag", "--annotate", "--message=tag", "of-commit")
+	origin.Git("tag", "--annotate", "--message=tag", "of-tree", "HEAD^{tree}")
+
+	store := opened(t, project)
+
+	hold := func(repo *gittest.Repo, reference, name string) {
+		write(t, filepath.Join(repo.Dir(), ".git", "refs", reference), repo.Git("rev-parse", name)+"\n")
+	}
+
+	// A merge takes the commit that a tag leads to, and so does this.
+	hold(origin, "heads/odd", "of-commit")
+	assertFresh(t, store, "odd", last)
+
+	for _, name := range []string{"of-tree", "HEAD^{tree}", "HEAD:womm.yml"} {
+		hold(origin, "heads/odd", name)
+
+		if base, err := store.FetchBase(t.Context(), "odd"); !errors.Is(err, ErrBranchNotCommit) || base != (Base{}) || strings.Contains(err.Error(), "damaged") {
+			t.Errorf("a branch that holds %s: FetchBase = %+v, %v, want only ErrBranchNotCommit", name, base, err)
+		}
+	}
+
+	// The same holds for the project's own copy.
+	project.Git("fetch", "--quiet", "origin", "tag", "of-commit")
+	hold(project, "remotes/origin/main", "of-commit")
+	project.Git("config", "remote.origin.url", origin.Dir()+"-moved")
+	assertStale(t, store, last)
+}
+
+func TestFetchBaseInShallowCloneOfOneBranch(t *testing.T) {
+	t.Parallel()
+
+	origin, _, base := diverged(t, nil, writes("base.txt", ""), writes("work.txt", ""))
+	// Origin takes the history before the clone's commit to be there, and sends
+	// only what is new since then.
+	clone := origin.Clone("--depth=1")
+	run := prepared(t, clone, t.TempDir())
+
+	got, err := run.opened(t).FetchBase(t.Context(), gittest.Branch)
+	if !errors.Is(err, ErrNoBase) || !strings.Contains(err.Error(), "`git fetch --unshallow origin`") || strings.Contains(err.Error(), "damaged") {
+		t.Errorf("FetchBase = %+v, %v, want ErrNoBase and the advice for shallow clones only", got, err)
+	}
+
+	// What the error says to do.
+	clone.Git("fetch", "--quiet", "--unshallow", "origin")
+	assertFresh(t, prepared(t, clone, run.cacheDir).opened(t), gittest.Branch, base)
 }
 
 func TestFetchBaseByManyAtOnce(t *testing.T) {

@@ -140,6 +140,8 @@ func TestSettingsAreThoseOfTheShell(t *testing.T) {
 	dotgit := slices.Sorted(slices.Values(append([]string{"branch"}, work...)))
 	elsewhere := gittest.New(t)
 
+	// The cases of make -C fail when the git on PATH is a shell script, because a
+	// shell corrects PWD before it starts the real git.
 	for _, test := range []struct {
 		name, folder, pwd string
 		want              []string
@@ -202,6 +204,137 @@ func TestSettingsAreThoseOfTheShell(t *testing.T) {
 	}
 }
 
+// Git takes a PWD of ".." from the project's top folder, where it leads to the
+// outer repository. For womm it leads to the project.
+func TestSettingsWithRelativePWD(t *testing.T) {
+	outer := gittest.New(t)
+	outer.Git("config", "womm.seen", "outer")
+
+	inner := gittest.NewIn(t, filepath.Join(outer.Dir(), "inner"))
+	inner.Git("config", "womm.seen", "inner")
+	inner.Write("sub/a.txt", "")
+
+	t.Chdir(filepath.Join(inner.Dir(), "sub"))
+	t.Setenv("PWD", "..")
+
+	repository, err := find(t, append(inner.Environ(), "PWD=..")).Discover(t.Context(), ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got := seen(t, func(command *Command) ([]byte, error) { return repository.Run(t.Context(), command) })
+	if !slices.Equal(got, []string{"inner"}) {
+		t.Errorf("womm sees the settings of %v, want those of inner", got)
+	}
+}
+
+// Below the top folder git holds another path when the project sets
+// core.worktree, and it ignores the setting anywhere else. Here .git is a link, so
+// that a condition for the real folder shows which path it is.
+func TestSettingsWithCoreWorktree(t *testing.T) {
+	t.Parallel()
+
+	for name, test := range map[string]struct {
+		set  func(t *testing.T, repo *gittest.Repo) (environ []string)
+		want string
+	}{
+		"not set": {func(*testing.T, *gittest.Repo) []string { return nil }, "yes\n"},
+		"project": {func(_ *testing.T, repo *gittest.Repo) []string {
+			repo.Git("config", "core.worktree", repo.Dir())
+
+			return nil
+		}, "no\n"},
+		"worktree": {func(_ *testing.T, repo *gittest.Repo) []string {
+			repo.Git("config", "extensions.worktreeConfig", "true")
+			repo.Git("config", "--worktree", "core.worktree", repo.Dir())
+
+			return nil
+		}, "no\n"},
+		"project and counted variables": {func(_ *testing.T, repo *gittest.Repo) []string {
+			repo.Git("config", "core.worktree", repo.Dir())
+
+			return []string{"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=core.worktree", "GIT_CONFIG_VALUE_0=" + repo.Dir()}
+		}, "no\n"},
+		"global": {func(_ *testing.T, repo *gittest.Repo) []string {
+			repo.Git("config", "--global", "core.worktree", repo.Dir())
+
+			return nil
+		}, "yes\n"},
+		"included by the project": {func(t *testing.T, repo *gittest.Repo) []string {
+			t.Helper()
+
+			path := filepath.Join(gittest.TempDir(t), "included")
+			repo.Git("config", "--file", path, "core.worktree", repo.Dir())
+			repo.Git("config", "include.path", path)
+
+			return nil
+		}, "yes\n"},
+		"counted variables": {func(_ *testing.T, repo *gittest.Repo) []string {
+			return []string{"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=core.worktree", "GIT_CONFIG_VALUE_0=" + repo.Dir()}
+		}, "yes\n"},
+		"parameters": {func(_ *testing.T, repo *gittest.Repo) []string {
+			return []string{"GIT_CONFIG_PARAMETERS='core.worktree=" + repo.Dir() + "'"}
+		}, "yes\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			repo := gittest.New(t)
+			repo.Write("sub/a.txt", "")
+
+			outside := gittest.TempDir(t)
+			gitDir := filepath.Join(repo.Dir(), ".git")
+
+			if err := errors.Join(
+				os.Rename(gitDir, filepath.Join(outside, "store")),
+				os.Symlink(filepath.Join(outside, "store"), gitDir),
+			); err != nil {
+				t.Fatal(err)
+			}
+
+			included := filepath.Join(outside, "real")
+			repo.Git("config", "--file", included, "womm.real", "yes")
+			repo.Git("config", "--global", "includeIf.gitdir:"+repo.Dir()+"/.path", included)
+
+			git := find(t, append(repo.Environ(), test.set(t, repo)...))
+			folder := filepath.Join(repo.Dir(), "sub")
+
+			repository, err := git.Discover(t.Context(), folder)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			args := []string{"config", "--default=no", "--get", "womm.real"}
+			got, gotErr := repository.Run(t.Context(), &Command{Args: args})
+			shell, shellErr := git.Run(t.Context(), &Command{Dir: folder, Args: args})
+
+			if err := errors.Join(gotErr, shellErr); err != nil {
+				t.Fatal(err)
+			}
+
+			if string(got) != test.want || string(shell) != test.want {
+				t.Errorf("the condition holds in womm: %q, in the shell: %q, want %q", got, shell, test.want)
+			}
+		})
+	}
+}
+
+func TestDiscoverWhenSettingCannotBeRead(t *testing.T) {
+	t.Parallel()
+
+	repo, _ := committed(t)
+	repo.Write("sub/b.txt", "")
+
+	broken := discover(t, repo)
+	useScript(t, broken, fmt.Sprintf(`case "$*" in *core.worktree*) exit 3 ;; esac
+exec '%s' "$@"
+`, broken.git.path))
+
+	if repository, err := broken.git.Discover(t.Context(), filepath.Join(repo.Dir(), "sub")); !exitedWith(err, 3) {
+		t.Errorf("found %+v, %v, want the failure of git config", repository, err)
+	}
+}
+
 // Without following the link first, the ".." would lead to a folder that is not
 // there.
 func TestDiscoverFollowsLinkBeforeDots(t *testing.T) {
@@ -261,27 +394,32 @@ func TestDiscoverRefusesTwoRepositories(t *testing.T) {
 
 	project := newLinked(t)
 	other := gittest.New(t)
+	other.Write("sub/a.txt", "")
+
 	git := find(t, project.Environ())
 
-	for start := 1; start <= 4; start++ {
-		link := filepath.Join(project.home, fmt.Sprintf("turned-%d", start))
-		if err := os.Symlink(project.Dir(), link); err != nil {
-			t.Fatal(err)
-		}
+	// In a subfolder Discover runs one more command, for core.worktree.
+	for folder, commands := range map[string]int{"": 4, "sub": 5} {
+		for start := 1; start <= commands; start++ {
+			link := filepath.Join(project.home, fmt.Sprintf("turned-%s%d", folder, start))
+			if err := os.Symlink(project.Dir(), link); err != nil {
+				t.Fatal(err)
+			}
 
-		count := filepath.Join(t.TempDir(), "count")
-		turning := &Repository{git: git}
-		useScript(t, turning, fmt.Sprintf(`printf x >> '%s'
+			count := filepath.Join(t.TempDir(), "count")
+			turning := &Repository{git: git}
+			useScript(t, turning, fmt.Sprintf(`printf x >> '%s'
 if [ $(wc -c < '%s') -eq %d ]; then rm '%s' && ln -s '%s' '%s' || exit 99; fi
 exec '%s' "$@"
 `, count, count, start, link, other.Dir(), link, git.path))
 
-		if repository, err := turning.git.Discover(t.Context(), link); !errors.Is(err, ErrMoved) {
-			t.Errorf("turned before command %d: found %+v, %v, want ErrMoved", start, repository, err)
-		}
+			if repository, err := turning.git.Discover(t.Context(), filepath.Join(link, folder)); !errors.Is(err, ErrMoved) {
+				t.Errorf("in %q, turned before command %d: found %+v, %v, want ErrMoved", folder, start, repository, err)
+			}
 
-		if resolved, err := filepath.EvalSymlinks(link); err != nil || resolved != other.Dir() {
-			t.Errorf("Discover ran fewer than %d commands, so this test shows nothing: %q, %v", start, resolved, err)
+			if resolved, err := filepath.EvalSymlinks(link); err != nil || resolved != other.Dir() {
+				t.Errorf("Discover ran fewer than %d commands, so this test shows nothing: %q, %v", start, resolved, err)
+			}
 		}
 	}
 }
@@ -376,6 +514,16 @@ func TestRunRefusesAnotherRepository(t *testing.T) {
 
 	if output, stopErr := repository.Run(ended, turning); !errors.Is(stopErr, ErrStopped) || len(output) != 0 {
 		t.Errorf("stopped before git starts: %q, %v, want ErrStopped alone", output, stopErr)
+	}
+
+	stopNow := make(chan struct{})
+	close(stopNow)
+
+	stopped := *repository.git
+	stopped.stopNow = stopNow
+
+	if output, stopErr := (&Repository{git: &stopped, reached: link, GitDir: repository.GitDir}).Run(t.Context(), turning); !errors.Is(stopErr, ErrStopped) || len(output) != 0 {
+		t.Errorf("stopped at once before git starts: %q, %v, want ErrStopped alone", output, stopErr)
 	}
 
 	back()
