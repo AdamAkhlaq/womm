@@ -124,11 +124,19 @@ func (e *stoppedError) Unwrap() []error {
 	return []error{e.error, git.ErrStopped}
 }
 
-// read lists the files of a snapshot. It refuses one without a full hash.
+// read lists the files of a snapshot. It refuses one without a full hash, and one
+// with a path that is too deep.
 func (s *Source) read(ctx context.Context, tested snapshot.Snapshot) ([]git.TreeEntry, error) {
 	entries, err := s.Store.Tree(ctx, tested.Commit)
 	if err != nil {
 		return nil, err
+	}
+
+	for _, entry := range entries {
+		// womm could not remove such a copy again.
+		if strings.Count(entry.Path, "/") >= maxDepth {
+			return nil, fmt.Errorf("%q is in the commit, inside %d folders or more, and womm's clean copy can hold no path that deep. Move it to a folder further up, commit that and try again", shorten(entry.Path), maxDepth)
+		}
 	}
 
 	top, err := s.Store.Run(ctx, &git.Command{Args: []string{"rev-parse", "--verify", tested.Commit + "^{tree}"}})
@@ -205,7 +213,7 @@ func (s *Source) fill(ctx context.Context, commit string, entries []git.TreeEntr
 
 	folder.written[headFile] = headOf(commit)
 
-	return folder.confirmNothingElse(ctx, top)
+	return folder.confirmNothingElse(ctx, top, maxEntries, maxDepth)
 }
 
 // confirmIndex makes sure that git read from the commit what it lists.

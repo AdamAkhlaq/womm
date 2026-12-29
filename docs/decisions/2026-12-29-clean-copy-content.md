@@ -6,7 +6,14 @@ This note adds to the one on [making the clean copy](2026-12-28-clean-copy.md) a
 
 git does not compare an object with its name when it checks it out. An object that was damaged or changed on purpose, but can still be unpacked, was written into the copy and reported as success. A filter can also change files other than its own. Checks would then run on something that is not the commit.
 
-**Two gaps are left for the next pull request:** a Git LFS pointer that only the checkout makes visible is not noticed, and `Create` does not compare a file that git converts with the commit on the disk.
+## What the copy may be used for
+
+Two gaps are left, and the next pull request closes them:
+
+- A Git LFS pointer that only the checkout makes visible is not noticed. A check then gets a file that the developer does not see.
+- `Create` does not compare a file that git converts with the commit on the disk, so a filter for another file can change it. The section on files that git converts says more.
+
+**`womm --no-mark` may use the copy now,** because it records and posts nothing. It can still print a pass for files that are not quite the commit's. **Nothing may record or mark a pass before both gaps are closed.** The other notes point here.
 
 ## What is compared
 
@@ -29,15 +36,18 @@ git does not compare an object with its name when it checks it out. An object th
 - **`Create` refuses them** with `ErrAltered` and the first ten paths. git leaves none behind, so a filter made them, or a process that outlived an earlier run in the same folder. A pipe at `src/.gitattributes` made `git commit` in a check wait for ever.
 - **An empty folder is refused too.** git cannot store one and leaves none, and a tool can act on the mere existence of a folder.
 - **womm looks last,** when no git command of its own is still to come. It follows no link, opens only folders, and looks at the context for each. Beyond the paths of the commit it gives up at 500,000 entries.
+- **A commit with a path inside 1,024 folders or more is refused** before womm makes anything, because womm could not remove such a copy again.
 - **A disk can list a name in another way** than the commit writes it. So a path with another name is accepted if it is the same file or folder as one of the commit, unless that file has a second name.
 
 ## After each check
 
-- **`Verify` compares every file, link and submodule with what `Create` kept:** its kind, the bit for a program, and its content. It reads every file each time, since a check can put a time back. It starts no git command.
+- **`Verify` compares every file and link with what `Create` kept:** its kind, the bit for a program, and its content. For a submodule only a folder has to be there. It reads every file each time, since a check can put a time back. It starts no git command.
 - **HEAD has to name the commit still, with no branch.** The index and the rest of `.git` are not looked at. So `git add` in a check is no change, and `git commit` or `git switch` is one.
 - **What it does not see:** any path that the commit does not have. Checks make build output, setup makes `node_modules`, and the `copy` files are not tracked. A file that a check adds beside the tracked ones can therefore change the result of another check, and nothing notices. Neither does it see a change that is undone before womm looks, or any permission but the one to run a file.
 - **The answer** is a line for each path, such as `"src/a.go" has other content`, in the order of the paths. After ten lines the last one says how many more there are. A folder that is gone or is now a link has one line, and what it held has none. The folders are looked at after the files, because womm would read files through a link that leads to another place in the copy.
-- **A failure of the system is an error,** and so is a copy that is gone or is no longer the folder that womm made. Anything else that keeps womm from reading a path is a change.
+- **A copy that is gone or replaced is a change too,** with one line for the copy itself. So is one whose top folder may no longer be opened. womm has found something out then, so the checks have failed. Whoever deletes womm's cache during a run sees failed checks for the same reason.
+- **womm knows the folder by its number on the disk,** and a disk can give the number of a deleted folder to the next one. Here it did so nearly every time. Then the files are compared as usual, and a new folder or another repository differs in them. So the lines can be others from one run to the next, but the answer is a change each time.
+- **A failure of the system is an error.** Anything else that keeps womm from reading a path is a change.
 - **What the caller owes:** to cancel the context before it closes the channel that stops commands at once, since `Verify` hears only the context. To show the lines. And to record no pass after an error.
 
 ## Errors

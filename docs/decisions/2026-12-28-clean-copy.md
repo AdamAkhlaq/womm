@@ -4,7 +4,7 @@
 
 These choices add to section 7 of the [build plan](../plan.md). None of them changes a decision in it. They describe `Create` in `internal/cleancopy`, which checks a snapshot out into the folder that the note on [the folder of the clean copy](2026-12-28-clean-copy-folder.md) describes.
 
-**The engine must not use it yet.** The first gap in the note on [the project's checkout settings](2026-12-28-clean-copy-settings.md) has to be closed in `internal/git`. The second search for Git LFS pointers is still missing, and without it a check can get files that the developer does not see. The note on [the content of the clean copy](2026-12-29-clean-copy-content.md) says more.
+The note on [the content of the clean copy](2026-12-29-clean-copy-content.md) says what the copy may be used for so far.
 
 What is said here about git was tried with 2.38.0, 2.43.0 and 2.56.1 on Linux, unless it says otherwise.
 

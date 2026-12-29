@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"slices"
+	"syscall"
 
 	"github.com/AdamAkhlaq/womm/internal/git"
 )
@@ -29,9 +30,10 @@ func headOf(commit string) state {
 
 // Verify compares the copy with what Create found there. It returns a line for
 // each path of the commit that is different now, in the order of the paths: the
-// first ten, and then how many more there are. No line means that every file, link
-// and submodule is as it was, and that HEAD still names the commit. A folder that
-// is gone or no longer one has a line, and what it held has none.
+// first ten, and then how many more there are. No line means that every file and
+// link is as it was, that a folder is there for each submodule, and that HEAD still
+// names the commit. A folder that is gone or no longer one has a line, and what it
+// held has none. So has the copy itself.
 //
 // It takes no notice of a path that the commit does not have, such as a file that
 // a check adds, of the rest of .git, the index included, or of the permissions of
@@ -43,17 +45,26 @@ func headOf(commit string) state {
 // An error means that womm could not find out. If the context has ended, it wraps
 // the cause.
 func (c *Copy) Verify(ctx context.Context) (changed []string, err error) {
-	top, err := c.reopen()
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = top.Close() }()
-
-	differences, err := c.compare(ctx, top)
+	changed, err = c.compare(ctx)
 	if ctx.Err() != nil {
 		return nil, fmt.Errorf("womm was stopped while it compared its clean copy with the commit: %w", context.Cause(ctx))
 	}
 
+	return changed, err
+}
+
+func (c *Copy) compare(ctx context.Context) (changed []string, err error) {
+	top, lost, err := c.reopen()
+	if err != nil {
+		return nil, err
+	}
+
+	if lost != "" {
+		return []string{"the clean copy itself " + lost}, nil
+	}
+	defer func() { _ = top.Close() }()
+
+	differences, err := c.differences(ctx, top)
 	if err != nil {
 		return nil, err
 	}
@@ -65,10 +76,12 @@ func (c *Copy) Verify(ctx context.Context) (changed []string, err error) {
 	return bounded(changed), nil
 }
 
-// reopen opens the top folder, if it is still the one that Create filled.
-func (c *Copy) reopen() (*os.Root, error) {
+// reopen opens the top folder, or says how it was lost. A disk can give the number
+// of a deleted folder to the next one. Then nothing is lost for reopen, and the
+// comparison of the files finds what the new one lacks.
+func (c *Copy) reopen() (top *os.Root, lost string, err error) {
 	if c.made == nil {
-		return nil, errors.New("womm does not know what its clean copy should hold. This is a mistake in womm. Please report it")
+		return nil, "", errors.New("womm does not know what its clean copy should hold. This is a mistake in womm. Please report it")
 	}
 
 	info, err := os.Lstat(c.path)
@@ -78,7 +91,6 @@ func (c *Copy) reopen() (*os.Root, error) {
 
 	c.reached("copy looked at")
 
-	var top *os.Root
 	if err == nil {
 		top, err = openTop(c.path)
 	}
@@ -93,15 +105,16 @@ func (c *Copy) reopen() (*os.Root, error) {
 		}
 	}
 
-	if failure := systemFailure(c.path, err); failure != nil {
-		return nil, failure
+	switch failure := systemFailure(c.path, err); {
+	case err == nil:
+		return top, "", nil
+	case failure != nil:
+		return nil, "", failure
+	case errors.Is(err, errNotMade) || errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR):
+		return nil, "was removed or replaced", nil
+	default:
+		return nil, fmt.Sprintf("can no longer be opened: %v", reason(err)), nil
 	}
-
-	if err != nil {
-		return nil, fmt.Errorf("womm could not look into its clean copy at %q: %w. Most likely a check moved or removed that folder. Correct the check and try again", c.path, reason(err))
-	}
-
-	return top, nil
 }
 
 // tracked lists the folders of the commit, submodules and .git included, and its
@@ -125,8 +138,9 @@ func (c *Copy) tracked() (folders map[string]bool, files []git.TreeEntry) {
 }
 
 // confirmNothingElse refuses paths that are not in the commit. Git leaves none, not
-// even an empty folder, so a filter or another program made them.
-func (c *Copy) confirmNothingElse(ctx context.Context, top *os.Root) error {
+// even an empty folder, so a filter or another program made them. It gives up when
+// there are more than most of them in the folders of the commit.
+func (c *Copy) confirmNothingElse(ctx context.Context, top *os.Root, most, deepest int) error {
 	info, err := look(top, ".")
 	if err != nil {
 		return err
@@ -142,7 +156,7 @@ func (c *Copy) confirmNothingElse(ctx context.Context, top *os.Root) error {
 		numbers map[uint64]bool
 	)
 
-	err = walk(ctx, top, ".", info, len(names)+maxEntries, maxDepth, func(name string, info fs.FileInfo) (enter bool, err error) {
+	err = walk(ctx, top, ".", info, len(names)+most, deepest, func(name string, info fs.FileInfo) (enter bool, err error) {
 		if name == ".git" {
 			return false, nil
 		}
@@ -190,8 +204,8 @@ func numbersOf(top *os.Root, names map[string]bool) (map[uint64]bool, error) {
 	return numbers, nil
 }
 
-// compare says how each path differs that does.
-func (c *Copy) compare(ctx context.Context, top *os.Root) (map[string]string, error) {
+// differences says how each path differs that does.
+func (c *Copy) differences(ctx context.Context, top *os.Root) (map[string]string, error) {
 	folders, files := c.tracked()
 	problems := make([]error, len(files))
 

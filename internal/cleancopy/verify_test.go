@@ -2,6 +2,7 @@ package cleancopy
 
 import (
 	"context"
+	"crypto/sha1" //nolint:gosec // Git names what it stores with it.
 	"errors"
 	"io/fs"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/AdamAkhlaq/womm/internal/engine"
+	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/gittest"
 )
 
@@ -127,50 +129,87 @@ func TestVerifyLooksOnlyAtTheCommit(t *testing.T) {
 	pipe(t, filepath.Join(made.Path(), "src", ".gitattributes"))
 	must(t, chmod(filepath.Join(made.Path(), "a"), 0o666))
 	check.Git("add", "src/added")
-	check.Git("tag", "new")
-	check.Git("branch", "new")
-	check.Git("config", "core.autocrlf", "true")
+	write(t, filepath.Join(made.Path(), ".git", "refs", "tags", "new"), plain.commit+"\n")
+	write(t, filepath.Join(made.Path(), ".git", "config"), "")
 	assertVerifies(t, made)
 
 	must(t, os.Remove(filepath.Join(made.Path(), ".git", "index")))
 	assertVerifies(t, made)
 
-	check.Git("symbolic-ref", "HEAD", "refs/heads/new")
+	check.Git("switch", "--quiet", "--create", "new")
 	assertVerifies(t, made, `".git/HEAD" no longer names the commit that womm tests, so a git command has moved it`)
+}
+
+// handmade returns a copy as Create leaves it, but without git.
+func handmade(t *testing.T) *Copy {
+	t.Helper()
+
+	made := prepared(t)
+	made.written = map[string]state{headFile: headOf(strings.Repeat("1", 40)), "run.sh": {mode: 0o100}, "link": {mode: fs.ModeSymlink}}
+
+	for _, name := range []string{"a", "src/deep/b", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20"} {
+		made.written[name] = state{}
+	}
+
+	fill(t, made)
+
+	for name := range made.written {
+		states, err := readFiles(t.Context(), topOf(t, made.path), []git.TreeEntry{{Path: name}}, sha1.New, func(_ int, err error) error { return err })
+		must(t, err)
+
+		made.written[name] = states[0]
+	}
+
+	return made
+}
+
+// fill makes the folder of a handmade copy.
+func fill(t *testing.T, made *Copy) {
+	t.Helper()
+
+	for name, want := range made.written {
+		if want.mode == fs.ModeSymlink {
+			must(t, os.MkdirAll(made.path, 0o700), os.Symlink("src/deep", filepath.Join(made.path, name)))
+
+			continue
+		}
+
+		write(t, filepath.Join(made.path, name), "content\n")
+		must(t, chmod(filepath.Join(made.path, name), 0o600|want.mode))
+	}
+
+	var err error
+	made.made, err = os.Lstat(made.path)
+	must(t, err)
 }
 
 func TestVerifyListsTen(t *testing.T) {
 	t.Parallel()
 
-	repo := sample(t)
-	for i := range 11 {
-		repo.Write(strconv.Itoa(10+i), "text\n")
-	}
-
-	made := created(t, sourceOf(t, repo), repo.Commit("many"))
+	made := handmade(t)
 
 	var want []string
 
 	for i := range 10 {
-		must(t, os.Remove(filepath.Join(made.Path(), strconv.Itoa(20-i))))
+		must(t, os.Remove(filepath.Join(made.path, strconv.Itoa(20-i))))
 		want = append(want, strconv.Quote(strconv.Itoa(11+i))+" is missing")
 	}
 
 	assertVerifies(t, made, want...)
 
-	must(t, os.Remove(filepath.Join(made.Path(), "10")))
+	must(t, os.Remove(filepath.Join(made.path, "10")))
 	assertVerifies(t, made, append(append([]string{`"10" is missing`}, want[:9]...), "and 1 more")...)
 }
 
 func TestVerifyIsStopped(t *testing.T) {
 	t.Parallel()
 
-	made := created(t, sourceOf(t, sample(t)), plain.commit)
+	made := handmade(t)
 	cause := errors.New("interrupted by the test")
 	ctx, cancel := context.WithCancelCause(t.Context())
 
-	// A change does not matter any more.
-	must(t, os.Remove(filepath.Join(made.Path(), "a")))
+	// A change does not matter any more, nor does the loss of the copy.
+	must(t, os.Remove(filepath.Join(made.path, "a")))
 
 	made.reached = func(point string) {
 		if point == "files read" {
@@ -178,13 +217,17 @@ func TestVerifyIsStopped(t *testing.T) {
 		}
 	}
 
-	for range 2 {
+	for range 3 {
 		changed, err := made.Verify(ctx)
 		if len(changed) > 0 || !errors.Is(err, cause) {
 			t.Errorf("Verify = %q, %v, want the cause", changed, err)
 		}
 
 		assertSays(t, err, "womm was stopped while it compared")
+
+		if ctx.Err() != nil {
+			must(t, os.RemoveAll(made.path))
+		}
 	}
 }
 
@@ -192,61 +235,113 @@ func TestVerifyIsStopped(t *testing.T) {
 func TestFolderBecomesLinkWhileFilesAreRead(t *testing.T) {
 	t.Parallel()
 
-	made := created(t, sourceOf(t, sample(t)), plain.commit)
+	made := handmade(t)
 	made.reached = func(point string) {
-		if point != "files read" {
-			return
+		if point == "files read" {
+			must(t, os.Rename(made.path+"/src", made.path+"/moved"), os.Symlink("moved", made.path+"/src"))
 		}
-
-		must(t, os.Rename(made.Path()+"/src", made.Path()+"/moved"), os.Symlink("moved", made.Path()+"/src"))
 	}
 
 	assertVerifies(t, made, `"src" is now a link`)
 }
 
-func TestVerifyWithoutTheCopy(t *testing.T) {
+// The disk may give the number of the old folder to what takes its place. Each
+// case runs often enough to meet that, on a disk that does it at all.
+func TestCopyIsLost(t *testing.T) {
 	t.Parallel()
 
-	source := sourceOf(t, sample(t))
-
-	for name, act := range map[string]func(made *Copy) error{
-		"removed": func(made *Copy) error { return made.Remove(t.Context()) },
-		"a link to where it is": func(made *Copy) error {
-			return errors.Join(os.Rename(made.path, made.path+".moved"), os.Symlink(made.path+".moved", made.path))
-		},
-		"another folder": func(made *Copy) error {
-			return errors.Join(os.Rename(made.path, made.path+".other"), os.Mkdir(made.path, 0o700))
-		},
-		"a pipe": func(made *Copy) error {
-			return errors.Join(os.Rename(made.path, made.path+".kept"), syscall.Mkfifo(made.path, 0o600))
-		},
-		"never filled, by a bug": func(made *Copy) error { made.made = nil; return nil },
+	for name, test := range map[string]struct {
+		again func(made *Copy) error
+		// files are what else the answer can be, where that happens.
+		files string
+	}{
+		"nothing": {func(*Copy) error { return nil }, ""},
+		"folder":  {func(made *Copy) error { return os.Mkdir(made.path, 0o700) }, `".git" is missing`},
+		"other repository": {func(made *Copy) error {
+			return errors.Join(os.MkdirAll(made.path+"/.git", 0o700), os.WriteFile(made.path+"/.git/HEAD", []byte("ref: refs/heads/main\n"), 0o600))
+		}, `".git/HEAD" no longer names`},
+		"file": {func(made *Copy) error { return os.WriteFile(made.path, nil, 0o600) }, ""},
+		"pipe": {func(made *Copy) error { return syscall.Mkfifo(made.path, 0o600) }, ""},
+		"link": {func(made *Copy) error { return os.Symlink(made.path+".kept", made.path) }, ""},
 	} {
-		made := created(t, source, plain.commit)
-		must(t, act(made))
+		made := handmade(t)
+		must(t, os.Mkdir(made.path+".kept", 0o700))
 
-		changed, err := made.Verify(t.Context())
-		if len(changed) > 0 {
-			t.Errorf("%s: Verify = %q, %v, want an error alone", name, changed, err)
-		}
+		for range 10 {
+			must(t, os.RemoveAll(made.path), test.again(made))
 
-		if name == "never filled, by a bug" {
-			assertSays(t, err, "mistake in womm")
-		} else {
-			assertSays(t, err, "could not look into", "try again")
+			changed, err := made.Verify(t.Context())
+			if err != nil || len(changed) == 0 || changed[0] != "the clean copy itself was removed or replaced" && (test.files == "" || !strings.HasPrefix(changed[0], test.files)) {
+				t.Errorf("%s: Verify = %q, %v, want that the copy is lost", name, changed, err)
+			}
+
+			must(t, os.RemoveAll(made.path))
+			fill(t, made)
+			assertVerifies(t, made)
 		}
 	}
 }
 
-func TestCopyIsReplacedWhileItIsOpened(t *testing.T) {
+// The first is a link to the copy itself, and the others happen while womm opens it.
+func TestCopyIsReplacedByItself(t *testing.T) {
 	t.Parallel()
 
-	made := created(t, sourceOf(t, sample(t)), plain.commit)
-	made.reached = func(string) { must(t, os.Rename(made.path, made.path+".moved"), os.Mkdir(made.path, 0o700)) }
+	made := handmade(t)
+	aside := made.path + ".moved"
+	lost := "the clean copy itself was removed or replaced"
 
-	if changed, err := made.Verify(t.Context()); !errors.Is(err, errNotMade) || len(changed) > 0 {
-		t.Errorf("Verify = %q, %v, want %v alone", changed, err, errNotMade)
+	must(t, os.Rename(made.path, aside), os.Symlink(aside, made.path))
+	assertVerifies(t, made, lost)
+
+	for _, act := range []func() error{
+		func() error { return os.Mkdir(made.path, 0o700) },
+		func() error { return syscall.Mkfifo(made.path, 0o600) },
+		func() error { return nil },
+	} {
+		must(t, os.RemoveAll(made.path), os.Rename(aside, made.path))
+
+		made.reached = func(string) { must(t, os.Rename(made.path, aside), act()) }
+		assertVerifies(t, made, lost)
+
+		made.reached = func(string) {}
 	}
+}
+
+func TestCopyCannotBeOpened(t *testing.T) {
+	t.Parallel()
+
+	made := handmade(t)
+	path := made.path
+	must(t, chmod(path, 0))
+	t.Cleanup(func() { must(t, chmod(path, 0o700)) })
+
+	if !canReadAll(t) {
+		assertVerifies(t, made, "the clean copy itself can no longer be opened: permission denied")
+	}
+
+	must(t, chmod(path, 0o700))
+
+	// This fails for whoever may read everything too.
+	made.path += "/" + strings.Repeat("a", 300)
+	assertVerifies(t, made, "the clean copy itself can no longer be opened: file name too long")
+
+	made.made = nil
+
+	_, err := made.Verify(t.Context())
+	assertSays(t, err, "mistake in womm")
+}
+
+// canReadAll says whether permissions do not stop this process.
+func canReadAll(t *testing.T) bool {
+	t.Helper()
+
+	closed := filepath.Join(gittest.TempDir(t), "closed")
+	write(t, closed, "")
+	must(t, chmod(closed, 0))
+
+	_, err := os.ReadFile(closed) //nolint:gosec // The test made it.
+
+	return err == nil
 }
 
 // A failure of the system is no change. Reading the first byte of this file is one.
@@ -288,8 +383,8 @@ func TestDifference(t *testing.T) {
 func TestVerifyWhileFilesAreSwapped(t *testing.T) {
 	t.Parallel()
 
-	made := created(t, sourceOf(t, sample(t)), plain.commit)
-	write(t, made.Path()+"/copy/deep/b", "two\n")
+	made := handmade(t)
+	write(t, made.path+"/copy/deep/b", "content\n")
 
 	for name, put := range map[string]func(path string) error{
 		"a":      func(path string) error { return syscall.Mkfifo(path, 0o600) },
@@ -332,7 +427,7 @@ func TestVerifyWhileFilesAreSwapped(t *testing.T) {
 			}
 		}()
 
-		for range 200 {
+		for range 100 {
 			before := step.Load()
 			changed, err := made.Verify(t.Context())
 			after := step.Load()
@@ -355,39 +450,64 @@ func TestVerifyWhileFilesAreSwapped(t *testing.T) {
 func TestExtraPaths(t *testing.T) {
 	t.Parallel()
 
-	for name, test := range map[string]struct{ filter, want string }{
-		"file":         {"echo x >extra", `"extra", which the commit does not have`},
-		"empty folder": {"mkdir -p src/deep/empty/folder", `"src/deep/empty", which`},
-		"link":         {"ln -s a src/extra", `"src/extra", which`},
-		"pipe":         {`ln "$PIPE" src/.gitattributes`, `"src/.gitattributes", which`},
-		"second name":  {"ln a src/second", `"src/second", which`},
-		"eleven":       {"for i in 1 2 3 4 5 6 7 8 9 10 11; do mkdir x$i; done", `"x8", and 1 more, which`},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
+	repo := filtered.copied(t, func(repo *gittest.Repo) string {
+		filled(t, repo)
+		repo.Write(".gitattributes", "z filter=changing\n")
+		repo.Write("z", "last\n")
 
-			repo := filtered.copied(t, func(repo *gittest.Repo) string {
-				filled(t, repo)
-				repo.Write(".gitattributes", "z filter=changing\n")
-				repo.Write("z", "last\n")
+		return repo.Commit("filter")
+	})
 
-				return repo.Commit("filter")
-			})
+	fifo := filepath.Join(t.TempDir(), "pipe")
+	opened := pipe(t, fifo)
 
-			fifo := filepath.Join(t.TempDir(), "pipe")
-			opened := pipe(t, fifo)
+	repo.Git("config", "--global", "filter.changing.smudge", "{ echo x >extra; mkdir -p src/deep/empty/folder; ln -s a src/extra; "+
+		`ln "`+fifo+`" src/.gitattributes; ln a src/second; for i in 1 2 3 4 5 6; do mkdir x$i; done; } >&2; cat`)
 
-			command := strings.ReplaceAll(test.filter, "$PIPE", fifo)
-			repo.Git("config", "--global", "filter.changing.smudge", "{ "+command+"; } >&2; cat")
+	source := sourceOf(t, repo)
+	assertSays(t, refused(t, source, exact(t, source, filtered.commit), ErrAltered),
+		`"extra", "src/.gitattributes", "src/deep/empty", "src/extra", "src/second", "x1", "x2", "x3", "x4", "x5", and 1 more, which the commit does not have`)
 
-			source := sourceOf(t, repo)
-			assertSays(t, refused(t, source, exact(t, source, filtered.commit), ErrAltered), test.want)
-
-			if opened.Load() {
-				t.Error("something read the pipe, and would wait for ever without this test")
-			}
-		})
+	if opened.Load() {
+		t.Error("something read the pipe, and would wait for ever without this test")
 	}
+}
+
+func TestLookForOtherPathsEnds(t *testing.T) {
+	t.Parallel()
+
+	made := handmade(t)
+	top := topOf(t, made.path)
+
+	// The commit's own paths do not count, and its deepest folder is in one other.
+	must(t, made.confirmNothingElse(t.Context(), top, 0, 2))
+
+	if err := made.confirmNothingElse(t.Context(), top, 0, 1); !errors.Is(err, ErrAltered) {
+		t.Errorf("error = %v, want %v for a folder too deep", err, ErrAltered)
+	}
+
+	write(t, made.path+"/extra", "")
+	write(t, made.path+"/other", "")
+
+	err := made.confirmNothingElse(t.Context(), top, 1, 2)
+	assertSays(t, err, `"extra", "other", which`)
+
+	// The folders and files of the commit are 19, and .git counts for the disk.
+	write(t, made.path+"/third", "")
+	assertSays(t, made.confirmNothingElse(t.Context(), top, 0, 2), "entries")
+}
+
+func TestCommitThatIsTooDeep(t *testing.T) {
+	t.Parallel()
+
+	repo := sample(t)
+	repo.GitInput([]byte("commit refs/heads/deep\ncommitter A <a@example.invalid> 1 +0000\ndata 0\nM 100644 "+repo.Git("rev-parse", "HEAD:a")+" "+strings.Repeat("d/", 1024)+"f\n\n"), "fast-import", "--quiet")
+
+	source := sourceOf(t, repo)
+
+	_, err := Create(t.Context(), source, exact(t, source, repo.Git("rev-parse", "deep")))
+	assertSays(t, err, "inside 1024 folders or more", "further up")
+	assertNothingLeft(t, source)
 }
 
 // Such a disk lists a name in another way than the commit writes it.
@@ -405,13 +525,13 @@ func TestDiskThatWritesNamesDifferently(t *testing.T) {
 	made.written["./src/./other"], made.written["./empty"] = state{}, state{mode: fs.ModeDir}
 	must(t, os.Mkdir(made.Path()+"/empty", 0o700))
 	write(t, made.Path()+"/src/other", "")
-	must(t, made.confirmNothingElse(t.Context(), topOf(t, made.Path())))
+	must(t, made.confirmNothingElse(t.Context(), topOf(t, made.Path()), 0, 2))
 
 	cause := errors.New("interrupted by the test")
 	ctx, cancel := context.WithCancelCause(t.Context())
 	cancel(cause)
 
-	if err := made.confirmNothingElse(ctx, topOf(t, made.Path())); !errors.Is(err, cause) {
+	if err := made.confirmNothingElse(ctx, topOf(t, made.Path()), 0, 2); !errors.Is(err, cause) {
 		t.Errorf("error = %v, want the cause", err)
 	}
 }

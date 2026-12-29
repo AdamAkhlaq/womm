@@ -3,8 +3,8 @@
 // borrows objects from the project and from womm's store.
 //
 // Create compares the copy with the commit, and Verify does so again after each
-// check. What neither of them notices yet is in the decision note on the content
-// of the clean copy.
+// check. The decision note on the content of the clean copy says what neither of
+// them notices yet, and what the copy may therefore be used for.
 package cleancopy
 
 import (

@@ -195,12 +195,16 @@ func TestContentChangesLate(t *testing.T) {
 	entries, err := source.Store.Tree(t.Context(), plain.commit)
 	must(t, err)
 
+	made := created(t, source, plain.commit)
+	aside := filepath.Join(gittest.TempDir(t), "aside")
+
 	for path, change := range map[string]func(path string) error{
-		"run.sh": func(path string) error { return chmod(path, 0o600) },
-		"link":   func(path string) error { return errors.Join(os.Remove(path), os.Symlink("a", path)) },
+		"run.sh": func(path string) error { return os.WriteFile(path, []byte("exit\n"), 0o600) },
+		"link":   func(path string) error { return os.Symlink("a", path) },
+		// womm cannot read this one, which has another place in the list.
+		"src/deep/b": func(string) error { return nil },
 	} {
-		made := created(t, source, plain.commit)
-		must(t, change(filepath.Join(made.Path(), path)))
+		must(t, os.Rename(filepath.Join(made.Path(), path), aside), change(filepath.Join(made.Path(), path)))
 
 		// With this, git may convert any file, but never a link.
 		carried := &conversion{values: map[string]string{"core.autocrlf": "true"}}
@@ -213,6 +217,7 @@ func TestContentChangesLate(t *testing.T) {
 		}
 
 		assertSays(t, err, strconv.Quote(path))
+		must(t, os.RemoveAll(filepath.Join(made.Path(), path)), os.Rename(aside, filepath.Join(made.Path(), path)))
 	}
 }
 
