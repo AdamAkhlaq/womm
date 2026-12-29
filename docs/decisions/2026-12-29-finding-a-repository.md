@@ -1,0 +1,9 @@
+# Finding the repository with one git command
+
+29 December 2026
+
+These choices add to section 7 of the [build plan](../plan.md) and to the note on [git plumbing](2026-12-24-git-plumbing.md). None of them changes a decision in the plan. They describe how `Discover` in `internal/git` asks git where a repository is. What it finds, and the errors it gives, stay the same.
+
+- **Finding a repository takes one git command** and no longer four. womm asks `git rev-parse` all at once for the four facts about the folder and for the three paths: the top folder, the git directory and the common one. In git 2.38 and 2.56 each of the seven questions prints exactly one line, in the order they were asked, or ends the command with exit code 128. This was read in the source of both and tried on 2.38.0, 2.43.0 and 2.56.1. So after a success the output has seven line breaks and one more for each that a path holds, and exactly seven mean that no path holds one. womm also wants the last line to end and every path to be absolute. A path that git left empty would not be.
+- **When that answer is not clear,** womm asks as it did before: the four facts, then one command for each path. That is the case for a path with a line break in it and whenever git fails, as it does in a bare repository or in none, where the top folder has no answer. So the errors are the same as before, for one more command. Only when something may still be running does womm start no other git.
+- **The version stays a command of its own.** `git rev-parse` cannot be asked for it, so no other command can give it on the way. Remembering it within a process would save nothing in a real run, which looks for git once. It could also be wrong: the file on `PATH` can be a small program that picks the real git by the folder or by a setting, as on macOS and with version managers, so the same unchanged file can start another git the next time.
