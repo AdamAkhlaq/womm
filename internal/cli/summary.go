@@ -77,6 +77,31 @@ func (s *summary) verdict(record *engine.Record, code int) {
 	s.print("Not marked: --no-mark was given\n")
 }
 
+// kept says what became of the clean copy that was to be kept. It is part of the
+// summary only if there is one.
+func (s *summary) kept(stderr io.Writer, outcome *run.Outcome) {
+	record := outcome.Record
+
+	switch {
+	case record == nil:
+		report(stderr, "no clean copy was kept, because the run ended before its first command.\n")
+
+		return
+	case outcome.KeptCopy == "":
+		s.print("No clean copy was kept: something moved or removed it. womm does not remove one that was moved\n")
+
+		return
+	case isLost(record.Changed) || isLost(record.ChangedAtEnd):
+		s.print("Kept what is now in the place of the clean copy: %s\n", outcome.KeptCopy)
+	case len(s.subject.Config.Copy) > 0:
+		s.print("Kept the clean copy, with the `copy` files and any secrets in them: %s\n", outcome.KeptCopy)
+	default:
+		s.print("Kept the clean copy: %s\n", outcome.KeptCopy)
+	}
+
+	s.print("The next run in this folder removes it\n")
+}
+
 type names []string
 
 func (n names) String() string { return strings.Join(n, ", ") }

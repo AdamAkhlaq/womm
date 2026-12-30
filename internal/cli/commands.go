@@ -17,8 +17,8 @@ import (
 // excerptLines is how many lines of a failed command's log are shown.
 const excerptLines = 40
 
-// lostCopy is how a list of changes begins when the whole clean copy is gone.
-const lostCopy = "the clean copy itself "
+// lostCopy is all that a list of changes has when the whole clean copy is gone.
+const lostCopy = "the clean copy itself was removed or replaced"
 
 func (s *summary) header() {
 	decision, snapshot := s.subject.Decision, s.subject.Snapshot
@@ -114,11 +114,15 @@ func (s *summary) commands(outcome *run.Outcome) {
 // adviceOnLoss returns a line about the `copy` files if the clean copy is gone and
 // held any, and otherwise nothing.
 func adviceOnLoss(changed []string, settings *config.Config) string {
-	if !strings.HasPrefix(changed[0], lostCopy) || len(settings.Copy) == 0 {
+	if !isLost(changed) || len(settings.Copy) == 0 {
 		return ""
 	}
 
 	return "If a command moved the copy, it still holds the `copy` files where it is now, and womm does not remove it. Look for it and delete it.\n"
+}
+
+func isLost(changed []string) bool {
+	return len(changed) == 1 && changed[0] == lostCopy
 }
 
 // excerpt prints the end of a command's log.

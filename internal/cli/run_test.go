@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
@@ -20,6 +21,7 @@ import (
 	"github.com/AdamAkhlaq/womm/internal/run"
 	"github.com/AdamAkhlaq/womm/internal/runlog"
 	"github.com/AdamAkhlaq/womm/internal/snapshot"
+	"github.com/AdamAkhlaq/womm/internal/storage"
 )
 
 func TestParse(t *testing.T) {
@@ -107,6 +109,108 @@ func TestStoppedRun(t *testing.T) {
 
 		if !strings.HasSuffix(got.stdout, tt.stdout) || tt.stdout == "" && got.stdout != "" {
 			t.Errorf("%s: standard output %q, want the end %q", name, got.stdout, tt.stdout)
+		}
+	}
+}
+
+// stoppingWriter stops the run when a certain text is written.
+type stoppingWriter struct {
+	strings.Builder
+
+	at   string
+	stop func()
+}
+
+func (w *stoppingWriter) Write(block []byte) (int, error) {
+	if strings.Contains(string(block), w.at) {
+		w.stop()
+	}
+
+	return w.Builder.Write(block)
+}
+
+func TestKeep(t *testing.T) {
+	t.Parallel()
+
+	p := newProject(t)
+	p.repo.Write(".env", "secret")
+	p.repo.Write(".gitignore", ".env\n")
+
+	place, err := storage.Open(p.cache, &git.Repository{Root: p.repo.Dir(), CommonDir: filepath.Join(p.repo.Dir(), ".git")})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	path, err := place.CopyPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		until = "The next run in this folder removes it\n"
+		moved = `'mv "$WOMM_ROOT" "$WOMM_ROOT.moved`
+	)
+
+	for _, tt := range []struct {
+		name, config   string
+		code           int
+		stdout, stderr string
+		there          bool
+	}{
+		{"passed", "checks: [{name: unit, run: 'true'}]", exitOK, "Kept the clean copy: " + path + "\n" + until, "", true},
+		{
+			"versions failed", "copy: [.env]\nversions: ['false']\nchecks: [{name: unit, run: 'true'}]", exitCouldNotRun,
+			"Kept the clean copy, with the `copy` files and any secrets in them: " + path + "\n" + until, "", true,
+		},
+		{"stopped", "checks: [{name: slow, run: exec sleep 40}]", exitInterrupted, "Kept the clean copy: " + path + "\n" + until, "womm: stopped (test signal)", true},
+		{
+			"moved", "checks: [{name: unit, run: " + moved + "1\"'}]", run.ExitFailed,
+			"No clean copy was kept: something moved or removed it. womm does not remove one that was moved\n", "", false,
+		},
+		{
+			"replaced", "copy: [.env]\nchecks: [{name: unit, run: " + moved + "2\"; mkdir \"$WOMM_ROOT\"'}]", run.ExitFailed,
+			"Kept what is now in the place of the clean copy: " + path + "\n" + until, "", true,
+		},
+		{
+			"replaced at the end", "copy: [.env]\nafter: [" + moved + "3\"; mkdir \"$WOMM_ROOT\"']\nchecks: [{name: unit, run: 'true'}]", exitOK,
+			"Kept what is now in the place of the clean copy: " + path + "\n" + until, "womm: warning: the clean copy no longer matched", true,
+		},
+		{
+			"missing copy file", "copy: [.missing]\nchecks: [{name: unit, run: 'true'}]", exitCouldNotRun,
+			"", ".missing", false,
+		},
+		{"invalid", "checks: []", exitUsage, "", "womm cannot use womm.yml", false},
+	} {
+		p.repo.Write("womm.yml", "version: 1\n"+tt.config+"\n")
+		p.repo.Commit(tt.name)
+
+		stdout := &stoppingWriter{at: "slow started"}
+		// One after the other, because they share a working folder.
+		process := p.process(p.repo.Dir())
+		process.Stdout = stdout
+		process.Stops = func(ctx context.Context) (context.Context, <-chan struct{}, func()) {
+			ctx, cancel := context.WithCancelCause(ctx)
+			stdout.stop = func() { cancel(errors.New("test signal")) }
+
+			return ctx, nil, func() {}
+		}
+
+		t.Log(tt.name)
+
+		got := execute(t, process, "--no-mark", "--base", "none", "--keep")
+		got.assertCode(t, tt.code, tt.stderr)
+
+		if _, end, _ := strings.Cut(stdout.String(), notMarked); end != tt.stdout {
+			t.Errorf("%q after the verdict, want %q", end, tt.stdout)
+		}
+
+		const nothing = "womm: no clean copy was kept, because the run ended before its first command.\n"
+		if strings.Contains(got.stderr, nothing) != (tt.name == "missing copy file") {
+			t.Errorf("standard error %q", got.stderr)
+		}
+
+		if _, err := os.Lstat(path); tt.name != "invalid" && (err == nil) != tt.there {
+			t.Errorf("the clean copy: %v", err)
 		}
 	}
 }
