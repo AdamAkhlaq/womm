@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/zlib"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"maps"
@@ -549,10 +550,10 @@ func TestPointerOnlyOnDisk(t *testing.T) {
 	padded := pointer + strings.Repeat(" ", 5000)
 
 	repo, _ := committed(t, map[string]string{"a": "text\n"})
-	write(t, repo.Dir()+"/.git/info/attributes", "*.filtered filter=pointer\n*.wide working-tree-encoding=UTF-16LE-BOM\n*.ebcdic working-tree-encoding=IBM037\n")
+	write(t, repo.Dir()+"/.git/info/attributes", "*.filtered filter=pointer\n*.ebcdic working-tree-encoding=IBM037\n")
 	configure(t, repo, "[filter \"pointer\"]\n\tsmudge = \"echo 'version https://git-lfs.github.com/spec/v1'; cat\"\n")
 
-	for name, content := range map[string]string{"a.filtered": "text\n", "padded": padded, "a.wide": "\xff\xfe" + padded, "a.ebcdic": pointer} {
+	for name, content := range map[string]string{"a.filtered": "text\n", "padded": padded, "far in": strings.Repeat(" ", 900) + padded, "a.ebcdic": pointer} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
@@ -577,6 +578,120 @@ func TestPointerOnlyOnDisk(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Git writes a mark before the pointer. Which one it writes for UTF-16 depends on
+// the system, but only the file for that order of bytes becomes a pointer.
+func TestPointerBehindMark(t *testing.T) {
+	t.Parallel()
+
+	const padding = 5000
+
+	pointer := []byte("version https://git-lfs.github.com/spec/v1\n" + strings.Repeat(" ", padding+1))
+
+	stored := func(order binary.ByteOrder) string {
+		var text strings.Builder
+		for pair := range slices.Chunk(pointer, 2) {
+			text.WriteRune(rune(order.Uint16(pair)))
+		}
+
+		return text.String()
+	}
+
+	for encoding, want := range map[string][]string{"UTF-16LE-BOM": {"little"}, "UTF-16BE-BOM": {"big"}, "UTF-16": {"little", "big"}} {
+		t.Run(encoding, func(t *testing.T) {
+			t.Parallel()
+
+			repo, commit := committed(t, map[string]string{
+				".gitattributes": "little working-tree-encoding=" + encoding + "\nbig working-tree-encoding=" + encoding + "\n",
+				"little":         stored(binary.LittleEndian), "big": stored(binary.BigEndian),
+			})
+
+			source := sourceOf(t, repo)
+			must(t, unsupported.Check(t.Context(), source.Project, commit))
+
+			found, ok := errors.AsType[*unsupported.ContentError](refusedAny(t, source, commit))
+			if !ok || found.LFSFiles.Total != 1 || !slices.Contains(want, found.LFSFiles.Listed[0]) {
+				t.Errorf("error = %v, want that one of %q is a pointer", found, want)
+			}
+		})
+	}
+}
+
+// What a filter has changed says nothing about the commit, so that comes first.
+func TestPointerAndAlteredFile(t *testing.T) {
+	t.Parallel()
+
+	repo, commit := committed(t, map[string]string{".gitattributes": "z filter=pointer\n", "a": "text\n", "z": "text\n"})
+	configure(t, repo, "[filter \"pointer\"]\n\tsmudge = \"echo other >a; echo 'version https://git-lfs.github.com/spec/v1'\"\n")
+
+	source := sourceOf(t, repo)
+	assertSays(t, refused(t, source, exact(t, source, commit), ErrAltered), `"a": this is not`)
+}
+
+// Git LFS would write a setting into the copy, and so would show that it ran.
+func TestGitLFSDoesNotRun(t *testing.T) {
+	t.Parallel()
+
+	filters := map[string]string{
+		"smudge": "smudge = echo other", "process": "process = false", "both": "smudge = echo other\n\tprocess = false",
+	}
+
+	if program, err := exec.LookPath("git-lfs"); err == nil {
+		filters["Git LFS"] = "smudge = '" + program + "' smudge -- %f\n\tprocess = '" + program + "' filter-process"
+	}
+
+	for name, filter := range filters {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			repo, commit := committed(t, map[string]string{".gitattributes": "*.bin filter=lfs\n", "a.bin": "real content\n", "empty.bin": ""})
+			configure(t, repo, "[filter \"lfs\"]\n\t"+filter+"\n\trequired = true\n")
+
+			made := created(t, sourceOf(t, repo), commit)
+			assertVerifies(t, made)
+
+			content, err := os.ReadFile(made.Path() + "/a.bin")
+			if err != nil || string(content) != "real content\n" {
+				t.Errorf("a.bin = %q, %v, want its real content", content, err)
+			}
+
+			config, err := os.ReadFile(made.Path() + "/.git/config")
+			if err != nil || strings.Contains(string(config), "[lfs]") || !strings.Contains(string(config), "[filter \"lfs\"]") {
+				t.Errorf("the copy's configuration, %v, want the filter and no setting of Git LFS:\n%s", err, config)
+			}
+		})
+	}
+}
+
+// The checkout writes such a file as git stores it, so womm can compare it.
+func TestFileOfGitLFSIsAltered(t *testing.T) {
+	t.Parallel()
+
+	repo, commit := committed(t, map[string]string{".gitattributes": "*.bin filter=lfs -text\nz filter=other\n", "a.bin": "right\n", "z": "text\n"})
+	configure(t, repo, "[filter \"lfs\"]\n\tsmudge = cat\n\tprocess = false\n[filter \"other\"]\n\tsmudge = \"printf WRONG >a.bin; cat\"\n")
+
+	source := sourceOf(t, repo)
+	assertSays(t, refused(t, source, exact(t, source, commit), ErrAltered), `"a.bin": this is not`)
+}
+
+// Under another name womm cannot turn Git LFS off, so it asks Git LFS to replace
+// nothing. That Git LFS ran is reason enough to refuse the copy.
+func TestGitLFSUnderAnotherName(t *testing.T) {
+	t.Parallel()
+
+	repo, commit := committed(t, map[string]string{".gitattributes": "*.bin filter=other\n", "a.bin": "text\n"})
+	configure(t, repo, "[filter \"lfs\"]\n\tsmudge = cat\n[filter \"other\"]\n\tsmudge = echo skip $GIT_LFS_SKIP_SMUDGE\n")
+
+	source := sourceOf(t, repo)
+
+	content, err := os.ReadFile(created(t, source, commit).Path() + "/a.bin")
+	if err != nil || string(content) != "skip 1\n" {
+		t.Errorf("a.bin = %q, %v, want that the filter has the variable", content, err)
+	}
+
+	configure(t, repo, "[filter \"other\"]\n\tsmudge = git config --local lfs.repositoryformatversion 0 && cat\n")
+	assertSays(t, refused(t, source, exact(t, source, commit), ErrAltered), `".git/config": this is not`)
 }
 
 func refusedAny(t *testing.T, source *Source, commit string) error {

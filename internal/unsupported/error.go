@@ -14,7 +14,7 @@ const (
 
 	// The decision note says how each piece of advice was tried.
 	adviceOnSubmodules = "To store their files in the repository itself, remove each submodule with `git rm` and commit that first. Then add the files, for example with `git subtree add --prefix=<path> <address> <branch>`"
-	adviceOnLFSFiles   = "To store the files in git itself, get their real content with `git lfs pull` and check that the files hold it. Then remove `filter=lfs diff=lfs merge=lfs` from every .gitattributes file, and from .git/info/attributes, but keep the rest of each line, such as `-text`, which protects line endings. Run `git add --renormalize .` and commit. A file that is still listed after that still holds a pointer: replace it with the real file or remove it"
+	adviceOnLFSFiles   = "To store the files in git itself, get their real content with `git lfs pull` and check that the files hold it. Then remove `filter=lfs diff=lfs merge=lfs` from every .gitattributes file, and from .git/info/attributes, but keep the rest of each line, such as `-text`, which protects line endings. Run `git add --renormalize .` and commit. A file that is still listed after that still holds a pointer: replace it with the real file or remove it.\nwomm goes by how a file begins. So a file whose own text only begins like a pointer is listed too, because womm cannot tell the two apart. Put a line of other text above that beginning and commit"
 )
 
 // ContentError means that a commit holds something womm cannot test. At least
@@ -46,7 +46,13 @@ func (p *Paths) add(path string) {
 func (e *ContentError) Error() string {
 	var message strings.Builder
 
-	fmt.Fprintf(&message, "womm cannot test commit %s, because git does not hold the content of everything in it. Checks would run without these files, and could pass wrongly", e.Commit)
+	// A file can begin like a pointer and still be whole.
+	holds := "does not hold"
+	if e.Submodules.Total == 0 {
+		holds = "does not seem to hold"
+	}
+
+	fmt.Fprintf(&message, "womm cannot test commit %s, because git %s the content of everything in it. Checks would run without these files, and could pass wrongly", e.Commit, holds)
 
 	e.Submodules.describe(&message, "Submodules", adviceOnSubmodules)
 	e.LFSFiles.describe(&message, "Git LFS files", adviceOnLFSFiles)
