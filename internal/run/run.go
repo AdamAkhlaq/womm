@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -36,6 +37,9 @@ type Options struct {
 	CacheDir string
 	// Base is the value of --base, or nil when it was not given.
 	Base *string
+	// Only has the values of --only. If there are any, only these checks are run, and
+	// those that they need.
+	Only []string
 	// Version is that of the running womm.
 	Version string
 	// StopNow stops git and every command at once when it is closed. Never send on
@@ -68,7 +72,8 @@ type Subject struct {
 	lock     *lock.Lock
 	released bool
 
-	// Both are those of the Options.
+	// These are those of the Options.
+	only    []string
 	environ []string
 	stopNow <-chan struct{}
 }
@@ -88,7 +93,7 @@ func Choose(ctx context.Context, options *Options) (*Subject, error) {
 type fetcher func(store *snapshot.Store, ctx context.Context, name string) (snapshot.Base, error)
 
 func chooseFetching(ctx context.Context, options *Options, fetch fetcher) (*Subject, error) {
-	subject := &Subject{environ: options.Environ, stopNow: options.StopNow}
+	subject := &Subject{only: options.Only, environ: options.Environ, stopNow: options.StopNow}
 
 	// Asked last of all, because some steps do not run git, and because a step can
 	// fail for its own reason in the moment when womm is told to stop.
@@ -131,7 +136,11 @@ func (s *Subject) choose(ctx context.Context, options *Options, fetch fetcher) e
 		return err
 	}
 
-	if err = s.lookAtSetup(ctx); err == nil {
+	if err = s.confirmOnly(); err == nil {
+		err = s.lookAtSetup(ctx)
+	}
+
+	if err == nil {
 		err = s.checkSupported(ctx)
 	}
 
@@ -140,6 +149,21 @@ func (s *Subject) choose(ctx context.Context, options *Options, fetch fetcher) e
 	}
 
 	return err
+}
+
+// confirmOnly refuses names that no check has.
+func (s *Subject) confirmOnly() error {
+	checks := make([]string, len(s.Config.Checks))
+	for i := range s.Config.Checks {
+		checks[i] = s.Config.Checks[i].Name
+	}
+
+	unknown := slices.DeleteFunc(slices.Clone(s.only), func(name string) bool { return slices.Contains(checks, name) })
+	if len(unknown) > 0 {
+		return &UnknownCheckError{Name: unknown[0], Checks: checks}
+	}
+
+	return nil
 }
 
 // open finds the project and locks the working folder. Before the lock it only

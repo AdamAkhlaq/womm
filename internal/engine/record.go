@@ -1,8 +1,11 @@
 package engine
 
 import (
+	"fmt"
+	"slices"
 	"time"
 
+	"github.com/AdamAkhlaq/womm/internal/config"
 	"github.com/AdamAkhlaq/womm/internal/runlog"
 )
 
@@ -38,7 +41,10 @@ const (
 	// Restoring and Saving are only ever seen in Input.Progress, for setup.
 	Restoring State = "restoring"
 	Saving    State = "saving"
-	// Checks that a later part does not run will be "reused" and "not selected".
+	// NotSelected is a check that Input.Only leaves out. Nobody is told about it, and
+	// it says nothing about the project.
+	NotSelected State = "not selected"
+	// Checks that a later part does not run will be "reused".
 )
 
 // good reports whether what follows the command may run.
@@ -82,6 +88,11 @@ type Record struct {
 	Checks []Result
 	After  []Result
 
+	// Only has the checks that Input.Only names, each once and in the order of the
+	// config. If it is not empty, this was a partial run, also when it left out no
+	// check, and it says nothing about the project as a whole.
+	Only []string
+
 	// Cache is empty if Input has no Cache.
 	Cache CacheRecord
 
@@ -107,6 +118,46 @@ type Record struct {
 	Duration time.Duration
 }
 
+// Selected returns the results of the checks that this run was to run, which are all
+// of them unless it was partial.
+func (r *Record) Selected() []Result {
+	if len(r.Only) == 0 {
+		return r.Checks
+	}
+
+	return slices.DeleteFunc(slices.Clone(r.Checks), func(result Result) bool { return result.State == NotSelected })
+}
+
+// selectOnly leaves out every check that is neither named nor needed by one that is
+// selected. If there is no check of a name, Err says so.
+func (r *Record) selectOnly(checks []config.Check, names []string) {
+	selected := make([]bool, len(checks))
+
+	for next := slices.Clone(names); len(next) > 0; next = next[1:] {
+		i := indexOf(checks, next[0])
+		if i < 0 {
+			r.Err = fmt.Errorf("womm was to run the check %q, which womm.yml does not have, so it ran nothing. This is a fault in womm, so please report it at https://github.com/AdamAkhlaq/womm/issues", next[0])
+
+			break
+		}
+
+		if !selected[i] {
+			selected[i] = true
+			next = append(next, checks[i].Needs...)
+		}
+	}
+
+	for i := range checks {
+		if slices.Contains(names, checks[i].Name) {
+			r.Only = append(r.Only, checks[i].Name)
+		}
+
+		if !selected[i] {
+			r.Checks[i].State = NotSelected
+		}
+	}
+}
+
 // Verdict is the result of a run as a whole. The zero value is none of them.
 type Verdict string
 
@@ -114,6 +165,9 @@ type Verdict string
 const (
 	// RunPassed means that every blocking check passed: 0.
 	RunPassed Verdict = "passed"
+	// SelectedPassed is what RunPassed is for a partial run: of the checks that were
+	// selected, every blocking one passed: 0. Nothing may be marked for it.
+	SelectedPassed Verdict = "selected checks passed"
 	// RunFailed means that a blocking check, setup or before failed: 1.
 	RunFailed Verdict = "failed"
 	// CouldNotRun means that womm cannot say whether the checks pass: 4.
@@ -124,19 +178,21 @@ const (
 
 // Verdict judges the run. An interruption comes before everything else, and a
 // failure that womm saw before something that it could not find out. A record
-// without a blocking check that passed is never RunPassed. A nil record panics.
+// without a blocking check that passed is never RunPassed, and neither is a partial
+// one. A nil record panics.
 func (r *Record) Verdict() Verdict {
 	if r.Interrupted {
 		return RunInterrupted
 	}
 
 	failed, unknown, checked := false, r.Err != nil, false
+	selected := r.Selected()
 
 	for i := range r.Versions {
 		unknown = unknown || r.Versions[i].State != Passed
 	}
 
-	for _, results := range [][]Result{r.Setup, r.Before, r.Checks} {
+	for _, results := range [][]Result{r.Setup, r.Before, selected} {
 		for i := range results {
 			if results[i].Advisory {
 				continue
@@ -148,15 +204,24 @@ func (r *Record) Verdict() Verdict {
 		}
 	}
 
-	for i := range r.Checks {
-		checked = checked || !r.Checks[i].Advisory
+	for i := range selected {
+		checked = checked || !selected[i].Advisory
+	}
+
+	partial := len(r.Only) > 0
+	if partial && !checked {
+		// No check can show these, as a blocking one does in any other run.
+		failed = failed || len(r.Changed) > 0
+		unknown = unknown || len(selected) == 0 || slices.ContainsFunc(selected, func(result Result) bool { return result.State == NotStarted })
 	}
 
 	switch {
 	case failed:
 		return RunFailed
-	case unknown, !checked:
+	case unknown, !checked && !partial:
 		return CouldNotRun
+	case partial:
+		return SelectedPassed
 	default:
 		return RunPassed
 	}

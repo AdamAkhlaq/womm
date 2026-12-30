@@ -131,7 +131,7 @@ func (s *Subject) test(ctx context.Context, options *TestOptions, outcome *Outco
 func (s *Subject) runIn(ctx context.Context, options *TestOptions, outcome *Outcome, reserved *ports.Reservation, cache *setupCache) error {
 	folder := cache.made.folder
 	input := engine.Input{
-		Config: s.Config, Root: folder.Path(), Commit: s.Snapshot.Commit,
+		Config: s.Config, Root: folder.Path(), Commit: s.Snapshot.Commit, Only: s.only,
 		Verify: folder.Verify, StopNow: s.stopNow, Progress: options.Progress,
 	}
 

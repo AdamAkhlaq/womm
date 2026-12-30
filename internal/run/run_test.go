@@ -28,6 +28,7 @@ func TestChoose(t *testing.T) {
 
 	t.Run("a subject", chooseSubject)
 	t.Run("an error", chooseError)
+	t.Run("a check that is not there", unknownCheck)
 	t.Run("HEAD moves", headMoves)
 	t.Run("the project moves", projectMoves)
 	t.Run("the fetch ends badly", fetchEndsBadly)
@@ -257,6 +258,29 @@ func chooseError(t *testing.T) {
 			})
 			p.assertLockFree(t)
 		})
+	}
+}
+
+func unknownCheck(t *testing.T) {
+	t.Parallel()
+
+	for _, names := range [][]string{{"unit", "e2e", "lint"}, {"e2e"}, {""}} {
+		p := copyAt(t, onBranch("feature"))
+		p.options.Base, p.options.Only = new("none"), names
+
+		subject, err := run.Choose(t.Context(), &p.options)
+
+		problem, ok := errors.AsType[*run.UnknownCheckError](err)
+		if subject != nil || !ok || run.ExitCode(err) != 2 || !run.RequiresUnchecked(err) {
+			t.Fatalf("%q: Choose = %v, %v (%T), with the exit code %d", names, subject, err, err, run.ExitCode(err))
+		}
+
+		text := fmt.Sprintf("no check named %q. Its checks are: unit. ", problem.Name)
+		if first := slices.DeleteFunc(slices.Clone(names), func(name string) bool { return name == "unit" })[0]; problem.Name != first || !strings.Contains(err.Error(), text) {
+			t.Errorf("%q: error = %v, want it to contain %q", names, err, text)
+		}
+
+		p.assertLockFree(t)
 	}
 }
 
@@ -547,6 +571,7 @@ func TestExitCode(t *testing.T) {
 		{&base.FileError{Err: git.ErrNotRegularFile}, 2},
 		{&base.RecordError{Err: &git.CommandError{ExitCode: 128}}, 2},
 		{base.ErrNoBase, 2},
+		{&run.UnknownCheckError{}, 2},
 		{snapshot.ErrNotBranchName, 2},
 		{snapshot.ErrNoSuchBranch, 2},
 		{snapshot.ErrBranchNotCommit, 2},

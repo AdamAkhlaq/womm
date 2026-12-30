@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -239,6 +240,62 @@ func TestSetupIsReused(t *testing.T) {
 
 	c.mustRun(t, "another worktree", true)
 	c.mustRun(t, "another worktree again", false)
+}
+
+// A partial run and a full one use the same cache, because both save and restore it
+// before any check.
+func TestOnlySomeChecks(t *testing.T) {
+	t.Parallel()
+
+	c := newCached(t)
+	c.commit(t, "womm.yml", "lock modules/made}", `lock modules/made}, {name: other, run: ': >> "$SEEN/other"'}, {name: third, run: 'true', needs: [unit]}`)
+	c.put(t, "versions-hook", spoils)
+
+	partial := func(name string, wantStarted bool) {
+		t.Helper()
+
+		c.options.Only = []string{"third"}
+		outcome, started := c.run(t, t.Context(), 0)
+		c.options.Only = nil
+
+		record := outcome.Record
+		if record.Verdict() != engine.SelectedPassed || !slices.Equal(record.Only, []string{"third"}) || started != wantStarted {
+			t.Errorf("%s: %s, Only = %q, setup started: %t", name, record.Verdict(), record.Only, started)
+		}
+
+		if checks := record.Checks; checks[0].State != engine.Passed || checks[1].State != engine.NotSelected || checks[2].State != engine.Passed {
+			t.Errorf("%s: the checks are %+v", name, checks)
+		}
+
+		if _, err := os.Lstat(filepath.Join(c.seen, "other")); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("%s: the other check ran: %v", name, err)
+		}
+	}
+
+	partial("first", true)
+	partial("again", false)
+
+	// The whole project begins again, and the checks that were asked for stay the same.
+	c.put(t, "spoil", "")
+	partial("with a cache that cannot be used", true)
+
+	if got := c.mustRun(t, "a full run", false); got.Record.Verdict() != engine.RunPassed || len(got.Record.Only) != 0 {
+		t.Errorf("the full run gives %s, with Only = %q", got.Record.Verdict(), got.Record.Only)
+	}
+
+	if err := os.Remove(filepath.Join(c.seen, "other")); err != nil {
+		t.Fatal(err)
+	}
+
+	// The other way round.
+	c.put(t, "version", "2")
+	c.mustRun(t, "a full run that saves", true)
+
+	if err := os.Remove(filepath.Join(c.seen, "other")); err != nil {
+		t.Fatal(err)
+	}
+
+	partial("what a full run saved", false)
 }
 
 // This is what must never happen: a setup that changes a file of the commit fails, and

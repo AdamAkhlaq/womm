@@ -224,6 +224,8 @@ func describe(result *engine.Result) string {
 	switch {
 	case result.State == engine.SetupRestored:
 		return "reused"
+	case result.State == engine.NotSelected:
+		return string(result.State)
 	case result.State == engine.Blocked:
 		what = "not started, because " + label(result.By) + " did not pass"
 	case result.Started.IsZero() && result.State == engine.Failed:
