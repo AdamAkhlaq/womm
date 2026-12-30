@@ -8,8 +8,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/AdamAkhlaq/womm/internal/engine"
 	"github.com/AdamAkhlaq/womm/internal/git"
@@ -274,7 +276,7 @@ func TestCopyFileThatChanged(t *testing.T) {
 			c.put(t, hook, change)
 
 			outcome, started := c.run(t, t.Context(), 0)
-			if got := outcome.Record.Cache; !started || !strings.Contains(got.NotSaved, `"config/secret.env" is no longer as womm copied it`) || len(got.Warnings) > 0 {
+			if got := outcome.Record.Cache; !started || !strings.Contains(got.NotSaved, `"config/secret.env" `) || !strings.Contains(got.NotSaved, " as womm copied it") || len(got.Warnings) > 0 {
 				t.Errorf("%s, %s: setup started: %t, Cache = %+v", hook, change, started, got)
 			}
 
@@ -357,6 +359,67 @@ func cacheIn(t *testing.T, folder string) os.DirEntry {
 	return entries[0]
 }
 
+// Another program changes the cache while it is restored, and womm sees that. A later run
+// could not see it any more, so the cache has to go, also if no save replaces it.
+func TestCacheThatChangedMeanwhile(t *testing.T) {
+	t.Parallel()
+
+	c := newCached(t)
+	c.mustRun(t, "first", true)
+
+	folder := c.caches(t)
+	saved := filepath.Join(folder, cacheIn(t, folder).Name(), "content", "modules", "made")
+
+	subject := c.choose(t)
+	restored := filepath.Join(ask(t, subject.Storage.CopyPath), "modules", "made")
+
+	if err := subject.Release(); err != nil {
+		t.Fatal(err)
+	}
+
+	c.put(t, "setup-hook", "exit 3")
+
+	var changed error
+
+	// As long as before, and with another time.
+	ctx := &endsWhenThere{Context: t.Context(), path: restored, gone: restored, end: sync.OnceFunc(func() {
+		changed = errors.Join(os.WriteFile(saved, []byte("two\n"), 0o600), os.Chtimes(saved, time.Time{}, time.Unix(1, 0)))
+	})}
+
+	outcome, started := c.run(t, ctx, 1)
+	assertWarnings(t, outcome, setupcache.ErrHalfRestored)
+	c.assertNoCache(t)
+
+	if text := fmt.Sprint(outcome.Warnings); changed != nil || !started || !strings.Contains(text, "another program changed it") {
+		t.Errorf("setup started: %t, with %s, %v", started, text, changed)
+	}
+
+	c.put(t, "setup-hook", ":")
+	c.mustRun(t, "after that", true)
+}
+
+// The key covers what womm copied, and not what a versions command makes of it.
+func TestVersionsCommandThatChangesTheCopy(t *testing.T) {
+	t.Parallel()
+
+	c := newCached(t)
+	c.mustRun(t, "first", true)
+
+	for _, change := range []string{"echo more >> config/secret.env", "echo > config/new", "echo > new"} {
+		c.put(t, "versions-hook", change)
+
+		outcome, started := c.run(t, t.Context(), 0)
+		assertWarnings(t, outcome)
+
+		if got := outcome.Record.Cache; !started || !strings.Contains(got.NotRestored, "`versions` command") || got.NotSaved == "" || got.Saved || len(got.Warnings) > 0 {
+			t.Errorf("%s: setup started: %t, Cache = %+v", change, started, got)
+		}
+	}
+
+	c.put(t, "versions-hook", ":")
+	c.mustRun(t, "as before", false)
+}
+
 // If the second setup fails, the run fails, and the cache that was bad is gone.
 func TestSecondSetupFails(t *testing.T) {
 	t.Parallel()
@@ -398,8 +461,7 @@ func TestCacheThatIsStuck(t *testing.T) {
 		}
 	}
 
-	// A file that cannot be read shows only when a part was restored. The save after the
-	// new setup replaces the cache.
+	// A file that cannot be read shows only when a part was restored.
 	chmod(filepath.Join(folder, name, "content", "modules", "made"), 0)
 
 	outcome, started := c.run(t, t.Context(), 0)
@@ -545,8 +607,9 @@ func TestKeptWithACache(t *testing.T) {
 		t.Errorf("all of the cache was restored: %v", err)
 	}
 
-	// Half a copy is in nobody's way, and the cache is still good.
-	if outcome, started := c.run(t, t.Context(), 1); started || outcome.Record.Setup[0].State != engine.SetupRestored {
+	// Half a copy is in nobody's way. The cache went, because nobody can say for certain
+	// that only the stop was in the way.
+	if outcome, started := c.run(t, t.Context(), 1); !started || outcome.Record.Setup[0].State != engine.Passed {
 		t.Errorf("setup started: %t, and is %+v", started, outcome.Record.Setup[0])
 	}
 }

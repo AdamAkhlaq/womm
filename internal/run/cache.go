@@ -1,6 +1,7 @@
 package run
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -61,6 +62,9 @@ type setupCache struct {
 
 	// cache stays nil if womm could not tell what setup depends on.
 	cache *setupcache.Cache
+	// spoiled says, for the user, why the clean copy was not as womm had made it before
+	// setup. The key does not cover that, so nothing is restored or saved.
+	spoiled string
 }
 
 // Restore implements engine.Cache.
@@ -69,6 +73,16 @@ func (c *setupCache) Restore(ctx context.Context, versions []engine.Result) (eng
 
 	if c.cache, err = c.open(versions); err != nil {
 		return engine.Restored{Warning: fmt.Errorf("womm can neither reuse nor save setup in this run, so setup runs: %w", err)}, nil
+	}
+
+	spoiled := c.made.spoiled(ctx, c.subject.caching.tracked)
+	if ctx.Err() != nil {
+		return engine.Restored{}, nil //nolint:nilerr // The run says that it was stopped.
+	}
+
+	c.spoiled = spoiled
+	if spoiled != "" {
+		return engine.Restored{Reason: c.spoiled + ". Let no `versions` command change the clean copy"}, nil
 	}
 
 	if c.afresh {
@@ -131,6 +145,10 @@ func (c *setupCache) Save(ctx context.Context) (saved bool, reason string, err e
 		return false, "womm could not tell what it depends on, as a warning says", nil
 	}
 
+	if c.spoiled != "" {
+		return false, c.spoiled + " before setup ran", nil
+	}
+
 	changed, err := c.made.changedCopy()
 	if err != nil {
 		return false, "", fmt.Errorf("womm saved no setup cache, because it could not tell whether the `copy` files are as they were copied: %w. Make sure that setup leaves them readable", err)
@@ -173,6 +191,62 @@ func some(names []string) string {
 	}
 
 	return fmt.Sprintf("%q and %d more", names[:most], len(names)-most)
+}
+
+// spoiled says how the clean copy differs from what womm made, and nothing if it does
+// not. The engine compares the files of the commit.
+func (p *prepared) spoiled(ctx context.Context, tracked []string) string {
+	changed, err := p.changedCopy()
+	if err == nil && changed != "" {
+		return fmt.Sprintf("the `copy` file %q was no longer as womm copied it", changed)
+	}
+
+	if err == nil {
+		changed, err = p.foreign(ctx, tracked)
+	}
+
+	switch {
+	case err != nil:
+		return fmt.Sprintf("womm could not find out whether the clean copy was still as womm made it (%v)", err)
+	case changed != "":
+		return fmt.Sprintf("something had made %q in the clean copy", changed)
+	default:
+		return ""
+	}
+}
+
+// foreign returns the first path in the clean copy that is neither of the commit nor a
+// copy file, or nothing.
+func (p *prepared) foreign(ctx context.Context, tracked []string) (string, error) {
+	known := map[string]bool{".": true, ".git": true}
+
+	for i := range p.copied {
+		tracked = append(slices.Clip(tracked), p.copied[i].Path)
+	}
+
+	for _, name := range tracked {
+		for ; !known[name]; name = path.Dir(name) {
+			known[name] = true
+		}
+	}
+
+	found := ""
+	err := fs.WalkDir(os.DirFS(p.folder.Path()), ".", func(name string, entry fs.DirEntry, err error) error {
+		switch {
+		case err != nil || ctx.Err() != nil:
+			return cmp.Or(err, context.Cause(ctx))
+		case !known[name]:
+			found = name
+
+			return fs.SkipAll
+		case name == ".git" && entry.IsDir():
+			return fs.SkipDir
+		}
+
+		return nil
+	})
+
+	return found, err
 }
 
 // changedCopy returns the first copy file that is not as it was copied, or nothing.
@@ -256,11 +330,9 @@ func (c *setupCache) startsAfresh(ctx context.Context, outcome *Outcome) bool {
 
 	cause := record.Setup[0].Err
 
-	// A cache of which only a part was restored did nothing wrong by itself. The next
-	// save replaces it. After a stop, only a cache that is known to be bad goes.
-	if !errors.Is(cause, setupcache.ErrHalfRestored) && (!record.Interrupted || errors.Is(cause, engine.ErrRestoreChanged)) {
-		outcome.warn(c.remove(ctx))
-	}
+	// Something may have changed the cache itself, which a later restore might not
+	// notice. Not even after a stop does the cause say for certain that nothing did.
+	outcome.warn(c.remove(ctx))
 
 	if record.Interrupted {
 		return false

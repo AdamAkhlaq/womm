@@ -131,6 +131,17 @@ func adviceOnLoss(changed []string, settings *config.Config) string {
 	return "If a command moved the copy, it still holds the `copy` files where it is now, and womm does not remove it. Look for it and delete it.\n"
 }
 
+// afterRestore adds that line to an error of a setup that could not be used, if it
+// says that the clean copy was gone. A path of the project would be in quotes there.
+func afterRestore(err error, subject *run.Subject) string {
+	text := sentence(err)
+	if !errors.Is(err, engine.ErrRestoreChanged) || !slices.Contains(strings.Split(text, "\n"), lostCopy) {
+		return text
+	}
+
+	return strings.TrimSuffix(text+"\n"+adviceOnLoss([]string{lostCopy}, subject.Config), "\n")
+}
+
 func isLost(changed []string) bool {
 	return len(changed) == 1 && changed[0] == lostCopy
 }

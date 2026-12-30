@@ -297,7 +297,7 @@ func notices(subject *run.Subject, outcome *run.Outcome) []notice {
 			each = fmt.Errorf("the base %q could not be fetched, so womm used what the project last fetched of it: %w", subject.Decision.Base, each)
 		}
 
-		add(warning, "%s", sentence(each))
+		add(warning, "%s", afterRestore(each, subject))
 	}
 
 	record := outcome.Record
@@ -308,7 +308,7 @@ func notices(subject *run.Subject, outcome *run.Outcome) []notice {
 	results := all(record)
 	for i := range results {
 		if result := &results[i]; result.Err != nil {
-			add(problem, "%s: %s", label(result.Command), sentence(result.Err))
+			add(problem, "%s: %s", label(result.Command), afterRestore(result.Err, subject))
 		}
 	}
 

@@ -799,3 +799,34 @@ func TestWarnings(t *testing.T) {
 		t.Errorf("%q after an error in womm.yml", out.String())
 	}
 }
+
+// A copy that a versions command moved still holds the `copy` files, also when the run
+// went on without it.
+func TestAdviceAfterARestore(t *testing.T) {
+	t.Parallel()
+
+	const (
+		moved  = lostCopy + "\ncorrect it"
+		advice = "\nIf a command moved the copy, it still holds the `copy` files where it is now, and womm does not remove it. Look for it and delete it."
+	)
+
+	for _, tt := range []struct {
+		err    error
+		copied []string
+		want   string
+	}{
+		{fmt.Errorf("%w:\n%s", engine.ErrRestoreChanged, moved), []string{".env"}, moved + "." + advice},
+		{fmt.Errorf("%w:\n%s", engine.ErrRestoreChanged, moved), nil, moved + "."},
+		{fmt.Errorf("%w:\n\"x\" is missing", engine.ErrRestoreChanged), []string{".env"}, "\"x\" is missing."},
+		{errors.New(moved), []string{".env"}, moved + "."},
+	} {
+		subject := &run.Subject{Config: &config.Config{Copy: tt.copied}, Decision: &base.Decision{}, StaleBase: errors.New("stale")}
+		setup := ended(runlog.Setup(), engine.NotStarted)
+		setup.Err = tt.err
+
+		found := notices(subject, &run.Outcome{Warnings: []error{tt.err}, Record: &engine.Record{Setup: []engine.Result{setup}}})
+		if len(found) != 2 || !strings.HasSuffix(found[0].text, tt.want) || !strings.HasSuffix(found[1].text, tt.want) {
+			t.Errorf("%+v, want %q at the end of both", found, tt.want)
+		}
+	}
+}

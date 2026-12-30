@@ -64,9 +64,9 @@ func TestStartsAfresh(t *testing.T) {
 		"files changed":                {cause: changed, again: true},
 		"files changed, stopped":       {cause: changed, stopped: true},
 		"not verified":                 {cause: unknown, again: true},
-		"not verified, stopped":        {cause: unknown, stopped: true, stays: true},
-		"half":                         {cause: half, again: true, stays: true},
-		"half, stopped":                {cause: half, stopped: true, stays: true},
+		"not verified, stopped":        {cause: unknown, stopped: true},
+		"half":                         {cause: half, again: true},
+		"half, stopped":                {cause: half, stopped: true},
 		"a panic before there was any": {cause: unknown, keyless: true, again: true, stays: true},
 	} {
 		cache, path := anyCache(t)
@@ -226,8 +226,8 @@ func TestNoCaching(t *testing.T) {
 	}
 }
 
-// adapter returns a cache for a clean copy with a module and two copy files, and the
-// folder of all caches.
+// adapter returns a cache for a clean copy with two copy files, and the folder of all
+// caches.
 func adapter(t *testing.T) (c *setupCache, folder string) {
 	t.Helper()
 
@@ -253,11 +253,7 @@ func adapter(t *testing.T) (c *setupCache, folder string) {
 	}
 
 	top := c.made.folder.Path()
-	if err = os.Mkdir(filepath.Join(top, "modules"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-
-	for _, name := range []string{"a.env", "b.env", "modules/made"} {
+	for _, name := range []string{"a.env", "b.env"} {
 		if err = os.WriteFile(filepath.Join(top, name), []byte(name), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -288,10 +284,21 @@ func (c *setupCache) restore(t *testing.T, ctx context.Context) engine.Restored 
 	return restored
 }
 
+// setUp makes what is saved.
+func (c *setupCache) setUp(t *testing.T) {
+	t.Helper()
+
+	folder := filepath.Join(c.made.folder.Path(), "modules")
+	if err := errors.Join(os.Mkdir(folder, 0o700), os.WriteFile(filepath.Join(folder, "made"), nil, 0o600)); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func (c *setupCache) mustSave(t *testing.T) {
 	t.Helper()
 
 	c.restore(t, t.Context())
+	c.setUp(t)
 
 	if saved, reason, err := c.Save(t.Context()); !saved || reason != "" || err != nil {
 		t.Fatalf("Save = %t, %q, %v", saved, reason, err)
@@ -318,12 +325,13 @@ func TestAdapterSavesNothing(t *testing.T) {
 	t.Parallel()
 
 	c, _ := adapter(t)
-	c.made.copied = nil
-	c.restore(t, t.Context())
 
-	if err := os.RemoveAll(filepath.Join(c.made.folder.Path(), "modules")); err != nil {
+	if err := errors.Join(os.Remove(filepath.Join(c.made.folder.Path(), "a.env")), os.Remove(filepath.Join(c.made.folder.Path(), "b.env"))); err != nil {
 		t.Fatal(err)
 	}
+
+	c.made.copied = nil
+	c.restore(t, t.Context())
 
 	if saved, reason, err := c.Save(t.Context()); saved || reason == "" || err != nil {
 		t.Errorf("Save = %t, %q, %v, want a reason", saved, reason, err)
@@ -394,12 +402,98 @@ func TestAdapterWarns(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if got := c.restore(t, t.Context()); got.Done || !strings.Contains(fmt.Sprint(got.Warning), "clean copy") {
-		t.Errorf("Restore = %+v, want a warning about the copy", got)
-	}
-
 	if saved, reason, err := c.Save(t.Context()); saved || reason != "" || err == nil || !strings.Contains(err.Error(), "whether the `copy` files") {
 		t.Errorf("Save = %t, %q, %v, want an error about the copy files", saved, reason, err)
+	}
+
+	if got := c.restore(t, t.Context()); got.Done || got.Warning != nil || !strings.Contains(got.Reason, "whether the clean copy") || !strings.Contains(got.Reason, "`versions`") {
+		t.Errorf("Restore = %+v, want a reason about the copy", got)
+	}
+
+	c.made.copied = nil
+	if got := c.restore(t, t.Context()); got.Done || !strings.Contains(got.Reason, "whether the clean copy") {
+		t.Errorf("Restore = %+v, want a reason about the copy", got)
+	}
+}
+
+// The key does not cover any of these.
+func TestCopyThatIsNotAsMade(t *testing.T) {
+	t.Parallel()
+
+	write := func(name string) func(top string) error {
+		return func(top string) error { return os.WriteFile(filepath.Join(top, name), nil, 0o600) }
+	}
+
+	for name, test := range map[string]struct {
+		change func(top string) error
+		// want is empty if a cache can be restored.
+		want string
+	}{
+		"as made":         {change: func(string) error { return nil }},
+		"in .git":         {change: write(".git/file")},
+		"a file for .git": {change: func(top string) error { return errors.Join(os.RemoveAll(top+"/.git"), write(".git")(top)) }},
+		"a copy file":     {change: write("b.env"), want: `"b.env"`},
+		"a file":          {change: write("zz"), want: `"zz"`},
+		"after such a .git": {change: func(top string) error {
+			return errors.Join(os.RemoveAll(top+"/.git"), write(".git")(top), write("zz")(top))
+		}, want: `"zz"`},
+		"next to a file":  {change: write("deep/er/new"), want: `"deep/er/new"`},
+		"an empty folder": {change: func(top string) error { return os.Mkdir(top+"/empty", 0o700) }, want: `"empty"`},
+		"a link":          {change: func(top string) error { return os.Symlink("nowhere", top+"/link") }, want: `"link"`},
+	} {
+		c, _ := adapter(t)
+		c.subject.caching.tracked = []string{"deep/er/file", "lock"}
+		top := c.made.folder.Path()
+
+		reset := func() {
+			t.Helper()
+
+			err := errors.Join(os.RemoveAll(top+"/modules"), os.MkdirAll(top+"/.git", 0o700), os.MkdirAll(top+"/deep/er", 0o700), write("deep/er/file")(top), write("lock")(top))
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		reset()
+		c.mustSave(t)
+		reset()
+
+		if err := test.change(top); err != nil {
+			t.Fatal(err)
+		}
+
+		got := c.restore(t, t.Context())
+		if got.Done != (test.want == "") || !strings.Contains(got.Reason, test.want) || got.Warning != nil {
+			t.Errorf("%s: Restore = %+v, want a reason with %q", name, got, test.want)
+		}
+
+		if test.want == "" {
+			continue
+		}
+
+		// Setup can have put it back.
+		c.setUp(t)
+
+		if err := os.WriteFile(filepath.Join(top, "b.env"), []byte("b.env"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if saved, reason, err := c.Save(t.Context()); saved || !strings.Contains(reason, test.want) || err != nil {
+			t.Errorf("%s: Save = %t, %q, %v, want a reason with %q", name, saved, reason, err, test.want)
+		}
+
+		// The second time restores nothing anyway, and must not save either.
+		c.afresh, c.spoiled = true, ""
+
+		if err := errors.Join(os.RemoveAll(top+"/modules"), test.change(top)); err != nil && !errors.Is(err, fs.ErrExist) {
+			t.Fatal(err)
+		}
+
+		c.restore(t, t.Context())
+
+		if c.spoiled == "" {
+			t.Errorf("%s: the second time does not notice it", name)
+		}
 	}
 }
 

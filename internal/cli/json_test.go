@@ -176,6 +176,14 @@ func TestObject(t *testing.T) {
 			finished{subject: onBase, code: 4, outcome: &run.Outcome{Record: &engine.Record{Cache: engine.CacheRecord{AskedToRestore: true, Unusable: true}}}},
 			`"setup_cache":{"restored":false,"not_restored_reason":null,"saved":null,`,
 		},
+		"cache without a key": {
+			finished{subject: onBase, outcome: &run.Outcome{Record: &engine.Record{Cache: engine.CacheRecord{AskedToRestore: true, Warnings: []error{errors.New("no key")}, AskedToSave: true, NotSaved: "no key"}}}},
+			`"setup_cache":{"restored":false,"not_restored_reason":null,"saved":false,"not_saved_reason":"no key"},"warnings":["no key."]`,
+		},
+		"cache not saved": {
+			finished{subject: onBase, outcome: &run.Outcome{Record: &engine.Record{Cache: engine.CacheRecord{AskedToRestore: true, NotRestored: "none yet", Warnings: []error{errors.New("disk full")}, AskedToSave: true}}}},
+			`"setup_cache":{"restored":false,"not_restored_reason":"none yet","saved":false,"not_saved_reason":null},"warnings":["disk full."]`,
+		},
 		"cache saved": {
 			finished{subject: onBase, outcome: &run.Outcome{Record: &engine.Record{Cache: engine.CacheRecord{AskedToRestore: true, NotRestored: "none yet", AskedToSave: true, Saved: true}}}},
 			`"setup_cache":{"restored":false,"not_restored_reason":"none yet","saved":true,"not_saved_reason":null}`,

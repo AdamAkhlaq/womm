@@ -551,7 +551,7 @@ func TestSetupCache(t *testing.T) {
 		{
 			"spoiled", asks + "  setup could not be reused, so womm begins again\n" + versions + ran + check + saved +
 				"\nsetup was not reused: what was saved could not be used, as a warning says.\n" + passed,
-			"womm: warning: womm could not use what it had saved of an earlier setup, so it began again in a new clean copy and without it: restoring the saved setup changed files of the commit, so womm ran nothing on them:\n\"lock\" has other content.\n", 2,
+			"womm: warning: womm could not use what it had saved of an earlier setup, so it began again in a new clean copy and without it: after the saved setup had been restored, files of the commit were not as they were, so womm ran nothing on them:\n\"lock\" has other content\nIf a `versions` command changes them, correct that command.\n", 2,
 		},
 	} {
 		if tt.name == "spoiled" {
