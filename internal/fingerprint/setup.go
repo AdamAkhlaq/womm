@@ -92,6 +92,9 @@ func (d *SetupDefinition) encode() (encoding, error) {
 
 // The parts below serve the fingerprint of a check too, once there is one.
 
+// submodule is the mode of one. Its folder is empty in the clean copy.
+const submodule = "160000"
+
 func (f Files) encode() (encoding, error) {
 	files, err := sorted("file", f, func(file File) string { return file.Path })
 	if err != nil {
@@ -109,14 +112,19 @@ func (f Files) encode() (encoding, error) {
 			return nil, refuse("the file %q has no full object id", file.Path)
 		case format != objectFormat(files[0].Hash):
 			return nil, refuse("the files %q and %q have object ids of two kinds", files[0].Path, file.Path)
-		case !slices.Contains([]string{"100644", "100755", "120000", "160000"}, file.Mode):
+		case !slices.Contains([]string{"100644", "100755", "120000", submodule}, file.Mode):
 			return nil, refuse("the file %q has the mode %q, which git gives to no file", file.Path, file.Mode)
+		case file.Mode == submodule && file.Written != "":
+			return nil, refuse("the submodule %q has a hash of its content, and womm writes none", file.Path)
+		case file.Mode != submodule && (objectFormat(file.Written) != format || strings.Trim(file.Written, "0") == ""):
+			return nil, refuse("the file %q has no full hash of its content in the clean copy", file.Path)
 		}
 
 		e.text(file.Path)
 		e.text(file.Mode)
 		e.text(format)
 		e.text(file.Hash)
+		e.text(file.Written)
 	}
 
 	return e, nil

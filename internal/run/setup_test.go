@@ -88,6 +88,8 @@ type sources struct {
 	shell    []string
 	run      runenv.Run
 	copied   []copyfiles.File
+	// written has git's hash of each file in the clean copy, by its path.
+	written map[string]string
 }
 
 func someSources() *sources {
@@ -103,6 +105,7 @@ func someSources() *sources {
 		shell:    []string{"REGION=eu", "SEEN=1", "PATH=/bin", "OTHER=1"},
 		run:      runenv.Run{ID: "rabcdefgh2345", Root: "/copy"},
 		copied:   []copyfiles.File{{Path: ".env", Content: []byte("A=1")}},
+		written:  map[string]string{"a.lock": strings.Repeat("1", 40), "link.lock": strings.Repeat("4", 40)},
 	}
 }
 
@@ -112,6 +115,10 @@ func (s *sources) input() (*fingerprint.SetupInput, error) {
 	files, err := subject.setupFiles(s.tree)
 	if err != nil {
 		return nil, err
+	}
+
+	for i := range files {
+		files[i].Written = s.written[files[i].Path]
 	}
 
 	env, err := runenv.New(s.shell, s.config.Env, nil, s.run)
@@ -152,8 +159,9 @@ func TestSetupInput(t *testing.T) {
 		"setup.files, as text":       {func(s *sources) { s.config.Setup.Files = []string{"*.lock", "a.lock"} }, "definition"},
 		"setup.cache":                {func(s *sources) { s.config.Setup.Cache = append(s.config.Setup.Cache, "dist") }, "definition"},
 		"the content of a file":      {func(s *sources) { s.tree[0].Hash = strings.Repeat("9", 40) }, "files"},
+		"other line endings":         {func(s *sources) { s.written["a.lock"] = strings.Repeat("9", 40) }, "files"},
 		"the mode of a file":         {func(s *sources) { s.tree[0].Mode = "100755" }, "files"},
-		"another file":               {func(s *sources) { s.tree[1].Path = "b.lock" }, "files"},
+		"another file":               {func(s *sources) { s.tree[1].Path, s.written["b.lock"] = "b.lock", strings.Repeat("2", 40) }, "files"},
 		"an output":                  {func(s *sources) { s.versions[1].Output = strings.Repeat("c", 64) }, "versions"},
 		"a versions command":         {func(s *sources) { s.config.Versions[0] = "node -v" }, "versions"},
 		"env.set":                    {func(s *sources) { s.config.Env.Set["CI"] = "" }, "environment"},

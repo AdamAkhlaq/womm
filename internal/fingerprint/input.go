@@ -35,7 +35,8 @@ type (
 	CopiedFiles []CopiedFile
 )
 
-// File is a file as git stores it. The fields are those of git.TreeEntry.
+// File is a file of the commit, and what the clean copy has in its place. Path, Mode
+// and Hash are those of git.TreeEntry.
 type File struct {
 	Path string
 	// Mode is six octal digits, for a file, an executable, a symbolic link or a
@@ -43,6 +44,10 @@ type File struct {
 	Mode string
 	// Hash is the full object id. Its length says whether it is SHA-1 or SHA-256.
 	Hash string
+	// Written is git's hash of what the commands find at the path, which a line ending
+	// setting or a filter can make another one than Hash. For a symbolic link it is the
+	// hash of the text it leads to. A submodule has none.
+	Written string
 }
 
 // Version is what a versions command said about a tool.
