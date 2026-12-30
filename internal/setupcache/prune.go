@@ -15,6 +15,9 @@ import (
 // kept is how many caches a working folder keeps.
 const kept = 2
 
+// usedCache begins what the user is told when old caches could not be removed.
+const usedCache = "womm used the setup cache"
+
 var (
 	errNoCache = errors.New("it is not a setup cache")
 	errLink    = errors.New("it is a link")
@@ -30,20 +33,26 @@ var (
 // It returns the names of what is neither a cache nor a leftover. womm did not make
 // that, so it stays.
 func (c *Cache) Used(ctx context.Context) ([]string, error) {
-	const used = "womm used the setup cache"
-
-	folder, _, err := c.checkPlaces()
+	place, _, err := c.checkPlaces()
 	if err != nil {
-		return nil, fmt.Errorf("womm removed no old setup cache, because %w", err)
+		return nil, notPruned(err)
 	}
 
-	caches, err := openTop(folder)
+	caches, err := c.open(place)
 	if err != nil {
-		return nil, c.cannotPrune(used, err)
+		return nil, c.cannotPrune(usedCache, err)
 	}
 	defer func() { _ = caches.Close() }()
 
-	_, err = c.usedAt(caches, c.Key)
+	return c.used(ctx, caches)
+}
+
+func notPruned(err error) error {
+	return fmt.Errorf("womm removed no old setup cache, because %w", err)
+}
+
+func (c *Cache) used(ctx context.Context, caches *os.Root) ([]string, error) {
+	_, err := c.usedAt(caches, c.Key)
 	if err != nil {
 		return nil, fmt.Errorf("womm removed no old setup cache in %q, because it found none to mark as used: %q: %w. Make sure that no other womm runs in this working folder", c.Folder, c.Key, reason(err))
 	}
@@ -54,7 +63,7 @@ func (c *Cache) Used(ctx context.Context) ([]string, error) {
 	case ctx.Err() != nil:
 		return unknown, fmt.Errorf("womm was stopped before it had removed all old setup caches: %w. The next save removes them", context.Cause(ctx))
 	case err != nil:
-		return unknown, c.cannotPrune(used, err)
+		return unknown, c.cannotPrune(usedCache, err)
 	default:
 		return unknown, nil
 	}

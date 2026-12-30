@@ -22,7 +22,8 @@ const (
 	maxMountLine = 1 << 20
 )
 
-// ErrNotRemoved means that Remove did nothing, and that the cache can be restored again.
+// ErrNotRemoved means that Remove did not take the cache away. It may still be there, and
+// then it can be restored again.
 var ErrNotRemoved = errors.New("womm could not remove the setup cache, so a later run may restore it again")
 
 // Remove makes sure that no run restores the cache any more, and deletes it. It is for a
@@ -36,12 +37,12 @@ var ErrNotRemoved = errors.New("womm could not remove the setup cache, so a late
 // and if womm is killed between the two, the cache that has to go is gone already. Hold
 // the lock of the working folder.
 func (c *Cache) Remove(ctx context.Context) error {
-	folder, _, err := c.checkPlaces()
+	place, _, err := c.checkPlaces()
 	if err != nil {
 		return c.notRemoved(err)
 	}
 
-	caches, err := openTop(folder)
+	caches, err := c.open(place)
 	if err != nil {
 		return c.notRemoved(reason(err))
 	}
@@ -196,47 +197,95 @@ func (t *transfer) delete(ctx context.Context, parent *os.Root, name string) err
 }
 
 // checkPlaces compares the two folders as they really are, because their paths can lead
-// through links or, on some disks, differ in capitals only. It returns the paths
-// without links, for all that follows. Its errors go on after "because".
-func (c *Cache) checkPlaces() (folder, copied string, err error) {
-	folder, err = withoutLinks(c.Folder)
+// through links or, on some disks, differ in capitals only. It returns what it looked
+// at, for open. Its errors go on after "because".
+func (c *Cache) checkPlaces() (folder, copied place, err error) {
+	folder, err = c.look(c.Folder)
 	if err != nil {
-		return "", "", fmt.Errorf("its folder %q is not one that womm can use: %w. Remove what is there, and womm makes it again", c.Folder, err)
+		return place{}, place{}, fmt.Errorf("its folder %q is not one that womm can use: %w. Remove what is there, and womm makes it again", c.Folder, err)
 	}
 
-	copied, err = withoutLinks(c.Copy)
+	copied, err = c.look(c.Copy)
 	if err != nil {
-		return "", "", fmt.Errorf("womm cannot use the clean copy %q: %w. Make sure that nothing else removes or moves it while womm runs", c.Copy, err)
+		return place{}, place{}, fmt.Errorf("womm cannot use the clean copy %q: %w. Make sure that nothing else removes or moves it while womm runs", c.Copy, err)
 	}
 
-	for _, pair := range [][2]string{{folder, copied}, {copied, folder}} {
+	for _, pair := range [][2]string{{folder.path, copied.path}, {copied.path, folder.path}} {
 		inside, err := isReallyWithin(pair[0], pair[1])
 		if err != nil {
-			return "", "", fmt.Errorf("womm cannot look at each folder above %q: %w. Make sure that you may enter them all", pair[0], reason(err))
+			return place{}, place{}, fmt.Errorf("womm cannot look at each folder above %q: %w. Make sure that you may enter them all", pair[0], reason(err))
 		}
 
 		if inside {
-			return "", "", fmt.Errorf("its folder %q and the clean copy %q are inside each other. If a link in womm's storage leads there, remove it. Otherwise this is a fault in womm, so please report it", c.Folder, c.Copy)
+			return place{}, place{}, fmt.Errorf("its folder %q and the clean copy %q are inside each other. If a link in womm's storage leads there, remove it. Otherwise this is a fault in womm, so please report it", c.Folder, c.Copy)
 		}
 	}
 
 	c.reached("places compared")
 
-	return folder, copied, c.checkMounts(folder, copied)
+	return folder, copied, c.checkMounts(folder.path, copied.path)
 }
 
-// withoutLinks resolves the links above a folder. The folder itself may not be one.
-func withoutLinks(path string) (string, error) {
-	info, err := os.Lstat(path)
-	if err == nil && !info.IsDir() {
+// place is a folder as it was when womm looked at it. Its path has no links.
+type place struct {
+	path string
+	info fs.FileInfo
+}
+
+// look resolves the links above a folder. The folder itself may not be one, and womm
+// looks at it last, so it follows no link that another program puts in its place.
+func (c *Cache) look(path string) (place, error) {
+	above, err := filepath.EvalSymlinks(filepath.Dir(path))
+	if err != nil {
+		return place{}, reason(err)
+	}
+
+	c.reached("links above resolved")
+
+	p := place{path: filepath.Join(above, filepath.Base(path))}
+
+	p.info, err = os.Lstat(p.path)
+	if err == nil && !p.info.IsDir() {
 		err = syscall.ENOTDIR
 	}
 
-	if err == nil {
-		path, err = filepath.EvalSymlinks(path)
+	c.reached("place looked at")
+
+	return p, reason(err)
+}
+
+// open opens the folder that womm looked at, and nothing that took its place. All that
+// follows goes through what this returns, whatever becomes of the path.
+func (c *Cache) open(p place) (*os.Root, error) {
+	parent, err := os.OpenRoot(filepath.Dir(p.path))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = parent.Close() }()
+
+	folder, err := c.transfer(nil).open(parent, filepath.Base(p.path))
+	if err != nil {
+		return nil, err
 	}
 
-	return path, reason(err)
+	info, err := folder.Stat(".")
+	if err == nil && !os.SameFile(info, p.info) {
+		err = errChanged
+	}
+
+	// A folder above that became a link may have led to another one since the first look.
+	// The path is empty when it leads nowhere now.
+	if now, _ := filepath.EvalSymlinks(p.path); err == nil && now != p.path {
+		err = errChanged
+	}
+
+	if err != nil {
+		_ = folder.Close()
+
+		return nil, err
+	}
+
+	return folder, nil
 }
 
 // isReallyWithin compares each folder above a path, and what it leads to, with a folder.
