@@ -9,7 +9,7 @@ These choices add to sections 5, 6 and 7 of the [build plan](../plan.md). None o
 `Choose` takes `Options` and returns a `Subject`. It finds git and the project, takes the lock of the working folder, reads HEAD, decides the base, records the snapshot, loads its `womm.yml` and checks that womm supports what is in it, in this order.
 
 - **The lock is held until `Subject.Release`.** After an error there is no `Subject` and nothing is held. Before the lock, womm only reads, and makes its own folders.
-- **HEAD is read once,** by `base.Resolve`. Everything after it uses the commit in the decision, so a checkout during the run changes nothing.
+- **HEAD is read once,** by `base.Resolve`, or by `take` itself when the [working files](2026-12-30-wip-runs.md) are asked for. Everything after it uses the commit in the decision, so a checkout during the run changes nothing.
 - **`womm.yml` comes from the snapshot's commit.** For a merge result that is the merged file, which can differ from the one at HEAD. The message says which of the two it was. A file above 1 MiB is refused before it is read. The limit of `config.Parse`, 256 KiB, holds below that.
 - **The check for submodules and Git LFS files** looks in womm's own storage, because the project does not have a merge commit, and the base can bring either.
 - **A `Subject` holds no result.** Nothing in it can be taken for a pass.
@@ -111,7 +111,6 @@ After a restore that ended half-way, that changed files of the commit, or after 
 - **Commands of a killed run** can still be alive when the next run makes its copy at the same path, as the note on the [folder of the clean copy](2026-12-28-clean-copy-folder.md) says. Nothing settles that yet, and it has to be settled before a pass or a tick can rest on a run.
 - **The command line** fills `Options`, and prints `Decision.Reason`, `Snapshot.Base`, `StaleBase` and `Snapshot.OwnFiles` in the summary. It quotes `Decision.Base`, says when `requires` was not checked, prints a failed `Release` as a warning, shows `Outcome.Err`, every warning and every `Err` in the record, ends with `Outcome.ExitCode`, and passes all text through `report` in `internal/cli`.
 - **Signals:** the first cancels the context, and the second closes `StopNow`. That channel must not come from the run's own context. A third does nothing more, as the note on the [run command](2026-12-29-run-command.md) decides, although a file system that hangs can hold up even the second.
-- **`--wip`** is a further field of `Options`. `take` then reads HEAD itself, does not call `base.Resolve`, and records a snapshot of a third kind.
 - **`--keep`** is `TestOptions.Keep`. **`--json`** changes nothing here. It acts on what follows.
 - **Passes** take the files from `Snapshot.Tree` and their folder from `Storage`. The note on the [content of the clean copy](2026-12-29-clean-copy-content.md) says what a pass stands for.
 - **Marking** needs a snapshot of the kind `Exact`, taken again just before, and compares the trees itself, without trusting `OwnFiles`. A method of `Subject` can also look whether the lock file is still in its place, which needs one on `lock.Lock` first.

@@ -243,6 +243,33 @@ func TestSetupIsReused(t *testing.T) {
 	c.mustRun(t, "another worktree again", false)
 }
 
+// The key has the files that setup names, whether they are committed or not.
+func TestSetupOfWorkingFiles(t *testing.T) {
+	t.Parallel()
+
+	c := newCached(t)
+	c.mustRun(t, "the commit", true)
+
+	c.options.WorkInProgress = true
+	c.repo.Write("config/tracked", "edited\n")
+	c.repo.Write("new", "one\n")
+	c.mustRun(t, "after the commit, with other edits", false)
+
+	c.repo.Write("new", "two\n")
+	c.mustRun(t, "after another edit", false)
+
+	c.repo.Write("lock", "two\n")
+	c.mustRun(t, "with an edited lockfile", true)
+	c.mustRun(t, "with it once more", false)
+
+	// The check compares what setup made with the lockfile of its own copy.
+	c.options.WorkInProgress = false
+	c.mustRun(t, "the commit again", false)
+
+	c.repo.Commit("the lockfile")
+	c.mustRun(t, "the commit that has the edits", false)
+}
+
 // A partial run and a full one use the same cache, because both save and restore it
 // before any check.
 func TestOnlySomeChecks(t *testing.T) {

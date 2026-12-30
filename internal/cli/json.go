@@ -100,7 +100,10 @@ func (f *finished) object() *object {
 		Commands: []command{}, Changes: []change{}, Warnings: []string{}, Tested: testedBy(f.subject, outcome.Err), Error: textOf(f.reason()),
 	}
 
-	if len(f.only) > 0 {
+	switch {
+	case f.wip:
+		made.NotMarkedReason = orNull("wip")
+	case len(f.only) > 0:
 		made.NotMarkedReason = orNull("only")
 	}
 
@@ -211,16 +214,25 @@ var mergedCommits = regexp.MustCompile(`merging commit ([0-9a-f]+) into base ([0
 func testedBy(subject *run.Subject, err error) *tested {
 	if subject != nil {
 		decision, taken := subject.Decision, &subject.Snapshot
-		reasons := map[base.Reason]string{base.ReasonDetached: "detached", base.ReasonNoBase: "no_base", base.ReasonOnBase: "on_base"}
+		unused := map[base.Reason]string{base.ReasonDetached: "detached", base.ReasonNoBase: "no_base", base.ReasonOnBase: "on_base"}[decision.Reason]
+
+		if isWIP(subject) {
+			unused = "wip"
+		}
 
 		return &tested{
 			Commit: decision.Head.Commit, Branch: orNull(decision.Head.Branch), Tree: &taken.Tree, OwnFiles: &taken.OwnFiles,
-			Base: orNull(decision.Base), BaseCommit: orNull(taken.Base), BaseStale: new(subject.StaleBase != nil), BaseUnusedReason: orNull(reasons[decision.Reason]),
+			Base: orNull(decision.Base), BaseCommit: orNull(taken.Base), BaseStale: new(subject.StaleBase != nil), BaseUnusedReason: orNull(unused),
 		}
 	}
 
 	if wrong, ok := errors.AsType[*run.ConfigError](err); ok {
-		return &tested{Commit: wrong.Head, Tree: orNull(wrong.Snapshot.Tree), OwnFiles: &wrong.Snapshot.OwnFiles, BaseCommit: orNull(wrong.Snapshot.Base)}
+		made := &tested{Commit: wrong.Head, Tree: orNull(wrong.Snapshot.Tree), OwnFiles: &wrong.Snapshot.OwnFiles, BaseCommit: orNull(wrong.Snapshot.Base)}
+		if wrong.Snapshot.Kind == snapshot.WorkInProgress {
+			made.BaseUnusedReason = new("wip")
+		}
+
+		return made
 	}
 
 	if wrong, ok := errors.AsType[*base.FileError](err); ok {
@@ -313,7 +325,7 @@ func runForScript(ctx context.Context, flags *runFlags, process *Process) int {
 	own.Stderr = stderr
 
 	ended := conduct(ctx, flags, &own, stderr)
-	ended.only = flags.only
+	ended.only, ended.wip = flags.only, flags.wip
 
 	if err := ended.object().print(process.Stdout); err != nil && !errors.Is(err, syscall.EPIPE) {
 		report(stderr, "could not write the JSON object: %v. Check where the output is being sent. The exit code still says how the run ended.\n", err)
