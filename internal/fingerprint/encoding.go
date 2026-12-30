@@ -59,3 +59,29 @@ func (e *encoding) flag(set bool) {
 func (e *encoding) fingerprint() Fingerprint {
 	return Fingerprint{sum: sha256.Sum256(*e)}
 }
+
+// part is one of those that a fingerprint is made of.
+type part struct {
+	label  string
+	result *Fingerprint
+	encode func() (encoding, error)
+}
+
+// join fills in the result of each part and returns the fingerprint of them all.
+func join(label string, parts []part) (Fingerprint, error) {
+	whole := newEncoding(label)
+
+	for _, part := range parts {
+		encoded, err := part.encode()
+		if err != nil {
+			return Fingerprint{}, err
+		}
+
+		*part.result = encoded.fingerprint()
+
+		whole.text(part.label)
+		whole.text(string(part.result.sum[:]))
+	}
+
+	return whole.fingerprint(), nil
+}
