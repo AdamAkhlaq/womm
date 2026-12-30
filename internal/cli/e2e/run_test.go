@@ -559,7 +559,7 @@ func TestWorkInProgressIsRefused(t *testing.T) {
 			func(_ *testing.T, repo *gittest.Repo) {
 				repo.Write("new", "version https://git-lfs.github.com/spec/v1\noid sha256:"+strings.Repeat("1", 64)+"\nsize 5\n")
 			},
-			[]string{"womm cannot test your files as they are now, because git does not seem to hold", "Run `git add --renormalize .` and commit, unless you use --wip."},
+			[]string{"womm cannot test your files as they are now, because git does not seem to hold", "Run `git add --renormalize .` and commit, unless you use --wip.", "Put a line of other text above that beginning and commit, unless you use --wip"},
 		},
 		lost: {loseIndex, []string{"has lost its larger part", "git read-tree HEAD"}},
 	} {
@@ -598,24 +598,71 @@ func TestWorkInProgressIsRefused(t *testing.T) {
 }
 
 // The advice has to work: the same run passes when it is followed, without a commit.
-func TestCopyFileThatIsNotIgnored(t *testing.T) {
+func TestAdviceNeedsNoCommit(t *testing.T) {
 	t.Parallel()
 
-	const checks = "checks: [{name: unit, run: 'test -e new'}]\n"
+	const (
+		checks = "checks: [{name: unit, run: 'test -e new'}]\n"
+		inside = "version: 1\nchecks: [{name: unit, run: 'true', dir: sub}]\n"
+	)
+
+	for name, tt := range map[string]struct {
+		config, want string
+		follow       func(repo *gittest.Repo)
+	}{
+		"a copy file that is not ignored": {
+			"version: 1\ncopy: [new]\n" + checks, "Remove it from `copy` in womm.yml and commit both, unless you use --wip.",
+			func(repo *gittest.Repo) { repo.Write("womm.yml", "version: 1\n"+checks) },
+		},
+		"a copy file that git tracks": {
+			"version: 1\ncopy: [tracked]\n" + checks, "run `git rm --cached` on it, add it to .gitignore and commit, unless you use --wip.",
+			func(repo *gittest.Repo) {
+				repo.Git("rm", "--quiet", "--cached", "tracked")
+				repo.Write(".gitignore", "tracked\n")
+			},
+		},
+		"a dir that is missing": {
+			inside, "Correct dir in womm.yml or add the folder, commit that unless you use --wip,",
+			func(repo *gittest.Repo) { repo.Write("sub/file", "new\n") },
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			repo := gittest.New(t)
+			repo.Write("tracked", "committed\n")
+			repo.Commit("first")
+			repo.Write("womm.yml", tt.config)
+			repo.Write("new", "new\n")
+
+			if got := finish(t, womm(t, repo, "--wip")); got.code == 0 || !strings.Contains(got.stdout+got.stderr, tt.want) {
+				t.Errorf("%+v, want %q", got, tt.want)
+			}
+
+			tt.follow(repo)
+
+			if got := finish(t, womm(t, repo, "--wip")); got.code != 0 {
+				t.Errorf("%+v after what womm advised", got)
+			}
+		})
+	}
+}
+
+// No disk has to hold such a path, because only git's own files have it.
+func TestPathThatIsTooDeep(t *testing.T) {
+	t.Parallel()
+
+	const config = "version: 1\nbase: none\nchecks: [{name: unit, run: 'true'}]\n"
 
 	repo := gittest.New(t)
 	repo.Commit("first")
-	repo.Write("womm.yml", "version: 1\ncopy: [new]\n"+checks)
-	repo.Write("new", "new\n")
+	repo.GitInput([]byte(fmt.Sprintf("commit refs/heads/deep\ncommitter A <a@example.invalid> 1 +0000\ndata 0\nM 100644 inline womm.yml\ndata %d\n%s\nM 100644 inline %sfile\ndata 0\n\n",
+		len(config), config, strings.Repeat("d/", 1024))), "fast-import", "--quiet")
+	repo.Git("update-ref", "HEAD", "refs/heads/deep")
 
-	if got := finish(t, womm(t, repo, "--wip")); got.code != 4 || !strings.Contains(got.stderr, "Remove it from `copy` in womm.yml and commit both, unless you use --wip.") {
-		t.Errorf("%+v, want advice", got)
-	}
-
-	repo.Write("womm.yml", "version: 1\n"+checks)
-
-	if got := finish(t, womm(t, repo, "--wip")); got.code != 0 {
-		t.Errorf("%+v after what womm advised", got)
+	const want = "Move it to a folder further up, commit that unless you use --wip, and try again"
+	if got := finish(t, womm(t, repo, "--no-mark")); got.code != 4 || !strings.Contains(got.stderr, want) {
+		t.Errorf("%+v, want %q", got, want)
 	}
 }
 

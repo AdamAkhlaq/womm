@@ -501,7 +501,7 @@ func (r *run) lookAt(dir string) (State, error) {
 		return NotStarted, fmt.Errorf("womm could not look at the check's dir %q. Run womm again: %w", dir, err)
 	}
 
-	return Failed, fmt.Errorf("the check's dir %q must be a folder inside the repository, and after setup and before it is not. Correct dir in womm.yml or commit the folder, and if there is a link on the way, make it relative: %w", dir, err)
+	return Failed, fmt.Errorf("the check's dir %q must be a folder inside the repository, and after setup and before it is not. Correct dir in womm.yml or add the folder, commit that unless you use --wip, and if there is a link on the way, make it relative: %w", dir, err)
 }
 
 // settle verifies the files after a check has ended, or setup, and reports whether

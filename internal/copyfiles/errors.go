@@ -40,7 +40,7 @@ var (
 	// repository inside the working folder.
 	ErrOtherRepository = errors.New("this `copy` file is inside a submodule or another git repository, which has tracked files and ignore rules of its own. Keep the file outside that folder, name it there in womm.yml, and try again")
 	// ErrTracked means that git tracks the file.
-	ErrTracked = errors.New("git tracks this `copy` file, or one whose name the file system takes for the same, so the clean copy has it as it was committed. Remove it from `copy` in womm.yml. If it was committed by mistake, run `git rm --cached` on it, add it to .gitignore and commit. Then try again")
+	ErrTracked = errors.New("git tracks this `copy` file, or one whose name the file system takes for the same, so the clean copy has it as it was committed. Remove it from `copy` in womm.yml. If it was committed by mistake, run `git rm --cached` on it, add it to .gitignore and commit, unless you use --wip. Then try again")
 	// ErrNotIgnored means that git neither tracks nor ignores the file.
 	ErrNotIgnored = errors.New("git does not ignore this `copy` file. Remove it from `copy` in womm.yml and commit both, unless you use --wip. Or add it to .gitignore if it must stay out of the repository, and try again")
 	// ErrChanged means that the working folder or git's index changed while a link
