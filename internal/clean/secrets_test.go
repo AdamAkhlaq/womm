@@ -105,6 +105,13 @@ func TestCopyFiles(t *testing.T) {
 		"connection string":                 {`KEY="Server=x; Password = ` + value + ` ;Mode=production;"`, []string{value, "production"}},
 		"as many hashes as may be":          {"KEY=" + value + strings.Repeat("#a", mostHashes), []string{value}},
 		"a ruler":                           {"KEY=" + value + " " + strings.Repeat("#", 99), []string{value}},
+		"login without a scheme":            {"KEY=root:" + value + "@tcp(db:3306)/app", []string{value}},
+		"password in a query":               {"KEY=db://host/app?user=me&password=hunter2%2DZq9x&x=1", []string{value, "hunter2%2DZq9x"}},
+		"password first in a query":         {"KEY=db://me:a=b@host/app?password=" + value + "&x=1", []string{value}},
+		"plus in a password":                {"KEY=db://me:abc+defgh%2D@host", []string{"abc+defgh-"}},
+		"password among words":              {"KEY=\"host=db\tpassword=" + value + ` dbname=app"`, []string{value}},
+		"second address":                    {"KEY=db://me:" + other + "@host,db://me:" + value + "@host", []string{value, other}},
+		"scheme in a password":              {"KEY=db://me:abc://defgh@host", []string{"abc://defgh"}},
 		"commented out":                     {`#export KEY="` + value + ` x" # note`, []string{value + " x"}},
 		"commented out, unclear":            {"#\t# KEY=" + value + `\x`, []string{value + `\x`}},
 		"dotenv keeps backslash n":          {`KEY='` + key + `'`, []string{key}},
@@ -275,6 +282,18 @@ func TestTextWithAColon(t *testing.T) {
 	cleaner, _ := New(Private{CopyFiles: map[string][]byte{"a": []byte(`KEY="note: ordinary"`)}})
 	if len(cleaner.secrets) != 1 {
 		t.Errorf("the secrets are %q, want only the whole value", wants(cleaner))
+	}
+}
+
+// Without a scheme it may be an e-mail address or any other text.
+func TestLoginWithoutScheme(t *testing.T) {
+	t.Parallel()
+
+	cleaner, _ := New(Private{Variables: map[string]string{"KEY": "administrator:a:longpass@tcp(db:3306)/app"}})
+	requireWants(t, cleaner, "KEY", "a:longpass")
+
+	if wants(cleaner)["administrator"] != "" {
+		t.Error("the user counts as a secret")
 	}
 }
 

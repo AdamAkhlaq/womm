@@ -4,7 +4,7 @@
 
 These choices add to section 9 of the [build plan](../plan.md), "Before any output is posted". None of them changes a decision in the plan. They describe `internal/clean`, which makes output fit for a pull request comment. It takes values and returns values: it reads no file and knows nothing of GitHub's API.
 
-**The package comes in three parts, and nothing may call it before the third is merged.** This is the first: which values are secrets, and which `copy` files cannot be cleaned. The second finds and removes the secrets. The third finds them in encoded forms and where output is cut, rewrites paths, and cuts and fences the output.
+**The package comes in four parts, and nothing may call it before the fourth is merged.** The first says which values are secrets, and which `copy` files cannot be cleaned. The second, this one, finds and removes the secrets. The third finds them in encoded forms and where output is cut. The fourth rewrites paths, and cuts and fences the output.
 
 What leaves this package can be read by anybody if the repository is public. So every doubt is settled towards hiding too much, except where this note says otherwise.
 
@@ -12,8 +12,8 @@ What leaves this package can be read by anybody if the repository is public. So 
 
 - **Every value of 8 characters or more,** from the `copy` files and the inherited variables. Characters that are not shown, such as a carriage return, do not count, and nor does a value of blanks alone.
 - **Each line of a value of several lines** is a value too, because output is often indented or prefixed line by line. A line of fewer than 8 characters is then left alone, unless the whole value is printed as it is.
-- **The user and the password in an address,** such as `postgres://user:password@host`, are values too, as written and decoded. Libraries print them on their own when they cannot connect. The user is included because some services take their token there. So an ordinary user name such as `postgres` will be replaced by `[DATABASE_URL]` too. A password may hold an `@`, so each `@` in the first 1,000 bytes is taken for its end.
-- **The parts of a value between any of `;&|<>()`** and line breaks are values too, and what follows the first `=` in each. So the password in `Server=db;Password=...;` is found, and in the query of an address.
+- **The user and the password in an address,** such as `postgres://user:password@host`, are values too, as written and decoded. Libraries print them on their own when they cannot connect. The user is included because some services take their token there. So an ordinary user name such as `postgres` is replaced by `[DATABASE_URL]` too. A password may hold an `@`, so each `@` in the first 1,000 bytes is taken for its end. Every address in a value is looked at. If there is no `://`, as in `user:password@tcp(host)/name`, only the password is taken.
+- **The parts of a value between any of `;&|<>()`** and line breaks are values too, and what follows the first `=` in each. So the password in `Server=db;Password=...;` is found, and in the query of an address. Blanks and `?` also part a value, as in `host=db password=...`, but there only what follows a `=` counts. It is looked for as written and decoded.
 - **Nothing else is taken apart.** A password inside a value that is JSON or in another kind of connection string is only known together with the rest of the value.
 
 ## Which files are `KEY=value` lines
@@ -37,7 +37,22 @@ There is no one format. Shells and the libraries for each language disagree on e
   - A control character, or bytes that are not UTF-8.
 - **The price** is that some ordinary files are not cleanable: those with a password hash such as `$2b$10$...`, JSON in double quotes with `\"`, a Windows path, `KEY=it's-x` or a blank after `KEY=`. Most people will meet it with `${OTHER}`: Laravel's default `.env` has `MAIL_FROM_NAME="${APP_NAME}"` and is not cleanable. Output of runs with such a file is held back.
 - **From a file that is not cleanable** each line is still looked for, and what follows the first `:` or `=` on it, under the name of the file. That is for `comment.excerpts: always` and promises nothing. It is not done for a file over 1 MiB.
-- **Of two names for one value** the first in the alphabet will be shown. The name of a file that is not cleanable is shown only if there is no other. Without that, the name would change from run to run.
+- **Of two names for one value** the first in the alphabet is shown. The name of a file that is not cleanable is shown only if there is no other. Without that, the name would change from run to run.
+
+## How a secret is found
+
+The [note on reading logs](2026-12-28-reading-run-logs.md) names three ways to deal with escape sequences that split a value or take its first characters. This is a fourth, which needs no change to `internal/runlog`: the search reads the raw text, and wherever a character can be skipped, it tries both to skip it and not to. So a secret is found with colours inside it, after a sequence that was broken off, and with both at once.
+
+- **Skipped are** escape sequences as a whole or up to any character in them, control characters and those that only change how others are shown, and a line break with the blanks after it, because long lines are wrapped. A line break before an empty line is not skipped.
+- **All secrets are found first, and then replaced.** Where two overlap, both are replaced by the name of the longer one. To replace one after the other would leave the end of the second.
+- **The search is repeated** on what is left, because a line that was written over can have stood between two halves of a secret.
+- **The search has a limit,** because a text can be made so that every place in it can be read in very many ways. Each of the two searches may take 100,000 steps and 50 more for each character. A step is a comparison of two characters, and a place where something can be skipped counts as ten more. For one search that is about a second and a half for each MiB at worst. An ordinary log with 100 secrets takes less than half of it, mostly far less.
+- **When the limit is reached, `Clean` returns `ErrTooHard` and no text.** The caller then leaves the output out, and the comment says so and why. The log on the machine still has it.
+- **That holds under `comment.excerpts: always` too.** With `always`, the user chose to post output although a `copy` file could not be read as `KEY=value` lines. Output on which the search gave up is not even cleaned of the secrets that womm does know, and to post that is not what the user chose.
+
+## What is left of the text
+
+It is valid UTF-8 without escape sequences, control characters or characters that change the direction of text. Only the tab and the line break stay. What follows a carriage return replaces the line, so of a progress bar the last state is left. These are the rules of `womm logs`, except that nothing is counted.
 
 ## What is not a secret here
 
