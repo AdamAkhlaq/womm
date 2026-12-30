@@ -346,6 +346,31 @@ func TestResolveRefusesUnusableFile(t *testing.T) {
 	})
 }
 
+func TestResolveWithHugeFile(t *testing.T) {
+	t.Parallel()
+
+	const limit = 1 << 20
+
+	start := setting("develop") + "#"
+	repo, _ := onFeature(t, start+strings.Repeat("x", limit-len(start)))
+
+	if _, ok := errors.AsType[*config.ParseError](refusal(t, repo, nil)); !ok {
+		t.Error("a file of the largest size was not read")
+	}
+
+	repo.Write(configFile, start+strings.Repeat("x", limit-len(start)+1))
+	commit := repo.Commit("one byte more")
+
+	// The second line is what internal/run says of such a file.
+	assertMessage(t, refusal(t, repo, nil), `womm could not read "base" from womm.yml in commit `+commit+`:
+the file is far too large to be a womm.yml. Check that it is the right file, correct it and try again
+womm reads it from the commit and not from your working files, so commit any correction, or give the base with --base`)
+
+	if _, ok := errors.AsType[*FileError](refusal(t, repo, nil)); !ok {
+		t.Error("want a FileError")
+	}
+}
+
 func TestResolveNoBase(t *testing.T) {
 	t.Parallel()
 

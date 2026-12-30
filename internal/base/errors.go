@@ -12,6 +12,9 @@ import (
 // ErrNoBase means that a base is needed and nothing names one.
 var ErrNoBase = errors.New("womm could not tell which branch this one will be merged into: the last commit has no womm.yml that sets \"base\", and the project has no default branch recorded for origin. Set \"base\" in womm.yml, such as \"base: main\", and commit it, or give the branch with --base. To test the commit exactly as it is, use --base none. If the project has an origin, you can also run `git fetch origin` and then `git remote set-head origin --auto`, which asks origin for its default branch and records it in the project's git directory")
 
+// errHuge has the words that internal/run has for the same mistake.
+var errHuge = errors.New("the file is far too large to be a womm.yml. Check that it is the right file, correct it and try again")
+
 // NameError means that a base is not a branch name womm can use.
 type NameError struct {
 	// Name is the base as it was given.
@@ -67,7 +70,8 @@ func (e *RecordError) Unwrap() error {
 type FileError struct {
 	// Commit is the full hash of the commit the file was read from.
 	Commit string
-	// Err is a *config.ParseError or git.ErrNotRegularFile.
+	// Err is a *config.ParseError or git.ErrNotRegularFile, or says that the file is
+	// far too large.
 	Err error
 }
 

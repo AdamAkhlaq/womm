@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -231,14 +232,59 @@ func TestLocateInStepsRefusesWhatIsNoAnswer(t *testing.T) {
 	installed := find(t, repo.Environ())
 
 	for name, test := range map[string]struct{ script, want string }{
-		"facts":           {`case "$*" in *--is-bare-repository*) echo maybe; exit ;; esac`, "does not understand: \"maybe"},
-		"a relative path": {`case "$*" in *"absolute --git-dir") echo .git; exit ;; esac`, "does not understand: \".git"},
+		"facts":           {`case "$*" in *--is-bare-repository*) echo maybe; exit ;; esac`, "git rev-parse printed something womm does not understand: \"maybe"},
+		"a relative path": {`case "$*" in *"absolute --git-dir") echo .git; exit ;; esac`, "git rev-parse --git-dir printed something womm does not understand: \".git"},
 		"a failed path":   {`case "$*" in *"absolute --git-dir") echo reason >&2; exit 7 ;; esac`, "reason"},
 	} {
 		git, _ := counted(t, installed, `if atOnce "$@"; then exit 1; fi; `+test.script)
 
 		if got, err := git.locate(t.Context(), repo.Dir()); got != nil || err == nil || !strings.Contains(err.Error(), test.want) {
 			t.Errorf("%s: got %+v, %v, want an error with %q", name, got, err, test.want)
+		}
+	}
+}
+
+// A path can be long, and twice of it hides the rest of the message.
+func TestDiscoverNamesTheFolderOnce(t *testing.T) {
+	t.Parallel()
+
+	repo, _ := committed(t)
+	installed := find(t, repo.Environ())
+
+	withoutGit := *installed
+	withoutGit.path = filepath.Join(t.TempDir(), "git")
+
+	// This git is gone once it has answered the first of the separate questions.
+	vanishing, _ := counted(t, installed, `if atOnce "$@"; then exit 1; fi; rm "$0"`)
+
+	stuck := func() *Git {
+		git := *installed
+		git.stopDelay = time.Millisecond
+		git.group = grouper{limit: time.Millisecond, kill: neverGoneAnswering(func(int, syscall.Signal) error { return nil })}
+
+		return &git
+	}
+	stuckAndBroken := stuck()
+	stuckAndBroken.feed = func(io.WriteCloser, []byte) func() error {
+		return func() error { return errors.New("the test broke the input") }
+	}
+
+	missing := filepath.Join(repo.Dir(), "missing")
+
+	for name, test := range map[string]struct {
+		git          *Git
+		folder, want string
+	}{
+		"missing folder":                 {installed, missing, "could not run git rev-parse "},
+		"missing git":                    {&withoutGit, repo.Dir(), "could not run git rev-parse "},
+		"git gone between two questions": {vanishing, repo.Dir(), "could not run git rev-parse "},
+		"no repository":                  {installed, t.TempDir(), ErrNotRepository.Error()},
+		"something still runs":           {stuck(), repo.Dir(), ErrStillRunning.Error()},
+		"that and no way to talk to git": {stuckAndBroken, repo.Dir(), "the test broke the input"},
+	} {
+		_, err := test.git.Discover(t.Context(), test.folder)
+		if err == nil || !strings.Contains(err.Error(), test.want) || strings.Count(err.Error(), test.folder) != 1 {
+			t.Errorf("%s: error = %v, want %q and the folder once", name, err, test.want)
 		}
 	}
 }
@@ -253,14 +299,27 @@ func TestLocateWhenGitDoesNotEndWell(t *testing.T) {
 	ended, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	if _, err := git.locate(ended, repo.Dir()); !errors.Is(err, ErrStopped) || starts() != 0 {
-		t.Errorf("stopped: %d starts, %v, want none and ErrStopped", starts(), err)
+	named := fmt.Sprintf("%q: ", repo.Dir())
+
+	if _, err := git.locate(ended, repo.Dir()); !errors.Is(err, ErrStopped) || !strings.HasPrefix(err.Error(), named) || starts() != 0 {
+		t.Errorf("stopped: %d starts, %v, want none and ErrStopped with the folder", starts(), err)
+	}
+
+	// A caller must close the channel and not send on it. A value that a command
+	// takes and answers with ErrStopped ends the search all the same.
+	stopNow := make(chan struct{}, 1)
+	stopNow <- struct{}{}
+
+	git.stopNow = stopNow
+
+	if _, err := git.locate(t.Context(), repo.Dir()); !errors.Is(err, ErrStopped) || !strings.HasPrefix(err.Error(), named) || starts() != 0 {
+		t.Errorf("stopped by a value: %d starts, %v, want none and ErrStopped with the folder", starts(), err)
 	}
 
 	git.group = grouper{limit: time.Millisecond, kill: neverGoneAnswering(func(int, syscall.Signal) error { return nil })}
 	git.stopDelay = time.Millisecond
 
-	if _, err := git.locate(t.Context(), repo.Dir()); !errors.Is(err, ErrStillRunning) || starts() != 1 {
-		t.Errorf("still running: %d starts, %v, want one and ErrStillRunning", starts(), err)
+	if _, err := git.locate(t.Context(), repo.Dir()); !errors.Is(err, ErrStillRunning) || !strings.HasPrefix(err.Error(), named) || starts() != 1 {
+		t.Errorf("still running: %d starts, %v, want one and ErrStillRunning with the folder", starts(), err)
 	}
 }

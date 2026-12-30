@@ -142,6 +142,10 @@ type Command struct {
 	// fails, and as clean. It is for people to read, and whoever prints it has to
 	// make control characters visible, as for a CommandError.
 	Stderr *string
+
+	// keep is how many bytes of the output are kept. The rest is read and thrown
+	// away. Zero means all.
+	keep int
 }
 
 // Run runs git and returns its standard output. When git exits with a code other
@@ -180,7 +184,14 @@ func (g *Git) Run(ctx context.Context, command *Command) ([]byte, error) {
 	if exit, ok := errors.AsType[*exec.ExitError](err); ok {
 		err = &CommandError{Args: args, ExitCode: exit.ExitCode(), Stderr: ending(ran.stderr)}
 	} else if err != nil {
-		err = fmt.Errorf("could not run %s: %w. Check that the folder exists and that git works there, then try again", name, err)
+		failure := &runError{command: name, err: err}
+
+		// An ErrStillRunning names no folder, so it is for the caller to name.
+		if ran.left == nil {
+			failure.folder = cmp.Or(command.Dir, ".")
+		}
+
+		err = failure
 	}
 
 	switch {
@@ -215,6 +226,8 @@ func (g *Git) start(ctx context.Context, command *Command) (ran outcome) {
 		return ran
 	}
 	defer stdout.close()
+
+	stdout.limit = command.keep
 
 	if stderr, ran.err = newOutput(); ran.err != nil {
 		return ran

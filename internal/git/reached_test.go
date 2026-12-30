@@ -255,6 +255,12 @@ func TestSettingsWithCoreWorktree(t *testing.T) {
 
 			return []string{"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=core.worktree", "GIT_CONFIG_VALUE_0=" + repo.Dir()}
 		}, "no\n"},
+		"project and global": {func(_ *testing.T, repo *gittest.Repo) []string {
+			repo.Git("config", "core.worktree", repo.Dir())
+			repo.Git("config", "--global", "core.worktree", repo.Dir())
+
+			return nil
+		}, "no\n"},
 		"global": {func(_ *testing.T, repo *gittest.Repo) []string {
 			repo.Git("config", "--global", "core.worktree", repo.Dir())
 

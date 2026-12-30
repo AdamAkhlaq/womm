@@ -22,6 +22,7 @@ This was read in the source of git 2.38.0 and 2.56.1 and tried on 2.38.0, 2.43.0
 - **`Repository.Run` gives git that path as `GIT_DIR`.** It is one place, so every caller gets the developer's settings without a change of its own: the settings and filters of the clean copy, the way to `origin`, `OriginURL`, and the `core.excludesFile` that decides which files are untracked. Setting `PWD` for git would not do, because womm names the git directory by an absolute path.
 - **`Root`, `GitDir` and `CommonDir` stay without links.** They say which project it is, for the lock and the storage, and HEAD, trees and files are still read by them.
 - **The other path is never trusted.** Each time, just before git starts and again when it has ended, womm asks the system whether the path still leads to `GitDir`. If not, the error is `ErrMoved`. `ErrStopped` and `ErrStillRunning` come before it, because they say what the developer has to know first. In all three cases there is no output and `Command.Stderr` is empty. A link that is turned to another repository and back while git runs is not noticed. womm's own bare repositories have no such path.
+- **`ErrMoved` is not a failed fetch.** `FetchBase` returns it as an error and gives no base, as the note on [fetching the base](2026-12-28-base-fetch.md) says.
 
 ## Each case
 
@@ -58,7 +59,3 @@ So a developer can get other settings below the top folder than in it. That is h
 - **`Command.Stderr`** receives what git printed on standard error, also when git succeeds. It is what `CommandError.Stderr` holds after a failure: at most the last 1,024 bytes, without credentials. A filter that is not `required` and fails is the reason, because git then exits with 0 and only prints a warning.
 - **It is a field that the caller sets,** so nothing changes for a caller that does not ask. `CommandError` could not carry it, since there is no error.
 - **It is for people to read.** womm must not decide anything by its words. Control characters stay in it, as in `CommandError`, so whoever prints it has to make them visible, as `internal/cli` does for errors.
-
-## Owed elsewhere
-
-- **`ErrMoved` is not a failed fetch.** `FetchBase` would take it for being offline and return the base it knows, marked as stale. `internal/snapshot`, or the part that prepares a run, has to treat it as an error of its own.
