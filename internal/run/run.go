@@ -37,6 +37,9 @@ type Options struct {
 	CacheDir string
 	// Base is the value of --base, or nil when it was not given.
 	Base *string
+	// WorkInProgress asks for the working files as they are, whether committed or
+	// not. Base is not looked at then.
+	WorkInProgress bool
 	// Only has the values of --only. If there are any, only these checks are run, and
 	// those that they need.
 	Only []string
@@ -55,7 +58,8 @@ type Subject struct {
 	Storage *storage.Storage
 	Store   *snapshot.Store
 	// Decision holds HEAD as it was read, once, and why the commit is tested
-	// exactly as it is, if so.
+	// exactly as it is, if so. It has nothing but HEAD for the working files, which
+	// the kind of the Snapshot tells.
 	Decision *base.Decision
 	// Snapshot is what is tested. It names the base commit too. Whatever marks a
 	// commit takes the snapshot again and never trusts OwnFiles, which is only for
@@ -160,7 +164,7 @@ func (s *Subject) confirmOnly() error {
 
 	unknown := slices.DeleteFunc(slices.Clone(s.only), func(name string) bool { return slices.Contains(checks, name) })
 	if len(unknown) > 0 {
-		return &UnknownCheckError{Name: unknown[0], Checks: checks}
+		return &UnknownCheckError{Name: unknown[0], Checks: checks, Kind: s.Snapshot.Kind}
 	}
 
 	return nil
@@ -193,12 +197,19 @@ func (s *Subject) open(ctx context.Context, options *Options) error {
 	return err
 }
 
-// take reads HEAD, decides between the commit there and its merge result, and
-// records the snapshot in womm's own storage.
+// take reads HEAD, decides between the commit there and its merge result, unless
+// the working files are asked for, and records the snapshot in womm's own storage.
 func (s *Subject) take(ctx context.Context, options *Options, fetch fetcher) error {
 	var err error
 
-	if s.Decision, err = base.Resolve(ctx, s.Project, options.Base, options.Version); err != nil {
+	if options.WorkInProgress {
+		s.Decision = &base.Decision{}
+		s.Decision.Head, err = s.Project.Head(ctx)
+	} else {
+		s.Decision, err = base.Resolve(ctx, s.Project, options.Base, options.Version)
+	}
+
+	if err != nil {
 		return err
 	}
 
@@ -208,6 +219,12 @@ func (s *Subject) take(ctx context.Context, options *Options, fetch fetcher) err
 
 	// Never the name HEAD, which may lead to another commit by now.
 	commit := s.Decision.Head.Commit
+
+	if options.WorkInProgress {
+		s.Snapshot, err = s.Store.WorkInProgress(ctx, commit)
+
+		return err
+	}
 
 	if s.Decision.Exact() {
 		s.Snapshot, err = s.Store.Exact(ctx, commit)

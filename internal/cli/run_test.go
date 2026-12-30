@@ -775,6 +775,7 @@ func TestVerdict(t *testing.T) {
 			4, true,
 			"Nothing ran after the `versions` commands, because files changed or could not be compared\n",
 		},
+		{engine.Record{Versions: []engine.Result{lint}, Checks: []engine.Result{lint}, Err: errors.New("disk full")}, 4, true, "womm could not find out whether the checks pass\n"},
 		{engine.Record{Versions: []engine.Result{lint}, Err: engine.ErrTouched}, 130, true, "Stopped after 0s, so no result counts\n"},
 		{engine.Record{Versions: []engine.Result{unit}, Checks: []engine.Result{lint, advisory}}, 130, true, "Stopped after 0s, so no result counts\n"},
 	} {
@@ -867,6 +868,44 @@ func TestWarnings(t *testing.T) {
 
 	if !strings.HasPrefix(want, out.String()) || out.Len() == 0 {
 		t.Errorf("%q after an error in womm.yml", out.String())
+	}
+}
+
+// Whatever became of the working files, nobody may take it for a result of the commit.
+func TestVerdictOnWorkInProgress(t *testing.T) {
+	t.Parallel()
+
+	const reason = "Not marked: --wip was given\n"
+
+	lint, unit := ended(runlog.Check("lint"), engine.Passed), ended(runlog.Check("unit"), engine.Failed)
+
+	for _, ownFiles := range []bool{false, true} {
+		for _, tt := range []struct {
+			record engine.Record
+			code   int
+			want   string
+		}{
+			{engine.Record{Checks: []engine.Result{lint}}, 0, "LGTM  1 check passed in 0s, for your files as they were\n"},
+			{engine.Record{Only: []string{"lint"}, Checks: []engine.Result{lint}}, 0, "1 selected check passed in 0s, for your files as they were, 0 not selected\n"},
+			{engine.Record{Checks: []engine.Result{lint, unit}}, 1, "1 of 2 checks did not pass, after 0s: unit\n"},
+			{engine.Record{Checks: []engine.Result{lint}}, 130, "Stopped after 0s, so no result counts\n"},
+		} {
+			var out strings.Builder
+
+			subject := &run.Subject{Snapshot: snapshot.Snapshot{Kind: snapshot.WorkInProgress, OwnFiles: ownFiles}}
+			(&summary{out: &output{to: &out}, subject: subject}).verdict(&tt.record, tt.code)
+
+			if out.String() != tt.want+reason {
+				t.Errorf("%q, want %q", out.String(), tt.want+reason)
+			}
+		}
+	}
+
+	subject := &run.Subject{Config: &config.Config{}, Snapshot: snapshot.Snapshot{Kind: snapshot.WorkInProgress}}
+
+	found := notices(subject, &run.Outcome{Record: &engine.Record{ChangedAtEnd: []string{"x"}}})
+	if len(found) != 1 || !strings.HasPrefix(found[0].text, "the clean copy no longer matched the files that womm took in after the last check") {
+		t.Errorf("the notices %+v", found)
 	}
 }
 

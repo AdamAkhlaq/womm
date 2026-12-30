@@ -88,5 +88,4 @@ A new file of 700 MiB took 12 MiB of memory, and one of 400 MiB took 404 MiB. Gi
 
 ## For the pull requests that follow
 
-- **The engine** reads HEAD with `Repository.Head` and gives its commit to `WorkInProgress`, without a base. It then calls `internal/unsupported` on the snapshot's commit, as for the other kinds.
 - **`womm clean`** owes two things. A run that is killed leaves its `git.new-` folder beside the store. Its name is random and nothing uses it again. And the contents of the working files stay in the store, also of an untracked file with a secret that nobody ignored. Only this user can read them.

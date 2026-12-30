@@ -36,14 +36,15 @@ func Prepared(ctx context.Context, s *Subject, files fingerprint.Files) (fingerp
 }
 
 // Untouched prepares a clean copy. It returns its path and what the engine asks after the
-// versions commands.
-func Untouched(ctx context.Context, s *Subject) (path string, ask func(context.Context) ([]string, error), err error) {
+// versions commands. After spoil, the copy files cannot be compared, also not by root,
+// because no system takes such a name.
+func Untouched(ctx context.Context, s *Subject) (path string, ask func(context.Context) ([]string, error), spoil func(), err error) {
 	made, err := s.prepare(ctx)
 	if err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
 
-	return made.folder.Path(), made.untouched, nil
+	return made.folder.Path(), made.untouched, func() { made.copied[0].Path = "a\x00b" }, nil
 }
 
 // CacheKey is the key of the setup cache for a config without versions commands and

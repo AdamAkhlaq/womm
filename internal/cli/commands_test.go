@@ -40,6 +40,12 @@ func TestHeader(t *testing.T) {
 		"3f9c2ab  (HEAD is detached)": {
 			Decision: &base.Decision{Head: git.Head{Commit: headHash}, Reason: base.ReasonDetached}, Snapshot: snapshot.Snapshot{OwnFiles: true},
 		},
+		"feature @ 3f9c2ab, with your files as they are now": {
+			Decision: &base.Decision{Head: git.Head{Commit: headHash, Branch: "feature"}}, Snapshot: snapshot.Snapshot{Kind: snapshot.WorkInProgress},
+		},
+		"3f9c2ab  (your files are those of the commit)": {
+			Decision: &base.Decision{Head: git.Head{Commit: headHash}}, Snapshot: snapshot.Snapshot{Kind: snapshot.WorkInProgress, OwnFiles: true},
+		},
 	} {
 		var shown strings.Builder
 
