@@ -1,6 +1,11 @@
 # The checks womm runs on its own code. CONTRIBUTING.md says how to run them.
 version: 1
 
+# Without this, settings that you made with `go env -w` would count in every check.
+env:
+  set:
+    GOENV: "off"
+
 # What a result depends on besides the files.
 versions:
   - go version

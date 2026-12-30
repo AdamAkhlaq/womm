@@ -118,8 +118,8 @@ jobs:
         run: go test -race -shuffle=on -timeout 7m ./internal/snapshot
 
   # womm runs the checks of womm.yml in a clean copy of this commit. The tests in
-  # internal/tools/cigate hold the scripts and the checks. See
-  # docs/decisions/2026-12-30-womm-on-itself.md.
+  # internal/tools/cigate hold this job and those checks exactly, so a change to
+  # either is a change there too. See docs/decisions/2026-12-30-womm-on-itself.md.
   self:
     name: run womm on itself
     runs-on: ubuntu-26.04
@@ -138,11 +138,12 @@ jobs:
           install-only: true
       - name: Build womm
         run: go build -o "$RUNNER_TEMP/womm" ./cmd/womm
+      # With exec, the signal that GitHub sends at a cancel reaches womm and not bash.
       - name: Run womm
-        run: '"$RUNNER_TEMP/womm" --no-mark --base none'
+        run: exec "$RUNNER_TEMP/womm" --no-mark --base none
       # The run shows only the end of what a failed command printed.
       - name: Show the whole logs
-        if: ${{ failure() }}
+        if: ${{ failure() || cancelled() }}
         run: '"$RUNNER_TEMP/womm" logs'
 
   # The ruleset on main requires this job by name. Every other job must be in
