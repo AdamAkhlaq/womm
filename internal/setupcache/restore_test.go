@@ -90,7 +90,7 @@ func TestRestore(t *testing.T) {
 	t.Parallel()
 
 	c, p := caching(t)
-	c.Entries = []string{"**/node_modules", "dist/*.js"}
+	c.Entries = []string{"**/node_modules", "dist/*.js", "logs/"}
 	c.LeaveOut = []string{"src/main.js", "packages/a/package.json", "packages/a/node_modules/tracked"}
 	in := func(name string) string { return p.from + "/node_modules/" + name }
 
@@ -102,7 +102,7 @@ func TestRestore(t *testing.T) {
 	}
 
 	must(t,
-		os.Mkdir(in("empty"), 0o700), os.WriteFile(in("nothing"), nil, 0o600),
+		os.Mkdir(in("empty"), 0o700), os.Mkdir(p.from+"/logs", 0o700), os.WriteFile(in("nothing"), nil, 0o600),
 		os.Symlink(p.outside, in("out")), os.Symlink("../.bin/run", in("a/run")), os.Symlink("nowhere", in("broken")),
 		chmod(in(".bin/run"), 0o755), chmod(in("read-only/below/file"), 0o444), chmod(in("empty"), 0o750),
 		os.Chtimes(in(".bin/run"), past, past), os.Chtimes(in("read-only/below"), past, past), os.Chtimes(in("read-only"), past, past),
@@ -190,6 +190,7 @@ func TestNoCacheToRestore(t *testing.T) {
 	const damaged = "it is damaged"
 
 	differs := errNotSaved.Error()
+	notSelected := `no entry in "cache" selects it`
 	inTheWay := errInTheWay.Error()
 
 	for name, test := range map[string]struct {
@@ -278,6 +279,9 @@ func TestNoCacheToRestore(t *testing.T) {
 		"content a link": {func(_ *Cache, p places) error {
 			return errors.Join(os.Rename(p.to+"/"+key+"/content", p.to+"/"+key+"/moved"), os.Symlink("moved", p.to+"/"+key+"/content"))
 		}, `"content": not a directory`},
+		"content empty": {func(_ *Cache, p places) error {
+			return errors.Join(os.Rename(p.to+"/"+key+"/content", p.to+"/moved"), os.Mkdir(p.to+"/"+key+"/content", 0o700))
+		}, `so setup runs again: ` + differs},
 		"file removed": {func(_ *Cache, p places) error { return os.Remove(p.to + "/" + key + "/content/node_modules/file") }, differs},
 		"file added": {func(_ *Cache, p places) error {
 			return os.WriteFile(p.to+"/"+key+"/content/node_modules/more", nil, 0o600)
@@ -292,6 +296,50 @@ func TestNoCacheToRestore(t *testing.T) {
 		"a repository": {func(_ *Cache, p places) error {
 			return errors.Join(os.Mkdir(p.to+"/"+key+"/content/.git", 0o700), changeRecord(p, func(r *record) { r.Total.Folders++ }))
 		}, `: reading ".git": ` + differs},
+
+		// The counts are still what the record says when a file is only moved.
+		"file moved out": {func(_ *Cache, p places) error {
+			return os.Rename(p.to+"/"+key+"/content/node_modules/file", p.to+"/"+key+"/content/file")
+		}, `: reading "file": ` + notSelected},
+		"file moved to a folder on the way": {func(_ *Cache, p places) error {
+			return os.Rename(p.to+"/"+key+"/content/node_modules/file", p.to+"/"+key+"/content/packages/a/file")
+		}, `: reading "packages/a/file": ` + notSelected},
+		"link that is not selected": {func(_ *Cache, p places) error {
+			return errors.Join(os.Symlink("a", p.to+"/"+key+"/content/packages/link"), changeRecord(p, func(r *record) { r.Total.Links++ }))
+		}, `: reading "packages/link": ` + notSelected},
+		"folder on the way to nothing": {func(_ *Cache, p places) error {
+			return errors.Join(os.MkdirAll(p.to+"/"+key+"/content/more/empty", 0o700), changeRecord(p, func(r *record) { r.Total.Folders += 2 }))
+		}, `: reading "more/empty": ` + notSelected},
+		"file that is excluded": {func(c *Cache, _ places) error {
+			c.Entries = append(c.Entries, "!node_modules/a/file")
+
+			return nil
+		}, `: reading "node_modules/a/file": ` + notSelected},
+		"file where only a folder is selected": {func(c *Cache, _ places) error {
+			c.Entries = append(c.Entries, "!node_modules/file", "node_modules/file/")
+
+			return nil
+		}, `: reading "node_modules/file": ` + notSelected},
+		"folder on the way that cannot be listed": {func(c *Cache, p places) error {
+			lists := 0
+			c.failing(func(t *transfer, fails func() bool) {
+				readNames := t.readNames
+				t.readNames = func(folder *os.File) ([]string, error) {
+					if fails() {
+						return nil, syscall.EIO
+					}
+
+					return readNames(folder)
+				}
+			}, func() bool { lists++; return lists == 2 })
+
+			return os.Rename(p.to+"/"+key+"/content/node_modules", p.to+"/moved")
+		}, `: reading "packages": ` + syscall.EIO.Error()},
+		"folder that is excluded": {func(c *Cache, p places) error {
+			c.Entries = append(c.Entries, "!node_modules/a")
+
+			return errors.Join(chmod(p.to+"/"+key+"/content/node_modules/a", 0o700), os.Rename(p.to+"/"+key+"/content/node_modules/a/file", p.to+"/"+key+"/content/node_modules/b"))
+		}, `: reading "node_modules/a": ` + notSelected},
 
 		"file in the way": {func(_ *Cache, p places) error { return os.WriteFile(p.from+"/node_modules", nil, 0o600) }, `"node_modules": ` + inTheWay},
 		"file in the way of a file": {func(_ *Cache, p places) error {
@@ -378,8 +426,11 @@ func TestCacheThatIsTooDeep(t *testing.T) {
 	info, err := from.Stat(".")
 	must(t, err)
 
+	ours, err := choose([]string{"d"}, nil)
+	must(t, err)
+
 	for above, want := range map[int]error{most - 2: nil, most - 1: errTooDeep} {
-		i := &inspection{transfer: newTransfer(nil), ours: &choice{}}
+		i := &inspection{transfer: newTransfer(nil), ours: ours}
 		i.onDevice = i.device(info)
 
 		if err := i.folder(t.Context(), from, nil, strings.Repeat("d/", above-1)+"d", info); !errors.Is(err, want) {

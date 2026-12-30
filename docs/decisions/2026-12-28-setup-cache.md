@@ -205,5 +205,6 @@ The plan keeps the 2 most recently used caches of a working folder. So going bac
 - Every folder that belongs to the snapshot is in the copy, as a real folder, and is in the list of the record.
 - Nothing is in the way of what it writes, and nothing is mounted there.
 - The content holds no named pipe, socket or device, and no `.git` at its top.
+- An entry selects each file and link in it, and each folder with nothing in it. A folder that no entry selects is only there because it is on the way to something. This was added on 30 December 2026. Before, a file that had been moved in the cache came back at a place that `setup.cache` does not name, because the counts were still right.
 
-The counts find a cache that is incomplete, not one that was changed on purpose or by another program. One file added and another of the same size removed gives the same counts. A cache is womm's own storage and is trusted like the rest of it.
+The counts find a cache that is incomplete, not one that was changed on purpose or by another program. One file added and another of the same size removed gives the same counts, and is noticed only if no entry selects the new one. A cache is womm's own storage and is trusted like the rest of it.

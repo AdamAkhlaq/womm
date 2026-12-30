@@ -274,8 +274,12 @@ func (i *inspection) folder(ctx context.Context, from, to *os.Root, below string
 		return err
 	}
 
-	return i.each(ctx, from, below, func(name string, info fs.FileInfo) error {
+	isEmpty := true
+
+	err := i.each(ctx, from, below, func(name string, info fs.FileInfo) error {
 		at := i.at
+		isEmpty = false
+
 		i.total.add(info)
 
 		if isLink := info.Mode().Type() == fs.ModeSymlink; at == ".git" || !info.Mode().IsRegular() && !info.IsDir() && !isLink {
@@ -288,7 +292,7 @@ func (i *inspection) folder(ctx context.Context, from, to *os.Root, below string
 		}
 
 		if !info.IsDir() {
-			return nil
+			return i.selected(at, false)
 		}
 
 		folder, err := i.open(from, name)
@@ -309,6 +313,22 @@ func (i *inspection) folder(ctx context.Context, from, to *os.Root, below string
 
 		return i.folder(ctx, folder, beside, at, info)
 	})
+
+	// A folder that no entry selects was saved only because of what is in it.
+	if err == nil && isEmpty && below != "" {
+		err = i.selected(below, true)
+	}
+
+	return err
+}
+
+// selected refuses what no entry selects, because Save cannot have put it there.
+func (i *inspection) selected(path string, isFolder bool) error {
+	if i.ours.judge(path, isFolder) == notSelected {
+		return i.reading(errNotSelected)
+	}
+
+	return nil
 }
 
 // fits says whether the clean copy has the folder already. Anything else that it has
