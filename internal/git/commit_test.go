@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -161,6 +163,115 @@ func TestReadFile(t *testing.T) {
 	}
 }
 
+func TestReadFileUpTo(t *testing.T) {
+	t.Parallel()
+
+	const content = "ten bytes\n"
+
+	for _, format := range []string{"sha1", "sha256"} {
+		repo := gittest.New(t, "--object-format="+format)
+		repo.Write("dir/file", content)
+		repo.Write("empty", "")
+
+		if err := os.Symlink("dir/file", filepath.Join(repo.Dir(), "link")); err != nil {
+			t.Fatal(err)
+		}
+
+		commit := repo.Commit("first")
+		repository := discover(t, repo)
+
+		for _, test := range []struct {
+			path  string
+			limit int
+			want  string
+			err   error
+		}{
+			{"dir/file", len(content), content, nil},
+			{"dir/file", len(content) - 1, "", ErrFileTooLarge},
+			{"dir/file", 0, "", ErrFileTooLarge},
+			{"dir/file", math.MaxInt, content, nil},
+			{"empty", 0, "", nil},
+			{"missing", 0, "", ErrFileNotInCommit},
+			{"link", 0, "", ErrNotRegularFile},
+			{"dir", 0, "", ErrNotRegularFile},
+			{"./empty", 0, "", ErrUncleanPath},
+		} {
+			got, err := repository.ReadFileUpTo(t.Context(), commit, test.path, test.limit)
+			if string(got) != test.want || !errors.Is(err, test.err) {
+				t.Errorf("%s: %q up to %d = %q, %v, want %q, %v", format, test.path, test.limit, got, err, test.want, test.err)
+			}
+		}
+
+		_, err := repository.ReadFileUpTo(t.Context(), commit, "dir/file", 9)
+		if want := fmt.Sprintf("\"dir/file\" in commit %s has more than 9 bytes: %v", commit, ErrFileTooLarge); err == nil || err.Error() != want {
+			t.Errorf("error = %v, want %s", err, want)
+		}
+	}
+}
+
+func TestReadFileUpToHoldsNoHugeFile(t *testing.T) { //nolint:paralleltest // It measures what the whole process allocates.
+	const huge, enough = 64 << 20, 8 << 20
+
+	repo := gittest.New(t)
+	repo.Write("huge", strings.Repeat("0123456789abcde\n", huge/16))
+	commit := repo.Commit("first")
+
+	for _, test := range []struct {
+		name, script string
+		read         bool
+	}{
+		{"as git has it", "", false},
+		{"with a size that is wrong", `case "$*" in *"cat-file -s"*) echo 3; exit ;; esac`, true},
+	} {
+		repository := discover(t, repo)
+		marker := filepath.Join(t.TempDir(), "marker")
+		useScript(t, repository, fmt.Sprintf(`%s
+case "$*" in *"cat-file blob"*) : >'%s' ;; esac
+exec '%s' "$@"
+`, test.script, marker, repository.git.path))
+
+		var before, after runtime.MemStats
+
+		runtime.ReadMemStats(&before)
+
+		content, err := repository.ReadFileUpTo(t.Context(), commit, "huge", 1000)
+
+		runtime.ReadMemStats(&after)
+
+		if len(content) != 0 || !errors.Is(err, ErrFileTooLarge) {
+			t.Errorf("%s: %d bytes, %v, want ErrFileTooLarge", test.name, len(content), err)
+		}
+
+		if exists(marker) != test.read {
+			t.Errorf("%s: the content was read: %t, want %t", test.name, !test.read, test.read)
+		}
+
+		if took := after.TotalAlloc - before.TotalAlloc; took > enough {
+			t.Errorf("%s: womm took %d bytes of memory, want at most %d", test.name, took, enough)
+		}
+	}
+}
+
+func TestReadFileUpToWithoutSize(t *testing.T) {
+	t.Parallel()
+
+	repo, commit := committed(t)
+
+	for answer, want := range map[string]string{
+		"echo -; exit":         "git cat-file -s printed something womm does not understand",
+		"echo why >&2; exit 7": "why",
+	} {
+		repository := discover(t, repo)
+		useScript(t, repository, fmt.Sprintf(`case "$*" in *"cat-file -s"*) %s ;; esac
+exec '%s' "$@"
+`, answer, repository.git.path))
+
+		if content, err := repository.ReadFileUpTo(t.Context(), commit, "a.txt", 100); len(content) != 0 || err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %q, %v, want an error with %q", answer, content, err, want)
+		}
+	}
+}
+
 func TestReadingNeedsFullHash(t *testing.T) {
 	t.Parallel()
 
@@ -213,8 +324,11 @@ func TestPartialCloneFetchesNothing(t *testing.T) {
 			t.Error(err)
 		}
 
-		if _, err := repository.ReadFile(t.Context(), commit, "a.txt"); !exitedWith(err, 128) {
-			t.Errorf("error = %v, want git's own for a missing object", err)
+		_, err := repository.ReadFile(t.Context(), commit, "a.txt")
+		_, limitedErr := repository.ReadFileUpTo(t.Context(), commit, "a.txt", 100)
+
+		if !exitedWith(err, 128) || !exitedWith(limitedErr, 128) {
+			t.Errorf("errors = %v and %v, want git's own for a missing object", err, limitedErr)
 		}
 	})
 }
