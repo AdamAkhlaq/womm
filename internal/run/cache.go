@@ -220,14 +220,18 @@ func (p *prepared) spoiled(ctx context.Context, tracked []string) string {
 func (p *prepared) foreign(ctx context.Context, tracked []string) (string, error) {
 	known := map[string]bool{".": true, ".git": true}
 
-	for i := range p.copied {
-		tracked = append(slices.Clip(tracked), p.copied[i].Path)
-	}
-
-	for _, name := range tracked {
+	add := func(name string) {
 		for ; !known[name]; name = path.Dir(name) {
 			known[name] = true
 		}
+	}
+
+	for _, name := range tracked {
+		add(name)
+	}
+
+	for i := range p.copied {
+		add(p.copied[i].Path)
 	}
 
 	found := ""
