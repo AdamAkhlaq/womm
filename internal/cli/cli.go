@@ -39,6 +39,7 @@ With --no-mark:
   --base <branch>    test the commit as merged into this branch of origin
   --base none        test the commit exactly as it is
   --keep             keep the clean copy until the next run in this folder
+  --json             print the result as one JSON object, and the rest on standard error
 `
 
 // Main runs womm with the given arguments, without the program name, and

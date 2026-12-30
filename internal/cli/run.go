@@ -21,7 +21,7 @@ var (
 
 // runFlags are the flags of a run.
 type runFlags struct {
-	noMark, keep bool
+	noMark, keep, json bool
 	// base is nil if the flag was not given.
 	base *string
 }
@@ -29,6 +29,7 @@ type runFlags struct {
 func (f *runFlags) addTo(flags *flag.FlagSet) {
 	onOff(flags, "no-mark", &f.noMark)
 	onOff(flags, "keep", &f.keep)
+	onOff(flags, "json", &f.json)
 	flags.Func("base", errBase.Error(), func(value string) error {
 		switch {
 		case f.base != nil:
@@ -56,6 +57,16 @@ func onOff(flags *flag.FlagSet, name string, given *bool) {
 	})
 }
 
+// finished is how a run ended.
+type finished struct {
+	// subject is nil if womm did not get as far as to know what to test.
+	subject *run.Subject
+	outcome *run.Outcome
+	// cause is why womm was told to stop, or nil.
+	cause error
+	code  int
+}
+
 // runChecks tests the last commit and returns the exit code of the run.
 func runChecks(ctx context.Context, flags *runFlags, process *Process) int {
 	if !flags.noMark {
@@ -64,11 +75,20 @@ func runChecks(ctx context.Context, flags *runFlags, process *Process) int {
 		return exitUsage
 	}
 
+	if flags.json {
+		return runForScript(ctx, flags, process)
+	}
+
+	return conduct(ctx, flags, process, process.Stdout).code
+}
+
+// conduct does a run, and tells the user about it as it goes on and at its end.
+func conduct(ctx context.Context, flags *runFlags, process *Process, text io.Writer) finished {
 	cacheDir, err := process.CacheDir()
 	if err != nil {
 		report(process.Stderr, "%s\n", sentence(err))
 
-		return exitCouldNotRun
+		return finished{outcome: &run.Outcome{Err: err}, code: exitCouldNotRun}
 	}
 
 	ctx, stopNow, end := process.Stops(ctx)
@@ -80,7 +100,7 @@ func runChecks(ctx context.Context, flags *runFlags, process *Process) int {
 
 	printing.Go(func() { sayStopping(ctx, stopNow, ended, process.Stderr) })
 
-	summary := &summary{out: &output{to: process.Stdout}}
+	summary := &summary{out: &output{to: text}}
 
 	subject, err := run.Choose(ctx, &run.Options{
 		Dir: process.Dir, Environ: process.Environ, CacheDir: cacheDir, Base: flags.base, Version: currentVersion(), StopNow: stopNow,
@@ -119,7 +139,9 @@ func runChecks(ctx context.Context, flags *runFlags, process *Process) int {
 		summary.commands(outcome)
 	}
 
-	warn(process.Stderr, subject, outcome)
+	for _, each := range notices(subject, outcome) {
+		each.report(process.Stderr)
+	}
 
 	reportEnd(process.Stderr, outcome.Err, context.Cause(ctx))
 
@@ -136,7 +158,7 @@ func runChecks(ctx context.Context, flags *runFlags, process *Process) int {
 		report(process.Stderr, "could not write all of the summary: %v. Check where the output is being sent. The exit code still says how the run ended.\n", summary.out.err)
 	}
 
-	return code
+	return finished{subject: subject, outcome: outcome, cause: context.Cause(ctx), code: code}
 }
 
 // test tests the subject and gives up its lock, also after a panic.
@@ -156,13 +178,18 @@ func release(lock interface{ Release() error }, outcome *run.Outcome) {
 // reportEnd says why a run came to no result, if it did not. The cause is why womm
 // was told to stop, or nil. An error that says no more than that is not shown.
 func reportEnd(stderr io.Writer, err, cause error) {
-	if err != nil && (!errors.Is(err, git.ErrStopped) || errors.Is(err, git.ErrStillRunning)) {
+	if err != nil && !cameFromStop(err) {
 		report(stderr, "%s\n", sentence(err))
 	}
 
 	if cause != nil {
 		report(stderr, "stopped (%v), so no result counts. Run womm again to start over.\n", cause)
 	}
+}
+
+// cameFromStop reports whether an error came from the stop and needs no showing.
+func cameFromStop(err error) bool {
+	return errors.Is(err, git.ErrStopped) && !errors.Is(err, git.ErrStillRunning)
 }
 
 // sentence returns the text of an error with one full stop at its end, or none after

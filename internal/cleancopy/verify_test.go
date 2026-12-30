@@ -2,7 +2,6 @@ package cleancopy
 
 import (
 	"context"
-	"crypto/sha1" //nolint:gosec // Git names what it stores with it.
 	"errors"
 	"io/fs"
 	"os"
@@ -156,7 +155,7 @@ func handmade(t *testing.T) *Copy {
 	fill(t, made)
 
 	for name := range made.written {
-		states, err := readFiles(t.Context(), topOf(t, made.path), []git.TreeEntry{{Path: name}}, sha1.New, func(_ int, err error) error { return err })
+		states, err := readFiles(t.Context(), topOf(t, made.path), []git.TreeEntry{{Path: name}}, newHash, func(_ int, err error) error { return err })
 		must(t, err)
 
 		made.written[name] = states[0]
@@ -619,7 +618,7 @@ func TestSwapBetweenLookAndOpen(t *testing.T) {
 		seen, err := top.Lstat(name)
 		must(t, err, os.Rename(filepath.Join(folder, name), filepath.Join(folder, name+".old")), put(filepath.Join(folder, name)))
 
-		if _, err := readContent(t.Context(), top.OpenFile, name, seen, hashFor("")(), make([]byte, 10)); !errors.Is(err, errReplaced) {
+		if _, err := readContent(t.Context(), top.OpenFile, name, seen, hashFor(""), make([]byte, 10)); !errors.Is(err, errReplaced) {
 			t.Errorf("%s: error = %v, want %v", name, err, errReplaced)
 		}
 	}

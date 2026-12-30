@@ -610,7 +610,13 @@ func TestWarnings(t *testing.T) {
 
 	var out strings.Builder
 
-	warn(&out, subject, &run.Outcome{
+	show := func(subject *run.Subject, outcome *run.Outcome) {
+		for _, each := range notices(subject, outcome) {
+			each.report(&out)
+		}
+	}
+
+	show(subject, &run.Outcome{
 		Warnings: []error{stale, errors.New("other")},
 		Record: &engine.Record{
 			Setup: []engine.Result{setup}, Checks: []engine.Result{lost}, After: []engine.Result{ended(runlog.After(2), engine.Failed)},
@@ -629,7 +635,7 @@ func TestWarnings(t *testing.T) {
 	}
 
 	out.Reset()
-	warn(&out, nil, &run.Outcome{Err: &config.ParseError{RequiresUnchecked: true}})
+	show(nil, &run.Outcome{Err: &config.ParseError{RequiresUnchecked: true}})
 
 	if !strings.HasPrefix(want, out.String()) || out.Len() == 0 {
 		t.Errorf("%q after an error in womm.yml", out.String())
