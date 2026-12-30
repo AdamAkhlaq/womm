@@ -623,9 +623,19 @@ func TestWhatCannotBeRemoved(t *testing.T) {
 		t.Errorf("after the copy went away: %v", err)
 	}
 
-	err := run.RemoveAfter(t.Context(), subject, func(path string) error { return errors.Join(os.RemoveAll(path), os.WriteFile(path, nil, 0o600)) })
+	file := func(path string) error { return errors.Join(os.RemoveAll(path), os.WriteFile(path, nil, 0o600)) }
+
+	err := run.RemoveAfter(t.Context(), subject, file)
 	if err == nil || !strings.HasSuffix(err.Error(), moved) {
 		t.Errorf("a file in its place: %v, want %q at the end", err, moved)
+	}
+
+	// The copy is not finished, but its folder is there and known.
+	subject.Config.Copy = []string{"none"}
+
+	err = run.RemoveAfter(t.Context(), subject, file)
+	if err == nil || !strings.HasSuffix(err.Error(), find) {
+		t.Errorf("a file in the place of a copy that was not finished: %v, want %q at the end", err, find)
 	}
 }
 

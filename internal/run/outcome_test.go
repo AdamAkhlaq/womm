@@ -158,6 +158,18 @@ func TestWaitingEnds(t *testing.T) {
 	})
 }
 
+func TestToldOfLeftStays(t *testing.T) {
+	t.Parallel()
+
+	outcome := &Outcome{}
+	outcome.warnOfLeft(errors.New("not removed"))
+	outcome.warnOfLeft(nil)
+
+	if !outcome.ToldOfLeft || len(outcome.Warnings) != 1 {
+		t.Errorf("%+v", outcome)
+	}
+}
+
 func TestPrintedIsSaidOnce(t *testing.T) {
 	t.Parallel()
 

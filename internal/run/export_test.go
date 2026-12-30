@@ -88,11 +88,11 @@ func CacheKey(ctx context.Context, s *Subject) (string, error) {
 	return setup.CacheKey(made.folder.Path())
 }
 
-// RemoveAfter prepares a clean copy, lets act change what is at its path, and returns
-// what womm says when it is told to stop before it has removed that.
+// RemoveAfter prepares a clean copy, as far as that goes, and lets act change what is at
+// its path. It returns what womm says when it is stopped before it has removed that.
 func RemoveAfter(ctx context.Context, s *Subject, act func(path string) error) error {
 	made, err := s.prepare(ctx, &Outcome{})
-	if err != nil {
+	if made == nil {
 		return err
 	}
 
