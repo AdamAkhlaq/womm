@@ -56,7 +56,13 @@ func (c *Cache) Restore(ctx context.Context) (Restored, error) {
 		return Restored{}, fmt.Errorf("womm restored no setup cache, because %w", err)
 	}
 
-	found, err := c.restore(ctx, folder, copied)
+	caches, err := c.open(folder)
+	if err != nil {
+		return Restored{Why: fmt.Sprintf("the setup caches in %q cannot be used, so setup runs again: %v", c.Folder, reason(err))}, nil
+	}
+	defer func() { _ = caches.Close() }()
+
+	found, err := c.restore(ctx, caches, copied)
 
 	switch {
 	case err == nil:
@@ -71,21 +77,31 @@ func (c *Cache) Restore(ctx context.Context) (Restored, error) {
 	}
 
 	restored := Restored{Files: found.Files, Bytes: found.Bytes}
-	restored.Unknown, restored.Left = c.Used(ctx)
+
+	// Something may have been mounted since the first look.
+	if err := c.checkMounts(folder.path, copied.path); err != nil {
+		restored.Left = notPruned(err)
+
+		return restored, nil
+	}
+
+	restored.Unknown, restored.Left = c.used(ctx, caches)
 
 	return restored, nil
 }
 
 // restore writes nothing before it has looked at everything. All errors from then on
 // are ErrHalfRestored.
-func (c *Cache) restore(ctx context.Context, folder, copied string) (total, error) {
-	to, err := openTop(copied)
+func (c *Cache) restore(ctx context.Context, caches *os.Root, copied place) (total, error) {
+	to, err := c.open(copied)
 	if err != nil {
 		return total{}, fmt.Errorf("the clean copy: %w", reason(err))
 	}
 	defer func() { _ = to.Close() }()
 
-	cache, err := openTop(folder + "/" + c.Key)
+	t := c.transfer(nil)
+
+	cache, err := t.open(caches, c.Key)
 	if errors.Is(err, fs.ErrNotExist) {
 		return total{}, errNoCache
 	}
@@ -99,8 +115,6 @@ func (c *Cache) restore(ctx context.Context, folder, copied string) (total, erro
 	if err != nil {
 		return total{}, fmt.Errorf("%q: %w", recordName, reason(err))
 	}
-
-	t := c.transfer(nil)
 
 	from, err := t.open(cache, contentName)
 	if err != nil {

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -187,7 +189,7 @@ func TestKeep(t *testing.T) {
 		},
 		{
 			"invalid after a kept copy", "checks: []", exitUsage, "",
-			"womm: something is in the place of the clean copy, a folder: " + path + "\nIt can hold the `copy` files of an earlier run and any secrets in them. The next run that gets as far as making its own copy removes it.\n", true,
+			"womm: something is in the place of the clean copy, a folder: " + path + "\nIt can hold `copy` files and any secrets in them. The next run that gets as far as making its own copy removes it.\n", true,
 		},
 		{
 			"missing copy file", "copy: [.missing]\nchecks: [{name: unit, run: 'true'}]", exitCouldNotRun,
@@ -257,17 +259,22 @@ func TestLookAtCopy(t *testing.T) {
 		dir     string
 		subject *run.Subject
 		err     error
+		warning string
 		found   bool
 	}{
-		"early error":           {t.Context(), p.repo.Dir(), nil, errors.New("odd"), true},
-		"stopped":               {stopped, p.repo.Dir(), nil, git.ErrStopped, false},
-		"stopped later":         {stopped, p.repo.Dir(), &run.Subject{Storage: place}, git.ErrStopped, true},
-		"another run has it":    {t.Context(), p.repo.Dir(), nil, fmt.Errorf("odd: %w", &lock.HeldError{}), false},
-		"not in the repository": {t.Context(), t.TempDir(), nil, errors.New("odd"), false},
+		"early error":           {t.Context(), p.repo.Dir(), nil, errors.New("odd"), "", true},
+		"stopped":               {stopped, p.repo.Dir(), nil, git.ErrStopped, "", false},
+		"stopped later":         {stopped, p.repo.Dir(), &run.Subject{Storage: place}, git.ErrStopped, "", true},
+		"error names it":        {t.Context(), p.repo.Dir(), &run.Subject{Storage: place}, fmt.Errorf("odd: %q", path), "", true},
+		"warning elsewhere":     {t.Context(), p.repo.Dir(), &run.Subject{Storage: place}, errors.New("odd"), fmt.Sprintf("odd: %q", filepath.Dir(path)), true},
+		"warning names it":      {t.Context(), p.repo.Dir(), &run.Subject{Storage: place}, errors.New("odd"), fmt.Sprintf("odd: %q", path), false},
+		"warning goes below it": {t.Context(), p.repo.Dir(), &run.Subject{Storage: place}, errors.New("odd"), fmt.Sprintf("%q: odd", path+"/x"), false},
+		"another run has it":    {t.Context(), p.repo.Dir(), nil, fmt.Errorf("odd: %w", &lock.HeldError{}), "", false},
+		"not in the repository": {t.Context(), t.TempDir(), nil, errors.New("odd"), "", false},
 	} {
 		process.Dir = tt.dir
 
-		if left := lookAtCopy(tt.ctx, process, tt.subject, &run.Outcome{Err: tt.err}); (left.what != "") != tt.found || !left.early || left.isCopy || tt.found && left.path != path {
+		if left := lookAtCopy(tt.ctx, process, tt.subject, &run.Outcome{Err: tt.err, Warnings: []error{errors.New(tt.warning)}}); (left.what != "") != tt.found || !left.early || left.isCopy || tt.found && left.path != path || left.told != (tt.warning != "" && !tt.found) {
 			t.Errorf("%s: %+v", name, left)
 		}
 	}
@@ -294,9 +301,9 @@ func TestKeptPath(t *testing.T) {
 		{"", "Kept the clean copy, with the `copy` files and any secrets in them: " + shown + later, []string{".env"}, &engine.Record{}},
 		{"/file", "Kept what is now in the place of the clean copy, a file: " + shown + "/file" + later + "If something moved the clean copy, womm does not remove it where it is now\n", nil, &engine.Record{}},
 		{"/pipe", "Kept what is now in the place of the clean copy, a special file: " + shown + "/pipe" + later, nil, &engine.Record{Changed: []string{lostCopy}}},
-		{"/file/x", "Kept what is now in the place of the clean copy, which womm cannot look at: " + shown + "/file/x\n", nil, &engine.Record{}},
+		{"/file/x", "womm could not look at the place of the clean copy, " + shown + "/file/x: not a directory\n", nil, &engine.Record{}},
 		{"/gone", "No clean copy was kept: something moved or removed it. womm does not remove one that was moved\n", nil, &engine.Record{}},
-		{"/file/x", "womm: something is in the place of the clean copy, which womm cannot look at: " + shown + "/file/x\n", nil, nil},
+		{"/file/x", "womm: womm could not look at the place of the clean copy, " + shown + "/file/x: not a directory\n", nil, nil},
 		{"/gone", "womm: no clean copy was kept, because the run ended before its first command.\n", nil, nil},
 	} {
 		var out strings.Builder
@@ -318,6 +325,101 @@ func TestKeptPath(t *testing.T) {
 			t.Errorf("%q", out.String())
 		}
 	}
+}
+
+// Without --keep, a run that ends early still says once what it leaves.
+func TestEarlyEnd(t *testing.T) {
+	t.Parallel()
+
+	p := newProject(t)
+	p.repo.Write("womm.yml", "version: 1\nchecks: []\n")
+	p.repo.Commit("invalid")
+
+	place, err := openStorage(t.Context(), p.process(p.repo.Dir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	path, err := place.CopyPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err = os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	start := func(stops Stops, code int, args ...string) (got result, warned int) {
+		process := p.process(p.repo.Dir())
+		process.Stops = stops
+		got = execute(t, process, append(args, "--no-mark", "--base", "none", "--json")...)
+		got.assertCode(t, code)
+
+		var printed object
+		if json.Unmarshal([]byte(got.stdout), &printed) != nil {
+			t.Fatalf("standard output %q", got.stdout)
+		}
+
+		for _, each := range printed.Warnings {
+			if strings.Contains(each, path) {
+				warned++
+			}
+		}
+
+		return got, warned
+	}
+
+	if got, warned := start(stops(false, false, false), exitUsage); warned != 1 || !strings.Contains(got.stderr, "womm: something is in the place of the clean copy, a folder: "+path+"\n") {
+		t.Errorf("%d warnings and standard error %q", warned, got.stderr)
+	}
+
+	// No git starts after a stop, so the path is not known.
+	if got, warned := start(stops(true, false, false), exitInterrupted); warned != 0 || strings.Contains(got.stderr, path) {
+		t.Errorf("%d warnings and standard error %q", warned, got.stderr)
+	}
+
+	p.repo.Write(".gitignore", ".a\n.b\n")
+	p.repo.Write("womm.yml", "version: 1\ncopy: [.a, .b]\nchecks: [{name: unit, run: 'true'}]\n")
+	p.repo.Commit("valid")
+	p.repo.Write(".a", "secret")
+	p.repo.Write(".b", "secret")
+
+	twice := func(ctx context.Context) (context.Context, <-chan struct{}, func()) {
+		ctx, cancel := context.WithCancelCause(ctx)
+		atOnce := make(chan struct{})
+
+		return &stoppingContext{ctx, filepath.Join(path, ".a"), sync.OnceFunc(func() {
+			close(atOnce)
+			cancel(errors.New("test signal"))
+		})}, atOnce, func() {}
+	}
+
+	for _, args := range [][]string{nil, {"--keep"}} {
+		if err := os.RemoveAll(path); err != nil {
+			t.Fatal(err)
+		}
+
+		got, warned := start(twice, exitInterrupted, args...)
+		if warned != 1 || strings.Count(got.stderr, path) != 1 || !strings.Contains(got.stderr, "What is left can include the `copy` files") || strings.Contains(got.stderr, "no clean copy was kept") {
+			t.Errorf("%q: %d warnings and standard error %q", args, warned, got.stderr)
+		}
+	}
+}
+
+// stoppingContext calls stop when somebody asks for its error and a file is there.
+type stoppingContext struct {
+	context.Context //nolint:containedctx // It is one.
+
+	file string
+	stop func()
+}
+
+func (c *stoppingContext) Err() error {
+	if _, err := os.Lstat(c.file); err == nil {
+		c.stop()
+	}
+
+	return c.Context.Err()
 }
 
 func TestStoppedAfterAFailure(t *testing.T) {
