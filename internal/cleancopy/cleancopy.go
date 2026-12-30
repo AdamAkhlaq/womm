@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"unicode"
 
+	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/storage"
 )
 
@@ -35,6 +36,10 @@ type Copy struct {
 	// of the commit and HEAD, all as Create found them after the checkout.
 	made    fs.FileInfo
 	written map[string]state
+	// ownGit holds what is in .git, as GitChanges needs it.
+	ownGit     map[string]state
+	commit     string
+	repository *git.Repository
 	// top is that folder too. It stays open until Remove succeeds, so that the disk
 	// cannot give its number to another one.
 	top     *os.Root

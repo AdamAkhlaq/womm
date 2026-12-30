@@ -106,8 +106,11 @@ func stopped(ctx context.Context, err error) error {
 		return crashed(err)
 	}
 
-	reason := fmt.Errorf("womm was stopped before its clean copy was ready: %w. The next run makes a new one", context.Cause(ctx))
+	return ended(fmt.Errorf("womm was stopped before its clean copy was ready: %w. The next run makes a new one", context.Cause(ctx)), err)
+}
 
+// ended adds to the reason for a stop what git says about its own end.
+func ended(reason, err error) error {
 	switch {
 	case errors.Is(err, git.ErrStillRunning):
 		return fmt.Errorf("%w\n%w", reason, err)
@@ -252,7 +255,17 @@ func (s *Source) fill(ctx context.Context, commit string, entries []git.TreeEntr
 
 	folder.written[headFile] = headOf(commit)
 
-	return folder.confirmNothingElse(ctx, top, maxEntries, maxDepth)
+	if err := folder.confirmNothingElse(ctx, top, maxEntries, maxDepth); err != nil {
+		return err
+	}
+
+	folder.commit, folder.repository = commit, repository
+
+	if err := folder.keepGit(ctx, top); err != nil {
+		return folder.cannotMake(err)
+	}
+
+	return nil
 }
 
 // confirmIndex makes sure that git read from the commit what it lists.

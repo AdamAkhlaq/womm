@@ -42,8 +42,8 @@ func (c *Copy) Verify(ctx context.Context) (changed []string, err error) {
 // held has none. So has the copy itself, whose path is empty.
 //
 // It takes no notice of a path that the commit does not have, such as a file that
-// a check adds, of the rest of .git, the index included, or of the permissions of
-// a file beyond whether its owner may run it.
+// a check adds, of the rest of .git, which GitChanges is for, or of the permissions
+// of a file beyond whether its owner may run it.
 //
 // It reads every file each time, takes no lock and never waits for another
 // program. A file that a check is writing at that moment counts as changed.
@@ -70,11 +70,15 @@ func (c *Copy) compare(ctx context.Context) ([]Change, error) {
 	}
 	defer func() { _ = top.Close() }()
 
-	differences, err := c.differences(ctx, top)
+	differences, err := c.differences(ctx, top, c.written)
 	if err != nil {
 		return nil, err
 	}
 
+	return inOrder(differences), nil
+}
+
+func inOrder(differences map[string]Change) []Change {
 	var changes []Change
 
 	for _, name := range slices.Sorted(maps.Keys(differences)) {
@@ -83,7 +87,7 @@ func (c *Copy) compare(ctx context.Context) ([]Change, error) {
 		changes = append(changes, change)
 	}
 
-	return changes, nil
+	return changes
 }
 
 // reopen opens the top folder once more by its path, or says how it was lost.
@@ -123,12 +127,12 @@ func (c *Copy) reopen() (top *os.Root, lost *Change, err error) {
 	}
 }
 
-// tracked lists the folders of the commit, submodules and .git included, and its
-// files and links with HEAD.
-func (c *Copy) tracked() (folders map[string]bool, files []git.TreeEntry) {
+// divided lists the folders among what womm remembers, with submodules and those above
+// each path, and the files and links.
+func divided(written map[string]state) (folders map[string]bool, files []git.TreeEntry) {
 	folders = make(map[string]bool)
 
-	for name, want := range c.written {
+	for name, want := range written {
 		if want.mode.IsDir() {
 			folders[name] = true
 		} else {
@@ -152,7 +156,7 @@ func (c *Copy) confirmNothingElse(ctx context.Context, top *os.Root, most, deepe
 		return err
 	}
 
-	names, files := c.tracked()
+	names, files := divided(c.written)
 	for _, file := range files {
 		names[file.Path] = true
 	}
@@ -211,12 +215,12 @@ func numbersOf(top *os.Root, names map[string]bool) (map[uint64]bool, error) {
 }
 
 // differences says how each path differs that does. The changes do not have it.
-func (c *Copy) differences(ctx context.Context, top *os.Root) (map[string]Change, error) {
-	folders, files := c.tracked()
+func (c *Copy) differences(ctx context.Context, top *os.Root, written map[string]state) (map[string]Change, error) {
+	folders, files := divided(written)
 	problems := make([]error, len(files))
 
 	// Any hash is as long as those of the repository.
-	states, err := readFiles(ctx, top, files, func(int) hash.Hash { return hashFor(c.written[headFile].hash) }, func(i int, err error) error {
+	states, err := readFiles(ctx, top, files, func(int) hash.Hash { return hashFor(written[headFile].hash) }, func(i int, err error) error {
 		problems[i] = err
 
 		return systemFailure(files[i].Path, err)
@@ -258,7 +262,7 @@ func (c *Copy) differences(ctx context.Context, top *os.Root) (map[string]Change
 	}
 
 	for i, file := range files {
-		difference := c.written[file.Path].difference(states[i], problems[i])
+		difference := written[file.Path].difference(states[i], problems[i])
 
 		switch {
 		case difference.Kind == "" || lost[path.Dir(file.Path)]:
