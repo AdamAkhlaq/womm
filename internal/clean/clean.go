@@ -1,10 +1,9 @@
-// Package clean is to make the output of checks fit to be posted on GitHub, by
-// removing secrets, private paths and everything that a terminal would act on.
-//
-// It is not complete, and nothing may call it yet. It leaves paths as they are.
+// Package clean makes the output of checks fit to be posted on GitHub. It removes
+// secrets, private paths and everything that a terminal would act on.
 package clean
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -21,6 +20,10 @@ type Private struct {
 	CopyFiles map[string][]byte
 	// Variables holds the values of the inherited variables by name.
 	Variables map[string]string
+	// CleanCopy and Home are the paths of the two folders. Each folder needs
+	// every path it is known by, so also the one without symbolic links.
+	CleanCopy []string
+	Home      []string
 }
 
 // ErrTooHard means that output may still hold secrets, so it must not be shown.
@@ -29,15 +32,29 @@ var ErrTooHard = errors.New("the output cannot be searched for secrets, because 
 // longestText is how many characters are searched at most.
 const longestText = 1 << 20
 
-// Cleaner cleans output. It may be used from several goroutines.
+// Cleaner cleans output. It may be used from several goroutines. Only New makes
+// one that works.
 type Cleaner struct {
+	// known is a function, so that nothing that prints a struct with a cleaner in it
+	// shows a secret.
+	known func() *known
+}
+
+// known is what a cleaner knows.
+type known struct {
 	secrets []secret
 	// starting holds the starts of the secrets by character, and inside the places
 	// from which on there is still enough of one to hide it.
 	starting map[rune][]place
 	inside   map[rune][]place
 	// names holds the names of the secrets by their marks.
-	names map[rune]string
+	names   map[rune]string
+	folders []folder
+}
+
+type folder struct {
+	path  []rune
+	short rune
 }
 
 // Format keeps the secrets out of every message that a cleaner is printed in.
@@ -69,67 +86,105 @@ func New(private Private) (cleaner *Cleaner, unreadable []string) {
 		found.addLines(name, string(private.CopyFiles[name]))
 	}
 
-	cleaner = &Cleaner{secrets: found.unique(), starting: map[rune][]place{}, inside: map[rune][]place{}, names: map[rune]string{}}
+	all := &known{secrets: found.unique(), starting: map[rune][]place{}, inside: map[rune][]place{}, names: map[rune]string{}}
 	mark := rune(-1)
 
-	for i, secret := range cleaner.secrets {
-		cleaner.starting[secret.want[0]] = append(cleaner.starting[secret.want[0]], place{i, 0})
+	for i, secret := range all.secrets {
+		all.starting[secret.want[0]] = append(all.starting[secret.want[0]], place{i, 0})
 
 		for j, char := range secret.want[:len(secret.want)-enough(secret.want)+1] {
 			if j > 0 {
-				cleaner.inside[char] = append(cleaner.inside[char], place{i, j})
+				all.inside[char] = append(all.inside[char], place{i, j})
 			}
 		}
 
-		cleaner.secrets[i].mark = mark
+		all.secrets[i].mark = mark
 		// A file may have any name.
-		cleaner.names[mark] = string(slices.DeleteFunc([]rune(secret.name), func(char rune) bool {
-			return invisible(char) || char == '\n' || char == '\t'
-		}))
+		all.names[mark] = shownName(secret.name)
 		mark--
 	}
 
-	return cleaner, unreadable
+	all.addFolders(private.CleanCopy, '.')
+	all.addFolders(private.Home, '~')
+	// The clean copy may be in the home folder.
+	slices.SortStableFunc(all.folders, func(a, b folder) int {
+		return cmp.Compare(len(b.path), len(a.path))
+	})
+
+	return &Cleaner{func() *known { return all }}, unreadable
 }
 
-// Clean replaces every secret in output by its name in brackets, and removes what
-// a terminal does not show. The only error is ErrTooHard.
-func (c Cleaner) Clean(output string) (string, error) {
+func (k *known) addFolders(paths []string, short rune) {
+	for _, path := range paths {
+		path = strings.TrimRight(path, "/")
+		if strings.HasPrefix(path, "/") {
+			k.folders = append(k.folders, folder{pattern(path), short})
+		}
+	}
+}
+
+// shownName returns the name of a secret on one line and without brackets, so that
+// it ends where it seems to.
+func shownName(name string) string {
+	return strings.Map(func(char rune) rune {
+		switch {
+		case invisible(char) || char == '\n' || char == '\t':
+			return -1
+		case char == '[':
+			return '('
+		case char == ']':
+			return ')'
+		default:
+			return char
+		}
+	}, name)
+}
+
+// Clean replaces every secret in output by its name in brackets, shortens the paths
+// of the folders, and removes what a terminal does not show. The only error is
+// ErrTooHard.
+func (c Cleaner) Clean(output string) (Output, error) {
 	if utf8.RuneCountInString(output) > longestText {
-		return "", ErrTooHard
+		return Output{}, ErrTooHard
 	}
 
-	hidden := text(output)
+	known := c.known()
 
-	// The first search looks past nearly everything that is then taken out. The
-	// second one finds a code such as %2F that had a colour in it.
-	for range 2 {
-		var err error
+	hidden, err := known.hide([]rune(output))
+	if err != nil {
+		return Output{}, err
+	}
 
-		hidden, err = c.hide(hidden)
-		if err != nil {
-			return "", err
-		}
+	short, err := known.shorten(hidden)
+	if err != nil {
+		return Output{}, err
+	}
+
+	// A shorter path can be a part of a secret, and the first search does not find a
+	// code such as %2F that had a colour in it.
+	hidden, err = known.hide(short)
+	if err != nil {
+		return Output{}, err
 	}
 
 	var cleaned strings.Builder
 
 	for _, char := range hidden {
 		if char < 0 {
-			cleaned.WriteString("[" + c.names[char] + "]")
+			cleaned.WriteString("[" + known.names[char] + "]")
 		} else {
 			cleaned.WriteRune(char)
 		}
 	}
 
-	return cleaned.String(), nil
+	return Output{cleaned.String()}, nil
 }
 
 // hide replaces every secret by its mark,
 // and removes what a terminal does not show.
-func (c Cleaner) hide(output text) (text, error) {
+func (k *known) hide(output text) (text, error) {
 	search := newSearch(output)
-	secrets := search.regions(&c)
+	secrets := search.regions(k)
 
 	if search.gaveUp() {
 		return nil, ErrTooHard
@@ -143,7 +198,7 @@ func (c Cleaner) hide(output text) (text, error) {
 
 		switch {
 		case len(secrets) > 0 && i == secrets[0].start:
-			char, next = c.secrets[secrets[0].secret].mark, secrets[0].end
+			char, next = k.secrets[secrets[0].secret].mark, secrets[0].end
 			secrets = secrets[1:]
 		case invisible(char):
 			next = output.sequenceEnd(i)
@@ -172,6 +227,35 @@ func (c Cleaner) hide(output text) (text, error) {
 	}
 
 	return hidden, nil
+}
+
+// shorten replaces the paths of the folders.
+func (k *known) shorten(output text) (text, error) {
+	search := newSearch(output)
+	short := make(text, 0, len(output))
+
+	for i := 0; i < len(output); {
+		char, next := output[i], i+1
+
+		for _, folder := range k.folders {
+			// A path is never found in part.
+			end, ok := search.match(i, folder.path, 0, len(folder.path))
+			if ok && output.isNameEnd(end) {
+				char, next = folder.short, end
+
+				break
+			}
+		}
+
+		short = append(short, char)
+		i = next
+	}
+
+	if search.gaveUp() {
+		return nil, ErrTooHard
+	}
+
+	return short, nil
 }
 
 // invisible reports whether a character is left out of cleaned output: control

@@ -68,7 +68,7 @@ func (s *search) gaveUp() bool {
 }
 
 // regions returns the regions of all secrets, in order and apart from each other.
-func (s *search) regions(cleaner *Cleaner) []region {
+func (s *search) regions(known *known) []region {
 	var found []region
 
 	// The output may start in the middle of a secret that is wrapped, with an indent.
@@ -101,7 +101,7 @@ func (s *search) regions(cleaner *Cleaner) []region {
 			first = append(first, reading.char)
 		}
 
-		found = append(found, s.regionsAt(i, first, cleaner.secrets, cleaner.starting)...)
+		found = append(found, s.regionsAt(i, first, known.secrets, known.starting)...)
 
 		if i >= afterCut && s.isCut(i) {
 			afterCut = s.text.cutEnd(i)
@@ -115,10 +115,10 @@ func (s *search) regions(cleaner *Cleaner) []region {
 			afterCut = max(afterCut, s.text.sequenceEnd(i))
 		}
 
-		found = append(found, s.regionsAt(i, first, cleaner.secrets, cleaner.inside)...)
+		found = append(found, s.regionsAt(i, first, known.secrets, known.inside)...)
 	}
 
-	return merge(s.text.wholeCodes(found, cleaner.secrets))
+	return merge(s.text.wholeCodes(found, known.secrets))
 }
 
 // regionsAt returns the regions at i of secrets from those of their characters on
@@ -429,6 +429,26 @@ func isCode(char rune) bool {
 
 func (t text) has(i int, part string) bool {
 	return i+len(part) <= len(t) && string(t[i:i+len(part)]) == part
+}
+
+// isNameEnd reports whether the name of a file or folder ends at i.
+func (t text) isNameEnd(i int) bool {
+	if i == len(t) {
+		return true
+	}
+
+	char := t[i]
+	for _, reading := range t.decoded(i) {
+		if !invisible(reading.char) {
+			char = reading.char
+		}
+	}
+
+	if char == '.' {
+		return t.has(i, "..") || t.isNameEnd(i+1)
+	}
+
+	return char != '_' && char != '-' && !unicode.IsLetter(char) && !unicode.IsDigit(char)
 }
 
 // reading is what the characters up to end can stand for. An invisible character

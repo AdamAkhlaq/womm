@@ -14,7 +14,7 @@ const (
 // wants returns what a cleaner looks for, with the name to show for it.
 func wants(cleaner *Cleaner) map[string]string {
 	names := map[string]string{}
-	for _, secret := range cleaner.secrets {
+	for _, secret := range cleaner.known().secrets {
 		names[string(secret.want)] = secret.name
 	}
 
@@ -23,7 +23,7 @@ func wants(cleaner *Cleaner) map[string]string {
 
 // plain returns the secrets that are not in base64.
 func plain(cleaner *Cleaner) []secret {
-	return slices.DeleteFunc(slices.Clone(cleaner.secrets), func(one secret) bool { return one.encoded })
+	return slices.DeleteFunc(slices.Clone(cleaner.known().secrets), func(one secret) bool { return one.encoded })
 }
 
 func requireWants(t *testing.T, cleaner *Cleaner, name string, values ...string) {
@@ -69,7 +69,7 @@ func TestVariables(t *testing.T) {
 			cleaner, unreadable := New(Private{Variables: map[string]string{"KEY": test.value}})
 			requireWants(t, cleaner, "KEY", test.want...)
 
-			if len(unreadable) > 0 || test.want == nil && len(cleaner.secrets) > 0 {
+			if len(unreadable) > 0 || test.want == nil && len(cleaner.known().secrets) > 0 {
 				t.Errorf("unreadable files are %q and secrets %q, want none", unreadable, wants(cleaner))
 			}
 		})
@@ -252,7 +252,7 @@ func TestLinesOfUnreadableFiles(t *testing.T) {
 	requireWants(t, cleaner, "a", value)
 
 	large += "\n"
-	if cleaner, unreadable := New(Private{CopyFiles: map[string][]byte{"a": []byte(large)}}); len(cleaner.secrets) > 0 || len(unreadable) != 1 {
+	if cleaner, unreadable := New(Private{CopyFiles: map[string][]byte{"a": []byte(large)}}); len(cleaner.known().secrets) > 0 || len(unreadable) != 1 {
 		t.Errorf("the secrets of a large file are %q, want none", wants(cleaner))
 	}
 }
@@ -307,8 +307,8 @@ func TestLongComment(t *testing.T) {
 	t.Parallel()
 
 	cleaner, unreadable := New(Private{CopyFiles: map[string][]byte{"a": []byte("#A=" + strings.Repeat("value-#", 1000))}})
-	if len(cleaner.secrets) > 2*4*mostHashes || len(unreadable) > 0 {
-		t.Errorf("there are %d secrets and the unreadable files %q, want few and none", len(cleaner.secrets), unreadable)
+	if len(cleaner.known().secrets) > 2*4*mostHashes || len(unreadable) > 0 {
+		t.Errorf("there are %d secrets and the unreadable files %q, want few and none", len(cleaner.known().secrets), unreadable)
 	}
 }
 
@@ -321,8 +321,8 @@ func TestLongAddress(t *testing.T) {
 	requireWants(t, cleaner, "A", "@"+short)
 
 	// Each has three forms in base64 too.
-	if len(cleaner.secrets) != 3*4 {
-		t.Errorf("there are %d secrets, want 12", len(cleaner.secrets))
+	if len(cleaner.known().secrets) != 3*4 {
+		t.Errorf("there are %d secrets, want 12", len(cleaner.known().secrets))
 	}
 
 	long := strings.Repeat("x", 2*longestAddress)
