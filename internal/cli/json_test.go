@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -26,17 +27,24 @@ func TestObject(t *testing.T) {
 	const (
 		noError  = `"error":null,"marked":false,"not_marked_reason":"no_mark",`
 		times    = `"started":"1970-01-01T00:00:01.500Z","duration_ms":61500,`
-		noRecord = `"run_id":null,"started":null,"duration_ms":null,"tested":null,"commands":[],"changes":[],"setup_cache":{"not_restored_reason":null,"not_saved_reason":null},`
-		nothing  = `"changes":[],"setup_cache":{"not_restored_reason":null,"not_saved_reason":null},"warnings":[],"kept_copy":null}`
-		exact    = `"tested":{"commit":"` + headHash + `","branch":"main","tree":"t","own_files":true,"exact_reason":"on_base","base":"main","base_commit":null,"base_stale":false},`
+		noRecord = `"run_id":null,"started":null,"duration_ms":null,"tested":null,"commands":[],"changes":[],"changes_omitted":0,"setup_cache":{"restored":null,"not_restored_reason":null,"saved":null,"not_saved_reason":null},`
+		nothing  = `"changes":[],"changes_omitted":0,"setup_cache":{"restored":null,"not_restored_reason":null,"saved":null,"not_saved_reason":null},"warnings":[],"kept_copy":null}`
+		exact    = `"tested":{"commit":"` + headHash + `","branch":"main","tree":"t","own_files":true,"base":"main","base_commit":null,"base_stale":false,"base_unused_reason":"on_base"},`
 		// The rest of a command that ran for 1.5 seconds.
 		ran = `"started":"1970-01-01T00:00:01.000Z","duration_ms":1500,"has_log":true}`
 	)
+
+	const later = `\nThe next run in this folder removes it`
 
 	folder := t.TempDir()
 
 	file := filepath.Join(folder, "file")
 	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	broken := folder + "/a\nb"
+	if err := os.Mkdir(broken, 0o700); err != nil {
 		t.Fatal(err)
 	}
 
@@ -72,31 +80,31 @@ func TestObject(t *testing.T) {
 			finished{subject: onBase, outcome: &run.Outcome{RunID: "r1", Record: &engine.Record{
 				Setup: []engine.Result{restored}, Checks: []engine.Result{result(runlog.Check("unit"), engine.Passed, 0), advisory}, Started: at, Duration: 61500 * time.Millisecond,
 			}}},
-			`{"version":1,"result":"passed","exit_code":0,` + noError + `"run_id":"r1",` + times + exact + `"commands":[` +
-				`{"name":"setup","kind":"setup","advisory":false,"state":"restored","exit_code":null,"signal":null,"blocked_by":null,"error":null,"started":"1970-01-01T00:00:01.000Z","duration_ms":1500,"has_log":false},` +
-				`{"name":"unit","kind":"check","advisory":false,"state":"passed","exit_code":0,"signal":null,"blocked_by":null,"error":null,` + ran + `,` +
-				`{"name":"review","kind":"check","advisory":true,"state":"failed","exit_code":3,"signal":null,"blocked_by":null,"error":null,` + ran + `],` + nothing,
+			`{"version":1,"womm_version":"` + currentVersion() + `","result":"passed","exit_code":0,` + noError + `"run_id":"r1",` + times + exact + `"commands":[` +
+				`{"name":"setup","kind":"setup","advisory":false,"state":"restored","exit_code":null,"signal":null,"signal_name":null,"blocked_by":null,"error":null,"started":"1970-01-01T00:00:01.000Z","duration_ms":1500,"has_log":false},` +
+				`{"name":"unit","kind":"check","advisory":false,"state":"passed","exit_code":0,"signal":null,"signal_name":null,"blocked_by":null,"error":null,` + ran + `,` +
+				`{"name":"review","kind":"check","advisory":true,"state":"failed","exit_code":3,"signal":null,"signal_name":null,"blocked_by":null,"error":null,` + ran + `],` + strings.Replace(nothing, `"restored":null`, `"restored":true`, 1),
 		},
 		"failed": {
 			finished{subject: merged, code: 1, outcome: &run.Outcome{
 				RunID: "r1", KeptCopy: folder, Warnings: []error{merged.StaleBase}, Record: &engine.Record{
 					Versions: []engine.Result{result(runlog.Versions(1), engine.Passed, 0)}, Before: []engine.Result{result(runlog.Before(2), engine.TimedOut, -1)},
 					Checks: []engine.Result{killed, {Command: runlog.Check("lint"), State: engine.Blocked, By: runlog.Before(2)}}, After: []engine.Result{result(runlog.After(1), engine.Passed, 0)},
-					Changed: []string{"x", "y"}, ChangedAtEnd: []string{"z"}, Cache: engine.CacheRecord{NotRestored: "none fits", NotSaved: "it is empty"}, Started: at, Duration: 61500 * time.Millisecond,
+					Changed: []string{`"x\n" is missing`, "and 3 more"}, ChangedAtEnd: []string{"z", "and 1 more"}, Cache: engine.CacheRecord{NotRestored: "none fits", NotSaved: "it is empty"}, Started: at, Duration: 61500 * time.Millisecond,
 				},
 			}},
-			`{"version":1,"result":"failed","exit_code":1,` + noError + `"run_id":"r1",` + times +
-				`"tested":{"commit":"` + headHash + `","branch":"main","tree":"t","own_files":false,"exact_reason":null,"base":"main","base_commit":"` + baseHash + `","base_stale":true},"commands":[` +
-				`{"name":"versions command 1","kind":"versions","advisory":false,"state":"passed","exit_code":0,"signal":null,"blocked_by":null,"error":null,` + ran + `,` +
-				`{"name":"before command 2","kind":"before","advisory":false,"state":"timed_out","exit_code":null,"signal":null,"blocked_by":null,"error":null,` + ran + `,` +
-				`{"name":"e2e","kind":"check","advisory":false,"state":"failed","exit_code":null,"signal":9,"blocked_by":null,"error":"something still runs.",` + ran + `,` +
-				`{"name":"lint","kind":"check","advisory":false,"state":"blocked","exit_code":null,"signal":null,"blocked_by":"before command 2","error":null,"started":null,"duration_ms":null,"has_log":false},` +
-				`{"name":"after command 1","kind":"after","advisory":false,"state":"passed","exit_code":0,"signal":null,"blocked_by":null,"error":null,` + ran + `],` +
-				`"changes":[{"when":"during_checks","what":"x"},{"when":"during_checks","what":"y"},{"when":"after_checks","what":"z"}],` +
-				`"setup_cache":{"not_restored_reason":"none fits","not_saved_reason":"it is empty"},"warnings":[` +
+			`{"version":1,"womm_version":"` + currentVersion() + `","result":"failed","exit_code":1,` + noError + `"run_id":"r1",` + times +
+				`"tested":{"commit":"` + headHash + `","branch":"main","tree":"t","own_files":false,"base":"main","base_commit":"` + baseHash + `","base_stale":true,"base_unused_reason":null},"commands":[` +
+				`{"name":"versions command 1","kind":"versions","advisory":false,"state":"passed","exit_code":0,"signal":null,"signal_name":null,"blocked_by":null,"error":null,` + ran + `,` +
+				`{"name":"before command 2","kind":"before","advisory":false,"state":"timed_out","exit_code":null,"signal":null,"signal_name":null,"blocked_by":null,"error":null,` + ran + `,` +
+				`{"name":"e2e","kind":"check","advisory":false,"state":"failed","exit_code":null,"signal":9,"signal_name":"SIGKILL","blocked_by":null,"error":"something still runs.",` + ran + `,` +
+				`{"name":"lint","kind":"check","advisory":false,"state":"blocked","exit_code":null,"signal":null,"signal_name":null,"blocked_by":"before command 2","error":null,"started":null,"duration_ms":null,"has_log":false},` +
+				`{"name":"after command 1","kind":"after","advisory":false,"state":"passed","exit_code":0,"signal":null,"signal_name":null,"blocked_by":null,"error":null,` + ran + `],` +
+				`"changes":[{"path":"x\n","change":"missing","when":"during_checks","text":"\"x\\n\" is missing"},{"path":null,"change":"other","when":"after_checks","text":"z"}],"changes_omitted":4,` +
+				`"setup_cache":{"restored":false,"not_restored_reason":"none fits","saved":false,"not_saved_reason":"it is empty"},"warnings":[` +
 				`"womm.yml asks for a version of womm with ` + "`requires`" + `, which this development build cannot check. Use a released womm if something in the file is not understood.",` +
 				`"the base \"main\" could not be fetched, so womm used what the project last fetched of it: no network.",` +
-				`"the clean copy no longer matched the commit after the last check had passed. It changes no result, but look at what the ` + "`after`" + ` commands and anything left running do:\n  z"],` +
+				`"the clean copy no longer matched the commit after the last check had passed. It changes no result, but look at what the ` + "`after`" + ` commands and anything left running do:\n  z\n  and 1 more"],` +
 				`"kept_copy":"` + folder + `"}`,
 		},
 		"changed before": {
@@ -104,49 +112,89 @@ func TestObject(t *testing.T) {
 			finished{subject: onBase, code: 1, outcome: &run.Outcome{RunID: "r1", KeptCopy: file, Record: &engine.Record{
 				Checks: []engine.Result{{Command: runlog.Check("unit"), State: engine.Unverified}}, Changed: []string{"x"}, ChangedBefore: true, Started: at, Duration: 61500 * time.Millisecond,
 			}}},
-			`{"version":1,"result":"failed","exit_code":1,` + noError + `"run_id":"r1",` + times + exact +
-				`"commands":[{"name":"unit","kind":"check","advisory":false,"state":"unverified","exit_code":null,"signal":null,"blocked_by":null,"error":null,"started":null,"duration_ms":null,"has_log":false}],` +
-				strings.NewReplacer(`"changes":[]`, `"changes":[{"when":"before_checks","what":"x"}]`, `"warnings":[]`, `"warnings":["Kept what is now in the place of the clean copy, a file: `+file+`"]`).Replace(nothing),
+			`{"version":1,"womm_version":"` + currentVersion() + `","result":"failed","exit_code":1,` + noError + `"run_id":"r1",` + times + exact +
+				`"commands":[{"name":"unit","kind":"check","advisory":false,"state":"unverified","exit_code":null,"signal":null,"signal_name":null,"blocked_by":null,"error":null,"started":null,"duration_ms":null,"has_log":false}],` +
+				strings.NewReplacer(`"changes":[]`, `"changes":[{"path":null,"change":"other","when":"before_checks","text":"x"}]`, `"warnings":[]`, `"warnings":["Kept what is now in the place of the clean copy, a file: `+file+later+`\nIf something moved the clean copy, womm does not remove it where it is now"]`).Replace(nothing),
 		},
 		"copy replaced": {
 			finished{subject: onBase, code: 1, outcome: &run.Outcome{RunID: "r1", KeptCopy: folder, Record: &engine.Record{Changed: []string{lostCopy}, Started: at, Duration: 61500 * time.Millisecond}}},
-			`{"version":1,"result":"failed","exit_code":1,` + noError + `"run_id":"r1",` + times + exact + `"commands":[],` + strings.NewReplacer(`"changes":[]`, `"changes":[{"when":"during_checks","what":"`+lostCopy+`"}]`, `"warnings":[]`, `"warnings":["Kept what is now in the place of the clean copy, a folder: `+folder+`"]`).Replace(nothing),
+			`{"version":1,"womm_version":"` + currentVersion() + `","result":"failed","exit_code":1,` + noError + `"run_id":"r1",` + times + exact + `"commands":[],` + strings.NewReplacer(`"changes":[]`, `"changes":[{"path":null,"change":"removed_or_replaced","when":"during_checks","text":"`+lostCopy+`"}]`, `"warnings":[]`, `"warnings":["Kept what is now in the place of the clean copy, a folder: `+folder+later+`"]`).Replace(nothing),
 		},
 		"copy moved": {
 			finished{subject: onBase, code: 1, outcome: &run.Outcome{RunID: "r1", KeptCopy: folder + "/gone", Record: &engine.Record{Started: at, Duration: 61500 * time.Millisecond}}},
-			`{"version":1,"result":"failed","exit_code":1,` + noError + `"run_id":"r1",` + times + exact + `"commands":[],` + nothing,
+			`{"version":1,"womm_version":"` + currentVersion() + `","result":"failed","exit_code":1,` + noError + `"run_id":"r1",` + times + exact + `"commands":[],` + nothing,
 		},
 		"cannot look at the copy": {
 			finished{subject: onBase, code: 1, outcome: &run.Outcome{RunID: "r1", KeptCopy: file + "/x", Record: &engine.Record{Started: at, Duration: 61500 * time.Millisecond}}},
-			`{"version":1,"result":"failed","exit_code":1,` + noError + `"run_id":"r1",` + times + exact + `"commands":[],` +
+			`{"version":1,"womm_version":"` + currentVersion() + `","result":"failed","exit_code":1,` + noError + `"run_id":"r1",` + times + exact + `"commands":[],` +
 				strings.Replace(nothing, `"warnings":[]`, `"warnings":["Kept what is now in the place of the clean copy, which womm cannot look at: `+file+`/x"]`, 1),
 		},
 		"could not run": {
 			finished{subject: onBase, code: 4, outcome: &run.Outcome{RunID: "r1", Record: &engine.Record{
 				Checks: []engine.Result{{Command: runlog.Check("unit"), State: engine.NotStarted}}, Err: errors.New("disk full"), Started: at, Duration: 61500 * time.Millisecond,
 			}}},
-			`{"version":1,"result":"could_not_run","exit_code":4,"error":"disk full.","marked":false,"not_marked_reason":"no_mark","run_id":"r1",` + times + exact +
-				`"commands":[{"name":"unit","kind":"check","advisory":false,"state":"not_started","exit_code":null,"signal":null,"blocked_by":null,"error":null,"started":null,"duration_ms":null,"has_log":false}],` + nothing,
+			`{"version":1,"womm_version":"` + currentVersion() + `","result":"could_not_run","exit_code":4,"error":"disk full.","marked":false,"not_marked_reason":"no_mark","run_id":"r1",` + times + exact +
+				`"commands":[{"name":"unit","kind":"check","advisory":false,"state":"not_started","exit_code":null,"signal":null,"signal_name":null,"blocked_by":null,"error":null,"started":null,"duration_ms":null,"has_log":false}],` + nothing,
 		},
 		"stopped at the end": {
 			finished{code: 130, cause: errors.New("test signal"), outcome: &run.Outcome{}},
-			`{"version":1,"result":"interrupted","exit_code":130,"error":"womm was stopped (test signal).","marked":false,"not_marked_reason":"no_mark",` + noRecord + `"warnings":[],"kept_copy":null}`,
+			`{"version":1,"womm_version":"` + currentVersion() + `","result":"interrupted","exit_code":130,"error":"womm was stopped (test signal).","marked":false,"not_marked_reason":"no_mark",` + noRecord + `"warnings":[],"kept_copy":null}`,
 		},
 		"stopped after an error": {
 			finished{code: 130, cause: errors.New("test signal"), outcome: &run.Outcome{Err: errors.New("disk full")}},
-			`{"version":1,"result":"interrupted","exit_code":130,"error":"disk full.","marked":false,"not_marked_reason":"no_mark",` + noRecord + `"warnings":[],"kept_copy":null}`,
+			`{"version":1,"womm_version":"` + currentVersion() + `","result":"interrupted","exit_code":130,"error":"disk full.","marked":false,"not_marked_reason":"no_mark",` + noRecord + `"warnings":[],"kept_copy":null}`,
 		},
 		"stopped while git ran": {
 			finished{code: 130, cause: errors.New("test signal"), outcome: &run.Outcome{Err: git.ErrStopped}},
-			`{"version":1,"result":"interrupted","exit_code":130,"error":"womm was stopped (test signal).","marked":false,"not_marked_reason":"no_mark",` + noRecord + `"warnings":[],"kept_copy":null}`,
+			`{"version":1,"womm_version":"` + currentVersion() + `","result":"interrupted","exit_code":130,"error":"womm was stopped (test signal).","marked":false,"not_marked_reason":"no_mark",` + noRecord + `"warnings":[],"kept_copy":null}`,
+		},
+		"stopped after an error of the record": {
+			finished{code: 130, cause: errors.New("test signal"), outcome: &run.Outcome{Err: git.ErrStopped, Record: &engine.Record{Err: errors.New("no files left")}}},
+			`"exit_code":130,"error":"no files left.",`,
+		},
+		"two errors": {
+			finished{code: 4, outcome: &run.Outcome{Err: errors.New("one"), Record: &engine.Record{Err: errors.New("two")}}},
+			`"exit_code":4,"error":"one\ntwo.",`,
+		},
+		"invalid merge result": {
+			finished{code: 2, outcome: &run.Outcome{Err: &run.ConfigError{Head: headHash, Snapshot: snapshot.Snapshot{Tree: "t", Base: baseHash}, Err: errors.New("odd")}}},
+			`"tested":{"commit":"` + headHash + `","branch":null,"tree":"t","own_files":false,"base":null,"base_commit":"` + baseHash + `","base_stale":null,"base_unused_reason":null},`,
+		},
+		"HEAD is detached": {
+			finished{outcome: &run.Outcome{}, subject: &run.Subject{Config: &config.Config{}, Decision: &base.Decision{Reason: base.ReasonDetached}}},
+			`"base_unused_reason":"detached"}`,
+		},
+		"no base": {
+			finished{outcome: &run.Outcome{}, subject: &run.Subject{Config: &config.Config{}, Decision: &base.Decision{Reason: base.ReasonNoBase}}},
+			`"base_unused_reason":"no_base"}`,
+		},
+		"left by an earlier run": {
+			finished{code: 2, outcome: &run.Outcome{Err: errors.New("odd"), KeptCopy: folder}},
+			`"warnings":["something is in the place of the clean copy, a folder: ` + folder + `\nIt can hold`,
+		},
+		"cache unusable": {
+			finished{subject: onBase, code: 4, outcome: &run.Outcome{Record: &engine.Record{Cache: engine.CacheRecord{Unusable: true}}}},
+			`"setup_cache":{"restored":false,"not_restored_reason":null,"saved":null,`,
+		},
+		"copy at a path with a line break": {
+			finished{subject: onBase, outcome: &run.Outcome{KeptCopy: broken, Record: &engine.Record{}}},
+			`"kept_copy":"` + strings.ReplaceAll(broken, "\n", `\n`) + `"}`,
 		},
 		"invalid": {
 			finished{code: 2, outcome: &run.Outcome{Err: errors.New("no womm.yml"), Warnings: []error{errors.New("odd \x1b\u009b\u202e\U000e0001<é\xff")}}},
-			`{"version":1,"result":"invalid","exit_code":2,"error":"no womm.yml.","marked":false,"not_marked_reason":"no_mark",` + noRecord + `"warnings":["odd \u001b\u009b\u202e\udb40\udc01<é�."],"kept_copy":null}`,
+			`{"version":1,"womm_version":"` + currentVersion() + `","result":"invalid","exit_code":2,"error":"no womm.yml.","marked":false,"not_marked_reason":"no_mark",` + noRecord + `"warnings":["odd \u001b\u009b\u202e\udb40\udc01<é�."],"kept_copy":null}`,
 		},
 	} {
+		tt.finished.left = &left{}
+		if tt.finished.outcome.KeptCopy != "" {
+			tt.finished.left = leftAt(tt.finished.outcome.KeptCopy, tt.finished.outcome.Record)
+		}
+
+		// Some look at one field only.
+		whole := strings.HasPrefix(tt.want, "{")
+
 		var out strings.Builder
-		if err := tt.finished.object().print(&out); err != nil || out.String() != tt.want+"\n" {
+		if err := tt.finished.object().print(&out); err != nil || whole && out.String() != tt.want+"\n" || !strings.Contains(out.String(), tt.want) {
 			t.Errorf("%s: %v and\n%swant\n%s", name, err, out.String(), tt.want)
 		}
 
@@ -253,6 +301,73 @@ func TestScriptIsStopped(t *testing.T) {
 
 	if !strings.Contains(stderr.String(), "womm: stopping: ") {
 		t.Errorf("standard error %q", stderr.String())
+	}
+}
+
+// The words depend on the text of internal/cleancopy, so this asks for the real one.
+func TestChanges(t *testing.T) {
+	t.Parallel()
+
+	p := newProject(t)
+
+	const script = `rm missing; echo >> content; chmod +x program; chmod -x plain; rm kind; mkdir kind
+ln -sfn elsewhere link; echo x > .git/HEAD; for i in 1 2 3 4 5; do rm "z$i"; done`
+
+	for _, name := range []string{"missing", "content", "program", "plain", "kind", "a \"b\"\n", "z1", "z2", "z3", "z4", "z5"} {
+		p.repo.Write(name, "x")
+	}
+
+	if err := errors.Join(os.Chmod(filepath.Join(p.repo.Dir(), "plain"), 0o755), os.Symlink("content", filepath.Join(p.repo.Dir(), "link"))); err != nil { //nolint:gosec // It has to be a program.
+		t.Fatal(err)
+	}
+
+	p.repo.Write("script", script+"\nrm a*\n")
+	p.repo.Write("womm.yml", "version: 1\nchecks: [{name: unit, run: sh script}]\n")
+	p.repo.Commit("checks")
+
+	process := p.process(p.repo.Dir())
+	process.Stops = stops(false, false, false)
+
+	var printed object
+	if err := json.Unmarshal([]byte(execute(t, process, "--no-mark", "--base", "none", "--json").stdout), &printed); err != nil {
+		t.Fatal(err)
+	}
+
+	var got []string
+
+	for _, each := range printed.Changes {
+		if each.Path == nil || each.When != "during_checks" || each.Text == "" {
+			t.Fatalf("%+v", each)
+		}
+
+		got = append(got, *each.Path+": "+each.Change)
+	}
+
+	want := []string{
+		".git/HEAD: other_commit", "a \"b\"\n: missing", "content: other_content", "kind: other_kind", "link: other_target",
+		"missing: missing", "plain: not_executable", "program: executable", "z1: missing", "z2: missing",
+	}
+	if !slices.Equal(got, want) || printed.ChangesOmitted != 3 {
+		t.Errorf("%q and %d more, want %q and 3", got, printed.ChangesOmitted, want)
+	}
+}
+
+func TestChangeWords(t *testing.T) {
+	t.Parallel()
+
+	for line, want := range map[string]string{
+		`"x" changed while womm read it`:                                   "changing",
+		`"x" can no longer be read: permission denied`:                     "unreadable",
+		"the clean copy itself can no longer be opened: permission denied": "unreadable",
+		`"x" is odd`: "other",
+	} {
+		var made object
+
+		made.addChanges("", []string{line})
+
+		if made.Changes[0].Change != want || (made.Changes[0].Path == nil) != (line[0] != '"') {
+			t.Errorf("%s: %+v, want %q", line, made.Changes[0], want)
+		}
 	}
 }
 
