@@ -128,7 +128,8 @@ func opened(t *testing.T, repo *gittest.Repo) *Store {
 
 // ready is opened for a test that is not about opening. The store is a copy of one
 // that Open made for another project, and what Open does for a store that is there
-// is done here without starting git. TestReadyIsWhatOpenGives compares the two.
+// is done here without starting git. TestReadyIsWhatOpenGives compares the two,
+// and TestOpenForUnusualProject opens the store for the projects that differ most.
 func (o *opening) ready(t *testing.T) *Store {
 	t.Helper()
 

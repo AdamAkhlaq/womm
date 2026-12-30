@@ -125,6 +125,71 @@ func TestStoreOfProjectWithUnusualPath(t *testing.T) {
 	}
 }
 
+var twoCommits = &template{make: func(repo *gittest.Repo) {
+	var made history
+
+	made.commit(writes("file", "new\n"), made.commit(writes("file", "old\n")))
+	made.makeIn(repo, nil)
+	checkOut(repo, gittest.Branch)
+}}
+
+// Most tests use ready, so only this one opens the store for such projects. What
+// is wrong with a commit is for Exact to say, and Open is not to look.
+func TestOpenForUnusualProject(t *testing.T) {
+	t.Parallel()
+
+	for name, test := range map[string]struct {
+		change func(t *testing.T, repo *gittest.Repo) *gittest.Repo
+		want   error
+	}{
+		"no commit": {want: ErrUnknownCommit, change: func(t *testing.T, _ *gittest.Repo) *gittest.Repo {
+			t.Helper()
+			empty, _ := emptyProjects["sha1"].copy(t)
+
+			return empty
+		}},
+		"shallow": {change: func(_ *testing.T, repo *gittest.Repo) *gittest.Repo { return repo.Clone("--depth=1") }},
+		"a file is missing": {want: ErrIncompleteCommit, change: func(t *testing.T, repo *gittest.Repo) *gittest.Repo {
+			t.Helper()
+			remove(t, objectPath(t, repo, "HEAD:file"))
+
+			return repo
+		}},
+		"an older commit is missing": {change: func(t *testing.T, repo *gittest.Repo) *gittest.Repo {
+			t.Helper()
+			remove(t, objectPath(t, repo, "HEAD^"))
+
+			return repo
+		}},
+		"a branch without its commit": {change: func(t *testing.T, repo *gittest.Repo) *gittest.Repo {
+			t.Helper()
+			write(t, filepath.Join(repo.Dir(), ".git", "refs", "heads", "gone"), strings.Repeat("1", sha1Length)+"\n")
+
+			return repo
+		}},
+		"a damaged index": {change: func(t *testing.T, repo *gittest.Repo) *gittest.Repo {
+			t.Helper()
+			write(t, filepath.Join(repo.Dir(), ".git", "index"), "damaged")
+
+			return repo
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			repo, commit := twoCommits.copy(t)
+			repo = test.change(t, repo)
+			store := prepared(t, repo, t.TempDir()).opened(t)
+
+			if test.want == nil {
+				assertExact(t, store, repo, commit)
+			} else if _, err := store.Exact(t.Context(), commit); !errors.Is(err, test.want) {
+				t.Errorf("error = %v, want %v", err, test.want)
+			}
+		})
+	}
+}
+
 func TestStoreAfterProjectMoved(t *testing.T) {
 	t.Parallel()
 
