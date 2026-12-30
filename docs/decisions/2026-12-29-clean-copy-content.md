@@ -10,14 +10,14 @@ git does not compare an object with its name when it checks it out. An object th
 
 What stays as it is, because womm cannot undo what git did to these files:
 
-- **A file with a filter that has a command,** such as git-crypt or Git LFS.
+- **A file with a filter that has a command,** such as git-crypt. A file for which the real Git LFS runs does not get this far, as the section on its pointers says.
 - **A file with a `working-tree-encoding` other than UTF-8,** whether git knows it or not.
 - **A file with `eol=crlf`, or with `text` and `core.eol=crlf`, that was committed with both CRLF and LF, or that git takes for binary.** Which of the CRLF on the disk were in the commit cannot be seen there. A rule that lets git look at the file first, as `core.autocrlf` and `text=auto` do, has no such case.
 - **A file with `ident` that was committed with an `$Id: ...$` written out,** or in which `$Id$` follows directly on `$` or `$I`. What git replaced cannot be seen on the disk either.
 
 For these four, `Create` compares the object that git stores with its name, as for every file, but it takes what it finds on the disk right after the checkout for what git wrote. So if a filter for another file, another program or a fault changes one of them in the moment between, womm tests the changed file and says nothing. **A check that changes one of them is noticed like any other,** because `Verify` compares every file with what `Create` found. Reading the stored files as well, with one `git cat-file --batch` for just those, would close the last two. It is possible later, and left out for now because only a file that nobody has normalised is in this state, and for nearly all of them `git add --renormalize .` ends it.
 
-**Apart from that, and from the open point below, the copy is the commit as git writes it,** so a run may record and mark a pass for it.
+**Apart from that, and from the open point below, the copy is the commit as git writes it,** so a run may record and mark a pass for it. What can happen to the copy during the run, and what `Verify` does not see of that, is in "After each check".
 
 ## What is compared
 
@@ -53,11 +53,14 @@ For these four, `Create` compares the object that git stores with its name, as f
 
 - **`Create` looks at the first 1,024 bytes of every file on the disk,** which is what Git LFS reads, whatever its attributes are. It refuses a pointer with the same `unsupported.ContentError`. A mark for UTF-16LE in front does not hide one.
 - **A longer file that only begins like a pointer is refused too,** such as a text about Git LFS whose first line is the address. That is the safe side, as for the shorter ones.
-- **If Git LFS is installed,** it replaces the pointers during the checkout, and the files are then those with a filter.
+- **If Git LFS is installed and runs for a file, `Create` refuses the copy today,** also for a commit without a pointer. `git lfs smudge` and `git lfs filter-process` write `[lfs] repositoryformatversion = 0` into the copy's `.git/config`, and womm takes any change to its own files there for damage. Seen with Git LFS 3.8.1 for a file with its real content under `filter=lfs`, an empty one, and a pointer behind many spaces whose content was there, also with `--skip` and with that setting already in the developer's or the project's configuration.
+  - **What the developer sees:** `".git/config": this is not as the checkout should have left it, although git reported no problem`, and the advice to correct or remove a filter that changed the copy. The message does not name Git LFS or its setting yet. It is loud and never a false pass, but such a project cannot use womm until this is solved.
+- **Pointers that are not seen:** one behind spaces and a mark other than that of UTF-16LE, and one in `ISO-2022-KR`, behind the escape that this encoding begins with. Both take deliberate editing, and Git LFS does not read a pointer behind the other marks either.
 
 ## Paths that are not in the commit
 
 - **`Create` refuses them** with `ErrAltered` and the first ten paths. git leaves none behind, so a filter made them, or a process that outlived an earlier run in the same folder. A pipe at `src/.gitattributes` made `git commit` in a check wait for ever.
+- **Hooks and other new files in the copy's `.git` are not looked at,** apart from links, special files and womm's own files there. A filter can leave some, and a git command in a check would run such a hook. Git LFS puts four into `.git/hooks`.
 - **An empty folder is refused too.** git cannot store one and leaves none, and a tool can act on the mere existence of a folder.
 - **womm looks last,** when no git command of its own is still to come. It follows no link, opens only folders, and looks at the context for each. Beyond the paths of the commit it gives up at 500,000 entries.
 - **A commit with a path inside 1,024 folders or more is refused** before womm makes anything, because womm could not remove such a copy again. A submodule counts as one folder more, because womm makes one for it.
