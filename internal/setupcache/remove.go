@@ -22,6 +22,54 @@ const (
 	maxMountLine = 1 << 20
 )
 
+// ErrNotRemoved means that Remove did nothing, and that the cache can be restored again.
+var ErrNotRemoved = errors.New("womm could not remove the setup cache, so a later run may restore it again")
+
+// Remove makes sure that no run restores the cache any more, and deletes it. It is for a
+// cache that turned out to be bad after it had been restored. There may be none.
+//
+// The cache first loses its name, which also happens when the context has ended. If that
+// fails, the error is ErrNotRemoved. Any other error means that no more than files that
+// nothing uses were left, which the next save deletes.
+//
+// Call it before the clean copy is removed. It looks at the copy, as Save and Restore do,
+// and if womm is killed between the two, the cache that has to go is gone already. Hold
+// the lock of the working folder.
+func (c *Cache) Remove(ctx context.Context) error {
+	folder, _, err := c.checkPlaces()
+	if err != nil {
+		return c.notRemoved(err)
+	}
+
+	caches, err := openTop(folder)
+	if err != nil {
+		return c.notRemoved(reason(err))
+	}
+	defer func() { _ = caches.Close() }()
+
+	doomed, err := takeAway(caches, c.Key)
+	if err != nil {
+		return c.notRemoved(err)
+	}
+
+	c.reached("name taken away")
+
+	err = c.delete(ctx, caches, doomed)
+
+	switch {
+	case err == nil:
+		return nil
+	case ctx.Err() != nil:
+		return fmt.Errorf("womm was stopped before it had deleted all of a setup cache: %w. No run restores it any more, and the next save deletes the rest", context.Cause(ctx))
+	default:
+		return fmt.Errorf("womm removed the setup cache and no run restores it any more, but files of it are left. In its folder %q: %w. The next save tries again. Make sure that nothing is mounted there and that you may write there", c.Folder, err)
+	}
+}
+
+func (c *Cache) notRemoved(err error) error {
+	return fmt.Errorf("%w: %w. If this happens again, make sure that nothing is mounted in %q, and remove that folder", ErrNotRemoved, err, c.Folder+"/"+c.Key)
+}
+
 func unfinishedName() string {
 	return unfinished + rand.Text()
 }

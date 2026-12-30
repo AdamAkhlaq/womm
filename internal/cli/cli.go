@@ -38,6 +38,7 @@ Usage:
 With --no-mark:
   --base <branch>    test the commit as merged into this branch of origin
   --base none        test the commit exactly as it is
+  --keep             keep the clean copy until the next run in this folder
 `
 
 // Main runs womm with the given arguments, without the program name, and
