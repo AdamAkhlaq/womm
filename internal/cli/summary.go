@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -11,8 +12,10 @@ import (
 	"time"
 
 	"github.com/AdamAkhlaq/womm/internal/engine"
+	"github.com/AdamAkhlaq/womm/internal/lock"
 	"github.com/AdamAkhlaq/womm/internal/run"
 	"github.com/AdamAkhlaq/womm/internal/runlog"
+	"github.com/AdamAkhlaq/womm/internal/storage"
 )
 
 // summary prints what a run does and what came of it. All of it is made visible,
@@ -79,66 +82,132 @@ func (s *summary) verdict(record *engine.Record, code int) {
 	s.print("Not marked: --no-mark was given\n")
 }
 
-// kept says what became of the clean copy that was to be kept. It is part of the
-// summary only if there is one.
-func (s *summary) kept(stderr io.Writer, outcome *run.Outcome) {
-	record := outcome.Record
-	if record == nil {
-		// If something is left, an error or a warning has said so.
-		if path, err := s.subject.Storage.CopyPath(); err == nil && standing(path) == "" {
+// kept says what is left at the path of the clean copy. After a run it is part of
+// the summary, and only if the copy was to be kept.
+func (s *summary) kept(stderr io.Writer, wanted bool, left *left) {
+	switch {
+	case left.early && left.what != "":
+		report(stderr, "%s\n", left)
+
+		return
+	case left.early:
+		if wanted && s.subject != nil {
 			report(stderr, "no clean copy was kept, because the run ended before its first command.\n")
 		}
 
 		return
-	}
-
-	switch left := leftAt(outcome); {
+	case !wanted:
+		return
 	case left.what == "":
 		s.print("No clean copy was kept: something moved or removed it. womm does not remove one that was moved\n")
 
 		return
 	case !left.isCopy:
 		s.print("%s\n", left)
+
+		return
 	case len(s.subject.Config.Copy) > 0:
 		s.print("Kept the clean copy, with the `copy` files and any secrets in them: %s\n", left.shown())
 	default:
 		s.print("Kept the clean copy: %s\n", left.shown())
 	}
 
-	s.print("The next run in this folder removes it\n")
+	s.print("%s\n", removedLater)
 }
 
-const aFolder = "a folder"
+const (
+	aFolder      = "a folder"
+	notSeen      = "which womm cannot look at"
+	removedLater = "The next run in this folder removes it"
+)
 
-// left is what is at the path of the clean copy after a run that was to keep it.
+// left is what is at the path of the clean copy when a run is over.
 type left struct {
 	path string
 	// what is empty if there is nothing.
 	what string
-	// isCopy is true if what is there passes for the clean copy.
+	// isCopy is true if what is there passes for the clean copy of this run.
 	isCopy bool
+	// early is true if the run ended before its first command. What is there is then
+	// from an earlier run, or what is left of an unfinished copy.
+	early bool
+	// unnoticed is true if something else is there and no comparison saw that.
+	unnoticed bool
 }
 
 // leftAt alone decides what passes for the clean copy, for every output. Another
 // folder does if no comparison of the files saw it, because nothing here can ask
 // whether the folder is still the one that womm made.
-func leftAt(outcome *run.Outcome) left {
-	what, record := standing(outcome.KeptCopy), outcome.Record
-
-	return left{
-		path: outcome.KeptCopy, what: what,
-		isCopy: what == aFolder && !isLost(record.Changed) && !isLost(record.ChangedAtEnd),
+func leftAt(path string, record *engine.Record) *left {
+	found := &left{path: path, what: standing(path), early: record == nil}
+	if record != nil {
+		replaced := isLost(record.Changed) || isLost(record.ChangedAtEnd)
+		found.isCopy = found.what == aFolder && !replaced
+		found.unnoticed = found.what != aFolder && !replaced
 	}
+
+	return found
+}
+
+// lookAtCopy looks at the path of the clean copy when a run is over. If the run
+// ended early, it says nothing about a folder that another run is using. Once womm
+// was told to stop, no git starts any more, so a path that needs one is not found.
+func lookAtCopy(ctx context.Context, process *Process, subject *run.Subject, outcome *run.Outcome) *left {
+	if outcome.Record != nil {
+		return leftAt(outcome.KeptCopy, outcome.Record)
+	}
+
+	var (
+		place *storage.Storage
+		err   error
+	)
+
+	_, held := errors.AsType[*lock.HeldError](outcome.Err)
+
+	switch {
+	case subject != nil:
+		place = subject.Storage
+	case held:
+		return leftAt("", nil)
+	default:
+		place, err = openStorage(ctx, process)
+	}
+
+	if err != nil {
+		return leftAt("", nil)
+	}
+
+	// Without a path there is nothing.
+	path, _ := place.CopyPath()
+
+	return leftAt(path, nil)
 }
 
 // shown returns the path so that nothing in it ends the line.
-func (l left) shown() string {
+func (l *left) shown() string {
 	return strings.NewReplacer("\n", "^J", "\t", "^I").Replace(l.path)
 }
 
-// String says what is there if it is not the clean copy.
-func (l left) String() string {
-	return fmt.Sprintf("Kept what is now in the place of the clean copy, %s: %s", l.what, l.shown())
+// String says what is there if it is not the clean copy of this run.
+func (l *left) String() string {
+	lines := []string{fmt.Sprintf("Kept what is now in the place of the clean copy, %s: %s", l.what, l.shown())}
+	if l.early {
+		lines[0] = fmt.Sprintf("something is in the place of the clean copy, %s: %s", l.what, l.shown())
+	}
+
+	switch {
+	case l.what == notSeen:
+	case l.early:
+		lines = append(lines, "It can hold the `copy` files of an earlier run and any secrets in them. The next run that gets as far as making its own copy removes it.")
+	default:
+		lines = append(lines, removedLater)
+	}
+
+	if l.unnoticed && l.what != notSeen {
+		lines = append(lines, "If something moved the clean copy, womm does not remove it where it is now")
+	}
+
+	return strings.Join(lines, "\n")
 }
 
 // standing says what is at a path, and nothing if that is nothing. It follows no
@@ -150,13 +219,15 @@ func standing(path string) string {
 	case errors.Is(err, fs.ErrNotExist):
 		return ""
 	case err != nil:
-		return "which womm cannot look at"
+		return notSeen
 	case info.IsDir():
 		return aFolder
 	case info.Mode()&fs.ModeSymlink != 0:
 		return "a link"
-	default:
+	case info.Mode().IsRegular():
 		return "a file"
+	default:
+		return "a special file"
 	}
 }
 

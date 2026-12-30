@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -16,17 +18,20 @@ import (
 	"github.com/AdamAkhlaq/womm/internal/base"
 	"github.com/AdamAkhlaq/womm/internal/engine"
 	"github.com/AdamAkhlaq/womm/internal/run"
+	"github.com/AdamAkhlaq/womm/internal/snapshot"
 )
 
-// objectVersion goes up when a field goes away or changes its meaning.
+// objectVersion goes up when a field goes away or changes its meaning, once a
+// release has had it.
 const objectVersion = 1
 
 // object is what --json prints. Every field is always there, and is null if it
 // does not apply. The note on the run command describes them.
 type object struct {
-	Version  int    `json:"version"`
-	Result   string `json:"result"`
-	ExitCode int    `json:"exit_code"`
+	Version     int    `json:"version"`
+	WommVersion string `json:"womm_version"`
+	Result      string `json:"result"`
+	ExitCode    int    `json:"exit_code"`
 	// Error is why the run came to no result.
 	Error           *string    `json:"error"`
 	Marked          bool       `json:"marked"`
@@ -37,56 +42,60 @@ type object struct {
 	Tested          *tested    `json:"tested"`
 	Commands        []command  `json:"commands"`
 	Changes         []change   `json:"changes"`
+	ChangesOmitted  int        `json:"changes_omitted"`
 	SetupCache      setupCache `json:"setup_cache"`
 	Warnings        []string   `json:"warnings"`
 	KeptCopy        *string    `json:"kept_copy"`
 }
 
 type tested struct {
-	Commit      string  `json:"commit"`
-	Branch      *string `json:"branch"`
-	Tree        string  `json:"tree"`
-	OwnFiles    bool    `json:"own_files"`
-	ExactReason *string `json:"exact_reason"`
-	Base        *string `json:"base"`
-	BaseCommit  *string `json:"base_commit"`
-	BaseStale   bool    `json:"base_stale"`
+	Commit           string  `json:"commit"`
+	Branch           *string `json:"branch"`
+	Tree             *string `json:"tree"`
+	OwnFiles         *bool   `json:"own_files"`
+	Base             *string `json:"base"`
+	BaseCommit       *string `json:"base_commit"`
+	BaseStale        *bool   `json:"base_stale"`
+	BaseUnusedReason *string `json:"base_unused_reason"`
 }
 
 type command struct {
-	Name      string  `json:"name"`
-	Kind      string  `json:"kind"`
-	Advisory  bool    `json:"advisory"`
-	State     string  `json:"state"`
-	ExitCode  *int    `json:"exit_code"`
-	Signal    *int    `json:"signal"`
-	BlockedBy *string `json:"blocked_by"`
-	Error     *string `json:"error"`
-	Started   *string `json:"started"`
-	Duration  *int64  `json:"duration_ms"`
-	HasLog    bool    `json:"has_log"`
+	Name     string `json:"name"`
+	Kind     string `json:"kind"`
+	Advisory bool   `json:"advisory"`
+	State    string `json:"state"`
+	ExitCode *int   `json:"exit_code"`
+	Signal   *int   `json:"signal"`
+	// SignalName is there because the numbers differ between systems.
+	SignalName *string `json:"signal_name"`
+	BlockedBy  *string `json:"blocked_by"`
+	Error      *string `json:"error"`
+	Started    *string `json:"started"`
+	Duration   *int64  `json:"duration_ms"`
+	HasLog     bool    `json:"has_log"`
 }
 
 type change struct {
-	When string `json:"when"`
-	What string `json:"what"`
+	// Path is nil for the clean copy as a whole.
+	Path   *string `json:"path"`
+	Change string  `json:"change"`
+	When   string  `json:"when"`
+	Text   string  `json:"text"`
 }
 
+// setupCache has nil for what was not tried.
 type setupCache struct {
+	Restored    *bool   `json:"restored"`
 	NotRestored *string `json:"not_restored_reason"`
+	Saved       *bool   `json:"saved"`
 	NotSaved    *string `json:"not_saved_reason"`
 }
 
 func (f *finished) object() *object {
 	outcome := f.outcome
 	made := &object{
-		Version: objectVersion, Result: resultName(f.code), ExitCode: f.code, NotMarkedReason: orNull("no_mark"), RunID: orNull(outcome.RunID),
-		Commands: []command{}, Changes: []change{}, Warnings: []string{},
-	}
-
-	err := outcome.Err
-	if f.subject != nil {
-		made.Tested = testedBy(f.subject)
+		Version: objectVersion, WommVersion: currentVersion(), Result: resultName(f.code), ExitCode: f.code, NotMarkedReason: orNull("no_mark"), RunID: orNull(outcome.RunID),
+		Commands: []command{}, Changes: []change{}, Warnings: []string{}, Tested: testedBy(f.subject, outcome.Err), Error: textOf(f.reason()),
 	}
 
 	for _, each := range notices(f.subject, outcome) {
@@ -95,30 +104,42 @@ func (f *finished) object() *object {
 		}
 	}
 
-	if record := outcome.Record; record != nil {
-		err = errors.Join(err, record.Err)
-		made.add(record)
-
-		switch left := leftAt(outcome); {
-		case left.isCopy:
-			made.KeptCopy = &left.path
-		case left.what != "":
-			made.Warnings = append(made.Warnings, left.String())
-		}
+	if outcome.Record != nil {
+		made.add(outcome.Record)
 	}
 
-	if f.cause != nil && (err == nil || cameFromStop(err)) {
-		err = fmt.Errorf("womm was stopped (%w)", f.cause)
+	switch {
+	case f.left.isCopy:
+		made.KeptCopy = &f.left.path
+	case f.left.what != "":
+		made.Warnings = append(made.Warnings, f.left.String())
 	}
-
-	made.Error = textOf(err)
 
 	return made
 }
 
+// reason is why the run came to no result, if it did not. An error that came from
+// the stop never hides another one.
+func (f *finished) reason() error {
+	errs := []error{f.outcome.Err}
+	if f.outcome.Record != nil {
+		errs = append(errs, f.outcome.Record.Err)
+	}
+
+	if f.cause == nil {
+		return errors.Join(errs...)
+	}
+
+	if err := errors.Join(slices.DeleteFunc(errs, cameFromStop)...); err != nil {
+		return err
+	}
+
+	return fmt.Errorf("womm was stopped (%w)", f.cause)
+}
+
 func (o *object) add(record *engine.Record) {
 	o.Started, o.Duration = utc(record.Started), milliseconds(record.Duration)
-	o.SetupCache = setupCache{orNull(record.Cache.NotRestored), orNull(record.Cache.NotSaved)}
+	o.SetupCache = setupCacheOf(record)
 
 	results := all(record)
 	for i := range results {
@@ -130,20 +151,35 @@ func (o *object) add(record *engine.Record) {
 		when = "before_checks"
 	}
 
-	for _, what := range record.Changed {
-		o.Changes = append(o.Changes, change{when, what})
+	o.addChanges(when, record.Changed)
+	o.addChanges("after_checks", record.ChangedAtEnd)
+}
+
+// setupCacheOf is the one place that says what became of the setup cache.
+func setupCacheOf(record *engine.Record) setupCache {
+	cache := &record.Cache
+	made := setupCache{NotRestored: orNull(cache.NotRestored), NotSaved: orNull(cache.NotSaved)}
+
+	switch {
+	case len(record.Setup) > 0 && record.Setup[0].State == engine.SetupRestored:
+		made.Restored = new(true)
+	case cache.NotRestored != "" || cache.Unusable:
+		made.Restored = new(false)
 	}
 
-	for _, what := range record.ChangedAtEnd {
-		o.Changes = append(o.Changes, change{"after_checks", what})
+	// Nothing in the record says yet that something was saved.
+	if cache.NotSaved != "" {
+		made.Saved = new(false)
 	}
+
+	return made
 }
 
 func commandOf(result *engine.Result) command {
 	kind, _, _ := strings.Cut(result.Command.String(), " ")
 	made := command{
 		Name: label(result.Command), Kind: kind, Advisory: result.Advisory, State: token(string(result.State)),
-		Signal: orNull(result.Signal), Error: textOf(result.Err), HasLog: result.Log != "",
+		Signal: orNull(result.Signal), SignalName: orNull(signalNames[syscall.Signal(result.Signal)]), Error: textOf(result.Err), HasLog: result.Log != "",
 	}
 
 	if result.State == engine.Blocked {
@@ -161,14 +197,38 @@ func commandOf(result *engine.Result) command {
 	return made
 }
 
-func testedBy(subject *run.Subject) *tested {
-	decision, snapshot := subject.Decision, subject.Snapshot
-	reasons := map[base.Reason]string{base.ReasonDetached: "detached", base.ReasonNoBase: "no_base", base.ReasonOnBase: "on_base"}
+// mergedCommits finds the commit and its base in the text of snapshot.ErrConflict,
+// which has no field for them.
+var mergedCommits = regexp.MustCompile(`merging commit ([0-9a-f]+) into base ([0-9a-f]+): `)
 
-	return &tested{
-		Commit: decision.Head.Commit, Branch: orNull(decision.Head.Branch), Tree: snapshot.Tree, OwnFiles: snapshot.OwnFiles,
-		ExactReason: orNull(reasons[decision.Reason]), Base: orNull(decision.Base), BaseCommit: orNull(snapshot.Base), BaseStale: subject.StaleBase != nil,
+// testedBy returns what was tested, or what an error says of what was to be. It
+// returns nil if that is nothing.
+func testedBy(subject *run.Subject, err error) *tested {
+	if subject != nil {
+		decision, taken := subject.Decision, &subject.Snapshot
+		reasons := map[base.Reason]string{base.ReasonDetached: "detached", base.ReasonNoBase: "no_base", base.ReasonOnBase: "on_base"}
+
+		return &tested{
+			Commit: decision.Head.Commit, Branch: orNull(decision.Head.Branch), Tree: &taken.Tree, OwnFiles: &taken.OwnFiles,
+			Base: orNull(decision.Base), BaseCommit: orNull(taken.Base), BaseStale: new(subject.StaleBase != nil), BaseUnusedReason: orNull(reasons[decision.Reason]),
+		}
 	}
+
+	if wrong, ok := errors.AsType[*run.ConfigError](err); ok {
+		return &tested{Commit: wrong.Head, Tree: orNull(wrong.Snapshot.Tree), OwnFiles: &wrong.Snapshot.OwnFiles, BaseCommit: orNull(wrong.Snapshot.Base)}
+	}
+
+	if wrong, ok := errors.AsType[*base.FileError](err); ok {
+		return &tested{Commit: wrong.Commit}
+	}
+
+	if errors.Is(err, snapshot.ErrConflict) {
+		if found := mergedCommits.FindStringSubmatch(err.Error()); found != nil {
+			return &tested{Commit: found[1], BaseCommit: &found[2]}
+		}
+	}
+
+	return nil
 }
 
 func resultName(code int) string {
