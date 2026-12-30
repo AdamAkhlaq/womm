@@ -35,7 +35,7 @@ func TestPlaceOfTheProjectIsTaken(t *testing.T) {
 		}, `"vendor"` + taken},
 		"folder, by a link that is not selected": {[]string{"vendor/*", "made"}, func(from string) error {
 			return errors.Join(os.Rename(from+"/vendor", from+"/moved"), os.Symlink("moved", from+"/vendor"))
-		}, `"vendor/own" belongs to the project, and womm did not find it under exactly that path`},
+		}, `"vendor/own" belongs to the project, and womm did not find it under exactly that path, so womm saves no cache and setup runs every time. Make sure that setup puts no link in the place of a folder above it, and that the project spells that folder the same everywhere, capitals included`},
 		"nothing that is selected": {[]string{"made", "vendor/"}, toFolder("cfg"), ""},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -63,6 +63,50 @@ func TestPlaceOfTheProjectIsTaken(t *testing.T) {
 				assertKeys(t, p.to)
 			}
 		})
+	}
+}
+
+// The advice is there for one path at a time, and this is the one that was found last.
+func TestTwoPlacesOfTheProjectAreTaken(t *testing.T) {
+	t.Parallel()
+
+	c, p := caching(t)
+	write(t, p.from+"/cfg", p.from+"/etc", p.from+"/made")
+	c.LeaveOut = append(c.LeaveOut, "cfg/own", "etc/own")
+	c.Entries = []string{"cfg", "etc", "made", "!*/own"}
+
+	c.transfer = func(chosen *choice) *transfer {
+		t := newTransfer(chosen)
+		list := t.readNames
+		t.readNames = func(folder *os.File) ([]string, error) {
+			names, err := list(folder)
+			slices.Sort(names)
+
+			return names, err
+		}
+
+		return t
+	}
+
+	saved, err := c.Save(t.Context())
+	if err != nil || !strings.HasPrefix(saved.Why, `"etc" belongs to the project`) {
+		t.Errorf("Save = %+v, %v, want that etc was replaced", saved, err)
+	}
+}
+
+func TestLongPathOfTheProjectIsShortened(t *testing.T) {
+	t.Parallel()
+
+	c, p := caching(t)
+	long := strings.Repeat("a", 200)
+	write(t, p.from+"/vendor/"+long, p.from+"/made")
+	c.LeaveOut = append(c.LeaveOut, "vendor/"+long)
+	c.Entries = []string{"vendor/*", "made"}
+	must(t, os.Rename(p.from+"/vendor", p.from+"/moved"), os.Symlink("moved", p.from+"/vendor"))
+
+	saved, err := c.Save(t.Context())
+	if err != nil || !strings.HasPrefix(saved.Why, `"vendor/aaa`) || !strings.Contains(saved.Why, "aaa...aaa") || !strings.Contains(saved.Why, "under exactly that path") {
+		t.Errorf("Save = %+v, %v, want a shortened path", saved, err)
 	}
 }
 

@@ -353,6 +353,34 @@ func (c *Cache) onDevice(device func(info fs.FileInfo) any) {
 	}
 }
 
+// Only the last two of the levels are really there, below the path of the others.
+func TestCacheThatIsTooDeep(t *testing.T) {
+	t.Parallel()
+
+	// The number is written out to notice a change of the limit.
+	const most = 1000
+
+	p := prepared(t)
+	must(t, os.MkdirAll(p.from+"/d/d", 0o700))
+
+	from, err := os.OpenRoot(p.from)
+	must(t, err)
+
+	defer func() { _ = from.Close() }()
+
+	info, err := from.Stat(".")
+	must(t, err)
+
+	for above, want := range map[int]error{most - 2: nil, most - 1: errTooDeep} {
+		i := &inspection{transfer: newTransfer(nil), ours: &choice{}}
+		i.onDevice = i.device(info)
+
+		if err := i.folder(t.Context(), from, nil, strings.Repeat("d/", above-1)+"d", info); !errors.Is(err, want) {
+			t.Errorf("error = %v for %d levels, want %v", err, above+2, want)
+		}
+	}
+}
+
 func TestCopyAndCachesOnTwoDevices(t *testing.T) {
 	t.Parallel()
 
