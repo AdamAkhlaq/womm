@@ -100,8 +100,8 @@ func (h *history) run(t *testing.T, store *Store, name string, passes bool) bool
 }
 
 // Runs in several folders begin, pass, fail and look at any time. Nobody ever finds the
-// pass of a run after a later one has begun, or after any
-// run that was going on at the same time has failed.
+// pass of a run after a later one has begun, or after any run that was going on at the same
+// time has failed.
 func TestManyRunsAtOnce(t *testing.T) {
 	t.Parallel()
 

@@ -2,6 +2,7 @@ package passes
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -309,7 +310,11 @@ func TestReplacedWhileItIsRead(t *testing.T) {
 			t.Parallel()
 
 			store, path := saved(t)
-			store.reached = func(string) { must(t, replace(path)) }
+			store.reached = func(point string) {
+				if point == "record looked at" {
+					must(t, replace(path))
+				}
+			}
 
 			want := "changed it at that moment"
 			if name == "by nothing" {
@@ -330,6 +335,9 @@ func TestStoreCannotBeUsed(t *testing.T) {
 			return errors.Join(os.RemoveAll(filepath.Dir(path)), os.WriteFile(filepath.Dir(path), nil, 0o600))
 		},
 		"file for the folder": func(path string) error { return errors.Join(os.RemoveAll(path), os.WriteFile(path, nil, 0o600)) },
+		"pipe for the store": func(path string) error {
+			return errors.Join(os.RemoveAll(filepath.Dir(path)), syscall.Mkfifo(filepath.Dir(path), 0o600))
+		},
 		"pipe for the folder": func(path string) error { return errors.Join(os.RemoveAll(path), syscall.Mkfifo(path, 0o600)) },
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -485,6 +493,211 @@ func TestEndWithoutAPassThatFails(t *testing.T) {
 	}
 }
 
+// After a failure that could not be saved, the attempt cannot save a pass either, whichever
+// of the two syncs fails.
+func TestNoPassAfterAFailureThatWasNotSaved(t *testing.T) {
+	t.Parallel()
+
+	for fails := range 2 {
+		store := New(t.TempDir())
+		attempt := begin(t, store, hash(t, "f"))
+		failure := result(t, hash(t, "f"))
+		failure.Passed = false
+		synced := 0
+
+		store.sync = func(*os.File) error {
+			synced++
+
+			if synced == fails+1 {
+				return errTest
+			}
+
+			return nil
+		}
+
+		if saved, err := attempt.Save(failure); saved || !errors.Is(err, errTest) {
+			t.Errorf("Save = %t, %v, want the error of sync %d", saved, err, fails)
+		}
+
+		if attempt.mark != noMark {
+			t.Errorf("the attempt still has a mark after sync %d failed", fails)
+		}
+
+		if save(t, attempt) {
+			t.Errorf("a pass was saved after sync %d failed", fails)
+		}
+
+		store.assertNone(t, hash(t, "f"), "no pass")
+
+		if entries, err := os.ReadDir(attempt.path); err != nil || len(entries) > 0 {
+			t.Errorf("%v is left (%v), want nothing", entries, err)
+		}
+	}
+}
+
+// A link in place of a fingerprint's folder is not followed, because womm deletes what it
+// finds there.
+func TestLinkForTheFolder(t *testing.T) {
+	t.Parallel()
+
+	failure := result(t, hash(t, "f"))
+	failure.Passed = false
+
+	calls := map[string]func(attempt *Attempt) error{
+		"Find": func(attempt *Attempt) error {
+			record, _, err := attempt.store.Find(attempt.of, now, day)
+			if record != nil {
+				t.Error("a pass was found behind a link")
+			}
+
+			return err
+		},
+		"Begin": func(attempt *Attempt) error {
+			_, err := attempt.store.Begin(attempt.of)
+
+			return err
+		},
+		"Save": func(attempt *Attempt) error {
+			_, err := attempt.Save(result(t, attempt.of))
+
+			return err
+		},
+		"Save of a failure": func(attempt *Attempt) error {
+			_, err := attempt.Save(failure)
+
+			return err
+		},
+		"Discard": (*Attempt).Discard,
+	}
+
+	// Each is made in the temporary folder that also has the store in it.
+	targets := map[string]string{
+		"outside": "canary", "inside the store": filepath.Join("passes", strings.Repeat("e", 64)), "the folder of all passes": "passes", "nowhere": "missing",
+	}
+
+	for call, do := range calls {
+		for name, place := range targets {
+			t.Run(call+" "+name, func(t *testing.T) {
+				t.Parallel()
+
+				top := t.TempDir()
+				store := New(filepath.Join(top, "passes"))
+				attempt := begin(t, store, hash(t, "f"))
+				target := filepath.Join(top, place)
+
+				if name != "nowhere" {
+					must(t, os.MkdirAll(filepath.Join(target, "empty"), 0o700))
+				}
+
+				// The folder with the mark is behind the link, as after a swap in the middle.
+				if name == "outside" || name == "inside the store" {
+					must(t, os.Rename(filepath.Join(attempt.path, attempt.mark), filepath.Join(target, attempt.mark)),
+						os.WriteFile(filepath.Join(target, passName), []byte("precious"), 0o600), os.WriteFile(filepath.Join(target, "notes.txt"), nil, 0o600))
+				}
+
+				must(t, os.RemoveAll(attempt.path), linkTo(target, attempt.path))
+				before := listing(t, top)
+
+				err := do(attempt)
+				assertAdvice(t, err)
+
+				if name != "nowhere" && (err == nil || !strings.Contains(err.Error(), "it is a link or a file")) {
+					t.Errorf("error = %v, want that it is a link", err)
+				}
+
+				if after := listing(t, top); !slices.Equal(before, after) {
+					t.Errorf("there is\n%q\nand there was\n%q", after, before)
+				}
+			})
+		}
+	}
+}
+
+// linkTo makes a relative link, because womm's own check has to refuse one that stays in the
+// store. Go refuses the others.
+func linkTo(target, path string) error {
+	leads, err := filepath.Rel(filepath.Dir(path), target)
+
+	return errors.Join(err, os.Symlink(leads, path))
+}
+
+// A pipe takes the place of the folder just after womm has looked, and womm does not wait.
+func TestPipeAtThatMoment(t *testing.T) {
+	t.Parallel()
+
+	store := New(t.TempDir())
+	attempt := begin(t, store, hash(t, "f"))
+
+	at(store, "folder looked at", func() { must(t, os.RemoveAll(attempt.path), syscall.Mkfifo(attempt.path, 0o600)) }, func() {
+		assertAdvice(t, attempt.Discard())
+	})
+}
+
+// The link takes the place of the folder just after womm has looked.
+func TestLinkAtThatMoment(t *testing.T) {
+	t.Parallel()
+
+	for _, name := range []string{"outside", "passes/inside"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			top := t.TempDir()
+			store := New(filepath.Join(top, "passes"))
+			attempt := begin(t, store, hash(t, "f"))
+			target := filepath.Join(top, name)
+			must(t, os.Mkdir(target, 0o700), os.WriteFile(filepath.Join(target, "notes.txt"), nil, 0o600))
+
+			at(store, "folder looked at", func() { must(t, os.RemoveAll(attempt.path), linkTo(target, attempt.path)) }, func() {
+				assertAdvice(t, attempt.Discard())
+			})
+
+			if _, err := os.Lstat(filepath.Join(target, "notes.txt")); err != nil {
+				t.Errorf("a file behind the link is gone: %v", err)
+			}
+		})
+	}
+}
+
+// listing returns every path below a folder, with the size of the files.
+func listing(t *testing.T, top string) []string {
+	t.Helper()
+
+	var found []string
+
+	must(t, filepath.WalkDir(top, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+
+		info, err := entry.Info()
+		if err == nil && info.Mode().IsRegular() {
+			path = fmt.Sprintf("%s: %d", path, info.Size())
+		}
+
+		found = append(found, path)
+
+		return err
+	}))
+
+	return found
+}
+
+// The folder of all passes may be a link, for a person who keeps it on another disk.
+func TestLinkForTheStore(t *testing.T) {
+	t.Parallel()
+
+	top := t.TempDir()
+	link := filepath.Join(top, "link")
+	must(t, os.Mkdir(filepath.Join(top, "real"), 0o700), os.Symlink("real", link))
+
+	store := New(link)
+	if !save(t, begin(t, store, hash(t, "f"))) {
+		t.Error("the pass was not saved")
+	}
+
+	store.assertFound(t, hash(t, "f"))
+}
+
 // On a full disk nothing can be written, and the pass has to go all the same.
 func TestFailureDeletesBeforeItWrites(t *testing.T) {
 	t.Parallel()
@@ -604,7 +817,7 @@ func TestMarksGoBeforeThePass(t *testing.T) {
 		return err == nil
 	}
 
-	want := map[string][2]bool{"own mark made": {true, true}, "marks listed": {true, true}, "marks removed": {false, true}, "pass removed": {false, false}}
+	want := map[string][2]bool{"folder looked at": {true, true}, "own mark made": {true, true}, "marks listed": {true, true}, "marks removed": {false, true}, "pass removed": {false, false}}
 	store.reached = func(point string) {
 		if got := [2]bool{there(another), there(path)}; got != want[point] {
 			t.Errorf("at %q, another mark and the pass are there: %v, want %v", point, got, want[point])
@@ -626,7 +839,7 @@ func TestEveryMeetingOfTwoAttempts(t *testing.T) {
 	beginning := points(probe, func() { first = begin(t, probe, of) })
 	saving := points(probe, func() { save(t, first) })
 
-	if !slices.Equal(beginning, []string{"own mark made", "marks listed", "marks removed", "pass removed"}) || !slices.Equal(saving, []string{"mark opened", "record written"}) {
+	if !slices.Equal(beginning, []string{"folder looked at", "own mark made", "marks listed", "marks removed", "pass removed"}) || !slices.Equal(saving, []string{"folder looked at", "mark opened", "record written"}) {
 		t.Fatalf("the points are %q and %q", beginning, saving)
 	}
 
@@ -700,7 +913,7 @@ func TestEndWithoutAPassMeetsASave(t *testing.T) {
 	first := begin(t, probe, of)
 
 	ending := points(probe, func() { must(t, first.Discard()) })
-	if !slices.Equal(ending, []string{"marks listed", "marks removed", "pass removed"}) {
+	if !slices.Equal(ending, []string{"folder looked at", "marks listed", "marks removed", "pass removed"}) {
 		t.Fatalf("the points are %q, and nothing may be written", ending)
 	}
 
@@ -716,7 +929,7 @@ func TestEndWithoutAPassMeetsASave(t *testing.T) {
 		}
 	}
 
-	for _, point := range []string{"mark opened", "record written"} {
+	for _, point := range []string{"folder looked at", "mark opened", "record written"} {
 		store := New(t.TempDir())
 		early, late := begin(t, store, of), begin(t, store, of)
 

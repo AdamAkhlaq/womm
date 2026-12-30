@@ -45,7 +45,7 @@ There is a pass, although a run that went on at the same time failed. Deleting o
 - **`Save` writes the record into the mark of its own attempt and renames that to `pass`.** If the attempt has lost the right, the mark is gone, and the writing or the renaming fails. `Save` then says that nothing was saved, which is no error. The mark is never made again for a pass.
 - **`Save` of a failed result,** which only an advisory check has, first does what `Discard` does.
 
-So a pass is there only if its attempt was the last to begin, and no attempt that overlapped with it has ended without a pass.
+So a pass is there only if its attempt was the last to begin, and no attempt that was still running when it began has ended without a pass.
 
 **One hole is left:** a run that is killed, or loses power, after its check has failed and before `Discard` leaves the pass of an attempt that began later. Nobody has recorded that failure anywhere. If the killed run was the last to begin, there is no pass, since `Begin` took the right from the others.
 
@@ -61,6 +61,8 @@ So a pass is there only if its attempt was the last to begin, and no attempt tha
 - **A folder of its own for each fingerprint** keeps the list short. A list that is read in several steps while others delete from the folder could leave out a file on some disks.
 
 This relies on what one system call does at once, and on nothing that a process remembers, so it is the same for goroutines and for processes. It holds for one computer, not for a cache folder on a network disk that two share.
+
+**The folder of a fingerprint must be a real folder,** because womm deletes what it finds there. A link in its place is an error of each call, wherever it leads, and nothing is read, made or deleted behind it. Each call looks again, so that also holds for a link that is put there between two calls of one attempt. `passes/` itself may be a link, for a person who keeps womm's folder on another disk.
 
 **What it costs:** of runs on the same inputs that overlap, only the last to begin is saved. If the earlier one passes, a later run cannot reuse that.
 

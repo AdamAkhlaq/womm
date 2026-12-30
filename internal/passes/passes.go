@@ -55,8 +55,9 @@ func New(folder string) *Store {
 }
 
 // Find returns the record of a check with this fingerprint that passed, less than maxAge
-// before now. The check may have had another name then. Otherwise the record is nil and the check has to run. Then why says the
-// reason, for the user, and there is no error: a record that cannot be used is no failure.
+// before now. The check may have had another name then. Otherwise the record is nil and the
+// check has to run. Then why says the reason, for the user, and there is no error: a record
+// that cannot be used is no failure.
 //
 // An error means that the store itself cannot be read, or a fault in womm.
 func (s *Store) Find(of fingerprint.Fingerprint, now time.Time, maxAge time.Duration) (found *Record, why string, err error) {
@@ -67,7 +68,7 @@ func (s *Store) Find(of fingerprint.Fingerprint, now time.Time, maxAge time.Dura
 		return nil, "", err
 	}
 
-	folder, err := openFolder(path)
+	folder, err := s.openFolder(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, none, nil
 	}
@@ -160,7 +161,7 @@ func (s *Store) Begin(of fingerprint.Fingerprint) (*Attempt, error) {
 	attempt := &Attempt{store: s, of: of, path: path}
 
 	if err := attempt.begin(); err != nil {
-		return nil, fmt.Errorf("womm did not run the check, because an old pass of it may still be there: %w", err)
+		return nil, fmt.Errorf("womm did not run the check, because it could not make sure that no old pass of it is left: %w", err)
 	}
 
 	return attempt, nil
@@ -170,11 +171,12 @@ func (s *Store) Begin(of fingerprint.Fingerprint) (*Attempt, error) {
 func (a *Attempt) begin() error {
 	a.mark = "run-" + rand.Text()
 
+	// This makes nothing behind a link that takes the place of the last folder.
 	if err := os.MkdirAll(a.path, folderMode); err != nil {
 		return cannot("write in", a.path, err)
 	}
 
-	folder, err := openFolder(a.path)
+	folder, err := a.store.openFolder(a.path)
 	if err != nil {
 		return cannot("read", a.path, err)
 	}
@@ -267,13 +269,20 @@ func (a *Attempt) Save(record *Record) (bool, error) {
 	}
 
 	if !record.Passed {
-		err = errors.Join(a.Discard(), a.begin())
+		err = a.Discard()
+		if err == nil {
+			err = a.begin()
+		}
+
 		if err != nil {
+			// A second try must not save a pass.
+			a.mark = noMark
+
 			return false, fmt.Errorf("womm did not save that the check %q failed, and a pass of it may still be there: %w", record.Name, err)
 		}
 	}
 
-	folder, err := openFolder(a.path)
+	folder, err := a.store.openFolder(a.path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
 	}
@@ -330,7 +339,7 @@ func (a *Attempt) publish(folder *os.Root, text []byte) error {
 func (a *Attempt) Discard() error {
 	a.mark = noMark
 
-	folder, err := openFolder(a.path)
+	folder, err := a.store.openFolder(a.path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
@@ -348,8 +357,48 @@ func (a *Attempt) Discard() error {
 	return nil
 }
 
-// openFolder ends the path with a dot, so that it fails, and does not wait, for a named pipe.
-func openFolder(path string) (*os.Root, error) { return os.OpenRoot(path + "/.") }
+// openFolder opens the folder of a fingerprint, and follows no link in its place, because
+// womm deletes what it finds there. The folder of all passes may be a link. The dots make it
+// fail, and not wait, for a named pipe.
+func (s *Store) openFolder(path string) (*os.Root, error) {
+	store, err := os.OpenRoot(filepath.Dir(path) + "/.")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = store.Close() }()
+
+	name := filepath.Base(path)
+
+	seen, err := store.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+
+	if !seen.IsDir() {
+		return nil, errors.New("it is a link or a file")
+	}
+
+	s.reached("folder looked at")
+
+	folder, err := store.OpenRoot(name + "/.")
+	if err != nil {
+		return nil, err
+	}
+
+	// A link may have taken its place since.
+	opened, err := folder.Stat(".")
+	if err == nil && !os.SameFile(seen, opened) {
+		err = errors.New("another program changed it at that moment")
+	}
+
+	if err != nil {
+		_ = folder.Close()
+
+		return nil, err
+	}
+
+	return folder, nil
+}
 
 func cannot(do, path string, err error) error {
 	return fmt.Errorf("womm cannot %s its folder %q: %w. Make sure that it is a folder in which you may read and write and that the disk is not full, or remove it, and womm makes it again", do, path, err)
