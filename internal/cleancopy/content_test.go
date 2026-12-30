@@ -93,6 +93,10 @@ func TestObjectWithOtherContent(t *testing.T) {
 
 				err := refused(t, source, tested, test.want)
 				assertSays(t, err, test.says, "hash mismatch")
+
+				if strings.Contains(err.Error(), "git itself may") {
+					t.Errorf("error = %v, want no word about git", err)
+				}
 			})
 		}
 	}
@@ -241,12 +245,16 @@ func TestWhatWasWritten(t *testing.T) {
 	made := created(t, sourceOf(t, repo), commit)
 	paths := strings.Split(repo.Git("ls-tree", "-r", "--name-only", commit), "\n")
 
+	// As long as this is open, no other folder can have its number.
+	_, err := made.top.Stat(".")
+	must(t, err)
+
 	// HEAD is recorded too.
 	if len(made.written) != len(paths)+1 {
 		t.Errorf("%d paths are recorded, want %d", len(made.written), len(paths)+1)
 	}
 
-	link := state{fs.ModeSymlink, repo.Git("rev-parse", commit+":link"), int64(len("src/deep"))}
+	link := state{mode: fs.ModeSymlink, hash: repo.Git("rev-parse", commit+":link"), size: int64(len("src/deep"))}
 	if got := made.written["link"]; got != link {
 		t.Errorf("the link is recorded as %v, want %v", got, link)
 	}
@@ -260,7 +268,7 @@ func TestWhatWasWritten(t *testing.T) {
 		info, err := os.Lstat(filepath.Join(made.Path(), paths[i]))
 		must(t, err)
 
-		if got := made.written[paths[i]]; got != (state{info.Mode() & 0o100, want, info.Size()}) {
+		if got := made.written[paths[i]]; got != (state{mode: info.Mode() & 0o100, hash: want, size: info.Size()}) {
 			t.Errorf("%s is recorded as %v, want %s and %v", paths[i], got, want, info.Mode())
 		}
 	}
@@ -701,6 +709,33 @@ func writeProgram(t *testing.T, path, content string) {
 	must(t, chmod(path, 0o700))
 }
 
+func TestOnlyGivenObjectsAreCompared(t *testing.T) {
+	t.Parallel()
+
+	repo, commit := inTwoVersions(t, "sha1")
+	repo.Git("commit-graph", "write", "--reachable")
+
+	source := sourceOf(t, repo)
+	entries, err := source.read(t.Context(), exact(t, source, commit))
+	must(t, err)
+
+	stored := repo.Git("ls-tree", "-r", "-t", "-l", "-z", commit)
+	file, parent, tested := objectFile(repo, commit+":a"), objectFile(repo, commit+"~1"), objectFile(repo, commit)
+
+	// An older commit is not looked for.
+	kept, err := os.ReadFile(objectFile(repo, commit+"~1"))
+	must(t, err, os.Remove(parent), confirmObjects(t.Context(), commit, source.Project, stored, entries))
+
+	// The commit is not blamed for a file.
+	must(t, os.Remove(file))
+	assertSays(t, confirmObjects(t.Context(), commit, source.Project, stored, entries), `"a", object `)
+
+	// Git reads the commit, although the graph has its parts as well.
+	must(t, os.Remove(tested))
+	write(t, tested, string(kept))
+	assertSays(t, confirmObjects(t.Context(), commit, source.Project, stored, entries), "the commit itself", "hash mismatch")
+}
+
 // Git can fail for a reason that has nothing to do with an object.
 func TestObjectsCannotBeCompared(t *testing.T) {
 	t.Parallel()
@@ -715,16 +750,22 @@ func TestObjectsCannotBeCompared(t *testing.T) {
 
 	for name, action := range map[string]string{
 		"once":      "[ -e '" + folder + "/failed' ] || { : >'" + folder + "/failed'; echo the reason >&2; exit 128; }",
+		"always":    "echo the reason >&2; exit 128",
 		"is killed": "kill -9 $$",
 	} {
 		writeProgram(t, folder+"/git", "#!/bin/sh\ncase \"$*\" in *--verify-objects*) "+action+" ;; esac\nexec '"+program+"' \"$@\"\n")
 
 		source := sourceIn(t, repo, t.TempDir(), path)
 
-		if name == "is killed" {
-			assertSays(t, refused(t, source, exact(t, source, plain.commit), ErrCrashed), "a newer one may work")
-		} else {
-			assertSays(t, refused(t, source, exact(t, source, plain.commit), ErrCheckout), "the reason")
+		tested := exact(t, source, plain.commit)
+
+		switch name {
+		case "is killed":
+			assertSays(t, refused(t, source, tested, ErrCrashed), "a newer one may work")
+		case "always":
+			assertSays(t, refused(t, source, tested, ErrDamaged), "the commit itself", "git itself may be what fails", "the reason")
+		default:
+			assertSays(t, refused(t, source, tested, ErrCheckout), "the reason")
 		}
 	}
 

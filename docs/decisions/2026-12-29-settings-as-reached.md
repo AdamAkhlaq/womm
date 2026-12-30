@@ -62,4 +62,3 @@ So a developer can get other settings below the top folder than in it. That is h
 ## Owed elsewhere
 
 - **`ErrMoved` is not a failed fetch.** `FetchBase` would take it for being offline and return the base it knows, marked as stale. `internal/snapshot`, or the part that prepares a run, has to treat it as an error of its own.
-- **`Create` in `internal/cleancopy`** has to set `Command.Stderr` for the checkout and return what a failed optional filter printed, so that the developer is warned.

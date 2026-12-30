@@ -87,6 +87,6 @@ The [setup fingerprint](2026-12-29-setup-fingerprint.md) must cover exactly what
 - **Signals:** the first cancels the context, and the second closes `StopNow`. That channel must not come from the run's own context. A third does nothing more, as the note on the [run command](2026-12-29-run-command.md) decides, although a file system that hangs can hold up even the second.
 - **`--wip`** is a further field of `Options`. `take` then reads HEAD itself, does not call `base.Resolve`, and records a snapshot of a third kind.
 - **`--keep`** is `TestOptions.Keep`. **`--only` and `--json`** change nothing here. They act on the `Config` and on what follows.
-- **Passes** take the files from `Snapshot.Tree` and their folder from `Storage`. None may be recorded before the gap is closed that the note on the [content of the clean copy](2026-12-29-clean-copy-content.md) names.
+- **Passes** take the files from `Snapshot.Tree` and their folder from `Storage`. The note on the [content of the clean copy](2026-12-29-clean-copy-content.md) says what a pass stands for.
 - **Marking** needs a snapshot of the kind `Exact`, taken again just before, and compares the trees itself, without trusting `OwnFiles`. A method of `Subject` can also look whether the lock file is still in its place, which needs one on `lock.Lock` first.
 - **`base.Resolve` reads the `womm.yml` at HEAD whole,** without a limit on its size. A limit belongs in `git.Repository.ReadFile`, for every caller.
