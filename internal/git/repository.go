@@ -116,7 +116,7 @@ func (g *Git) locateAtOnce(ctx context.Context, folder string) (*Repository, err
 	args := slices.Concat([]string{"rev-parse"}, folderFacts, []string{"--path-format=absolute"}, folderPaths)
 
 	output, err := g.Run(ctx, &Command{Dir: folder, Args: args})
-	if errors.Is(err, ErrStillRunning) {
+	if errors.Is(err, ErrStopped) || errors.Is(err, ErrStillRunning) {
 		return nil, fmt.Errorf("%q: %w", folder, err)
 	}
 

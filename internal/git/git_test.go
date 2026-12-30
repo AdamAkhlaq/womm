@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -43,6 +44,19 @@ func TestRunReportsFailure(t *testing.T) {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error = %q, want it to contain %q", err, want)
 		}
+	}
+}
+
+// Without the folder the error is misleading: the system names only git, as the
+// file that does not exist.
+func TestRunNamesFolderWhereGitDoesNotStart(t *testing.T) {
+	t.Parallel()
+
+	missing := filepath.Join(t.TempDir(), "missing")
+
+	_, err := find(t, gittest.Environ(t)).Run(t.Context(), &Command{Dir: missing, Args: []string{"version"}})
+	if want := fmt.Sprintf("could not run git version in %q: ", missing); !errors.Is(err, fs.ErrNotExist) || !strings.HasPrefix(err.Error(), want) {
+		t.Errorf("error = %v, want it to start with %s", err, want)
 	}
 }
 

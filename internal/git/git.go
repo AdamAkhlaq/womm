@@ -180,7 +180,8 @@ func (g *Git) Run(ctx context.Context, command *Command) ([]byte, error) {
 	if exit, ok := errors.AsType[*exec.ExitError](err); ok {
 		err = &CommandError{Args: args, ExitCode: exit.ExitCode(), Stderr: ending(ran.stderr)}
 	} else if err != nil {
-		err = fmt.Errorf("could not run %s: %w. Check that the folder exists and that git works there, then try again", name, err)
+		// The system says that a file is missing, also when it means the folder.
+		err = fmt.Errorf("could not run %s in %q: %w. Check that the folder exists and that git works there, then try again", name, cmp.Or(command.Dir, "."), err)
 	}
 
 	switch {
