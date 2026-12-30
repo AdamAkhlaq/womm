@@ -11,10 +11,11 @@ import (
 )
 
 var (
-	errChanged  = errors.New("another program changed it at that moment")
-	errTooDeep  = errors.New("there are too many folders inside each other")
-	errMounted  = errors.New("something is mounted there")
-	errInTheWay = errors.New("something is there already that setup did not make")
+	errChanged     = errors.New("another program changed it at that moment")
+	errTooDeep     = errors.New("there are too many folders inside each other")
+	errMounted     = errors.New("something is mounted there")
+	errInTheWay    = errors.New("something is there already that setup did not make")
+	errNotSelected = errors.New(`no entry in "cache" selects it`)
 )
 
 // failure is an error at one path of a tree, on the side that was read or the side
