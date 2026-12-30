@@ -586,6 +586,7 @@ func TestLayout(t *testing.T) {
 		{"PortsDir", "ports", storage.PortsDir, true},
 		{"SnapshotsPath", "v1/projects/" + project + "/git", storage.SnapshotsPath, false},
 		{"PassesDir", "v1/projects/" + project + "/passes", storage.PassesDir, true},
+		{"LastSeenDir", "v1/projects/" + project + "/last-seen", storage.LastSeenDir, true},
 		{"LogsDir", "v1/folders/" + folder + "/logs", storage.LogsDir, true},
 		{"SetupCachesDir", "v1/folders/" + folder + "/setup", storage.SetupCachesDir, true},
 	}
@@ -642,6 +643,7 @@ func TestWorktreesShareTheProjectOnly(t *testing.T) {
 
 	for name, pair := range map[string][2]func() (string, error){
 		"PassesDir":     {first.PassesDir, second.PassesDir},
+		"LastSeenDir":   {first.LastSeenDir, second.LastSeenDir},
 		"SnapshotsPath": {first.SnapshotsPath, second.SnapshotsPath},
 		"PortsDir":      {first.PortsDir, second.PortsDir},
 	} {
