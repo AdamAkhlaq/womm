@@ -1,0 +1,123 @@
+# What .github/workflows/ci.yml has to hold. The tests in this folder compare the two, so
+# that no check is weakened without a reviewer seeing it. Whoever changes a job there, such
+# as the grouping of the test steps, makes the same change here. Left out is what may
+# change alone: names, time limits, versions of actions and new jobs. The reasons are in
+# docs/decisions/2026-12-24-merge-gate.md and 2026-12-30-womm-on-itself.md.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  title:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go
+        with:
+          go-version-file: go.mod
+          cache: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          if ! title=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .title); then
+            echo "::error::The title of pull request $PR_NUMBER could not be read from the GitHub API, so it was not checked. The reason is in the log above. Re-run this job, and check githubstatus.com if it fails again."
+            exit 1
+          fi
+          PR_TITLE=$title go run ./internal/tools/prtitle
+
+  lint:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go
+        with:
+          go-version-file: go.mod
+      - run: go mod tidy -diff
+      - run: GOENV=off GOFLAGS= GOROOT= go test -count=1 ./internal/tools/cigate
+      - uses: golangci/golangci-lint-action
+        with:
+          version-file: .golangci-lint-version
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-26.04, macos-26-intel]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go
+        with:
+          go-version-file: go.mod
+      - run: go build ./...
+      - run: go test -race -shuffle=on -timeout 7m ./internal/setupcache
+      - if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          all=$(go list ./...)
+          others=$(grep -vxE 'github.com/AdamAkhlaq/womm/internal/(setupcache|snapshot|cleancopy)' <<< "$all" || true)
+          go test -race -shuffle=on -timeout 7m ${others:?no package is left to test}
+      - if: ${{ !cancelled() }}
+        run: go test -race -shuffle=on -timeout 7m ./internal/cleancopy
+      - if: ${{ !cancelled() }}
+        run: go test -race -shuffle=on -timeout 7m ./internal/snapshot
+
+  self:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go
+        with:
+          go-version-file: go.mod
+      - uses: golangci/golangci-lint-action
+        with:
+          version-file: .golangci-lint-version
+          install-only: true
+      - run: go build -o "$RUNNER_TEMP/womm" ./cmd/womm
+      - run: exec "$RUNNER_TEMP/womm" --no-mark --base none
+      - if: ${{ failure() || cancelled() }}
+        run: if [ -e "$RUNNER_TEMP/womm" ]; then "$RUNNER_TEMP/womm" logs; fi
+
+  required:
+    if: always()
+    needs: [title, lint, test, self]
+    runs-on: ubuntu-26.04
+    permissions: {}
+    steps:
+      - env:
+          EVENT: ${{ github.event_name }}
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq --exit-status --arg event "$EVENT" '
+            map_values(.result)
+            | ., (length > 0 and (to_entries | all(
+                .value == "success"
+                or (.key == "title" and .value == "skipped" and $event == "push")
+              )))
+          ' <<< "$NEEDS"
