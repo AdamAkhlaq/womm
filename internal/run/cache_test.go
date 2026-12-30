@@ -272,32 +272,50 @@ func TestCopyFileThatChanged(t *testing.T) {
 		"mv config/secret.env config/real && ln -s real config/secret.env",
 		"rm config/secret.env && mkdir config/secret.env",
 	} {
-		for _, hook := range []string{"setup-hook", "versions-hook"} {
-			c.put(t, hook, change)
+		c.put(t, "setup-hook", change)
 
-			outcome, started := c.run(t, t.Context(), 0)
-			if got := outcome.Record.Cache; !started || !strings.Contains(got.NotSaved, `"config/secret.env" `) || !strings.Contains(got.NotSaved, " as womm copied it") || len(got.Warnings) > 0 {
-				t.Errorf("%s, %s: setup started: %t, Cache = %+v", hook, change, started, got)
-			}
-
-			c.assertNoCache(t)
-			c.put(t, hook, ":")
+		outcome, started := c.run(t, t.Context(), 0)
+		if got := outcome.Record.Cache; !started || !strings.Contains(got.NotSaved, `"config/secret.env" is no longer as womm copied it`) || len(got.Warnings) > 0 {
+			t.Errorf("%s: setup started: %t, Cache = %+v", change, started, got)
 		}
+
+		c.assertNoCache(t)
 	}
 
+	c.put(t, "setup-hook", ":")
 	c.mustRun(t, "no change", true)
 }
 
-// spoils is a hook that changes a file of the commit once after there is a file spoil.
-const spoils = `if test -e "$SEEN/spoil"; then rm "$SEEN/spoil"; echo changed > config/tracked; : > "$SEEN/second"; fi`
+// spoiling changes a file of the commit once, as soon as something was restored next to
+// it. The hooks find a file second from then on.
+func (c *cached) spoiling(t *testing.T, ctx context.Context) context.Context { //nolint:revive // As in test.
+	t.Helper()
 
-// The files of the commit are not as they were after a restore. Nobody can tell that a
-// versions command did it, so the cache goes and everything begins again.
+	top := c.copyPath(t)
+	restored := filepath.Join(top, "modules", "made")
+
+	return &endsWhenThere{Context: ctx, path: restored, gone: restored, end: sync.OnceFunc(func() {
+		if err := errors.Join(os.WriteFile(filepath.Join(top, "config", "tracked"), []byte("changed\n"), 0o600), os.WriteFile(filepath.Join(c.seen, "second"), nil, 0o600)); err != nil {
+			t.Error(err)
+		}
+	})}
+}
+
+func (c *cached) copyPath(t *testing.T) string {
+	t.Helper()
+
+	subject := c.choose(t)
+	defer func() { _ = subject.Release() }()
+
+	return ask(t, subject.Storage.CopyPath)
+}
+
+// The files of the commit are not as they were after a restore, so the cache goes and
+// everything begins again.
 func TestCacheThatCannotBeUsed(t *testing.T) {
 	t.Parallel()
 
 	c := newCached(t)
-	c.put(t, "versions-hook", spoils)
 	c.mustRun(t, "first", true)
 
 	// Restore looks only at the record and at the content.
@@ -308,10 +326,9 @@ func TestCacheThatCannotBeUsed(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	c.put(t, "spoil", "")
 	c.progress = make(chan engine.Result, 20)
 
-	outcome, started := c.run(t, t.Context(), 0)
+	outcome, started := c.run(t, c.spoiling(t, t.Context()), 0)
 	assertWarnings(t, outcome, engine.ErrRestoreChanged)
 
 	if text := fmt.Sprint(outcome.Warnings); !strings.Contains(text, "config/tracked") || strings.Contains(text, "Run womm again") {
@@ -370,12 +387,7 @@ func TestCacheThatChangedMeanwhile(t *testing.T) {
 	folder := c.caches(t)
 	saved := filepath.Join(folder, cacheIn(t, folder).Name(), "content", "modules", "made")
 
-	subject := c.choose(t)
-	restored := filepath.Join(ask(t, subject.Storage.CopyPath), "modules", "made")
-
-	if err := subject.Release(); err != nil {
-		t.Fatal(err)
-	}
+	restored := filepath.Join(c.copyPath(t), "modules", "made")
 
 	c.put(t, "setup-hook", "exit 3")
 
@@ -398,26 +410,96 @@ func TestCacheThatChangedMeanwhile(t *testing.T) {
 	c.mustRun(t, "after that", true)
 }
 
-// The key covers what womm copied, and not what a versions command makes of it.
+// Setup could make something else of it, and put it back so that nothing shows later. So
+// nothing runs, and the cache is still good for the next run.
 func TestVersionsCommandThatChangesTheCopy(t *testing.T) {
+	t.Parallel()
+
+	for _, cache := range []bool{true, false} {
+		c := newCached(t)
+		if !cache {
+			c.commit(t, "womm.yml", "  cache: [modules]\n", "")
+		}
+
+		c.mustRun(t, "first", true)
+
+		for _, tt := range []struct{ change, want string }{
+			{"echo more >> lock", `"lock" has other content`},
+			{"chmod u+x lock", `"lock"`},
+			{"rm lock", `"lock" is missing`},
+			{"mv lock real && ln -s real lock", `"lock"`},
+			{"rm config/tracked && mkdir config/tracked", `"config/tracked"`},
+			{"echo more >> config/secret.env", `"config/secret.env" is no longer as womm copied it`},
+			{"printf TOKEN=hash > config/secret.env", `"config/secret.env" is no longer`},
+			{"chmod u+x config/secret.env", `"config/secret.env" is no longer`},
+			{"rm config/secret.env", `"config/secret.env" is no longer`},
+			{"mv config/secret.env config/real && ln -s real config/secret.env", `"config/secret.env" is no longer`},
+			{"rm config/secret.env && mkdir config/secret.env", `"config/secret.env" is no longer`},
+			{`cd .. && mv "$WOMM_ROOT" "$SEEN/moved" && cp -Rp "$SEEN/moved" "$WOMM_ROOT" && rm -r "$SEEN/moved"`, "the clean copy itself was removed or replaced"},
+		} {
+			c.put(t, "versions-hook", tt.change)
+
+			outcome, started := c.run(t, t.Context(), 4)
+			assertWarnings(t, outcome)
+
+			record := outcome.Record
+			if started || !errors.Is(record.Err, engine.ErrTouched) || !strings.Contains(record.Err.Error(), tt.want) || record.Changed != nil || fmt.Sprint(record.Cache) != fmt.Sprint(engine.CacheRecord{}) {
+				t.Errorf("%s: setup started: %t, record = %+v", tt.change, started, record)
+			}
+		}
+
+		// Something else is there, and nothing that womm made has changed.
+		for _, change := range []string{"echo > config/new", "echo > new"} {
+			c.put(t, "versions-hook", change)
+
+			outcome, started := c.run(t, t.Context(), 0)
+			assertWarnings(t, outcome)
+
+			if got := outcome.Record.Cache; !started || strings.Contains(got.NotRestored, "`versions` command") != cache || (got.NotSaved != "") != cache || got.Saved || len(got.Warnings) > 0 {
+				t.Errorf("%s: setup started: %t, Cache = %+v", change, started, got)
+			}
+		}
+
+		c.put(t, "versions-hook", ":")
+
+		if cache {
+			c.mustRun(t, "as before", false)
+		}
+	}
+}
+
+// Root may read everything.
+func TestCopyFileThatCannotBeCompared(t *testing.T) {
+	t.Parallel()
+
+	if os.Geteuid() == 0 && canReadAll(t) {
+		t.Skip("this needs a user whom permission bits stop")
+	}
+
+	c := newCached(t)
+	c.mustRun(t, "first", true)
+	c.put(t, "versions-hook", "chmod 0 config/secret.env")
+
+	outcome, started := c.run(t, t.Context(), 4)
+	if err := outcome.Record.Err; started || !errors.Is(err, engine.ErrTouched) || !errors.Is(err, fs.ErrPermission) || !strings.Contains(err.Error(), "`copy` files could not be compared") {
+		t.Errorf("setup started: %t, Err = %v", started, err)
+	}
+}
+
+// The commands run once more after a cache could not be used, and are looked at again.
+func TestVersionsCommandThatChangesTheSecondCopy(t *testing.T) {
 	t.Parallel()
 
 	c := newCached(t)
 	c.mustRun(t, "first", true)
+	c.put(t, "versions-hook", `if test -e "$SEEN/second"; then echo > lock; fi`)
 
-	for _, change := range []string{"echo more >> config/secret.env", "echo > config/new", "echo > new"} {
-		c.put(t, "versions-hook", change)
+	outcome, started := c.run(t, c.spoiling(t, t.Context()), 4)
+	assertWarnings(t, outcome, engine.ErrRestoreChanged)
 
-		outcome, started := c.run(t, t.Context(), 0)
-		assertWarnings(t, outcome)
-
-		if got := outcome.Record.Cache; !started || !strings.Contains(got.NotRestored, "`versions` command") || got.NotSaved == "" || got.Saved || len(got.Warnings) > 0 {
-			t.Errorf("%s: setup started: %t, Cache = %+v", change, started, got)
-		}
+	if started || !errors.Is(outcome.Record.Err, engine.ErrTouched) {
+		t.Errorf("setup started: %t, record = %+v", started, outcome.Record)
 	}
-
-	c.put(t, "versions-hook", ":")
-	c.mustRun(t, "as before", false)
 }
 
 // If the second setup fails, the run fails, and the cache that was bad is gone.
@@ -425,12 +507,10 @@ func TestSecondSetupFails(t *testing.T) {
 	t.Parallel()
 
 	c := newCached(t)
-	c.put(t, "versions-hook", spoils)
 	c.mustRun(t, "first", true)
-	c.put(t, "spoil", "")
 	c.put(t, "setup-hook", "exit 3")
 
-	outcome, started := c.run(t, t.Context(), 1)
+	outcome, started := c.run(t, c.spoiling(t, t.Context()), 1)
 	assertWarnings(t, outcome, engine.ErrRestoreChanged)
 	c.assertNoCache(t)
 
@@ -448,7 +528,6 @@ func TestCacheThatIsStuck(t *testing.T) {
 	}
 
 	c := newCached(t)
-	c.put(t, "versions-hook", spoils)
 	c.mustRun(t, "first", true)
 
 	folder := c.caches(t)
@@ -473,11 +552,11 @@ func TestCacheThatIsStuck(t *testing.T) {
 
 	c.mustRun(t, "after half a restore", false)
 
-	c.put(t, "spoil", "")
+	ctx := c.spoiling(t, t.Context())
 	chmod(folder, 0o500)
 	t.Cleanup(func() { _ = os.Chmod(folder, 0o700) }) //nolint:gosec // The test's own folder can now be removed.
 
-	outcome, _ = c.run(t, t.Context(), 0)
+	outcome, _ = c.run(t, ctx, 0)
 	assertWarnings(t, outcome, setupcache.ErrNotRemoved, engine.ErrRestoreChanged)
 
 	if text := outcome.Warnings[0].Error(); !strings.Contains(text, name) {
@@ -509,7 +588,6 @@ func TestStoppedAfterACacheWasUnusable(t *testing.T) {
 	c := newCached(t)
 	started := c.pipe(t, "again")
 	wait := fmt.Sprintf(waits, "again")
-	c.put(t, "versions-hook", spoils)
 	c.useStandIn(t, " read-tree ", "if test -e '"+c.seen+"/hold' && test -e '"+c.seen+"/second'; then "+
 		fmt.Sprintf("%s='%s' %s='%s' exec '%s'", startedVariable, started, finishedVariable, started+".finished", c.helper())+"; fi")
 	// The stand-in leaves only git's own environment.
@@ -517,7 +595,6 @@ func TestStoppedAfterACacheWasUnusable(t *testing.T) {
 
 	for _, inSetup := range []bool{false, true} {
 		c.mustRun(t, "first", true)
-		c.put(t, "spoil", "")
 
 		if inSetup {
 			c.put(t, "setup-hook", wait)
@@ -533,7 +610,7 @@ func TestStoppedAfterACacheWasUnusable(t *testing.T) {
 			}
 		}()
 
-		outcome, _ := c.run(t, ctx, 130)
+		outcome, _ := c.run(t, c.spoiling(t, ctx), 130)
 		cancel(nil)
 		assertWarnings(t, outcome, engine.ErrRestoreChanged)
 		c.assertNoCache(t)
@@ -555,10 +632,8 @@ func TestKeptWithACache(t *testing.T) {
 	t.Parallel()
 
 	c := newCached(t)
-	c.put(t, "versions-hook", spoils)
 	c.put(t, "setup-hook", `mkdir modules/z && touch modules/z/1 modules/z/2; test ! -e "$SEEN/second" || echo again >> modules/made`)
 	c.mustRun(t, "first", true)
-	c.put(t, "spoil", "")
 
 	kept := func(ctx context.Context, wantCode int) *run.Outcome {
 		t.Helper()
@@ -577,7 +652,7 @@ func TestKeptWithACache(t *testing.T) {
 	}
 
 	// The check compares what setup made, so it fails too.
-	outcome := kept(t.Context(), 1)
+	outcome := kept(c.spoiling(t, t.Context()), 1)
 	assertWarnings(t, outcome, engine.ErrRestoreChanged)
 
 	for name, want := range map[string]string{"config/tracked": "one\n", "modules/made": "one\nagain\n"} {

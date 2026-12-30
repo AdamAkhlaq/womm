@@ -132,7 +132,7 @@ func (s *Subject) runIn(ctx context.Context, options *TestOptions, outcome *Outc
 	folder := cache.made.folder
 	input := engine.Input{
 		Config: s.Config, Root: folder.Path(), Commit: s.Snapshot.Commit,
-		Verify: folder.Verify, StopNow: s.stopNow, Progress: options.Progress,
+		Verify: folder.Verify, Untouched: cache.made.untouched, StopNow: s.stopNow, Progress: options.Progress,
 	}
 
 	var err error

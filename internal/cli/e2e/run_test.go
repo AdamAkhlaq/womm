@@ -522,8 +522,8 @@ func TestStoppedRun(t *testing.T) {
 	assertGone(t, h.folder)
 }
 
-// The first run saves what setup made, and the second reuses it. The third finds a
-// changed file after the restore, which is not its fault, and begins again.
+// The first run saves what setup made, and the second reuses it. The third
+// cannot write all of it, and begins again.
 func TestSetupCache(t *testing.T) {
 	t.Parallel()
 
@@ -531,8 +531,8 @@ func TestSetupCache(t *testing.T) {
 	seen := gittest.TempDir(t)
 	repo.Write("lock", "one\n")
 	repo.Write("womm.yml", "version: 1\nbase: none\nenv: {set: {SEEN: '"+seen+"'}}\n"+
-		"versions: ['if test -e \"$SEEN/spoil\"; then rm \"$SEEN/spoil\"; echo >> lock; fi']\n"+
-		"setup: {run: 'echo x >> \"$SEEN/starts\"; mkdir modules; cp lock modules', files: [lock], cache: [modules]}\n"+
+		"versions: ['true']\n"+
+		"setup: {run: 'echo x >> \"$SEEN/starts\"; mkdir modules; cp lock modules; test -e \"$SEEN/small\" || "+large+"', files: [lock], cache: [modules]}\n"+
 		"checks: [{name: unit, run: cmp lock modules/lock}]\n")
 	repo.Commit("first")
 
@@ -554,16 +554,20 @@ func TestSetupCache(t *testing.T) {
 		{
 			"spoiled", asks + "  setup could not be reused, so womm begins again\n" + versions + ran + check + saved +
 				"\nsetup was not reused: what was saved could not be used, as a warning says.\n" + passed,
-			"womm: warning: womm could not use what it had saved of an earlier setup, so it began again in a new clean copy and without it: after the saved setup had been restored, files of the commit were not as they were, so womm ran nothing on them:\n\"lock\" has other content\nIf a `versions` command changes them, correct that command.\n", 2,
+			"file too large", 2,
 		},
 	} {
+		cmd := womm(t, repo, "--no-mark")
+
 		if tt.name == "spoiled" {
-			if err := os.WriteFile(filepath.Join(seen, "spoil"), nil, 0o600); err != nil {
+			if err := os.WriteFile(filepath.Join(seen, "small"), nil, 0o600); err != nil {
 				t.Fatal(err)
 			}
+
+			limitFiles(cmd)
 		}
 
-		got := finish(t, womm(t, repo, "--no-mark"))
+		got := finish(t, cmd)
 		_, got.stdout, _ = strings.Cut(got.stdout, "\n\n")
 
 		t.Log(tt.name)
@@ -589,6 +593,17 @@ func TestSetupCache(t *testing.T) {
 	}
 }
 
+// large is a command that makes a file that limitFiles does not let womm restore.
+const large = "head -c 2000000 /dev/zero > modules/large"
+
+// limitFiles lets the command and all that it starts write no file of more than
+// 512,000 or 1,024,000 bytes, as the shell counts. That holds for root too, unlike
+// permission bits.
+func limitFiles(cmd *exec.Cmd) {
+	cmd.Args = append([]string{"sh", "-c", `ulimit -f 1000 && exec "$0" "$@"`, cmd.Path}, cmd.Args[1:]...)
+	cmd.Path = "/bin/sh"
+}
+
 // Between the two attempts a file that the second copy needs goes away.
 func TestSecondCopyCannotBeMade(t *testing.T) {
 	t.Parallel()
@@ -601,8 +616,8 @@ func TestSecondCopyCannotBeMade(t *testing.T) {
 	repo.Write("secret", "hush\n")
 	repo.Write("lock", "one\n")
 	repo.Write("womm.yml", "version: 1\nbase: none\ncopy: [secret]\n"+
-		"versions: ['if test -e \""+spoil+"\"; then rm \""+secret+"\"; echo >> lock; fi']\n"+
-		"setup: {run: 'mkdir modules; cp lock modules', files: [lock], cache: [modules]}\n"+
+		"versions: ['if test -e \""+spoil+"\"; then rm \""+secret+"\"; fi']\n"+
+		"setup: {run: 'mkdir modules; "+large+"', files: [lock], cache: [modules]}\n"+
 		"checks: [{name: unit, run: 'true'}]\n")
 	repo.Commit("first")
 
@@ -614,7 +629,10 @@ func TestSecondCopyCannotBeMade(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got := finish(t, womm(t, repo, "--no-mark", "--keep"))
+	cmd := womm(t, repo, "--no-mark", "--keep")
+	limitFiles(cmd)
+
+	got := finish(t, cmd)
 	if got.code != 4 || !strings.HasSuffix(got.stdout, "  setup could not be reused, so womm begins again\n") || strings.Contains(got.stderr, "something is in the place") {
 		t.Errorf("%+v", got)
 	}
@@ -622,6 +640,51 @@ func TestSecondCopyCannotBeMade(t *testing.T) {
 	for _, want := range []string{"womm: warning: womm could not use what it had saved", "this `copy` file does not exist", "\nwomm: no clean copy was kept, because the run ended before a command could run in it.\n"} {
 		if !strings.Contains(got.stderr, want) {
 			t.Errorf("standard error %q, want %q", got.stderr, want)
+		}
+	}
+}
+
+// Setup uses what a versions command wrote into a file of the commit, and puts the file
+// back. A check would then pass that fails for the commit, and a cache would keep that.
+func TestVersionsCommandThatChangesFiles(t *testing.T) {
+	t.Parallel()
+
+	for _, cache := range []string{"", ", cache: [mod]"} {
+		repo := gittest.New(t)
+		flag := filepath.Join(gittest.TempDir(t), "flag")
+		repo.Write("src/a", "bad\n")
+		repo.Write("lock", "one\n")
+		repo.Write("womm.yml", "version: 1\nbase: none\n"+
+			"versions: ['if test -f \""+flag+"\"; then echo good > src/a; fi; echo v1']\n"+
+			"setup: {run: 'mkdir -p mod && cp src/a mod/x && git checkout -q -- src/a', files: [lock, src/a]"+cache+"}\n"+
+			"checks: [{name: unit, run: grep -q good mod/x}]\nafter: [exit 1]\n")
+		hash := repo.Commit("first")[:7]
+
+		if err := os.WriteFile(flag, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		const (
+			never = "not started, because files changed or could not be compared\n"
+			text  = "after the `versions` commands, the clean copy was no longer as womm had made it, so womm ran nothing else in it:\n\"src/a\" has other content\nCorrect the `versions` command that does this. It may change neither files of the commit nor `copy` files."
+		)
+
+		finish(t, womm(t, repo, "--no-mark")).assert(t, 4, "womm  main @ "+hash+"  (the base is none)\n\n"+
+			"  versions command 1 started\n  versions command 1 ended: 0s\n\n"+
+			"  ✓ versions command 1   0s\n  - setup                "+never+"  - unit                 "+never+"  - after command 1      "+never+
+			"\nNothing ran after the `versions` commands, because womm did not find the clean copy as it had made it\n"+notMarked, "womm: "+text+"\n")
+
+		if object := finish(t, womm(t, repo, "--no-mark", "--json")).object(t); object.ExitCode != 4 || object.Result != "could_not_run" || object.Error != text {
+			t.Errorf("%+v, want %q", object, text)
+		}
+
+		if err := os.Remove(flag); err != nil {
+			t.Fatal(err)
+		}
+
+		// This is what the commit is worth.
+		if got := finish(t, womm(t, repo, "--no-mark")); got.code != 1 {
+			t.Errorf("without the change: %+v", got)
 		}
 	}
 }

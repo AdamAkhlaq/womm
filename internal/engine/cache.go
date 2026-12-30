@@ -12,10 +12,9 @@ import (
 	"github.com/AdamAkhlaq/womm/internal/schedule"
 )
 
-// ErrRestoreChanged is in the Err of setup when files of the commit were not as they
-// were after a restore. Nobody can tell whether the restore did it or a versions
-// command, so the same cache must never be restored any more.
-var ErrRestoreChanged = errors.New("after the saved setup had been restored, files of the commit were not as they were")
+// ErrRestoreChanged is in the Err of setup when a restore changed files of the
+// commit. The same cache would do so again, and must never be restored any more.
+var ErrRestoreChanged = errors.New("restoring the saved setup changed files of the commit")
 
 // Cache keeps what setup made for a later run. Its methods are called at most once
 // in a run, when nothing else runs in Root. As with Verify, each must return soon
@@ -115,11 +114,11 @@ func (r *run) restore(ctx context.Context) bool {
 // project did nothing wrong then, so they are not in Record.Changed. If Verify only
 // says that it was stopped, the files are not verified and there is no error.
 func (r *run) verifyRestored(ctx context.Context) (verified bool, err error) {
-	changed, verified, err := r.ask(ctx)
+	changed, verified, err := r.ask(ctx, r.Verify)
 
 	switch {
 	case len(changed) > 0:
-		problem := fmt.Errorf("%w, so womm ran nothing on them:\n%s\nIf a `versions` command changes them, correct that command", ErrRestoreChanged, strings.Join(changed, "\n"))
+		problem := fmt.Errorf("%w, so womm ran nothing on them:\n%s", ErrRestoreChanged, strings.Join(changed, "\n"))
 		if err != nil {
 			problem = fmt.Errorf("%w\nBesides that, not everything could be compared: %w", problem, err)
 		}
