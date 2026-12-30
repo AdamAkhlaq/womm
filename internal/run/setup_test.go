@@ -117,8 +117,13 @@ func (s *sources) input() (*fingerprint.SetupInput, error) {
 		return nil, err
 	}
 
-	for i := range files {
-		files[i].Written = s.written[files[i].Path]
+	files, err = withContent(files, func(path string) (string, bool) {
+		hash, known := s.written[path]
+
+		return hash, known
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	env, err := runenv.New(s.shell, s.config.Env, nil, s.run)
@@ -230,6 +235,27 @@ func TestSetupInputOfThisMachine(t *testing.T) {
 
 	if _, err := missing.input(); err == nil {
 		t.Error("without any output there is an input")
+	}
+}
+
+func TestWithContent(t *testing.T) {
+	t.Parallel()
+
+	files := fingerprint.Files{{Path: "a", Mode: "100644", Hash: "1"}, {Path: "module", Mode: "160000", Hash: "2"}}
+	before := slices.Clone(files)
+
+	got, err := withContent(files, func(path string) (string, bool) { return map[string]string{"a": "3"}[path], true })
+	if want := (fingerprint.Files{{Path: "a", Mode: "100644", Hash: "1", Written: "3"}, before[1]}); err != nil || !slices.Equal(got, want) {
+		t.Errorf("withContent = %v, %v, want %v", got, err, want)
+	}
+
+	if !slices.Equal(files, before) {
+		t.Errorf("the files of the caller became %v", files)
+	}
+
+	got, err = withContent(files, func(path string) (string, bool) { return "", path == "a" })
+	if got != nil || err == nil || ExitCode(err) != ExitCouldNotRun || !strings.Contains(err.Error(), `"module"`) || !strings.Contains(err.Error(), "please report it") {
+		t.Errorf("withContent = %v, %v, want an error that names the module", got, err)
 	}
 }
 

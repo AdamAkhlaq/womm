@@ -265,6 +265,64 @@ func TestWhatWasWritten(t *testing.T) {
 	}
 }
 
+// Each file is named by the bytes that commands read, and not by those that git stores.
+func TestWritten(t *testing.T) {
+	t.Parallel()
+
+	for _, format := range []string{"sha1", "sha256"} {
+		t.Run(format, func(t *testing.T) {
+			t.Parallel()
+
+			repo, commit := committed(t, map[string]string{
+				".gitattributes": "*.id ident\n*.crlf text eol=crlf\n*.upper filter=upper\n*.latin working-tree-encoding=ISO-8859-1\n",
+				"plain":          "one\n", "a.id": "$Id$\n", "a.crlf": "one\ntwo\n", "a.upper": "one\n", "a.latin": "caf\u00e9\n",
+			}, "--object-format="+format)
+			configure(t, repo, "[filter \"upper\"]\n\tsmudge = tr a-z A-Z\n")
+
+			nameOf := func(content string) string {
+				return repo.GitInput([]byte(content), "hash-object", "-w", "--stdin")
+			}
+
+			repo.Git("read-tree", commit)
+			repo.Git("update-index", "--add", "--cacheinfo", "120000,"+nameOf("a.id")+",link", "--cacheinfo", "160000,"+commit+",module")
+			commit = repo.Git("commit-tree", "-p", commit, "-m", "more", repo.Git("write-tree"))
+
+			made := created(t, sourceOf(t, repo), commit)
+
+			// What commands change does not show.
+			write(t, filepath.Join(made.Path(), "plain"), "changed\n")
+
+			for path, content := range map[string]string{
+				"plain": "one\n", "link": "a.id",
+				"a.id": "$Id: " + nameOf("$Id$\n") + " $\n", "a.crlf": "one\r\ntwo\r\n", "a.upper": "ONE\n", "a.latin": "caf\xe9\n",
+			} {
+				assertWritten(t, made, path, nameOf(content), true)
+
+				converted := strings.HasPrefix(path, "a.")
+				if stored := repo.Git("rev-parse", commit+":"+path); (stored != nameOf(content)) != converted {
+					t.Errorf("git stores %s for %q, which is to be converted: %t", stored, path, converted)
+				}
+			}
+
+			assertWritten(t, made, "module", "", true)
+
+			for _, path := range []string{"", "other", "PLAIN", "./plain", "module/a", ".git", headFile} {
+				assertWritten(t, made, path, "", false)
+			}
+		})
+	}
+
+	assertWritten(t, newCopy("/copy"), "plain", "", false)
+}
+
+func assertWritten(t *testing.T, made *Copy, path, want string, isKnown bool) {
+	t.Helper()
+
+	if got, known := made.Written(path); got != want || known != isKnown {
+		t.Errorf("Written(%q) = %q, %t, want %q, %t", path, got, known, want, isKnown)
+	}
+}
+
 // Git itself says which files of text it writes with other line endings.
 func TestWritesCRLF(t *testing.T) {
 	t.Parallel()

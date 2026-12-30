@@ -20,6 +20,7 @@ import (
 	"github.com/AdamAkhlaq/womm/internal/config"
 	"github.com/AdamAkhlaq/womm/internal/copyfiles"
 	"github.com/AdamAkhlaq/womm/internal/engine"
+	"github.com/AdamAkhlaq/womm/internal/fingerprint"
 	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/gittest"
 	"github.com/AdamAkhlaq/womm/internal/lock"
@@ -371,9 +372,22 @@ func (c *commands) assertSources(t *testing.T, subject *run.Subject) {
 		t.Errorf("SetupFiles = %+v, %v, want the file see", files, err)
 	}
 
-	copied, err := run.Copied(t.Context(), subject)
+	// Setup would read other bytes, though nothing in the commit says so.
+	attributes := c.repo.Git("rev-parse", "--path-format=absolute", "--git-path", "info/attributes")
+	if err = errors.Join(os.MkdirAll(filepath.Dir(attributes), 0o700), os.WriteFile(attributes, []byte("see text eol=crlf\n"), 0o600)); err != nil {
+		t.Fatal(err)
+	}
+
+	content := strings.ReplaceAll(c.repo.Git("cat-file", "blob", "HEAD:see")+"\n", "\n", "\r\n")
+	want := fingerprint.Files{{Path: "see", Mode: "100644", Hash: files[0].Hash, Written: c.repo.GitInput([]byte(content), "hash-object", "--stdin")}}
+
+	files, copied, err := run.Prepared(t.Context(), subject, files)
+	if !slices.Equal(files, want) {
+		t.Errorf("the files are %+v, want %+v", files, want)
+	}
+
 	if want := map[string][sha256.Size]byte{secretFile: sha256.Sum256([]byte(secret))}; err != nil || !maps.Equal(copied, want) {
-		t.Errorf("Copied = %v, %v, want %v", copied, err, want)
+		t.Errorf("Prepared = %v, %v, want %v", copied, err, want)
 	}
 }
 
