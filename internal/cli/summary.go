@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -81,25 +83,54 @@ func (s *summary) verdict(record *engine.Record, code int) {
 // summary only if there is one.
 func (s *summary) kept(stderr io.Writer, outcome *run.Outcome) {
 	record := outcome.Record
-
-	switch {
-	case record == nil:
-		report(stderr, "no clean copy was kept, because the run ended before its first command.\n")
+	if record == nil {
+		// If something is left, an error or a warning has said so.
+		if path, err := s.subject.Storage.CopyPath(); err == nil && standing(path) == "" {
+			report(stderr, "no clean copy was kept, because the run ended before its first command.\n")
+		}
 
 		return
-	case outcome.KeptCopy == "":
+	}
+
+	what := standing(outcome.KeptCopy)
+	// Otherwise it could end the line.
+	path := strings.NewReplacer("\n", "^J", "\t", "^I").Replace(outcome.KeptCopy)
+
+	switch {
+	case what == "":
 		s.print("No clean copy was kept: something moved or removed it. womm does not remove one that was moved\n")
 
 		return
-	case isLost(record.Changed) || isLost(record.ChangedAtEnd):
-		s.print("Kept what is now in the place of the clean copy: %s\n", outcome.KeptCopy)
+	case what != aFolder || isLost(record.Changed) || isLost(record.ChangedAtEnd):
+		s.print("Kept what is now in the place of the clean copy, %s: %s\n", what, path)
 	case len(s.subject.Config.Copy) > 0:
-		s.print("Kept the clean copy, with the `copy` files and any secrets in them: %s\n", outcome.KeptCopy)
+		s.print("Kept the clean copy, with the `copy` files and any secrets in them: %s\n", path)
 	default:
-		s.print("Kept the clean copy: %s\n", outcome.KeptCopy)
+		s.print("Kept the clean copy: %s\n", path)
 	}
 
 	s.print("The next run in this folder removes it\n")
+}
+
+const aFolder = "a folder"
+
+// standing says what is at a path, and nothing if that is nothing. It follows no
+// link.
+func standing(path string) string {
+	info, err := os.Lstat(path)
+
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return ""
+	case err != nil:
+		return "which womm cannot look at"
+	case info.IsDir():
+		return aFolder
+	case info.Mode()&fs.ModeSymlink != 0:
+		return "a link"
+	default:
+		return "a file"
+	}
 }
 
 type names []string
