@@ -3,6 +3,7 @@ package e2e
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/AdamAkhlaq/womm/internal/gittest"
 )
@@ -234,6 +236,78 @@ func TestKeep(t *testing.T) {
 	assertGone(t, folder)
 }
 
+// printed is the part of the object of --json that the tests look at.
+type printed struct {
+	Result, Error string
+	ExitCode      int    `json:"exit_code"`
+	KeptCopy      string `json:"kept_copy"`
+	Tested        struct{ Commit string }
+	Commands      []struct{ Kind, Name, State string }
+}
+
+// object returns what --json printed, which has to be all of the output.
+func (r result) object(t *testing.T) (object printed) {
+	t.Helper()
+
+	if err := json.Unmarshal([]byte(r.stdout), &object); err != nil || strings.Index(r.stdout, "\n") != len(r.stdout)-1 || !utf8.ValidString(r.stdout) {
+		t.Fatalf("%v, and standard output %q", err, r.stdout)
+	}
+
+	if object.ExitCode != r.code {
+		t.Errorf("exit code %d, and %d in the object", r.code, object.ExitCode)
+	}
+
+	return object
+}
+
+func TestJSON(t *testing.T) {
+	t.Parallel()
+
+	repo := gittest.New(t)
+	long := strings.Repeat("n", 64)
+
+	for _, tt := range []struct {
+		name, config string
+		code         int
+		// states has the kind, the name and the state of each command.
+		states, text string
+	}{
+		{
+			"passed", "parallel: 1\nafter: ['true']\nchecks: [{name: " + long + ", run: 'yes | head -c 1000000'}, {name: review, run: exit 3, advisory: true}]", 0,
+			"check: " + long + " passed, check: review failed, after: after command 1 passed", "\nLGTM  1 check passed in ",
+		},
+		{"failed", `checks: [{name: unit, run: "printf 'a\\377\\033[31m'; exit 1"}]`, 1, "check: unit failed", "\nunit, its output:\n  a\uFFFD\n"},
+		{"failed", "checks: [{name: unit, run: echo >> file}]", 1, "check: unit unverified", "\"file\" has other content"},
+		{"could_not_run", "versions: [exit 1]\nchecks: [{name: unit, run: 'true'}]", 4, "versions: versions command 1 failed, check: unit blocked", "so no check was started"},
+		{"invalid", "checks: []", 2, "", "is empty, so there is nothing to run"},
+	} {
+		repo.Write("womm.yml", "version: 1\nbase: main\n"+tt.config+"\n")
+		repo.Write("file", "committed\n")
+		commit := repo.Commit(tt.name)
+
+		got := finish(t, womm(t, repo, "--no-mark", "--json"))
+		object := got.object(t)
+
+		var states []string
+
+		for _, each := range object.Commands {
+			states = append(states, each.Kind+": "+each.Name+" "+each.State)
+		}
+
+		if got.code != tt.code || object.Result != tt.name || strings.Join(states, ", ") != tt.states {
+			t.Errorf("exit code %d and the object %v", got.code, object)
+		}
+
+		if tt.code != 2 && object.Tested.Commit != commit {
+			t.Errorf("the commit %q, want %q", object.Tested.Commit, commit)
+		}
+
+		if !strings.Contains(got.stderr, tt.text) {
+			t.Errorf("standard error %q, want %q", got.stderr, tt.text)
+		}
+	}
+}
+
 func TestRunOnABranch(t *testing.T) {
 	t.Parallel()
 
@@ -375,7 +449,11 @@ func TestStoppedRun(t *testing.T) {
 	t.Log("a second womm, and one signal")
 
 	h := hold(t, womm(t, repo, "--no-mark"), events)
-	finish(t, womm(t, repo, "--no-mark")).assert(t, 4, "", "is in use, most likely by another womm run")
+	second := finish(t, womm(t, repo, "--no-mark", "--json"))
+	if object := second.object(t); second.code != 4 || object.Result != "could_not_run" || !strings.Contains(object.Error, "is in use, most likely by another womm run") {
+		t.Errorf("exit code %d and the object %v", second.code, object)
+	}
+
 	h.signal(t, syscall.SIGINT)
 	h.next(t, "cleared")
 	h.finish(t).assert(t, 130, "womm  main @ "+hash+"\n\n  unit started\n  unit ended: 0s, interrupted\n"+
@@ -388,13 +466,20 @@ func TestStoppedRun(t *testing.T) {
 
 	t.Log("two signals")
 
-	h = hold(t, womm(t, repo, "--no-mark", "--keep"), events)
+	h = hold(t, womm(t, repo, "--no-mark", "--keep", "--json"), events)
 	h.signal(t, syscall.SIGTERM)
 	h.next(t, "clearing")
 	h.signal(t, syscall.SIGHUP)
 
-	if got := h.finish(t); got.code != 130 || !strings.HasSuffix(got.stdout, "\nKept the clean copy: "+h.folder+keptUntil) || !strings.HasPrefix(got.stderr, first+"womm: stopping at once. ") || !strings.HasSuffix(got.stderr, "womm: stopped (terminated signal)"+last) {
-		t.Errorf("exit code %d, standard output %q and standard error %q", got.code, got.stdout, got.stderr)
+	got := h.finish(t)
+	if object := got.object(t); object.Result != "interrupted" || object.Error == "" || object.KeptCopy != h.folder {
+		t.Errorf("the object %v", object)
+	}
+
+	for _, want := range []string{first, "womm: stopping at once. ", "womm: stopped (terminated signal)" + last, "\nKept the clean copy: " + h.folder + keptUntil} {
+		if got.code != 130 || !strings.Contains(got.stderr, want) {
+			t.Errorf("exit code %d and standard error %q, want %q", got.code, got.stderr, want)
+		}
 	}
 
 	assertHolds(t, h.folder, "check", "started")
