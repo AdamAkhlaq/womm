@@ -29,6 +29,8 @@ var (
 	carriedSections = []string{"credential.", "http.", "protocol.", "url."}
 )
 
+var listSettings = []string{"config", "--null", "--list"}
+
 type setting struct {
 	name, value string
 }
@@ -38,6 +40,24 @@ type wayToOrigin struct {
 	settings []setting
 	// hidden is what git may repeat of it and nobody should see.
 	hidden []secret
+}
+
+// settingsIn returns what listSettings printed, in the order in which git reads
+// the settings.
+func settingsIn(output []byte) []setting {
+	var settings []setting
+
+	for entry := range strings.SplitSeq(strings.TrimSuffix(string(output), "\x00"), "\x00") {
+		// A name on its own, with no equals sign, means true.
+		name, value, hasValue := strings.Cut(entry, "\n")
+		if !hasValue {
+			value = "true"
+		}
+
+		settings = append(settings, setting{name: name, value: value})
+	}
+
+	return settings
 }
 
 // isCarried leaves out the one setting that makes git itself write a file. It
@@ -55,24 +75,12 @@ func isCarried(name string) bool {
 // in the order git reads them there, wherever they come from. Only in the
 // project does git know which conditional includes apply.
 func (s *Store) wayToOrigin(ctx context.Context) (*wayToOrigin, error) {
-	output, err := s.project.Run(ctx, &git.Command{Args: []string{"config", "--null", "--list"}})
+	output, err := s.project.Run(ctx, &git.Command{Args: listSettings})
 	if err != nil {
 		return nil, err
 	}
 
-	var settings []setting
-
-	for entry := range strings.SplitSeq(strings.TrimSuffix(string(output), "\x00"), "\x00") {
-		// A name on its own, with no equals sign, means true.
-		name, value, hasValue := strings.Cut(entry, "\n")
-		if !hasValue {
-			value = "true"
-		}
-
-		if isCarried(name) {
-			settings = append(settings, setting{name: name, value: value})
-		}
-	}
+	settings := slices.DeleteFunc(settingsIn(output), func(entry setting) bool { return !isCarried(entry.name) })
 
 	known := slices.Clone(settings)
 	for _, name := range secretVariables {
