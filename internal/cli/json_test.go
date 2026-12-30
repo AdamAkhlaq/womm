@@ -127,7 +127,7 @@ func TestObject(t *testing.T) {
 		"cannot look at the copy": {
 			finished{subject: onBase, code: 1, outcome: &run.Outcome{RunID: "r1", KeptCopy: file + "/x", Record: &engine.Record{Started: at, Duration: 61500 * time.Millisecond}}},
 			`{"version":1,"womm_version":"` + currentVersion() + `","result":"failed","exit_code":1,` + noError + `"run_id":"r1",` + times + exact + `"commands":[],` +
-				strings.Replace(nothing, `"warnings":[]`, `"warnings":["Kept what is now in the place of the clean copy, which womm cannot look at: `+file+`/x"]`, 1),
+				strings.Replace(nothing, `"warnings":[]`, `"warnings":["womm could not look at the place of the clean copy, `+file+`/x: not a directory"]`, 1),
 		},
 		"could not run": {
 			finished{subject: onBase, code: 4, outcome: &run.Outcome{RunID: "r1", Record: &engine.Record{
@@ -170,7 +170,7 @@ func TestObject(t *testing.T) {
 		},
 		"left by an earlier run": {
 			finished{code: 2, outcome: &run.Outcome{Err: errors.New("odd"), KeptCopy: folder}},
-			`"warnings":["something is in the place of the clean copy, a folder: ` + folder + `\nIt can hold`,
+			`"warnings":["something is in the place of the clean copy, a folder: ` + folder + `\nIt can hold ` + "`copy`" + ` files and any secrets`,
 		},
 		"cache unusable": {
 			finished{subject: onBase, code: 4, outcome: &run.Outcome{Record: &engine.Record{Cache: engine.CacheRecord{Unusable: true}}}},
