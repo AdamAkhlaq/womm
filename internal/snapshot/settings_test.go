@@ -22,7 +22,7 @@ func hostile(t *testing.T, settings [][2]string) map[string]*opening {
 	environ := []string{fmt.Sprintf("GIT_CONFIG_COUNT=%d", len(settings))}
 
 	for i, setting := range settings {
-		inFile.Git("config", "--global", "--add", setting[0], setting[1])
+		setGlobal(inFile, setting[0], setting[1])
 
 		environ = append(environ,
 			fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", i, setting[0]), fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", i, setting[1]))

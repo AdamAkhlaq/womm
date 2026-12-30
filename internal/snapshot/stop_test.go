@@ -28,7 +28,7 @@ func openedToStop(t *testing.T, repo *gittest.Repo, cacheDir string, stop <-chan
 		t.Fatal(err)
 	}
 
-	store := run.opened(t)
+	store := run.ready(t)
 
 	return run, store
 }
@@ -151,7 +151,7 @@ func TestWhatFollowsFromFailedFetch(t *testing.T) {
 	t.Parallel()
 
 	_, project := cloned(t)
-	last := project.Git("rev-parse", "HEAD")
+	last := tip(project, "HEAD")
 	stop := make(chan struct{})
 	_, stoppedStore := openedToStop(t, project, t.TempDir(), stop)
 
@@ -332,7 +332,7 @@ func TestFetchBaseWhenProjectMoves(t *testing.T) {
 			addFile(origin, "next")
 
 			if test.gone {
-				project.Git("config", "remote.origin.url", origin.Dir()+"-moved")
+				set(project, "remote.origin.url", origin.Dir()+"-moved")
 			}
 
 			link := filepath.Join(gittest.TempDir(t), "link")
@@ -350,7 +350,7 @@ func TestFetchBaseWhenProjectMoves(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			store := run.opened(t)
+			store := run.ready(t)
 
 			if test.turn == "" {
 				if turnErr := errors.Join(os.Remove(link), os.Symlink(other.Dir(), link)); turnErr != nil {

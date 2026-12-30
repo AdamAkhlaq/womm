@@ -20,7 +20,7 @@ import (
 func takeWorkInProgress(t *testing.T, store *Store, repo *gittest.Repo) Snapshot {
 	t.Helper()
 
-	snapshot, err := store.WorkInProgress(t.Context(), repo.Git("rev-parse", "HEAD"))
+	snapshot, err := store.WorkInProgress(t.Context(), tip(repo, "HEAD"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,6 +81,16 @@ func commitEverything(repo *gittest.Repo) {
 	repo.Write("tracked.log", "tracked\n")
 	repo.Git("add", "--force", "tracked.log")
 	repo.Commit("everything")
+
+	set(repo, "core.untrackedCache", "true")
+	set(repo, "filter.up.clean", "tr a-z A-Z")
+	// Every git command that reads files warns about this one.
+	set(repo, "core.fsyncObjectFiles", "false")
+}
+
+var everything = map[string]*template{
+	"sha1":   {make: commitEverything},
+	"sha256": {make: commitEverything, initArgs: []string{"--object-format=sha256"}},
 }
 
 // changeEverything brings the working files into every state that can be had at
@@ -95,14 +105,8 @@ func changeEverything(t *testing.T, repo *gittest.Repo) {
 	repo.Git("rm", "--quiet", "staged-deletion")
 	repo.Git("add", "staged", "staged-gone")
 	repo.Git("add", "--intent-to-add", "intended", "intended-gone")
-	repo.Git("update-index", "--assume-unchanged", "unchanged-flag")
-	repo.Git("update-index", "--assume-unchanged", "both-flags")
-	repo.Git("update-index", "--skip-worktree", "skipped-flag", "skipped-gone", "skipped-link", "skipped-folder/file", "both-flags")
-	repo.Git("update-index", "--untracked-cache")
-	repo.Git("config", "core.untrackedCache", "true")
-	repo.Git("config", "filter.up.clean", "tr a-z A-Z")
-	// Every git command that reads files warns about this one.
-	repo.Git("config", "core.fsyncObjectFiles", "false")
+	repo.Git("update-index", "--assume-unchanged", "unchanged-flag", "both-flags")
+	repo.Git("update-index", "--untracked-cache", "--skip-worktree", "skipped-flag", "skipped-gone", "skipped-link", "skipped-folder/file", "both-flags")
 
 	inFolder(t, repo,
 		removing("deleted"), removing("to-link"), removing("to-folder"), removing("from-folder"), removing("intended-gone"),
@@ -118,7 +122,7 @@ func changeEverything(t *testing.T, repo *gittest.Repo) {
 
 	excludes := filepath.Join(t.TempDir(), "excludes")
 	write(t, excludes, "*.global\n")
-	repo.Git("config", "--global", "core.excludesFile", excludes)
+	setGlobal(repo, "core.excludesFile", excludes)
 
 	names := []string{
 		"modified", "to-folder/file", "from-folder", "staged", "intended", "unchanged-flag", "skipped-flag", "skipped-folder", "both-flags", "tracked.log",
@@ -150,8 +154,7 @@ func TestWorkInProgressHoldsWorkingFiles(t *testing.T) {
 				t.Parallel()
 
 				made := func() (repo, main *gittest.Repo) {
-					main = gittest.New(t, "--object-format="+format)
-					commitEverything(main)
+					main, _ = everything[format].copy(t)
 					repo = main
 
 					if linked {
@@ -224,14 +227,14 @@ func TestWorkInProgressInUnusualProject(t *testing.T) {
 		"sparse index": func(t *testing.T, repo *gittest.Repo) {
 			t.Helper()
 			sparse(repo)
-			repo.Git("config", "index.sparse", "true")
+			set(repo, "index.sparse", "true")
 			repo.Git("sparse-checkout", "reapply", "--sparse-index")
 			repo.Write("out/present", "changed\n")
 			repo.Write("in/file", "changed\n")
 		},
 		"split index": func(t *testing.T, repo *gittest.Repo) {
 			t.Helper()
-			repo.Git("config", "core.splitIndex", "true")
+			set(repo, "core.splitIndex", "true")
 			repo.Git("update-index", "--split-index")
 			repo.Write("staged", "staged\n")
 			repo.Write(".gitignore", "womm.yml\n")
@@ -259,7 +262,7 @@ func TestWorkInProgressInUnusualProject(t *testing.T) {
 			change(t, twin)
 
 			run := prepared(t, repo, t.TempDir())
-			store := run.opened(t)
+			store := run.ready(t)
 
 			var snapshot Snapshot
 
@@ -314,9 +317,9 @@ func TestWorkInProgressCommit(t *testing.T) {
 	t.Parallel()
 
 	repo, commit := committed(t)
-	repo.Git("config", "commit.gpgSign", "true")
-	repo.Git("config", "gpg.program", "/missing")
-	repo.Git("config", "i18n.commitEncoding", "ISO-8859-1")
+	set(repo, "commit.gpgSign", "true")
+	set(repo, "gpg.program", "/missing")
+	set(repo, "i18n.commitEncoding", "ISO-8859-1")
 	repo.Write("new", "new\n")
 
 	store := opened(t, repo)
@@ -374,8 +377,8 @@ func TestWorkInProgressSeesHiddenChange(t *testing.T) {
 		},
 		"another file of the same size and time": func(t *testing.T, repo *gittest.Repo, path string) {
 			t.Helper()
-			repo.Git("config", "core.checkStat", "minimal")
-			repo.Git("config", "core.trustctime", "false")
+			set(repo, "core.checkStat", "minimal")
+			set(repo, "core.trustctime", "false")
 			write(t, path+".new", "version: 2\n")
 
 			if err := errors.Join(os.Chmod(path+".new", 0o644), os.Rename(path+".new", path)); err != nil { //nolint:gosec // This is the mode of the first file.
@@ -412,18 +415,18 @@ func TestWorkInProgressRunsFilters(t *testing.T) {
 	repo, _ := committed(t)
 	repo.Write(".gitattributes", "*.need filter=need\n*.want filter=want\n")
 	repo.Write("a.want", "raw\n")
-	repo.Git("config", "filter.want.clean", "exit 1")
-	repo.Git("config", "filter.need.required", "true")
-	repo.Git("config", "filter.need.clean", "echo cleaned by \"$NAME$GH_TOKEN$GITHUB_TOKEN$WOMM_GITHUB_TOKEN\"; printf 'no \\033[31mkey\n' >&2; exit $CODE")
+	set(repo, "filter.want.clean", "exit 1")
+	set(repo, "filter.need.required", "true")
+	set(repo, "filter.need.clean", "echo cleaned by \"$NAME$GH_TOKEN$GITHUB_TOKEN$WOMM_GITHUB_TOKEN\"; printf 'no \\033[31mkey\n' >&2; exit $CODE")
 
 	for _, code := range []string{"0", "3"} {
 		run := prepared(t, repo, t.TempDir(), "NAME=me", "CODE="+code,
 			"GH_TOKEN=a", "GITHUB_TOKEN=b", "WOMM_GITHUB_TOKEN=c")
-		store := run.opened(t)
+		store := run.ready(t)
 
 		repo.Write("b.need", "raw "+code+"\n")
 
-		snapshot, err := store.WorkInProgress(t.Context(), repo.Git("rev-parse", "HEAD"))
+		snapshot, err := store.WorkInProgress(t.Context(), tip(repo, "HEAD"))
 		if code == "3" {
 			if !errors.Is(err, ErrNotTakenIn) || !strings.Contains(err.Error(), "b.need") || !strings.Contains(err.Error(), "no key") || snapshot != (Snapshot{}) {
 				t.Errorf("WorkInProgress = %+v, %v, want ErrNotTakenIn with git's words", snapshot, err)
@@ -455,19 +458,19 @@ func TestWorkInProgressNeverRunsLFS(t *testing.T) {
 		repo.Write("a.bin", "version https://git-lfs.github.com/spec/v1\n")
 		makeOld(t, filepath.Join(repo.Dir(), "a.bin"))
 		repo.Commit("pointer")
-		repo.Git("config", "filter.lfs."+setting, "mkdir -p .git/lfs; exec cat")
-		repo.Git("config", "filter.lfs.required", required)
+		set(repo, "filter.lfs."+setting, "mkdir -p .git/lfs; exec cat")
+		set(repo, "filter.lfs.required", required)
 		repo.Write("new", "new\n")
 
 		run := prepared(t, repo, t.TempDir())
-		store := run.opened(t)
+		store := run.ready(t)
 
 		// What is there already is for internal/unsupported to refuse.
 		takeWorkInProgress(t, store, repo)
 		repo.Write("b.bin", "content\n")
 
 		assertOnlyObjectTimesChange(t, repo.Dir(), func() {
-			snapshot, err := store.WorkInProgress(t.Context(), repo.Git("rev-parse", "HEAD"))
+			snapshot, err := store.WorkInProgress(t.Context(), tip(repo, "HEAD"))
 			if !errors.Is(err, ErrLFSFile) || !strings.Contains(err.Error(), "b.bin") || snapshot != (Snapshot{}) {
 				t.Errorf("%s: WorkInProgress = %+v, %v, want ErrLFSFile for b.bin", setting, snapshot, err)
 			}
@@ -487,7 +490,7 @@ func TestWorkInProgressLeavesSubmodulesAlone(t *testing.T) {
 	repo.Git("commit", "--quiet", "--message=submodules")
 
 	// A sparse checkout makes git look at what it was told to pass over.
-	repo.Git("config", "core.sparseCheckout", "true")
+	set(repo, "core.sparseCheckout", "true")
 	repo.Write(".git/info/sparse-checkout", "/*\n")
 	repo.GitInput(fmt.Appendf(nil, "160000 %[1]s 2\topen\n160000 %[1]s 3\topen\n", commit), "update-index", "--index-info")
 	gittest.NewIn(t, filepath.Join(repo.Dir(), "open")).Commit("first")
@@ -539,7 +542,7 @@ func TestWorkInProgressRefuses(t *testing.T) {
 		}},
 		"a pipe in place of a file": {want: ErrNotTakenIn, says: "womm.yml", change: func(t *testing.T, repo *gittest.Repo) {
 			t.Helper()
-			repo.Git("config", "add.ignoreErrors", "true")
+			set(repo, "add.ignoreErrors", "true")
 			remove(t, filepath.Join(repo.Dir(), "womm.yml"))
 			makePipe(t, filepath.Join(repo.Dir(), "womm.yml"))
 		}},
@@ -572,7 +575,7 @@ func TestWorkInProgressRefuses(t *testing.T) {
 
 			repo, commit := committed(t)
 			run := prepared(t, repo, t.TempDir())
-			store := run.opened(t)
+			store := run.ready(t)
 
 			test.change(t, repo)
 
@@ -608,8 +611,8 @@ func TestWorkInProgressUsesOwnIndexAndStore(t *testing.T) {
 	fake := script(t, "git", "case \" $* \" in *' ls-files -v '*) ls -l \"$GIT_INDEX_FILE\" >'"+record+".mode' ;; esac\n"+
 		"echo \"$GIT_DIR|$GIT_INDEX_FILE|$GIT_OBJECT_DIRECTORY|$PWD| $* \" >>'"+record+"'\n"+
 		"case \" $* \" in *' add '*) cp '"+other+"' '"+filepath.Join(repo.Dir(), ".git", "index")+"' ;; esac\nexec '"+installed+"' \"$@\"\n")
-	store := prepared(t, repo, t.TempDir(), "PATH="+filepath.Dir(fake)+":/usr/bin:/bin").opened(t)
-	head := repo.Git("rev-parse", "HEAD")
+	store := prepared(t, repo, t.TempDir(), "PATH="+filepath.Dir(fake)+":/usr/bin:/bin").ready(t)
+	head := tip(repo, "HEAD")
 
 	remove(t, record)
 
@@ -676,7 +679,7 @@ func TestWorkInProgressIsStopped(t *testing.T) {
 	repo.Write("a.slow", "slow\n")
 	repo.Write(".gitattributes", "*.slow filter=slow\n")
 	// It ends by itself in case the test does not live to stop it.
-	repo.Git("config", "filter.slow.clean", "[ \"$WOMM_TEST_AT\" != filter ] || { echo started 1<>\"$WOMM_TEST_STARTED\"; exec /bin/sleep 30; }; cat")
+	set(repo, "filter.slow.clean", "[ \"$WOMM_TEST_AT\" != filter ] || { echo started 1<>\"$WOMM_TEST_STARTED\"; exec /bin/sleep 30; }; cat")
 
 	fake := script(t, "git", "[ -n \"$WOMM_TEST_AT\" ] && case \" $* \" in *\"$WOMM_TEST_AT\"*) echo started 1<>\"$WOMM_TEST_STARTED\"; exec /bin/sleep 30 ;; esac\nexec '"+installed+"' \"$@\"\n")
 	cacheDir := t.TempDir()
@@ -727,7 +730,7 @@ func TestWorkInProgressWhenSignalEndsGit(t *testing.T) {
 	for _, at := range []string{" update-index ", " --deleted ", " add "} {
 		run := prepared(t, repo, cacheDir, "PATH="+filepath.Dir(fake)+":/usr/bin:/bin", "WOMM_TEST_AT="+at)
 
-		snapshot, err := run.opened(t).WorkInProgress(t.Context(), commit)
+		snapshot, err := run.ready(t).WorkInProgress(t.Context(), commit)
 		if err == nil || !strings.Contains(err.Error(), "ended by a signal") || errors.Is(err, ErrNotTakenIn) || snapshot != (Snapshot{}) {
 			t.Errorf("at %q: WorkInProgress = %+v, %v, want only that a signal ended git", at, snapshot, err)
 		}
@@ -760,7 +763,7 @@ func TestWorkInProgressRefusesWhatCannotBeRead(t *testing.T) {
 
 			repo, _ := committed(t)
 			// Git warns about each of these, and shows only the end of what it printed.
-			repo.Git("config", "core.autocrlf", "true")
+			set(repo, "core.autocrlf", "true")
 			repo.Write(".gitignore", "/ignored/\n")
 			repo.Write(".gitattributes", "*.png binary\n")
 			repo.Write("in/file", "old\n")
@@ -789,7 +792,7 @@ func TestWorkInProgressRefusesWhatCannotBeRead(t *testing.T) {
 			}
 
 			run := prepared(t, repo, t.TempDir())
-			snapshot, err := run.opened(t).WorkInProgress(t.Context(), commit)
+			snapshot, err := run.ready(t).WorkInProgress(t.Context(), commit)
 
 			switch {
 			case test.says == "" && (err != nil || snapshot.OwnFiles):

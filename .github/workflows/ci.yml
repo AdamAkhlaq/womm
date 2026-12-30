@@ -62,6 +62,11 @@ jobs:
           go-version-file: go.mod
       - name: Check that go.mod and go.sum are tidy
         run: go mod tidy -diff
+      # The test job runs these tests too, but an edit that weakens its steps could
+      # keep them from saying so there. A setting for go in an env, which they refuse,
+      # could turn them off here as well, so the step takes none.
+      - name: Check the workflows
+        run: GOENV=off GOFLAGS= go test -count=1 ./internal/tools/cigate
       - name: Check formatting and lint
         uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
         with:
@@ -86,28 +91,31 @@ jobs:
         run: go build ./...
       # The limit is for each package. A test that hangs is then named in the log
       # before the job's own limit ends the job, which names nothing. It must stay
-      # well above the slowest package on macOS (internal/snapshot, up to 334 s) and
+      # well above the slowest package on macOS (internal/snapshot, up to 374 s) and
       # well below timeout-minutes. See docs/decisions/2026-12-29-test-time-limit.md.
       #
-      # There are three steps because the state of each step is all that is left of
+      # There are four steps because the state of each step is all that is left of
       # a job that stalls. Together they test every package once, which the tests in
-      # internal/tools/cigate check. The slowest group comes last, and the limit is
+      # internal/tools/cigate check. The slowest package comes last, and the limit is
       # normally reached before the job's own: the last step has to begin within
       # about 12.5 minutes. See docs/decisions/2026-12-29-test-steps.md.
       - name: Test setupcache
         run: go test -race -shuffle=on -timeout 7m ./internal/setupcache
       - name: Test every other package
         if: ${{ !cancelled() }}
-        # Without a package, go test would test only the current folder. So this
-        # fails when go list or grep finds none.
+        # Without a package, go test would test only the current folder. So the last
+        # line fails when none is left. grep fails then too, but says nothing.
         run: |
           set -euo pipefail
           all=$(go list ./...)
-          others=$(grep -vxE 'github.com/AdamAkhlaq/womm/internal/(setupcache|snapshot|cleancopy)' <<< "$all")
+          others=$(grep -vxE 'github.com/AdamAkhlaq/womm/internal/(setupcache|snapshot|cleancopy)' <<< "$all" || true)
           go test -race -shuffle=on -timeout 7m ${others:?no package is left to test}
-      - name: Test snapshot and cleancopy
+      - name: Test cleancopy
         if: ${{ !cancelled() }}
-        run: go test -race -shuffle=on -timeout 7m ./internal/snapshot ./internal/cleancopy
+        run: go test -race -shuffle=on -timeout 7m ./internal/cleancopy
+      - name: Test snapshot
+        if: ${{ !cancelled() }}
+        run: go test -race -shuffle=on -timeout 7m ./internal/snapshot
 
   # The ruleset on main requires this job by name. Every other job must be in
   # its needs list, or that job's failure would not block a merge. The tests in
