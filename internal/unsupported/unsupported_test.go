@@ -314,7 +314,7 @@ func TestMessage(t *testing.T) {
 
 	message := err.Error()
 	for _, want := range []string{
-		"womm cannot test commit " + commit,
+		"womm cannot test commit " + commit + ", because git does not hold the content",
 		"\nSubmodules (12):\n  \"module-00\"\n",
 		"  \"module-09\"\n  and 2 more\nTo store their files",
 		"\nGit LFS files (12):\n  \"a\\nb\"\n  \"file-00\"\n",
@@ -324,6 +324,8 @@ func TestMessage(t *testing.T) {
 		"and from .git/info/attributes",
 		"keep the rest of each line, such as `-text`",
 		"  \"file-08\"\n  and 2 more\nTo store the files in git itself",
+		"\nwomm goes by how a file begins",
+		"Put a line of other text above that beginning",
 	} {
 		if !strings.Contains(message, want) {
 			t.Errorf("the message lacks %q:\n%s", want, message)
@@ -341,11 +343,11 @@ func TestMessageNamesOnlyWhatWasFound(t *testing.T) {
 	other.Write("a.bin", pointer)
 	lfs := unsupported.Check(t.Context(), discover(t, other), commitWith(other))
 
-	if submodule == nil || strings.Contains(submodule.Error(), "LFS") || strings.Contains(submodule.Error(), " more") {
+	if submodule == nil || strings.Contains(submodule.Error(), "LFS") || strings.Contains(submodule.Error(), " more") || strings.Contains(submodule.Error(), "seem") {
 		t.Errorf("for one submodule: %v", submodule)
 	}
 
-	if lfs == nil || strings.Contains(strings.ToLower(lfs.Error()), "submodule") || strings.Contains(lfs.Error(), " more") {
+	if lfs == nil || strings.Contains(strings.ToLower(lfs.Error()), "submodule") || strings.Contains(lfs.Error(), " more") || !strings.Contains(lfs.Error(), "git does not seem to hold") {
 		t.Errorf("for one Git LFS file: %v", lfs)
 	}
 }

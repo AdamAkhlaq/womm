@@ -245,9 +245,10 @@ func readContent(ctx context.Context, open opener, name string, seen fs.FileInfo
 		_, _ = content.Write(buffer[:count])
 
 		if left == info.Size() {
-			// Git writes this mark before some encodings, also before a pointer.
+			// Git writes one of these marks before UTF-16, also before a pointer. Which
+			// one can depend on the system.
 			start := bytes.TrimPrefix(buffer[:min(count, pointerStart)], []byte("\xff\xfe"))
-			now.pointer = unsupported.StartsPointer(start)
+			now.pointer = unsupported.StartsPointer(bytes.TrimPrefix(start, []byte("\xfe\xff")))
 		}
 
 		left -= int64(count)
