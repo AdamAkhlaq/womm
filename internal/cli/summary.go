@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -86,6 +87,8 @@ func (s *summary) verdict(record *engine.Record, code int) {
 // the summary, and only if the copy was to be kept.
 func (s *summary) kept(stderr io.Writer, wanted bool, left *left) {
 	switch {
+	case left.told:
+		return
 	case left.early && left.what != "":
 		report(stderr, "%s\n", left)
 
@@ -117,20 +120,24 @@ func (s *summary) kept(stderr io.Writer, wanted bool, left *left) {
 
 const (
 	aFolder      = "a folder"
-	notSeen      = "which womm cannot look at"
+	notSeen      = "unknown"
 	removedLater = "The next run in this folder removes it"
 )
 
 // left is what is at the path of the clean copy when a run is over.
 type left struct {
 	path string
-	// what is empty if there is nothing.
+	// what is empty if there is nothing to say of it.
 	what string
+	// err is why womm could not look. What is there is then notSeen.
+	err error
 	// isCopy is true if what is there passes for the clean copy of this run.
 	isCopy bool
 	// early is true if the run ended before its first command. What is there is then
-	// from an earlier run, or what is left of an unfinished copy.
+	// from another run, or what is left of an unfinished copy.
 	early bool
+	// told is true if a warning of the run already says what is left there.
+	told bool
 	// unnoticed is true if something else is there and no comparison saw that.
 	unnoticed bool
 }
@@ -139,7 +146,9 @@ type left struct {
 // folder does if no comparison of the files saw it, because nothing here can ask
 // whether the folder is still the one that womm made.
 func leftAt(path string, record *engine.Record) *left {
-	found := &left{path: path, what: standing(path), early: record == nil}
+	found := &left{path: path, early: record == nil}
+	found.what, found.err = standing(path)
+
 	if record != nil {
 		replaced := isLost(record.Changed) || isLost(record.ChangedAtEnd)
 		found.isCopy = found.what == aFolder && !replaced
@@ -180,6 +189,14 @@ func lookAtCopy(ctx context.Context, process *Process, subject *run.Subject, out
 	// Without a path there is nothing.
 	path, _ := place.CopyPath()
 
+	// Such a warning quotes the path, or that of something below it.
+	quoted := strings.TrimSuffix(strconv.Quote(path), `"`)
+	for _, each := range outcome.Warnings {
+		if path != "" && strings.Contains(each.Error(), quoted) {
+			return &left{path: path, early: true, told: true}
+		}
+	}
+
 	return leftAt(path, nil)
 }
 
@@ -190,44 +207,44 @@ func (l *left) shown() string {
 
 // String says what is there if it is not the clean copy of this run.
 func (l *left) String() string {
-	lines := []string{fmt.Sprintf("Kept what is now in the place of the clean copy, %s: %s", l.what, l.shown())}
-	if l.early {
-		lines[0] = fmt.Sprintf("something is in the place of the clean copy, %s: %s", l.what, l.shown())
-	}
-
 	switch {
-	case l.what == notSeen:
+	case l.err != nil:
+		return fmt.Sprintf("womm could not look at the place of the clean copy, %s: %v", l.shown(), l.err)
 	case l.early:
-		lines = append(lines, "It can hold the `copy` files of an earlier run and any secrets in them. The next run that gets as far as making its own copy removes it.")
-	default:
-		lines = append(lines, removedLater)
+		// Nothing here knows which run it is from.
+		return fmt.Sprintf("something is in the place of the clean copy, %s: %s\nIt can hold `copy` files and any secrets in them. The next run that gets as far as making its own copy removes it.", l.what, l.shown())
 	}
 
-	if l.unnoticed && l.what != notSeen {
-		lines = append(lines, "If something moved the clean copy, womm does not remove it where it is now")
+	text := fmt.Sprintf("Kept what is now in the place of the clean copy, %s: %s\n%s", l.what, l.shown(), removedLater)
+	if l.unnoticed {
+		text += "\nIf something moved the clean copy, womm does not remove it where it is now"
 	}
 
-	return strings.Join(lines, "\n")
+	return text
 }
 
 // standing says what is at a path, and nothing if that is nothing. It follows no
-// link.
-func standing(path string) string {
+// link. The error is why it could not look, without the path.
+func standing(path string) (what string, err error) {
 	info, err := os.Lstat(path)
 
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		return ""
+		return "", nil
 	case err != nil:
-		return notSeen
+		if failure, ok := errors.AsType[*fs.PathError](err); ok {
+			err = failure.Err
+		}
+
+		return notSeen, err
 	case info.IsDir():
-		return aFolder
+		return aFolder, nil
 	case info.Mode()&fs.ModeSymlink != 0:
-		return "a link"
+		return "a link", nil
 	case info.Mode().IsRegular():
-		return "a file"
+		return "a file", nil
 	default:
-		return "a special file"
+		return "a special file", nil
 	}
 }
 
