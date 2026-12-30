@@ -32,6 +32,25 @@ A kill at any point leaves part of a copy, an empty folder or nothing. The next 
 - **At most 1,024 folders inside each other** are removed, the copy included. Beyond that womm stops with `ErrTooDeep`. It holds one open file for each level, because going back up by `..` could lead out of the copy if a program moves a folder. Where the hard limit on open files is lower than that, a copy may fail below 1,024 levels, and the error says which limit to raise.
 - **What cannot be removed** gives an error that names the path. Files that a container made as another user are the likely case. Each later run stops in the same way until they are gone.
 
+## Whether it is still womm's folder
+
+Added on 30 December 2026. A command can move the copy away and put something else at its path. `(*Copy).Identity` says what is there now: `Same` for the folder that womm made, `Gone` for nothing, and `Other` for anything else, such as another folder, a file or a link.
+
+- **womm compares what is at the path with the folder that it holds open.** While that is open, the disk cannot give its number to another one. The last step of the path is not followed, so a link to womm's own folder is `Other`. The folders above are followed: if `copies` was moved and a link leads to its new place, the path still leads to womm's folder, and the answer is `Same`.
+- **It costs one look at the path,** opens nothing and changes nothing. It can be called while `Remove` runs, and after it.
+- **After a removal that failed or was stopped, the folder stays open,** so that the answer can be trusted then too. Before, `Remove` closed it in any case. This takes one open file until a later `Remove` succeeds or womm ends.
+- **After a removal that succeeded,** the folder is closed and its number is free. Whatever is at the path then is `Other`, whatever its number.
+- **`Verify` begins with the same look,** and its answers are as before. Only after a removal that succeeded could it have taken a new folder for the old one, and it no longer does.
+- **`Remove` does not ask.** It deletes whatever is at the path, for the reasons above.
+
+What it cannot tell:
+
+- That the folder was moved away and back, or what it holds now. The second is for `Verify`.
+- Where womm's folder went, if something else or nothing is at the path. It can still hold the `copy` files there.
+- What is there a moment later.
+- Anything about a copy that only `Claim` made, because `Claim` does not keep the folder open. `Identity` returns an error for it. `Create` removes that folder and makes its own, so the copy to ask is the one from `Create`.
+- Anything if a folder above may not be opened. That is an error too.
+
 ## Something mounted in the copy
 
 Removing the copy would delete what the mount holds, so womm stops with `ErrMounted`, which names the place.

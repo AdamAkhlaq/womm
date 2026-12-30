@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"unicode"
 
 	"github.com/AdamAkhlaq/womm/internal/storage"
@@ -34,9 +35,10 @@ type Copy struct {
 	// of the commit and HEAD, all as Create found them after the checkout.
 	made    fs.FileInfo
 	written map[string]state
-	// top is that folder too. It stays open until Remove, so that the disk cannot
-	// give its number to another one.
-	top *os.Root
+	// top is that folder too. It stays open until Remove succeeds, so that the disk
+	// cannot give its number to another one.
+	top     *os.Root
+	removed atomic.Bool
 	// said is what git and the filters printed during the checkout.
 	said string
 
@@ -135,10 +137,19 @@ func (c *Copy) Warning() string {
 // copy during the removal may lose what it holds. Verify has no meaning afterwards,
 // even if something is left.
 func (c *Copy) Remove(ctx context.Context) error {
-	if c.top != nil {
-		defer func() { _ = c.top.Close() }()
+	err := c.remove(ctx)
+	if err == nil {
+		c.removed.Store(true)
+
+		if c.top != nil {
+			_ = c.top.Close()
+		}
 	}
 
+	return err
+}
+
+func (c *Copy) remove(ctx context.Context) error {
 	parent, err := c.openParent()
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil

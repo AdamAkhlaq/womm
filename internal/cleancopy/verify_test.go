@@ -297,7 +297,7 @@ func TestCopyIsReplacedByItself(t *testing.T) {
 	} {
 		must(t, os.RemoveAll(made.path), os.Rename(aside, made.path))
 
-		made.reached = func(string) { must(t, os.Rename(made.path, aside), act()) }
+		made.at("copy looked at", func() { must(t, os.Rename(made.path, aside), act()) })
 		assertVerifies(t, made, lost)
 
 		made.reached = func(string) {}
