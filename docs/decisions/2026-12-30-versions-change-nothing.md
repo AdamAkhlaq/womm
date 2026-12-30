@@ -22,7 +22,7 @@ A `versions` command could change a file of the commit, setup could build from t
 ## What is shown
 
 - **On standard error** and in `error` of `--json`: that the clean copy was no longer as womm had made it, which files differ and how, and that the `versions` command has to be corrected. womm cannot tell which one it was if there are several.
-- **In the summary** the `versions` commands have passed, everything after them was "not started, because files changed or could not be compared", and the verdict says that nothing ran after the `versions` commands.
+- **In the summary** the `versions` commands have passed, everything after them was "not started, because files changed or could not be compared", and the verdict says the same of everything after the `versions` commands.
 - **In `--json`** `result` is `could_not_run` and the state of all that did not start is `unverified`. `changes` stays empty, because it is for changes that count against the project.
 - **`engine.Record.Err`** is an `ErrTouched`. After a stop during the comparison the run is interrupted, with exit code 130, whatever the comparison found.
 
@@ -33,6 +33,8 @@ The files are now compared just before a restore if there is any `versions` comm
 ## What it costs
 
 One more reading of every tracked file and every `copy` file, in each run with a `versions` command. On Linux, with 50,000 files of about 2 KB and one `versions` command, the median of seven runs went from 0.64 to 0.91 seconds. Without a `versions` command there was no difference.
+
+A stop ends the comparison of the tracked files at once. The `copy` files are read to their end first, as before a save, because they are few and small in almost every project.
 
 ## What stays open
 

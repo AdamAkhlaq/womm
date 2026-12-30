@@ -73,7 +73,7 @@ func (s *summary) verdict(record *engine.Record, code int) {
 	case code == run.ExitPassed:
 		s.print("LGTM  %s passed in %s\n", checks, took)
 	case errors.Is(record.Err, engine.ErrTouched):
-		s.print("Nothing ran after the `versions` commands, because womm did not find the clean copy as it had made it\n")
+		s.print("Nothing ran after the `versions` commands, because files changed or could not be compared\n")
 	case stopper >= 0:
 		s.print("%s did not pass, so no check was started, after %s\n", label(first[stopper].Command), took)
 	case code != run.ExitFailed:

@@ -672,7 +672,7 @@ func TestVersionsCommandThatChangesFiles(t *testing.T) {
 		finish(t, womm(t, repo, "--no-mark")).assert(t, 4, "womm  main @ "+hash+"  (the base is none)\n\n"+
 			"  versions command 1 started\n  versions command 1 ended: 0s\n\n"+
 			"  ✓ versions command 1   0s\n  - setup                "+never+"  - unit                 "+never+"  - after command 1      "+never+
-			"\nNothing ran after the `versions` commands, because womm did not find the clean copy as it had made it\n"+notMarked, "womm: "+text+"\n")
+			"\nNothing ran after the `versions` commands, because files changed or could not be compared\n"+notMarked, "womm: "+text+"\n")
 
 		if object := finish(t, womm(t, repo, "--no-mark", "--json")).object(t); object.ExitCode != 4 || object.Result != "could_not_run" || object.Error != text {
 			t.Errorf("%+v, want %q", object, text)
