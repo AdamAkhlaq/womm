@@ -11,6 +11,7 @@ import (
 	"github.com/AdamAkhlaq/womm/internal/cleancopy"
 	"github.com/AdamAkhlaq/womm/internal/copyfiles"
 	"github.com/AdamAkhlaq/womm/internal/engine"
+	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/ports"
 	"github.com/AdamAkhlaq/womm/internal/runenv"
 	"github.com/AdamAkhlaq/womm/internal/runlog"
@@ -51,7 +52,14 @@ func (s *Subject) Test(ctx context.Context, options *TestOptions) *Outcome {
 	err := s.test(ctx, options, outcome)
 
 	// Asked last of all, so that no result stands once womm was told to stop.
-	outcome.conclude(interrupted(ctx, s.stopNow, err))
+	err = interrupted(ctx, s.stopNow, err)
+
+	// Whoever shows the outcome need not show why a run was interrupted.
+	if outcome.oldCopy != nil && errors.Is(err, git.ErrStopped) {
+		outcome.warn(leftWithSecrets(outcome.oldCopy))
+	}
+
+	outcome.conclude(err)
 
 	return outcome
 }
@@ -79,20 +87,7 @@ func (s *Subject) test(ctx context.Context, options *TestOptions, outcome *Outco
 		}
 	}()
 
-	source := &cleancopy.Source{Git: s.Git, Project: s.Project, Storage: s.Storage, Store: s.Store}
-
-	folder, err := cleancopy.Create(ctx, source, s.Snapshot)
-	if err != nil {
-		return err
-	}
-
-	// The files hold secrets. A fingerprint will need what this returns, and until
-	// then nothing keeps it.
-	if _, err = copyfiles.Copy(ctx, s.Project, s.Config.Copy, folder.Path()); err != nil {
-		return err
-	}
-
-	err = hideFromGit(folder.Path(), s.Config.Copy)
+	made, err := s.prepare(ctx)
 	if err != nil {
 		return err
 	}
@@ -105,8 +100,8 @@ func (s *Subject) test(ctx context.Context, options *TestOptions, outcome *Outco
 	defer func() { outcome.warn(reserved.Release()) }()
 
 	input := engine.Input{
-		Config: s.Config, Root: folder.Path(), Commit: s.Snapshot.Commit,
-		Verify: folder.Verify, StopNow: s.stopNow, Progress: options.Progress,
+		Config: s.Config, Root: made.folder.Path(), Commit: s.Snapshot.Commit,
+		Verify: made.folder.Verify, StopNow: s.stopNow, Progress: options.Progress,
 	}
 
 	if outcome.RunID, err = runenv.NewRunID(); err != nil {
@@ -125,6 +120,35 @@ func (s *Subject) test(ctx context.Context, options *TestOptions, outcome *Outco
 	outcome.Record = engine.Run(ctx, input)
 
 	return nil
+}
+
+// prepared is a clean copy in which commands can run.
+type prepared struct {
+	folder *cleancopy.Copy
+	// copied is for the setup cache, which womm does not use yet.
+	copied []copiedFile
+}
+
+// prepare makes the clean copy, with the copy files in it. After an error the caller
+// removes what there is of it.
+func (s *Subject) prepare(ctx context.Context) (*prepared, error) {
+	source := &cleancopy.Source{Git: s.Git, Project: s.Project, Storage: s.Storage, Store: s.Store}
+
+	folder, err := cleancopy.Create(ctx, source, s.Snapshot)
+	if err != nil {
+		return nil, err
+	}
+
+	files, err := copyfiles.Copy(ctx, s.Project, s.Config.Copy, folder.Path())
+	if err != nil {
+		return nil, err
+	}
+
+	if err := hideFromGit(folder.Path(), s.Config.Copy); err != nil {
+		return nil, err
+	}
+
+	return &prepared{folder: folder, copied: hashed(files)}, nil
 }
 
 func (s *Subject) reserve() (*ports.Reservation, error) {
@@ -151,8 +175,7 @@ func (s *Subject) startLogs(outcome *Outcome) (runlog.Run, error) {
 }
 
 // claim makes the folder of the copy, and removes what an earlier run left there
-// even if womm is told to stop meanwhile. What stays after a second stop is a warning
-// too, because the caller need not show why a run was interrupted.
+// even if womm is told to stop meanwhile.
 func (s *Subject) claim(ctx context.Context, outcome *Outcome) (*cleancopy.Copy, error) {
 	path, err := s.Storage.CopyPath()
 	if err != nil {
@@ -163,8 +186,8 @@ func (s *Subject) claim(ctx context.Context, outcome *Outcome) (*cleancopy.Copy,
 	defer cancel(nil)
 
 	claimed, err := cleancopy.Claim(removal, s.Storage)
-	if err != nil && removal.Err() != nil && isThere(path) {
-		outcome.warn(leftWithSecrets(err))
+	if err != nil && isThere(path) {
+		outcome.oldCopy = err
 	}
 
 	return claimed, err

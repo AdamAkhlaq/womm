@@ -53,7 +53,9 @@ The first two happen also when the engine panics, and the panic goes on to the c
 
 **The first stop does not stop the removal,** whether it is the end of the context or the closed channel. Only when both have ended does womm leave the rest of the copy. It can hold the `copy` files, and the warning says so. The next run removes it. `cleancopy.Create` removes an unfinished copy of its own whatever has ended.
 
-**The same holds for a copy that an earlier run left.** One stop at the start of a run lets womm finish removing it, although the run is already over, because it holds the same secrets. After the second stop the rest stays, and that is a warning as well as the error of the run, since the command does not show why a run was interrupted. This warning always names the `copy` files, as womm does not know what the config of the earlier run was.
+**The same holds for a copy that an earlier run left.** One stop once `Test` has begun lets womm finish removing it, although the run is already over, because it holds the same secrets. After the second stop the rest stays. Whenever something is still there and the run was stopped in either way, that is a warning as well as the error of the run, also when it could not be removed for another reason, since the command does not show why a run was interrupted. This warning always names the `copy` files, as womm does not know what the config of the earlier run was.
+
+**A stop while `Choose` still reads the project** leaves an old copy as it was, and says nothing about it. `Choose` deletes nothing, and `Test`, which would remove the copy even after a stop, is not reached. The next run removes it.
 
 **A check that moves the copy away** fails the run, because `Verify` then says that the copy itself was removed or replaced. womm removes only what is at the copy's own path, so what the check moved stays where it put it, with the `copy` files.
 
@@ -64,12 +66,22 @@ The first two happen also when the engine panics, and the panic goes on to the c
 - **An interruption still wins.** womm asks once more after everything is put away, so a stop during the removal gives 130 even if every check had passed.
 - **`git.ErrStillRunning` leaves no result standing,** wherever it is found: in the error, a warning or the record. The exit code is 4, or 130 after a stop, and the error names the copy's path, because what is still running may write there. No step after the copy is made runs git today except for the `copy` files, so in the record and the warnings this is a safeguard.
 
+## What the setup fingerprint is made from
+
+The [setup fingerprint](2026-12-29-setup-fingerprint.md) must cover exactly what the commands got. `internal/run` now gathers that, but no run asks for it yet.
+
+- **The variables** come from `runenv.Environment.Counted`, which looks each name up in what the commands get. So the two cannot differ, and the shell's environment is not read a second time. The variables of `env.inherit_untracked` and those that womm always passes are not in it.
+- **The `copy` files** are hashed as soon as they are copied, and their content is let go. Two hashes stay in memory while `Test` runs: the one for the fingerprint, which can be neither read nor compared, and a SHA-256 for finding out before a save whether setup has changed the file in the clean copy. Neither is in the `Outcome`, because whoever reads the hash of a short secret can guess it.
+- **The files** are those of the snapshot's tree that `setup.files` selects, with `womm.yml` only if an entry is exactly its name, as for a check.
+- **An entry of `setup.files` that selects no file is a mistake in `womm.yml`,** and so is a list that selects none at all. The error is a `ConfigError`, so the exit code is 2. The alternative would be to run without a cache, but then a misspelt lockfile would show only in runs that never get faster. It will be asked in `Choose`, so that nothing has run by then, and only when the config has `setup.cache`. The pull request that connects the cache does that, because until then such a project loses nothing. An empty list cannot come with a cache, since the config refuses it. If it did, it would be refused here too.
+- **A number of results that is not that of the `versions` commands** gives an error and no fingerprint.
+
 ## For the pull requests that follow
 
 - **`cleancopy.Create`** still has to return what an optional filter printed when it failed. `Test` then adds it to the warnings.
 - **Commands of a killed run** can still be alive when the next run makes its copy at the same path, as the note on the [folder of the clean copy](2026-12-28-clean-copy-folder.md) says. Nothing settles that yet, and it has to be settled before a pass or a tick can rest on a run.
 - **The setup cache** goes into the engine, between `versions` and `setup`. `Test` only has to hand it over.
-- **The fingerprint** takes the content of the `copy` files from what `copyfiles.Copy` returns. `Test` drops that today.
+- **The setup fingerprint** needs the tree of the snapshot, which `Store.Tree` lists with one more git command, and then `setupFiles` in `Choose` and `setupInput` in `Cache.Restore`.
 - **The command line** fills `Options`, and prints `Decision.Reason`, `Snapshot.Base`, `StaleBase` and `Snapshot.OwnFiles` in the summary. It quotes `Decision.Base`, says when `requires` was not checked, prints a failed `Release` as a warning, shows `Outcome.Err`, every warning and every `Err` in the record, ends with `Outcome.ExitCode`, and passes all text through `report` in `internal/cli`.
 - **Signals:** the first cancels the context, and the second closes `StopNow`. That channel must not come from the run's own context. A third does nothing more, as the note on the [run command](2026-12-29-run-command.md) decides, although a file system that hangs can hold up even the second.
 - **`--wip`** is a further field of `Options`. `take` then reads HEAD itself, does not call `base.Resolve`, and records a snapshot of a third kind.

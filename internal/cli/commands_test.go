@@ -1,0 +1,214 @@
+package cli
+
+import (
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/AdamAkhlaq/womm/internal/base"
+	"github.com/AdamAkhlaq/womm/internal/config"
+	"github.com/AdamAkhlaq/womm/internal/engine"
+	"github.com/AdamAkhlaq/womm/internal/git"
+	"github.com/AdamAkhlaq/womm/internal/run"
+	"github.com/AdamAkhlaq/womm/internal/runlog"
+	"github.com/AdamAkhlaq/womm/internal/snapshot"
+	"github.com/AdamAkhlaq/womm/internal/storage"
+)
+
+const (
+	headHash = "3f9c2ab000000000000000000000000000000000"
+	baseHash = "77aa01e000000000000000000000000000000000"
+)
+
+func TestHeader(t *testing.T) {
+	t.Parallel()
+
+	for want, subject := range map[string]*run.Subject{
+		"feature @ 3f9c2ab  (contains main @ 77aa01e)": {
+			Decision: &base.Decision{Head: git.Head{Commit: headHash, Branch: "feature"}, Base: "main"}, Snapshot: snapshot.Snapshot{Base: baseHash, OwnFiles: true},
+		},
+		"feature<U+202E> @ 3f9c2ab, merged with main @ 77aa01e": {
+			Decision: &base.Decision{Head: git.Head{Commit: headHash, Branch: "feature\u202e"}, Base: "main"}, Snapshot: snapshot.Snapshot{Base: baseHash},
+		},
+		"main @ 3f9c2ab": {
+			Decision: &base.Decision{Head: git.Head{Commit: headHash, Branch: "main"}, Base: "main", Reason: base.ReasonOnBase}, Snapshot: snapshot.Snapshot{OwnFiles: true},
+		},
+		"feature @ 3f9c2ab  (the base is none)": {
+			Decision: &base.Decision{Head: git.Head{Commit: headHash, Branch: "feature"}, Reason: base.ReasonNoBase}, Snapshot: snapshot.Snapshot{OwnFiles: true},
+		},
+		"3f9c2ab  (HEAD is detached)": {
+			Decision: &base.Decision{Head: git.Head{Commit: headHash}, Reason: base.ReasonDetached}, Snapshot: snapshot.Snapshot{OwnFiles: true},
+		},
+	} {
+		var shown strings.Builder
+
+		(&summary{out: &output{to: &shown}, subject: subject}).header()
+
+		if shown.String() != "womm  "+want+"\n\n" {
+			t.Errorf("the header %q, want %q", shown.String(), want)
+		}
+	}
+}
+
+func TestDescribe(t *testing.T) {
+	t.Parallel()
+
+	started := time.Unix(1, 0)
+
+	for want, result := range map[string]engine.Result{
+		"✓ 8m 31s":                         {State: engine.Passed, Started: started, Duration: 8*time.Minute + 31*time.Second + 900*time.Millisecond},
+		"✗ 1h 0m 7s, exit 1":               {State: engine.Failed, ExitCode: 1, Started: started, Duration: time.Hour + 7*time.Second},
+		"✗ 4s, ended by signal 9 (killed)": {State: engine.Failed, ExitCode: -1, Signal: 9, Started: started, Duration: 4 * time.Second},
+		"✗ 4s, timed out":                  {State: engine.TimedOut, Started: started, Duration: 4 * time.Second},
+		"✗ 4s, interrupted":                {State: engine.Interrupted, Started: started, Duration: 4 * time.Second},
+		"✗ 4s, does not count, because files changed or could not be compared": {State: engine.Unverified, Started: started, Duration: 4 * time.Second},
+		"~ advisory, exit 0":         {State: engine.Passed, Advisory: true, Started: started},
+		"~ advisory, timed out":      {State: engine.TimedOut, Advisory: true, Started: started},
+		"✗ failed before it started": {State: engine.Failed},
+		"- could not be started":     {State: engine.NotStarted},
+		"- not started, interrupted": {State: engine.Interrupted},
+		"- not started, because files changed or could not be compared": {State: engine.Unverified},
+		"- not started, because before command 2 did not pass":          {State: engine.Blocked, By: runlog.Before(2)},
+	} {
+		if got := mark(&result, false) + " " + describe(&result); got != want {
+			t.Errorf("%q, want %q", got, want)
+		}
+	}
+}
+
+func TestProgress(t *testing.T) {
+	t.Parallel()
+
+	var out strings.Builder
+
+	shown := &summary{out: &output{to: &out}}
+
+	for _, state := range []engine.State{engine.Restoring, engine.SetupRestored, engine.Running, engine.Saving, engine.Passed} {
+		result := ended(runlog.Setup(), state)
+		shown.progress(&result)
+	}
+
+	for _, state := range []engine.State{engine.Failed, engine.Interrupted} {
+		shown.progress(&engine.Result{Command: runlog.After(1), State: state})
+	}
+
+	want := "  setup is being restored from an earlier run\n  setup reused\n  setup started\n  setup is being saved for later runs\n  setup ended: 0s\n" +
+		"  after command 1: failed before it started\n  after command 1: not started, interrupted\n"
+	if out.String() != want {
+		t.Errorf("%q, want %q", out.String(), want)
+	}
+}
+
+func TestCommands(t *testing.T) {
+	t.Parallel()
+
+	p := newProject(t)
+
+	place, err := storage.Open(p.cache, &git.Repository{Root: p.repo.Dir(), CommonDir: p.repo.Dir() + "/.git"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	started := p.startRun(t, p.repo.Dir(), firstID)
+	writeLog(t, started, runlog.Before(2), "\x1b[31mone\n")
+	writeLog(t, started, runlog.Check("unit"), strings.Repeat("early\n", 5)+strings.Repeat("late\n", 40))
+	writeLog(t, started, runlog.Check("quiet"), "")
+	// The last run is another one by now.
+	writeLog(t, p.startRun(t, p.repo.Dir(), secondID), runlog.Check("unit"), "wrong\n")
+
+	advisory := ended(runlog.Check("review"), engine.Failed)
+	advisory.Advisory = true
+	unit := ended(runlog.Check("unit"), engine.Failed)
+	noFolder := engine.Result{Command: runlog.Check("nodir"), State: engine.Failed, Err: errors.New("no folder")}
+
+	for name, tt := range map[string]struct {
+		runID  string
+		record engine.Record
+		want   string
+	}{
+		"every kind": {
+			firstID,
+			engine.Record{
+				Versions: []engine.Result{ended(runlog.Versions(1), engine.Passed)}, Setup: []engine.Result{ended(runlog.Setup(), engine.Passed)},
+				Before: []engine.Result{ended(runlog.Before(1), engine.Passed)},
+				Checks: []engine.Result{ended(runlog.Check("lint"), engine.Passed), advisory, noFolder}, After: []engine.Result{ended(runlog.After(1), engine.Passed)},
+			},
+			"\n  ✓ versions command 1   0s\n  ✓ setup                0s\n  ✓ before command 1     0s\n  ✓ lint                 0s\n" +
+				"  ~ review               advisory, exit 1\n  ✗ nodir                failed before it started\n  ✓ after command 1      0s\n\n",
+		},
+		"failed": {
+			firstID,
+			engine.Record{
+				Checks: []engine.Result{unit, ended(runlog.Check("quiet"), engine.TimedOut)}, After: []engine.Result{ended(runlog.After(1), engine.Failed)},
+				Changed: []string{`"a" is gone`, "and more"},
+			},
+			"\n  ✗ unit              0s, exit 1\n  ✗ quiet             0s, timed out\n  ~ after command 1   0s, exit 1\n" +
+				"\nThe clean copy no longer matched the commit during the checks, so no check that was running counts:\n  \"a\" is gone\n  and more\n" +
+				"\nunit, last 40 of 45 lines:\n" + strings.Repeat("  late\n", 40) + "  full log: womm logs unit\n" +
+				"\nquiet printed nothing.\n\nafter command 1: its output could not be shown: ",
+		},
+		"before failed": {
+			firstID,
+			engine.Record{
+				Before: []engine.Result{ended(runlog.Before(2), engine.Failed)}, Checks: []engine.Result{{Command: runlog.Check("lint"), State: engine.Blocked, By: runlog.Before(2)}},
+			},
+			"\n  ✗ before command 2   0s, exit 1\n  - lint               not started, because before command 2 did not pass\n" +
+				"\nbefore command 2, its output:\n  one\n  full log: womm logs \"before command 2\"\n\n",
+		},
+		"before changed files": {
+			firstID,
+			engine.Record{Checks: []engine.Result{{Command: runlog.Check("lint"), State: engine.Unverified}}, Changed: []string{"x"}, ChangedBefore: true},
+			"\n  - lint   not started, because files changed or could not be compared\n" +
+				"\nThe clean copy no longer matched the commit before the first check, so none was started:\n  x\n\n",
+		},
+		"copy moved": {
+			firstID,
+			engine.Record{Checks: []engine.Result{{Command: runlog.Check("lint"), State: engine.Unverified}}, Changed: []string{lostCopy}, ChangedBefore: true},
+			"\n  - lint   not started, because files changed or could not be compared\n" +
+				"\nThe clean copy no longer matched the commit before the first check, so none was started:\n  the clean copy itself was removed or replaced\n" +
+				"If a command moved the copy, it still holds the `copy` files where it is now, and womm does not remove it. Look for it and delete it.\n\n",
+		},
+		"setup reused": {
+			firstID,
+			engine.Record{Setup: []engine.Result{ended(runlog.Setup(), engine.SetupRestored)}},
+			"\n  ✓ setup   reused\n\n",
+		},
+		"setup not kept": {
+			firstID,
+			engine.Record{Setup: []engine.Result{ended(runlog.Setup(), engine.Passed)}, Cache: engine.CacheRecord{NotRestored: "none fits", NotSaved: "it is empty"}},
+			"\n  ✓ setup   0s\n\nsetup was not reused: none fits.\n\nsetup was not saved for later runs: it is empty.\n\n",
+		},
+		"logs removed": {"rcccccccccccc", engine.Record{Checks: []engine.Result{unit}}, "\n  ✗ unit   0s, exit 1\n\nunit: its output could not be shown: the logs of the last run were removed "},
+	} {
+		var out strings.Builder
+
+		(&summary{out: &output{to: &out}, subject: &run.Subject{Storage: place, Config: &config.Config{Copy: []string{".env"}}}}).commands(&run.Outcome{RunID: tt.runID, Record: &tt.record})
+
+		cut := strings.HasSuffix(tt.want, "shown: ") || strings.HasSuffix(tt.want, "removed ")
+		if got := out.String(); !strings.HasPrefix(got, tt.want) || !cut && got != tt.want {
+			t.Errorf("%s: %q, want %q", name, got, tt.want)
+		}
+	}
+}
+
+func TestAdviceOnLoss(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		changed string
+		copied  []string
+		want    bool
+	}{
+		{lostCopy, []string{".env"}, true},
+		{lostCopy, nil, false},
+		// The copy is where it was, and womm removes it.
+		{"the clean copy itself can no longer be opened: permission denied", []string{".env"}, false},
+		// A file can have any name.
+		{`"` + lostCopy + `" is gone`, []string{".env"}, false},
+	} {
+		if got := adviceOnLoss([]string{tt.changed}, &config.Config{Copy: tt.copied}); (got != "") != tt.want {
+			t.Errorf("%s, with the `copy` files %q: the advice %q", tt.changed, tt.copied, got)
+		}
+	}
+}

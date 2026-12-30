@@ -78,7 +78,7 @@ Each of these is a mistake of the caller. No fingerprint is made, and the error 
 
 - **The key of a cache comes from `Setup.CacheKey`** and is never put together by hand. The plan keys a cache by the fingerprint and the path of the clean copy, and the method joins them. It refuses a setup without a fingerprint, because hashing the text of the zero value with a path would give a key in the right form that every setup at that path shares. It also refuses a path that is not absolute or not in its simplest form. The path must be the same text that `setupcache.Options.Copy` gets.
 - **The files** are the entries of the snapshot's tree whose paths `pattern.List.Select` returns for `setup.files`, with `womm.yml` left out unless it is named, as for a check. When `Select` returns an error, there is no fingerprint.
-- **The values of the variables** must be those that the commands received. `internal/runenv` holds them, kept apart as this package needs them, and has no method yet that returns them.
+- **The values of the variables** must be those that the commands received. `runenv.Environment.Counted` returns them, kept apart as this package needs them.
 - **The content of the `copy` files** is what `copyfiles.Copy` returns. It should be hashed at once with `ContentOf` and then let go.
 
 ## Still open

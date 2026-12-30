@@ -1,0 +1,238 @@
+package cli
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"syscall"
+
+	"github.com/AdamAkhlaq/womm/internal/base"
+	"github.com/AdamAkhlaq/womm/internal/config"
+	"github.com/AdamAkhlaq/womm/internal/engine"
+	"github.com/AdamAkhlaq/womm/internal/run"
+	"github.com/AdamAkhlaq/womm/internal/runlog"
+)
+
+// excerptLines is how many lines of a failed command's log are shown.
+const excerptLines = 40
+
+// lostCopy is all that a list of changes has when the whole clean copy is gone.
+const lostCopy = "the clean copy itself was removed or replaced"
+
+func (s *summary) header() {
+	decision, snapshot := s.subject.Decision, s.subject.Snapshot
+
+	name := short(decision.Head.Commit)
+	if decision.Head.Branch != "" {
+		name = decision.Head.Branch + " @ " + name
+	}
+
+	from := decision.Base + " @ " + short(snapshot.Base)
+
+	switch {
+	case !decision.Exact() && snapshot.OwnFiles:
+		name += "  (contains " + from + ")"
+	case !decision.Exact():
+		name += ", merged with " + from
+	case decision.Reason != base.ReasonOnBase:
+		name += "  (" + string(decision.Reason) + ")"
+	}
+
+	s.print("womm  %s\n\n", name)
+}
+
+// progress prints a line when a command starts and one when it is over.
+func (s *summary) progress(result *engine.Result) {
+	var what string
+
+	switch result.State {
+	case engine.Running:
+		what = " started"
+	case engine.Restoring:
+		what = " is being restored from an earlier run"
+	case engine.Saving:
+		what = " is being saved for later runs"
+	case engine.SetupRestored:
+		what = " reused"
+	default:
+		what = ": " + describe(result)
+		if !result.Started.IsZero() {
+			what = " ended" + what
+		}
+	}
+
+	s.print("  %s%s\n", label(result.Command), what)
+}
+
+// commands prints a line for every command, in the order of the config, and then
+// what explains a failure.
+func (s *summary) commands(outcome *run.Outcome) {
+	record := outcome.Record
+	results := all(record)
+	width := 0
+
+	for i := range results {
+		width = max(width, len(label(results[i].Command)))
+	}
+
+	s.print("\n")
+
+	for i := range results {
+		result := &results[i]
+		s.print("  %s %-*s   %s\n", mark(result, i >= len(results)-len(record.After)), width, label(result.Command), describe(result))
+	}
+
+	if len(record.Changed) > 0 {
+		when := "during the checks, so no check that was running counts"
+		if record.ChangedBefore {
+			when = "before the first check, so none was started"
+		}
+
+		s.print("\nThe clean copy no longer matched the commit %s:\n  %s\n", when, strings.Join(record.Changed, "\n  "))
+
+		s.print("%s", adviceOnLoss(record.Changed, s.subject.Config))
+	}
+
+	if reason := record.Cache.NotRestored; reason != "" {
+		s.print("\nsetup was not reused: %s\n", sentence(errors.New(reason)))
+	}
+
+	if reason := record.Cache.NotSaved; reason != "" {
+		s.print("\nsetup was not saved for later runs: %s\n", sentence(errors.New(reason)))
+	}
+
+	for i := range results {
+		if failed(&results[i]) && !results[i].Advisory && results[i].Log != "" {
+			s.excerpt(outcome.RunID, results[i].Command)
+		}
+	}
+
+	s.print("\n")
+}
+
+// adviceOnLoss returns a line about the `copy` files if the clean copy is gone and
+// held any, and otherwise nothing.
+func adviceOnLoss(changed []string, settings *config.Config) string {
+	if !isLost(changed) || len(settings.Copy) == 0 {
+		return ""
+	}
+
+	return "If a command moved the copy, it still holds the `copy` files where it is now, and womm does not remove it. Look for it and delete it.\n"
+}
+
+func isLost(changed []string) bool {
+	return len(changed) == 1 && changed[0] == lostCopy
+}
+
+// excerpt prints the end of a command's log.
+func (s *summary) excerpt(runID string, command runlog.Command) {
+	name := label(command)
+
+	end, err := s.tail(runID, command)
+	if err != nil {
+		s.print("\n%s: its output could not be shown: %s\n", name, sentence(err))
+
+		return
+	}
+
+	switch shown := len(end.Lines); {
+	case end.Total == 0:
+		s.print("\n%s printed nothing.\n", name)
+
+		return
+	case shown < end.Total:
+		s.print("\n%s, last %d of %d lines:\n", name, shown, end.Total)
+	default:
+		s.print("\n%s, its output:\n", name)
+	}
+
+	for _, line := range end.Lines {
+		s.print("  %s\n", line)
+	}
+
+	if strings.Contains(name, " ") {
+		name = `"` + name + `"`
+	}
+
+	s.print("  full log: womm logs %s\n", name)
+}
+
+func (s *summary) tail(runID string, command runlog.Command) (runlog.Excerpt, error) {
+	folder, err := s.subject.Storage.LogsDir()
+	if err != nil {
+		return runlog.Excerpt{}, err
+	}
+
+	runs, err := runlog.Runs(folder)
+	if err != nil {
+		return runlog.Excerpt{}, err
+	}
+
+	// Another run may have begun by now.
+	i := slices.IndexFunc(runs, func(each runlog.Run) bool { return each.ID == runID })
+	if i < 0 {
+		return runlog.Excerpt{}, errRemoved
+	}
+
+	return runs[i].Tail(command, excerptLines)
+}
+
+// countCommands counts a setup too, whether there is one or not.
+func countCommands(settings *config.Config) int {
+	return len(settings.Versions) + 1 + len(settings.Before) + len(settings.Checks) + len(settings.After)
+}
+
+func mark(result *engine.Result, after bool) string {
+	switch {
+	case result.Started.IsZero() && !failed(result):
+		return "-"
+	case result.Advisory, after && failed(result):
+		return "~"
+	case result.State == engine.Passed, result.State == engine.SetupRestored:
+		return "✓"
+	default:
+		return "✗"
+	}
+}
+
+// describe says what happened to a command, after its duration if it counts.
+func describe(result *engine.Result) string {
+	what := string(result.State)
+
+	switch {
+	case result.State == engine.SetupRestored:
+		return "reused"
+	case result.State == engine.Blocked:
+		what = "not started, because " + label(result.By) + " did not pass"
+	case result.Started.IsZero() && result.State == engine.Failed:
+		what = "failed before it started"
+	case result.Started.IsZero() && result.State == engine.NotStarted:
+		what = "could not be started"
+	case result.Started.IsZero() && result.State == engine.Unverified:
+		what = "not started, because files changed or could not be compared"
+	case result.Started.IsZero():
+		what = "not started, " + what
+	case result.State == engine.Unverified:
+		what = "does not count, because files changed or could not be compared"
+	case failed(result) && result.Signal != 0:
+		what = fmt.Sprintf("ended by signal %d (%s)", result.Signal, syscall.Signal(result.Signal))
+	case result.State == engine.Failed, result.State == engine.Passed:
+		what = fmt.Sprintf("exit %d", result.ExitCode)
+	}
+
+	switch {
+	case result.Advisory:
+		return "advisory, " + what
+	case result.Started.IsZero():
+		return what
+	case result.State == engine.Passed:
+		return duration(result.Duration)
+	default:
+		return duration(result.Duration) + ", " + what
+	}
+}
+
+func short(commit string) string {
+	return commit[:min(len(commit), 7)]
+}

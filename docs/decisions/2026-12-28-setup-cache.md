@@ -139,6 +139,18 @@ A restored cache with silently wrong content is worse than none. Without a flush
 - **A folder without write permission** gets mode 0700 through the open folder before it is emptied.
 - **The code resembles that in `internal/cleancopy`,** for the list of mounts and for deleting. Sharing it is a change of its own that comes later.
 
+### A cache that must not come back
+
+Added on 29 December 2026. A restored cache can turn out to be bad, for example when files of the commit have changed after the restore. The next run would find it under the same key and end in the same way, so `Remove` takes it away.
+
+- **The name goes first, whatever happens to the run.** Taking it away is one rename and does not listen to the context. So a stop in that moment cannot leave the cache where the next run finds it. Only the deletion after it stops, and the next save deletes the rest.
+- **`ErrNotRemoved` says that the cache can come back.** Any other error means that only files were left that nothing uses. The caller tells them apart with `errors.Is`, because the user has to know the first and need not do anything about the second.
+- **It is called before the clean copy is removed.** `Remove` compares the two folders as `Save` does, and so needs the copy. It is also the safe order: if womm is killed between the two, the bad cache is already gone, and the next run removes the copy in any case.
+- **When something is mounted in the cache or the copy, nothing is removed,** as for a save, because womm would delete what it does not know.
+- **Whatever has the key as its name goes,** also a link, which is removed as a link, or a folder without a record. No cache under the key is no error.
+- **What keeps womm from removing a cache can also keep a later save from replacing it,** since `Save` begins with the same comparison and takes the old cache away in the same way. The old cache is whole then. It is restored again next time, and what the caller finds out about it, it finds out again. That costs time and gives no false pass.
+- **A power loss** straight after `Remove` can undo the rename, as for a save. The same holds then.
+
 ## Which caches are kept
 
 The plan keeps the 2 most recently used caches of a working folder. So going back and forth between two branches with different dependencies needs no setup.

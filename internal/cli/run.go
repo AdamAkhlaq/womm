@@ -9,26 +9,27 @@ import (
 	"sync"
 	"syscall"
 
+	"github.com/AdamAkhlaq/womm/internal/engine"
 	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/run"
 )
 
 var (
-	errTwice   = errors.New("the flag is given twice. Give it once")
-	errNoValue = errors.New("the flag takes no value. Give it alone")
-	errBase    = errors.New("give the name of a branch, as in `--base main`, or `--base none` to test the commit exactly as it is")
+	errTwice = errors.New("the flag is given twice. Give it once")
+	errBase  = errors.New("give the name of a branch, as in `--base main`, or `--base none` to test the commit exactly as it is")
 )
 
 // runFlags are the flags of a run.
 type runFlags struct {
-	noMark bool
+	noMark, keep bool
 	// base is nil if the flag was not given.
 	base *string
 }
 
 func (f *runFlags) addTo(flags *flag.FlagSet) {
 	onOff(flags, "no-mark", &f.noMark)
-	flags.Func("base", "", func(value string) error {
+	onOff(flags, "keep", &f.keep)
+	flags.Func("base", errBase.Error(), func(value string) error {
 		switch {
 		case f.base != nil:
 			return errTwice
@@ -44,12 +45,9 @@ func (f *runFlags) addTo(flags *flag.FlagSet) {
 
 // onOff adds a flag without a value that may be given once.
 func onOff(flags *flag.FlagSet, name string, given *bool) {
-	flags.BoolFunc(name, "", func(value string) error {
-		switch {
-		case *given:
+	flags.BoolFunc(name, "", func(string) error {
+		if *given {
 			return errTwice
-		case value != "true":
-			return errNoValue
 		}
 
 		*given = true
@@ -68,7 +66,7 @@ func runChecks(ctx context.Context, flags *runFlags, process *Process) int {
 
 	cacheDir, err := process.CacheDir()
 	if err != nil {
-		report(process.Stderr, "%s.\n", sentence(err))
+		report(process.Stderr, "%s\n", sentence(err))
 
 		return exitCouldNotRun
 	}
@@ -91,7 +89,20 @@ func runChecks(ctx context.Context, flags *runFlags, process *Process) int {
 	outcome := &run.Outcome{Err: err}
 	if err == nil {
 		summary.subject = subject
-		outcome = test(ctx, subject)
+		// With this much room the engine never drops a result.
+		progress := make(chan engine.Result, 2*countCommands(subject.Config)+2)
+
+		printing.Go(func() {
+			summary.header()
+
+			for result := range progress {
+				summary.progress(&result)
+			}
+		})
+
+		outcome = test(ctx, subject, &run.TestOptions{Keep: flags.keep, Progress: progress})
+
+		close(progress)
 	}
 
 	// From here on nothing has to be put away, and a signal may end womm.
@@ -104,12 +115,20 @@ func runChecks(ctx context.Context, flags *runFlags, process *Process) int {
 		code = exitInterrupted
 	}
 
+	if outcome.Record != nil {
+		summary.commands(outcome)
+	}
+
 	warn(process.Stderr, subject, outcome)
 
 	reportEnd(process.Stderr, outcome.Err, context.Cause(ctx))
 
 	if outcome.Record != nil {
 		summary.verdict(outcome.Record, code)
+	}
+
+	if flags.keep && subject != nil {
+		summary.kept(process.Stderr, outcome)
 	}
 
 	// The exit code is about the checks, whoever reads the summary.
@@ -121,10 +140,10 @@ func runChecks(ctx context.Context, flags *runFlags, process *Process) int {
 }
 
 // test tests the subject and gives up its lock, also after a panic.
-func test(ctx context.Context, subject *run.Subject) (outcome *run.Outcome) {
+func test(ctx context.Context, subject *run.Subject, options *run.TestOptions) (outcome *run.Outcome) {
 	defer func() { release(subject, outcome) }()
 
-	return subject.Test(ctx, &run.TestOptions{})
+	return subject.Test(ctx, options)
 }
 
 // release gives up a lock. The outcome is nil after a panic.
@@ -138,7 +157,7 @@ func release(lock interface{ Release() error }, outcome *run.Outcome) {
 // was told to stop, or nil. An error that says no more than that is not shown.
 func reportEnd(stderr io.Writer, err, cause error) {
 	if err != nil && (!errors.Is(err, git.ErrStopped) || errors.Is(err, git.ErrStillRunning)) {
-		report(stderr, "%s.\n", sentence(err))
+		report(stderr, "%s\n", sentence(err))
 	}
 
 	if cause != nil {
@@ -146,8 +165,13 @@ func reportEnd(stderr io.Writer, err, cause error) {
 	}
 }
 
-// sentence returns the text of an error for a sentence that goes on, because what
-// git printed can end with a full stop of its own.
+// sentence returns the text of an error with one full stop at its end, or none after
+// a question. What git printed can end with one of its own.
 func sentence(err error) string {
-	return strings.TrimRight(err.Error(), ".\n")
+	text := strings.TrimRight(err.Error(), ".\n")
+	if strings.HasSuffix(text, "?") {
+		return text
+	}
+
+	return text + "."
 }

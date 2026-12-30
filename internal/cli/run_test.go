@@ -6,6 +6,8 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
@@ -15,9 +17,11 @@ import (
 	"github.com/AdamAkhlaq/womm/internal/config"
 	"github.com/AdamAkhlaq/womm/internal/engine"
 	"github.com/AdamAkhlaq/womm/internal/git"
+	"github.com/AdamAkhlaq/womm/internal/gittest"
 	"github.com/AdamAkhlaq/womm/internal/run"
 	"github.com/AdamAkhlaq/womm/internal/runlog"
 	"github.com/AdamAkhlaq/womm/internal/snapshot"
+	"github.com/AdamAkhlaq/womm/internal/storage"
 )
 
 func TestParse(t *testing.T) {
@@ -26,6 +30,7 @@ func TestParse(t *testing.T) {
 	for _, tt := range []struct{ args, names, base string }{
 		{"--base main", "", "main"},
 		{"-base=main one", "one", "main"},
+		{"-base main one", "one", "main"},
 		{"one --base main - two", "one - two", "main"},
 		{"one -- --base main", "one --base main", ""},
 	} {
@@ -91,7 +96,7 @@ func TestStoppedRun(t *testing.T) {
 		"before":  {stops(true, false, false), "", "womm: stopping: waiting for what is running to end. Press Ctrl-C again to stop it at once.\n" + stopped},
 		"at once": {stops(true, false, true), "", "again to stop it at once.\nwomm: stopping at once. If womm does not end, "},
 		"at the last moment": {
-			stops(false, true, false), "Stopped after 0s, so no result counts\nNot marked: --no-mark was given\n",
+			stops(false, true, false), "\n  ✓ unit   0s\n\nStopped after 0s, so no result counts\nNot marked: --no-mark was given\n",
 			"with `requires`, which this development build cannot check. Use a released womm if something in the file is not understood.\n" + stopped,
 		},
 	} {
@@ -104,6 +109,181 @@ func TestStoppedRun(t *testing.T) {
 
 		if !strings.HasSuffix(got.stdout, tt.stdout) || tt.stdout == "" && got.stdout != "" {
 			t.Errorf("%s: standard output %q, want the end %q", name, got.stdout, tt.stdout)
+		}
+	}
+}
+
+// stoppingWriter stops the run when a certain text is written.
+type stoppingWriter struct {
+	strings.Builder
+
+	at   string
+	stop func()
+}
+
+func (w *stoppingWriter) Write(block []byte) (int, error) {
+	if strings.Contains(string(block), w.at) {
+		w.stop()
+	}
+
+	return w.Builder.Write(block)
+}
+
+func TestKeep(t *testing.T) {
+	t.Parallel()
+
+	p := newProject(t)
+	p.repo.Write(".env", "secret")
+	p.repo.Write(".gitignore", ".env\n")
+
+	place, err := storage.Open(p.cache, &git.Repository{Root: p.repo.Dir(), CommonDir: filepath.Join(p.repo.Dir(), ".git")})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	path, err := place.CopyPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		until = "The next run in this folder removes it\n"
+		moved = `'mv "$WOMM_ROOT" "$WOMM_ROOT.moved`
+	)
+
+	for _, tt := range []struct {
+		name, config   string
+		code           int
+		stdout, stderr string
+		there          bool
+	}{
+		{"passed", "checks: [{name: unit, run: 'true'}]", exitOK, "Kept the clean copy: " + path + "\n" + until, "", true},
+		{
+			"versions failed", "copy: [.env]\nversions: ['false']\nchecks: [{name: unit, run: 'true'}]", exitCouldNotRun,
+			"Kept the clean copy, with the `copy` files and any secrets in them: " + path + "\n" + until, "", true,
+		},
+		{"stopped", "checks: [{name: slow, run: exec sleep 40}]", exitInterrupted, "Kept the clean copy: " + path + "\n" + until, "womm: stopped (test signal)", true},
+		{
+			"moved", "checks: [{name: unit, run: " + moved + "1\"'}]", run.ExitFailed,
+			"No clean copy was kept: something moved or removed it. womm does not remove one that was moved\n", "", false,
+		},
+		{
+			"replaced", "copy: [.env]\nchecks: [{name: unit, run: " + moved + "2\"; mkdir \"$WOMM_ROOT\"'}]", run.ExitFailed,
+			"Kept what is now in the place of the clean copy: " + path + "\n" + until, "", true,
+		},
+		{
+			"replaced at the end", "copy: [.env]\nafter: [" + moved + "3\"; mkdir \"$WOMM_ROOT\"']\nchecks: [{name: unit, run: 'true'}]", exitOK,
+			"Kept what is now in the place of the clean copy: " + path + "\n" + until, "womm: warning: the clean copy no longer matched", true,
+		},
+		{
+			"missing copy file", "copy: [.missing]\nchecks: [{name: unit, run: 'true'}]", exitCouldNotRun,
+			"", ".missing", false,
+		},
+		{"invalid", "checks: []", exitUsage, "", "womm cannot use womm.yml", false},
+	} {
+		p.repo.Write("womm.yml", "version: 1\n"+tt.config+"\n")
+		p.repo.Commit(tt.name)
+
+		stdout := &stoppingWriter{at: "slow started"}
+		// One after the other, because they share a working folder.
+		process := p.process(p.repo.Dir())
+		process.Stdout = stdout
+		process.Stops = func(ctx context.Context) (context.Context, <-chan struct{}, func()) {
+			ctx, cancel := context.WithCancelCause(ctx)
+			stdout.stop = func() { cancel(errors.New("test signal")) }
+
+			return ctx, nil, func() {}
+		}
+
+		t.Log(tt.name)
+
+		got := execute(t, process, "--no-mark", "--base", "none", "--keep")
+		got.assertCode(t, tt.code, tt.stderr)
+
+		if _, end, _ := strings.Cut(stdout.String(), notMarked); end != tt.stdout {
+			t.Errorf("%q after the verdict, want %q", end, tt.stdout)
+		}
+
+		const nothing = "womm: no clean copy was kept, because the run ended before its first command.\n"
+		if strings.Contains(got.stderr, nothing) != (tt.name == "missing copy file") {
+			t.Errorf("standard error %q", got.stderr)
+		}
+
+		if _, err := os.Lstat(path); tt.name != "invalid" && (err == nil) != tt.there {
+			t.Errorf("the clean copy: %v", err)
+		}
+	}
+}
+
+func TestStoppedAfterAFailure(t *testing.T) {
+	t.Parallel()
+
+	process := (&project{repo: gittest.New(t), cache: t.TempDir()}).process(t.TempDir())
+	process.Stops = stops(false, true, false)
+
+	got := execute(t, process, "--no-mark")
+	got.assertCode(t, exitInterrupted, "this folder is not in a git repository. ", "womm: stopped (test signal), so no result counts.")
+}
+
+func TestBaseThatIsNoBranch(t *testing.T) {
+	t.Parallel()
+
+	p := newProject(t)
+	p.repo.Commit("empty")
+
+	process := p.process(p.repo.Dir())
+	process.Stops = stops(false, false, false)
+
+	got := execute(t, process, "--no-mark", "--base", "origin/main")
+	got.assertCode(t, exitUsage)
+
+	if !strings.HasSuffix(got.stderr, "Did you mean \"main\"?\n") {
+		t.Errorf("standard error %q", got.stderr)
+	}
+}
+
+//nolint:paralleltest // It changes the version of womm, which other tests read.
+func TestReleaseEnforcesRequires(t *testing.T) {
+	releaseVersion = "v1.2.3"
+
+	t.Cleanup(func() { releaseVersion = "" })
+
+	p := newProject(t)
+	p.repo.Write("womm.yml", "version: 1\nrequires: \">=9.0.0\"\nbase: main\nchecks: [{name: unit, run: 'true'}]\n")
+	p.repo.Commit("checks")
+
+	process := p.process(p.repo.Dir())
+	process.Stops = stops(false, false, false)
+
+	got := execute(t, process, "--no-mark")
+	got.assertCode(t, exitUsage, "9.0.0", "1.2.3")
+}
+
+//nolint:paralleltest // The signals would reach the other tests that catch them.
+func TestStopsOnSignals(t *testing.T) {
+	own := make(chan os.Signal, 2)
+
+	signal.Notify(own, syscall.SIGHUP, syscall.SIGTERM)
+	defer signal.Stop(own)
+
+	for range 50 {
+		ctx, stopNow, end := stopsOnSignals(t.Context())
+
+		// A signal has reached every channel once end has asked for no more.
+		for _, each := range []syscall.Signal{syscall.SIGHUP, syscall.SIGTERM} {
+			if err := syscall.Kill(os.Getpid(), each); err != nil {
+				t.Fatal(err)
+			}
+
+			<-own
+		}
+
+		end()
+
+		select {
+		case <-stopNow:
+		default:
+			t.Fatalf("after two signals the context ended with %v, and nothing was stopped at once", context.Cause(ctx))
 		}
 	}
 }
@@ -138,6 +318,48 @@ func TestSummaryCannotBeWritten(t *testing.T) {
 		if want == "" && got.stderr != "" {
 			t.Errorf("standard error %q", got.stderr)
 		}
+	}
+}
+
+// waitingWriter takes nothing until the channel is closed.
+type waitingWriter struct {
+	strings.Builder
+
+	open chan struct{}
+}
+
+func (w *waitingWriter) Write(block []byte) (int, error) {
+	<-w.open
+
+	return w.Builder.Write(block)
+}
+
+func TestNoLineIsLostWhenNobodyReads(t *testing.T) {
+	t.Parallel()
+
+	p := newProject(t)
+	// Two of each kind, or the room for a setup cache could make up for one.
+	p.repo.Write("womm.yml", `version: 1
+base: main
+versions: ['true', 'true']
+setup: {run: 'true', files: [womm.yml]}
+before: ['true', 'true']
+after: ['true', 'true']
+checks: [{name: a, run: 'true'}, {name: b, run: 'true'}]
+`)
+	p.repo.Commit("checks")
+
+	stdout := &waitingWriter{open: make(chan struct{})}
+	process := p.process(p.repo.Dir())
+	process.Stdout = stdout
+	process.Stops = func(ctx context.Context) (context.Context, <-chan struct{}, func()) {
+		return ctx, nil, func() { close(stdout.open) }
+	}
+
+	execute(t, process, "--no-mark").assertCode(t, exitOK)
+
+	if started, over := strings.Count(stdout.String(), " started\n"), strings.Count(stdout.String(), " ended: "); started != 9 || over != 9 {
+		t.Errorf("%d commands started and %d ended, want 9 each, in %q", started, over, stdout.String())
 	}
 }
 
@@ -264,21 +486,39 @@ func TestVerdict(t *testing.T) {
 		ownFiles bool
 		want     string
 	}{
-		{engine.Record{Checks: []engine.Result{lint, advisory}, Duration: 9 * time.Second}, 0, true, "LGTM  1 check passed in 9s\n"},
-		{engine.Record{Checks: []engine.Result{lint, lint}}, 0, false, "LGTM  2 checks passed in 0s, for the merge result\n"},
-		{engine.Record{Checks: []engine.Result{lint, unit, advisory}, After: []engine.Result{unit}}, 1, true, "1 of 2 checks did not pass, after 0s\n"},
 		{
-			engine.Record{Setup: []engine.Result{ended(runlog.Setup(), engine.TimedOut)}, Checks: []engine.Result{unit}},
+			engine.Record{Setup: []engine.Result{ended(runlog.Setup(), engine.SetupRestored)}, Checks: []engine.Result{lint, advisory}, Duration: 90 * time.Second},
+			0, true,
+			"LGTM  1 check passed in 1m 30s\nAdvisory only: review did not pass\n",
+		},
+		{engine.Record{Checks: []engine.Result{lint, lint}}, 0, false, "LGTM  2 checks passed in 0s, for the merge result\n"},
+		{
+			engine.Record{Checks: []engine.Result{lint, unit, {Command: runlog.Check("e2e"), State: engine.Blocked}, advisory}, After: []engine.Result{unit}},
 			1, true,
-			"setup failed after 0s, so no check was started\n",
+			"2 of 3 checks did not pass, after 0s: unit, e2e\nAdvisory only: review did not pass\n",
+		},
+		{
+			engine.Record{Setup: []engine.Result{ended(runlog.Setup(), engine.Unverified)}, Before: []engine.Result{unit}, Checks: []engine.Result{unit}},
+			1, true,
+			"setup did not pass, so no check was started, after 0s\n",
 		},
 		{
 			engine.Record{Setup: []engine.Result{lint}, Before: []engine.Result{ended(runlog.Before(1), engine.Failed)}},
 			1, true,
-			"before command 1 failed after 0s, so no check was started\n",
+			"before command 1 did not pass, so no check was started, after 0s\n",
+		},
+		{
+			engine.Record{Versions: []engine.Result{ended(runlog.Versions(1), engine.Passed), ended(runlog.Versions(2), engine.Failed)}, Checks: []engine.Result{lint}},
+			4, true,
+			"versions command 2 did not pass, so no check was started, after 0s\n",
+		},
+		{
+			engine.Record{Setup: []engine.Result{ended(runlog.Setup(), engine.SetupRestored)}, Checks: []engine.Result{unit}},
+			1, true,
+			"1 of 1 check did not pass, after 0s: unit\n",
 		},
 		{engine.Record{Checks: []engine.Result{lint}}, 4, true, "womm could not find out whether the checks pass\n"},
-		{engine.Record{Checks: []engine.Result{lint}}, 130, true, "Stopped after 0s, so no result counts\n"},
+		{engine.Record{Versions: []engine.Result{unit}, Checks: []engine.Result{lint, advisory}}, 130, true, "Stopped after 0s, so no result counts\n"},
 	} {
 		var out strings.Builder
 
@@ -297,6 +537,8 @@ func TestWarnings(t *testing.T) {
 	stale := errors.New("no network")
 	lost := ended(runlog.Check("gone"), engine.Passed)
 	lost.Err = fmt.Errorf("something still runs%s", ".")
+	setup := ended(runlog.Setup(), engine.Passed)
+	setup.Err = errors.New("so does this")
 
 	subject := &run.Subject{Config: &config.Config{RequiresUnchecked: true}, Decision: &base.Decision{Base: "main"}, StaleBase: stale}
 
@@ -305,16 +547,16 @@ func TestWarnings(t *testing.T) {
 	warn(&out, subject, &run.Outcome{
 		Warnings: []error{stale, errors.New("other")},
 		Record: &engine.Record{
-			Checks: []engine.Result{lost}, After: []engine.Result{ended(runlog.After(2), engine.Failed)},
-			Err: errors.New("broken"), Warning: errors.New("odd"), ChangedAtEnd: []string{"x", "y"},
+			Setup: []engine.Result{setup}, Checks: []engine.Result{lost}, After: []engine.Result{ended(runlog.After(2), engine.Failed)},
+			Cache: engine.CacheRecord{Warnings: []error{errors.New("old cache")}}, Err: errors.New("broken"), Warning: errors.New("odd"), ChangedAtEnd: []string{"x", "y"},
 		},
 	})
 
 	want := "womm: womm.yml asks for a version of womm with `requires`, which this development build cannot check. Use a released womm if something in the file is not understood.\n" +
 		"womm: warning: the base \"main\" could not be fetched, so womm used what the project last fetched of it: no network.\n" +
-		"womm: warning: other.\nwomm: gone: something still runs.\n" +
+		"womm: warning: other.\nwomm: setup: so does this.\nwomm: gone: something still runs.\n" +
 		"womm: warning: after command 2 failed, so something may be left to clear up by hand. It changes no result.\n" +
-		"womm: broken.\nwomm: warning: odd.\nwomm: warning: files that are in git changed after the last check had passed. " +
+		"womm: warning: old cache.\nwomm: broken.\nwomm: warning: odd.\nwomm: warning: the clean copy no longer matched the commit after the last check had passed. " +
 		"It changes no result, but look at what the `after` commands and anything left running do:\n  x\n  y\n"
 	if out.String() != want {
 		t.Errorf("%q, want %q", out.String(), want)
