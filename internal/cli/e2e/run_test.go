@@ -239,6 +239,9 @@ func TestKeep(t *testing.T) {
 // printed is the part of the object of --json that the tests look at.
 type printed struct {
 	Result, Error string
+	Marked        bool
+	NotMarked     string `json:"not_marked_reason"`
+	Only          []string
 	ExitCode      int    `json:"exit_code"`
 	KeptCopy      string `json:"kept_copy"`
 	Tested        struct {
@@ -307,6 +310,86 @@ func TestJSON(t *testing.T) {
 
 		if !strings.Contains(got.stderr, tt.text) {
 			t.Errorf("standard error %q, want %q", got.stderr, tt.text)
+		}
+	}
+}
+
+// A run of some checks never looks like one of all of them, and never marks,
+// whatever else is given.
+func TestOnly(t *testing.T) {
+	t.Parallel()
+
+	const reason = "Not marked: --only was given\n"
+
+	repo := gittest.New(t)
+	repo.Write("womm.yml", `version: 1
+base: main
+parallel: 1
+checks:
+  - {name: unit, run: echo tested}
+  - {name: lint, run: exit 3}
+  - {name: e2e, run: 'true', needs: [unit]}
+  - {name: review, run: exit 4, advisory: true}
+`)
+	commit := repo.Commit("checks")
+	header := "womm  main @ " + commit[:7] + "\n\n"
+
+	// A full run, so that there are older logs.
+	if got := finish(t, womm(t, repo, "--no-mark")); got.code != 1 || strings.Contains(got.stdout, "selected") {
+		t.Errorf("a full run: %+v", got)
+	}
+
+	for _, flags := range [][]string{nil, {"--no-mark"}} {
+		finish(t, womm(t, repo, append(flags, "--only", "e2e", "--only=e2e")...)).assert(t, 0,
+			header+"  unit started\n  unit ended: 0s\n  e2e started\n  e2e ended: 0s\n"+
+				"\n  ✓ unit     0s\n  - lint     not selected\n  ✓ e2e      0s\n  - review   not selected\n"+
+				"\n2 selected checks passed in 0s, 2 not selected\n"+reason, "")
+	}
+
+	finish(t, womm(t, repo, "logs")).assert(t, 0, "==> check \"e2e\" <==\n==> check \"unit\" <==\ntested\n", "womm: these logs are from run r")
+	finish(t, womm(t, repo, "logs", "lint")).assert(t, 4, "", "`--only` left it out")
+
+	finish(t, womm(t, repo, "--only", "lint")).assert(t, 1,
+		header+"  lint started\n  lint ended: 0s, exit 3\n"+
+			"\n  - unit     not selected\n  ✗ lint     0s, exit 3\n  - e2e      not selected\n  - review   not selected\n"+
+			"\nlint printed nothing.\n\n1 of 1 selected check did not pass, after 0s: lint, 3 not selected\n"+reason, "")
+
+	finish(t, womm(t, repo, "--only", "unit", "--only", "nope")).assert(t, 2, "", `womm.yml has no check named "nope". Its checks are: unit, lint, e2e, review.`)
+
+	kept := finish(t, womm(t, repo, "--only", "unit", "--keep"))
+	verdict, path, _ := strings.Cut(kept.stdout, reason+"Kept the clean copy: ")
+
+	path, found := strings.CutSuffix(path, keptUntil)
+	if kept.code != 0 || !found || !strings.HasSuffix(durations.ReplaceAllString(verdict, "0s"), "\n1 selected check passed in 0s, 3 not selected\n") {
+		t.Errorf("with --keep: %+v", kept)
+	}
+
+	assertHolds(t, path, "womm.yml", "echo tested")
+
+	// Naming every check does not make it a full run.
+	for _, tt := range []struct {
+		args, only, states string
+		code               int
+	}{
+		{"--json --only e2e", "e2e", "passed, not_selected, passed, not_selected", 0},
+		{"--json --no-mark --only review", "review", strings.Repeat("not_selected, ", 3) + "failed", 0},
+		{"--json --only unit --only lint --only e2e --only review", "unit lint e2e review", "passed, failed, passed, failed", 1},
+		{"--json --only nope", "nope", "", 2},
+	} {
+		got := finish(t, womm(t, repo, strings.Fields(tt.args)...))
+		object := got.object(t)
+
+		var states []string
+		for _, each := range object.Commands {
+			states = append(states, each.State)
+		}
+
+		if got.code != tt.code || object.Marked || object.NotMarked != "only" || strings.Join(object.Only, " ") != tt.only || strings.Join(states, ", ") != tt.states {
+			t.Errorf("%s: %+v", tt.args, got)
+		}
+
+		if strings.Contains(got.stderr, "LGTM") {
+			t.Errorf("%s: standard error %q", tt.args, got.stderr)
 		}
 	}
 }
@@ -468,6 +551,21 @@ func TestStoppedRun(t *testing.T) {
 	h.finish(t).assert(t, 130, "womm  main @ "+hash+"\n\n  unit started\n  unit ended: 0s, interrupted\n"+
 		"  after command 1 started\n  after command 1 ended: 0s\n"+
 		"\n  ✗ unit              0s, interrupted\n  ✓ after command 1   0s\n\nStopped after 0s, so no result counts\n"+notMarked, first+"womm: stopped (interrupt signal)"+last)
+	assertGone(t, h.folder)
+
+	t.Log("a run of some checks, and one signal")
+
+	repo.Write("womm.yml", "version: 1\nbase: main\nenv: {set: {EVENTS: '"+events+"'}}\n"+
+		"after: [sh after]\nchecks: [{name: other, run: 'true'}, {name: unit, run: exec sh check}]\n")
+	hash = repo.Commit("two checks")[:7]
+
+	h = hold(t, womm(t, repo, "--only", "unit"), events)
+	h.signal(t, syscall.SIGINT)
+	h.next(t, "cleared")
+	h.finish(t).assert(t, 130, "womm  main @ "+hash+"\n\n  unit started\n  unit ended: 0s, interrupted\n"+
+		"  after command 1 started\n  after command 1 ended: 0s\n"+
+		"\n  - other             not selected\n  ✗ unit              0s, interrupted\n  ✓ after command 1   0s\n\n"+
+		"Stopped after 0s, so no result counts\nNot marked: --only was given\n", first+"womm: stopped (interrupt signal)"+last)
 	assertGone(t, h.folder)
 
 	// Without the second signal, after would go on for longer than the test allows.

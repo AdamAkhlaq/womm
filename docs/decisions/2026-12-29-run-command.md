@@ -6,10 +6,12 @@ These choices add to sections 5 and 7 of the [build plan](../plan.md) and to the
 
 ## The command line
 
-- **Until marking exists, `womm` without `--no-mark` does nothing** and exits with 2. The message says so. A run that looked like the finished `womm` and marked nothing would mislead.
+- **Until marking exists, `womm` with neither `--no-mark` nor `--only` does nothing** and exits with 2. The message says so. A run that looked like the finished `womm` and marked nothing would mislead.
 - **A flag is given once,** and `--no-mark` takes no value. A base cannot be empty or start with a dash, which no branch does, so `womm --base --no-mark` is a mistake and not a base called `--no-mark`.
 - **`parse` reads the arguments itself** and takes from the `flag` package only the list of flags. It knows which ones take a value, so a `--` that is one does not end the flags, and its messages write a flag as the user does, with two dashes. An on/off flag takes no value, also `--version` and `--raw`.
 - **One dash works like two,** as it did from the start and does in other Go programs, so `-no-mark` runs the checks too. Nothing else does: `---no-mark`, `--no-mark=` and `--no-mark=true` are mistakes. Once `womm` marks, a spelling that is only nearly right must not decide whether it does.
+- **`womm --only <check>` runs without `--no-mark`,** because the plan has it mark nothing. It can be given together with it, and "Not marked" then names `--only`, which alone is reason enough.
+- **`--only` takes one name each time** and may be given again. The same name twice is accepted without a word, since it asks for nothing else. There are no lists with commas: a name has only lowercase letters, digits and dashes, so `--only a,b` is refused like any name that no check has, with exit code 2 and the names there are. An empty name, or one that starts with a dash, is a mistake too.
 
 ## Stopping
 
@@ -24,8 +26,10 @@ These choices add to sections 5 and 7 of the [build plan](../plan.md) and to the
 
 ## What is printed
 
-- **The verdict is the last thing on standard output** but for what `--keep` adds, and says that nothing was marked because of `--no-mark`. Every error and warning goes to standard error, after the run.
+- **The verdict is the last thing on standard output** but for what `--keep` adds, and says that nothing was marked because of `--no-mark` or `--only`. Every error and warning goes to standard error, after the run.
 - **A failure says how many checks did not pass,** and not how many failed as in the plan's example, because it also counts and names those that never started. When a `versions`, `setup` or `before` command stopped the run, the verdict names that instead.
+- **A run with `--only` cannot be read as a pass of the project.** The verdict speaks of "selected checks", which are those that were named and those they need, and says how many checks were not selected, also if that is 0. It never has `LGTM`, which is for a run where every blocking check passed. Every check that was left out has its line, "not selected".
+- **`womm logs` with the name of a check that was left out** says that the last run has no log of it and that `--only` may be why. It does not show the log of an earlier run.
 - **A failed `after` command** is a warning.
 - **While a run goes on,** there is one line when a command starts and one when it is over, whatever standard output is. The terminal's live lines will replace `summary.progress`. At the end every command has its line again, in the order of the config, because checks that run side by side end in any order.
 - **The header** names the branch and the commit. On the base branch it says no more, as in the plan. For a detached HEAD there is no branch, so it has the commit and "(HEAD is detached)". "contains main" means that the files are those of the branch alone.
@@ -68,7 +72,8 @@ These choices add to sections 5 and 7 of the [build plan](../plan.md) and to the
 |---|---|
 | `result` | `passed` (0), `failed` (1), `invalid` (2), `could_not_run` (4) or `interrupted` (130) |
 | `error` | Why the run came to no result. `null` if the commands say it, as when one of `versions` failed |
-| `marked`, `not_marked_reason` | Always `false` and `no_mark` for now |
+| `marked`, `not_marked_reason` | `false` for now, and `no_mark` or `only`. With both flags it is `only` |
+| `only` | The names that `--only` was given, each once. `null` for a full run. If it is not `null`, `result` and `exit_code` are about the selected checks alone and not about the project, also if every check was named |
 | `run_id`, `started`, `duration_ms` | `null` if no command was reached. Times are in UTC, and durations in whole milliseconds |
 | `womm_version` | What `womm --version` prints after the name |
 | `tested` | What was tested, or was to be. The full hash of the commit at HEAD, its branch, the hash of the tree that was tested, and whether that is the commit's own. `base_commit` is what the base was then, and `base_stale` says that it could not be fetched. `base_unused_reason` is `detached`, `no_base` or `on_base`, or `null` if the base counted. After a mistake in `womm.yml` or a merge conflict, the commit is there, and whatever womm does not know is `null`. `tested` itself is `null` after any other error that ends the run before womm has settled what to test. For some of these womm does know the commit: one with Git LFS files or a submodule, a base that could not be fetched, or no shared history with the base |
@@ -79,7 +84,7 @@ These choices add to sections 5 and 7 of the [build plan](../plan.md) and to the
 | `warnings` | What standard error warns of |
 | `kept_copy` | With `--keep`, the path where the clean copy was made. `null` if nothing is there, or if womm knows that what is there is not the clean copy or cannot look at it. If something is there, `warnings` then has the path and what it is, or why womm could not look |
 
-A command has the `name` that `womm logs` takes, if `has_log` is true. Its `state` is `passed`, `failed`, `timed_out`, `blocked` (`blocked_by` names the command), `interrupted`, `unverified` (files changed or could not be compared), `not_started`, or `restored` for a setup that came from the cache. `exit_code` is `null` if the command did not run or did not end by itself. `signal` is the number of the signal that ended it, and `signal_name` its name, such as `SIGKILL`, because some numbers differ between Linux and macOS. The name is `null` for a signal that not every system has.
+A command has the `name` that `womm logs` takes, if `has_log` is true. Its `state` is `passed`, `failed`, `timed_out`, `blocked` (`blocked_by` names the command), `interrupted`, `unverified` (files changed or could not be compared), `not_started`, `not_selected` for a check that `--only` left out, or `restored` for a setup that came from the cache. `exit_code` is `null` if the command did not run or did not end by itself. `signal` is the number of the signal that ended it, and `signal_name` its name, such as `SIGKILL`, because some numbers differ between Linux and macOS. The name is `null` for a signal that not every system has.
 
 A change has these fields:
 
@@ -94,7 +99,7 @@ An example, with line breaks added:
 
 ```json
 {
-  "version": 1, "womm_version": "v0.1.0", "result": "failed", "exit_code": 1, "error": null, "marked": false, "not_marked_reason": "no_mark",
+  "version": 1, "womm_version": "v0.1.0", "result": "failed", "exit_code": 1, "error": null, "marked": false, "not_marked_reason": "no_mark", "only": null,
   "run_id": "r1f0c2ab93d7e", "started": "2026-12-29T18:20:31.120Z", "duration_ms": 7312,
   "tested": {
     "commit": "3f9c2ab0c1d2e3f405162738495a6b7c8d9e0f12", "branch": "feature/login", "tree": "9d8c7b6a5f4e3d2c1b0a99887766554433221100", "own_files": true,

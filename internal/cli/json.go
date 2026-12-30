@@ -33,19 +33,21 @@ type object struct {
 	Result      string `json:"result"`
 	ExitCode    int    `json:"exit_code"`
 	// Error is why the run came to no result.
-	Error           *string    `json:"error"`
-	Marked          bool       `json:"marked"`
-	NotMarkedReason *string    `json:"not_marked_reason"`
-	RunID           *string    `json:"run_id"`
-	Started         *string    `json:"started"`
-	Duration        *int64     `json:"duration_ms"`
-	Tested          *tested    `json:"tested"`
-	Commands        []command  `json:"commands"`
-	Changes         []change   `json:"changes"`
-	ChangesOmitted  int        `json:"changes_omitted"`
-	SetupCache      setupCache `json:"setup_cache"`
-	Warnings        []string   `json:"warnings"`
-	KeptCopy        *string    `json:"kept_copy"`
+	Error           *string `json:"error"`
+	Marked          bool    `json:"marked"`
+	NotMarkedReason *string `json:"not_marked_reason"`
+	// Only has the checks that --only named, and is null for a full run.
+	Only           []string   `json:"only"`
+	RunID          *string    `json:"run_id"`
+	Started        *string    `json:"started"`
+	Duration       *int64     `json:"duration_ms"`
+	Tested         *tested    `json:"tested"`
+	Commands       []command  `json:"commands"`
+	Changes        []change   `json:"changes"`
+	ChangesOmitted int        `json:"changes_omitted"`
+	SetupCache     setupCache `json:"setup_cache"`
+	Warnings       []string   `json:"warnings"`
+	KeptCopy       *string    `json:"kept_copy"`
 }
 
 type tested struct {
@@ -94,8 +96,12 @@ type setupCache struct {
 func (f *finished) object() *object {
 	outcome := f.outcome
 	made := &object{
-		Version: objectVersion, WommVersion: currentVersion(), Result: resultName(f.code), ExitCode: f.code, NotMarkedReason: orNull("no_mark"), RunID: orNull(outcome.RunID),
+		Version: objectVersion, WommVersion: currentVersion(), Result: resultName(f.code), ExitCode: f.code, NotMarkedReason: orNull("no_mark"), Only: f.only, RunID: orNull(outcome.RunID),
 		Commands: []command{}, Changes: []change{}, Warnings: []string{}, Tested: testedBy(f.subject, outcome.Err), Error: textOf(f.reason()),
+	}
+
+	if len(f.only) > 0 {
+		made.NotMarkedReason = orNull("only")
 	}
 
 	for _, each := range notices(f.subject, outcome) {
@@ -307,6 +313,7 @@ func runForScript(ctx context.Context, flags *runFlags, process *Process) int {
 	own.Stderr = stderr
 
 	ended := conduct(ctx, flags, &own, stderr)
+	ended.only = flags.only
 
 	if err := ended.object().print(process.Stdout); err != nil && !errors.Is(err, syscall.EPIPE) {
 		report(stderr, "could not write the JSON object: %v. Check where the output is being sent. The exit code still says how the run ended.\n", err)

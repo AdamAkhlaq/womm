@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -17,6 +18,7 @@ import (
 var (
 	errTwice = errors.New("the flag is given twice. Give it once")
 	errBase  = errors.New("give the name of a branch, as in `--base main`, or `--base none` to test the commit exactly as it is")
+	errOnly  = errors.New("give the name of a check, as in `--only unit`. For several checks, give the flag several times")
 )
 
 // runFlags are the flags of a run.
@@ -24,6 +26,8 @@ type runFlags struct {
 	noMark, keep, json bool
 	// base is nil if the flag was not given.
 	base *string
+	// only has the names of checks that were given, each once.
+	only []string
 }
 
 func (f *runFlags) addTo(flags *flag.FlagSet) {
@@ -39,6 +43,17 @@ func (f *runFlags) addTo(flags *flag.FlagSet) {
 		}
 
 		f.base = &value
+
+		return nil
+	})
+	flags.Func("only", errOnly.Error(), func(value string) error {
+		if value == "" || strings.HasPrefix(value, "-") {
+			return errOnly
+		}
+
+		if !slices.Contains(f.only, value) {
+			f.only = append(f.only, value)
+		}
 
 		return nil
 	})
@@ -66,11 +81,14 @@ type finished struct {
 	cause error
 	code  int
 	left  *left
+	// only has the checks that --only named. It is set for the object alone.
+	only []string
 }
 
 // runChecks tests the last commit and returns the exit code of the run.
 func runChecks(ctx context.Context, flags *runFlags, process *Process) int {
-	if !flags.noMark {
+	// A run with --only never marks, whatever else is given.
+	if !flags.noMark && len(flags.only) == 0 {
 		report(process.Stderr, "this build cannot mark a commit yet, so nothing was run. Use `womm --no-mark` to run the checks without marking.\n")
 
 		return exitUsage
@@ -104,7 +122,7 @@ func conduct(ctx context.Context, flags *runFlags, process *Process, text io.Wri
 	summary := &summary{out: &output{to: text}}
 
 	subject, err := run.Choose(ctx, &run.Options{
-		Dir: process.Dir, Environ: process.Environ, CacheDir: cacheDir, Base: flags.base, Version: currentVersion(), StopNow: stopNow,
+		Dir: process.Dir, Environ: process.Environ, CacheDir: cacheDir, Base: flags.base, Only: flags.only, Version: currentVersion(), StopNow: stopNow,
 	})
 
 	outcome := &run.Outcome{Err: err}

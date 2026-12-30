@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/AdamAkhlaq/womm/internal/base"
 	"github.com/AdamAkhlaq/womm/internal/config"
@@ -43,6 +44,17 @@ func (e *ConfigError) Error() string {
 
 func (e *ConfigError) Unwrap() error {
 	return e.Err
+}
+
+// UnknownCheckError means that Options.Only names a check that womm.yml does not have.
+type UnknownCheckError struct {
+	Name string
+	// Checks has the names that there are, in the order of womm.yml.
+	Checks []string
+}
+
+func (e *UnknownCheckError) Error() string {
+	return fmt.Sprintf("womm.yml has no check named %q. Its checks are: %s. Give `--only` one of these names. womm reads womm.yml from the commit and not from your working files, so commit a check that you have just added", e.Name, strings.Join(e.Checks, ", "))
 }
 
 // uncheckedError is an error that came after womm.yml was found to be good, but
@@ -94,7 +106,9 @@ func ExitCode(err error) int {
 	_, badName := errors.AsType[*base.NameError](err)
 	_, badRecord := errors.AsType[*base.RecordError](err)
 
-	if badConfig || badFile || badName || badRecord {
+	_, badCheck := errors.AsType[*UnknownCheckError](err)
+
+	if badConfig || badFile || badName || badRecord || badCheck {
 		return ExitUsage
 	}
 

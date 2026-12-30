@@ -63,6 +63,7 @@ func TestDescribe(t *testing.T) {
 		"✗ 4s, timed out":                  {State: engine.TimedOut, Started: started, Duration: 4 * time.Second},
 		"✗ 4s, interrupted":                {State: engine.Interrupted, Started: started, Duration: 4 * time.Second},
 		"✗ 4s, does not count, because files changed or could not be compared": {State: engine.Unverified, Started: started, Duration: 4 * time.Second},
+		"- not selected":             {State: engine.NotSelected, Advisory: true},
 		"~ advisory, exit 0":         {State: engine.Passed, Advisory: true, Started: started},
 		"~ advisory, timed out":      {State: engine.TimedOut, Advisory: true, Started: started},
 		"✗ failed before it started": {State: engine.Failed},

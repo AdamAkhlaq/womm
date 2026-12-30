@@ -53,7 +53,16 @@ func TestParse(t *testing.T) {
 		}
 	}
 
+	var chosen runFlags
+
 	flags := flag.NewFlagSet("test", flag.ContinueOnError)
+	chosen.addTo(flags)
+
+	if _, err := parse(flags, strings.Fields("--only b --only=a -only b --only a,c")); err != nil || strings.Join(chosen.only, " ") != "b a a,c" {
+		t.Errorf("--only gives %q and the error %v", chosen.only, err)
+	}
+
+	flags = flag.NewFlagSet("test", flag.ContinueOnError)
 	value := flags.String("name", "", "")
 
 	if names, err := parse(flags, []string{"--name", "--", "x"}); err != nil || *value != "--" || len(names) != 1 {
@@ -776,6 +785,42 @@ func TestVerdict(t *testing.T) {
 
 		if out.String() != tt.want+notMarked {
 			t.Errorf("%q, want %q", out.String(), tt.want+notMarked)
+		}
+	}
+}
+
+func TestVerdictOfAPartialRun(t *testing.T) {
+	t.Parallel()
+
+	const reason = "Not marked: --only was given\n"
+
+	lint, unit := ended(runlog.Check("lint"), engine.Passed), ended(runlog.Check("unit"), engine.Failed)
+	review := ended(runlog.Check("review"), engine.Failed)
+	review.Advisory = true
+	left := engine.Result{Command: runlog.Check("left"), State: engine.NotSelected}
+	alsoLeft := engine.Result{Command: runlog.Check("also left"), State: engine.NotSelected, Advisory: true}
+
+	for _, tt := range []struct {
+		checks   []engine.Result
+		code     int
+		ownFiles bool
+		want     string
+	}{
+		{[]engine.Result{lint, left, alsoLeft}, 0, true, "1 selected check passed in 0s, 2 not selected\n"},
+		{[]engine.Result{lint, lint, review}, 0, false, "2 selected checks passed in 0s, for the merge result, 0 not selected\nAdvisory only: review did not pass\n"},
+		{[]engine.Result{lint, unit, left}, 1, true, "1 of 2 selected checks did not pass, after 0s: unit, 1 not selected\n"},
+		{[]engine.Result{review, left}, 0, true, "Only advisory checks ran, in 0s, 1 not selected\nAdvisory only: review did not pass\n"},
+		{[]engine.Result{review, left}, 1, true, "Files changed in the clean copy, so the selected checks do not count, after 0s, 1 not selected\nAdvisory only: review did not pass\n"},
+		{[]engine.Result{lint, left}, 4, true, "womm could not find out whether the checks pass\n"},
+		{[]engine.Result{lint, left}, 130, true, "Stopped after 0s, so no result counts\n"},
+	} {
+		var out strings.Builder
+
+		subject := &run.Subject{Snapshot: snapshot.Snapshot{OwnFiles: tt.ownFiles}}
+		(&summary{out: &output{to: &out}, subject: subject}).verdict(&engine.Record{Only: []string{"named"}, Checks: tt.checks}, tt.code)
+
+		if out.String() != tt.want+reason {
+			t.Errorf("%q, want %q", out.String(), tt.want+reason)
 		}
 	}
 }
