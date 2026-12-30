@@ -78,6 +78,7 @@ func TestUsageErrors(t *testing.T) {
 		{"keep with a value", []string{"--no-mark", "--keep=true"}, "--keep takes no value. Give it as --keep alone", "`womm --help`"},
 		{"keep alone", []string{"--keep"}, "cannot mark a commit yet", "`womm --no-mark`"},
 		{"keep twice", []string{"--no-mark", "--keep", "--keep"}, "--keep: the flag is given twice", "`womm --help`"},
+		{"json twice", []string{"--no-mark", "--json", "--json"}, "--json: the flag is given twice", "`womm --help`"},
 		{"empty value for a flag without one", []string{"--no-mark="}, "--no-mark takes no value", "`womm --help`"},
 		{"three dashes", []string{"---no-mark"}, `there is no flag "---no-mark"`, "`womm --help`"},
 		{"argument after a value", []string{"--no-mark", "--base=main", "x"}, `unexpected argument "x"`, "`womm --help`"},
