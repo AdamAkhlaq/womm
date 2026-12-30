@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -325,25 +326,14 @@ func TestCopyFileThatChanged(t *testing.T) {
 	t.Parallel()
 
 	c := newCached(t)
+	c.put(t, "setup-hook", "printf TOKEN=hash > config/secret.env")
 
-	for _, change := range []string{
-		"echo more >> config/secret.env",
-		"printf TOKEN=hash > config/secret.env",
-		"chmod u+x config/secret.env",
-		"rm config/secret.env",
-		"mv config/secret.env config/real && ln -s real config/secret.env",
-		"rm config/secret.env && mkdir config/secret.env",
-	} {
-		c.put(t, "setup-hook", change)
-
-		outcome, started := c.run(t, t.Context(), 0)
-		if got := outcome.Record.Cache; !started || !strings.Contains(got.NotSaved, `"config/secret.env" is no longer as womm copied it, and a later run would not have that change. Let setup not change it`) || len(got.Warnings) > 0 {
-			t.Errorf("%s: setup started: %t, Cache = %+v", change, started, got)
-		}
-
-		c.assertNoCache(t)
+	outcome, started := c.run(t, t.Context(), 0)
+	if got := outcome.Record.Cache; !started || !strings.Contains(got.NotSaved, `"config/secret.env" is no longer as womm copied it, and a later run would not have that change. Let setup not change it`) || len(got.Warnings) > 0 {
+		t.Errorf("setup started: %t, Cache = %+v", started, got)
 	}
 
+	c.assertNoCache(t)
 	c.put(t, "setup-hook", ":")
 	c.mustRun(t, "no change", true)
 }
@@ -479,51 +469,42 @@ func TestVersionsCommandThatChangesTheCopy(t *testing.T) {
 
 	for _, cache := range []bool{true, false} {
 		c := newCached(t)
-		if !cache {
+		if cache {
+			c.mustRun(t, "first", true)
+		} else {
 			c.commit(t, "womm.yml", "  cache: [modules]\n", "")
 		}
 
-		c.mustRun(t, "first", true)
+		// Something else is there, and nothing that womm made has changed.
+		c.put(t, "versions-hook", "echo > config/new")
 
-		for _, tt := range []struct{ change, want string }{
-			{"echo more >> lock", `"lock" has other content`},
-			{"echo more >> lock; echo more >> config/secret.env", `"lock" has other content`},
-			{"chmod u+x lock", `"lock"`},
-			{"rm lock", `"lock" is missing`},
-			{"mv lock real && ln -s real lock", `"lock"`},
-			{"rm config/tracked && mkdir config/tracked", `"config/tracked"`},
-			{"echo more >> config/secret.env", `"config/secret.env" is no longer as womm copied it`},
-			{"printf TOKEN=hash > config/secret.env", `"config/secret.env" is no longer`},
-			{"chmod u+x config/secret.env", `"config/secret.env" is no longer`},
-			{"rm config/secret.env", `"config/secret.env" is no longer`},
-			{"mv config/secret.env config/real && ln -s real config/secret.env", `"config/secret.env" is no longer`},
-			{"rm config/secret.env && mkdir config/secret.env", `"config/secret.env" is no longer`},
-			{`cd .. && mv "$WOMM_ROOT" "$SEEN/moved" && cp -Rp "$SEEN/moved" "$WOMM_ROOT" && rm -r "$SEEN/moved"`, "the clean copy itself was removed or replaced"},
+		outcome, started := c.run(t, t.Context(), 0)
+		assertWarnings(t, outcome)
+
+		if got := outcome.Record.Cache; !started || strings.Contains(got.NotRestored, "`versions` command") != cache || (got.NotSaved != "") != cache || got.Saved || len(got.Warnings) > 0 {
+			t.Errorf("setup started: %t, Cache = %+v", started, got)
+		}
+
+		for _, tt := range []struct {
+			change, want string
+			always       bool
+		}{
+			{"echo more >> lock", `"lock" has other content`, true},
+			{"echo more >> config/secret.env", "the `copy` file \"config/secret.env\" is no longer as womm copied it", true},
+			{`cd .. && mv "$WOMM_ROOT" "$SEEN/moved" && cp -Rp "$SEEN/moved" "$WOMM_ROOT" && rm -r "$SEEN/moved"`, "the clean copy itself was removed or replaced", false},
 		} {
+			if !cache && !tt.always {
+				continue
+			}
+
 			c.put(t, "versions-hook", tt.change)
 
 			outcome, started := c.run(t, t.Context(), 4)
 			assertWarnings(t, outcome)
 
 			record := outcome.Record
-			if text := fmt.Sprint(record.Err); strings.Count(text, "\n") != 2 {
-				t.Errorf("%s: %s, want one line for what changed", tt.change, text)
-			}
-
-			if started || !errors.Is(record.Err, engine.ErrTouched) || !strings.Contains(record.Err.Error(), tt.want) || record.Changed != nil || fmt.Sprint(record.Cache) != fmt.Sprint(engine.CacheRecord{}) {
+			if text := fmt.Sprint(record.Err); started || !errors.Is(record.Err, engine.ErrTouched) || !strings.Contains(text, ":\n"+tt.want+"\nCorrect") || record.Changed != nil || fmt.Sprint(record.Cache) != fmt.Sprint(engine.CacheRecord{}) {
 				t.Errorf("%s: setup started: %t, record = %+v", tt.change, started, record)
-			}
-		}
-
-		// Something else is there, and nothing that womm made has changed.
-		for _, change := range []string{"echo > config/new", "echo > new"} {
-			c.put(t, "versions-hook", change)
-
-			outcome, started := c.run(t, t.Context(), 0)
-			assertWarnings(t, outcome)
-
-			if got := outcome.Record.Cache; !started || strings.Contains(got.NotRestored, "`versions` command") != cache || (got.NotSaved != "") != cache || got.Saved || len(got.Warnings) > 0 {
-				t.Errorf("%s: setup started: %t, Cache = %+v", change, started, got)
 			}
 		}
 
@@ -531,6 +512,55 @@ func TestVersionsCommandThatChangesTheCopy(t *testing.T) {
 
 		if cache {
 			c.mustRun(t, "as before", false)
+		}
+	}
+}
+
+// All of these change one clean copy, one after the other.
+func TestUntouched(t *testing.T) {
+	t.Parallel()
+
+	c := newCached(t)
+	subject := c.choose(t)
+
+	defer func() { _ = subject.Release() }()
+
+	top, untouched, err := run.Untouched(t.Context(), subject)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const copyChanged = "the `copy` file \"config/secret.env\" is no longer as womm copied it"
+
+	for _, tt := range []struct{ change, want string }{
+		{"echo more >> lock", `"lock" has other content`},
+		{"echo more >> lock; echo more >> config/secret.env", `"lock" has other content`},
+		{"chmod u+x lock", `"lock" is now a program`},
+		{"rm lock", `"lock" is missing`},
+		{"mv lock real && ln -s real lock", `"lock" is now a link`},
+		{"rm config/tracked && mkdir config/tracked", `"config/tracked" is now a folder`},
+		{"echo more >> config/secret.env", copyChanged},
+		{"printf TOKEN=hash > config/secret.env", copyChanged},
+		{"chmod u+x config/secret.env", copyChanged},
+		{"rm config/secret.env", copyChanged},
+		{"mv config/secret.env config/real && ln -s real config/secret.env", copyChanged},
+		{"rm config/secret.env && mkdir config/secret.env", copyChanged},
+		{"echo > config/new; echo > new", ""},
+	} {
+		restore := "rm -rf lock real new config && mkdir config && printf 'one\\n' > lock && printf 'one\\n' > config/tracked && printf " + secret + " > config/secret.env"
+
+		for _, step := range []struct{ command, want string }{{tt.change, tt.want}, {restore, ""}} {
+			cmd := exec.CommandContext(t.Context(), "sh", "-c", step.command) //nolint:gosec // The commands are those above.
+			cmd.Dir = top
+
+			if output, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("%s: %v, %s", step.command, err, output)
+			}
+
+			changed, err := untouched(t.Context())
+			if got := strings.Join(changed, "\n"); got != step.want || err != nil {
+				t.Errorf("%s, then %s: %q, %v, want %q", tt.change, step.command, got, err, step.want)
+			}
 		}
 	}
 }

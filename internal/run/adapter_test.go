@@ -176,6 +176,13 @@ func TestCopiedFileIsIn(t *testing.T) {
 		"a pipe": {change: func(top string) error {
 			return errors.Join(os.Remove(top+"/a/b/file"), syscall.Mkfifo(top+"/a/b/file", 0o600))
 		}},
+		"no file": {change: func(top string) error { return os.Remove(top + "/a/b/file") }},
+		"a folder": {change: func(top string) error {
+			return errors.Join(os.Remove(top+"/a/b/file"), os.Mkdir(top+"/a/b/file", 0o700))
+		}},
+		"a link": {change: func(top string) error {
+			return errors.Join(os.Rename(top+"/a/b/file", top+"/a/b/moved"), os.Symlink("moved", top+"/a/b/file"))
+		}},
 		"a file for a folder": {change: func(top string) error {
 			return errors.Join(os.RemoveAll(top+"/a"), os.WriteFile(top+"/a", nil, 0o600))
 		}},
