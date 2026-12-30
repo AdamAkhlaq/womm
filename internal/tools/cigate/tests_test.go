@@ -17,19 +17,20 @@ const (
 	eachRunner      = "${{ matrix.os }}"
 
 	lintJob   = "lint"
-	guardStep = "GOENV=off GOFLAGS= go test -count=1 ./internal/tools/cigate"
+	guardStep = "GOENV=off GOFLAGS= GOROOT= go test -count=1 ./internal/tools/cigate"
 )
 
 // goSettings finds what a script can use to change what the go commands after it
 // do. Such a change does not show in the stand-in for go.
-var goSettings = regexp.MustCompile(`GITHUB_ENV|GITHUB_PATH|(?i:github\s*(\.\s*|\[\s*['"]))(?i:env|path)\b|GOFLAGS|GOENV|GOWORK|GORACE|\bgo\s+env\b`)
+var goSettings = regexp.MustCompile(`GITHUB_ENV|GITHUB_PATH|(?i:github\s*(\.\s*|\[\s*['"]))(?i:env|path)\b|GOFLAGS|GOENV|GOWORK|GORACE|GOROOT|\bHOME=|XDG_CONFIG_HOME|\bgo\s+env\b`)
 
-// systemValue finds an expression that gives a script the name of its system.
-var systemValue = regexp.MustCompile(`(?i:\$\{\{.*\b(runner|matrix)\b)`)
+// systemValue finds an expression that tells a script about its system. It does not
+// look into quoted text, which may hold the braces that end an expression.
+var systemValue = regexp.MustCompile(`(?i)\$\{\{('[^']*'|\}?[^'}])*\b(runner|matrix|strategy)\b`)
 
 // systemNames finds what a script can use to do less on one system. These tests see
 // only what it does on the system they run on.
-var systemNames = regexp.MustCompile(`\buname\b|RUNNER_OS|OSTYPE|(?i:\b(runner|matrix)\s*[.\[])`)
+var systemNames = regexp.MustCompile(`\buname\b|RUNNER_OS|OSTYPE|(?i:\b(runner|matrix|strategy)\s*[.\[])`)
 
 func TestEveryPackageIsTested(t *testing.T) {
 	t.Parallel()
@@ -67,7 +68,7 @@ defaults:
 jobs:
   lint:
     steps:
-      - run: GOENV=off GOFLAGS= go test -count=1 ./internal/tools/cigate
+      - run: GOENV=off GOFLAGS= GOROOT= go test -count=1 ./internal/tools/cigate
   test:
     strategy:
       matrix:
@@ -75,6 +76,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - run: go build ./...
+        env:
+          FOLDER: ${{ github.workspace }}/runner
       - name: one
         run: go test -race -shuffle=on -timeout 7m ./internal/a
       - name: two
@@ -144,6 +147,9 @@ jobs:
 		{"another settings file", "go build ./...", "export GOENV=more", "uses GOENV"},
 		{"another workspace", "go build ./...", "export GOWORK=more", "uses GOWORK"},
 		{"another exit code for a race", "go build ./...", "export GORACE=exitcode=0", "uses GORACE"},
+		{"home with a settings file", "go build ./...", "export HOME=more", "uses HOME="},
+		{"folder with a settings file", "go build ./...", "export XDG_CONFIG_HOME=more", "uses XDG_CONFIG_HOME"},
+		{"go's own folder", "go build ./...", "export GOROOT=more", "uses GOROOT"},
 		{"flags for the last step", "go test -race -shuffle=on -timeout 7m ${others:?none}", "GOFLAGS=-short go test -race -shuffle=on -timeout 7m ${others:?none}", `step 4 ("rest") of the test job uses GOFLAGS`},
 		{"file of variables by its expression", "go build ./...", "cat more >> ${{ github.env }}", "uses github.env"},
 		{"file of paths by its expression", "go build ./...", "cat more >> \"${{ GitHub['path'] }}\"", "uses GitHub['path"},
@@ -154,8 +160,14 @@ jobs:
 		{"less on one system by the shell", " ./internal/a\n", " $([[ $OSTYPE = darwin* ]] || echo ./internal/a)\n", "uses OSTYPE"},
 		{"less on one runner", " ./internal/a\n", " $([ '${{ matrix.os }}' = macos-2 ] || echo ./internal/a)\n", "uses matrix."},
 		{"less on one runner by its system", " ./internal/a\n", " $([ '${{ runner.os }}' = macOS ] || echo ./internal/a)\n", "uses runner."},
+		{"less on one runner by its index", " ./internal/a\n", " $([ '${{ matrix['os'] }}' = macos-2 ] || echo ./internal/a)\n", "uses matrix["},
+		{"less on one runner by its place in the matrix", " ./internal/a\n", " $([ ${{ strategy.job-index }} = 1 ] || echo ./internal/a)\n", "uses strategy."},
 		{"system given to a step", "      - name: one\n", "      - name: one\n        env:\n          SYSTEM: ${{ matrix.os }}\n", `step 2 ("one") of the test job sets SYSTEM`},
 		{"system given to the job", "    runs-on: ${{ matrix.os }}\n", "    runs-on: ${{ matrix.os }}\n    env:\n      SYSTEM: ${{ toJSON(Runner) }}\n", "the test job sets SYSTEM"},
+		{"place in the matrix given to a step", "      - name: one\n", "      - name: one\n        env:\n          SYSTEM: ${{ strategy.job-index }}\n", `step 2 ("one") of the test job sets SYSTEM`},
+		{"system given over two lines", "      - name: one\n", "      - name: one\n        env:\n          SYSTEM: |-\n            ${{\n            matrix.os }}\n", `step 2 ("one") of the test job sets SYSTEM`},
+		{"system given after quoted braces", "      - name: one\n", "      - name: one\n        env:\n          SYSTEM: ${{ format('}}{0}', matrix.os) }}\n", `step 2 ("one") of the test job sets SYSTEM`},
+		{"system given after another value", "      - name: one\n", "      - name: one\n        env:\n          SYSTEM: ${{ github.workspace }}/${{ matrix.os }}\n", `step 2 ("one") of the test job sets SYSTEM`},
 		{"guard whose failure is hidden", "cigate\n", "cigate || true\n", "must have a step without an if"},
 		{"no guard outside the test job", "cigate\n", "prtitle\n", "must have a step without an if"},
 		{"guard that may not run", "cigate\n", "cigate\n        if: github.actor != 'someone'\n", "must have a step without an if"},
