@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/zlib"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"maps"
@@ -358,8 +359,9 @@ func TestGitIsKilled(t *testing.T) {
 	writeProgram(t, folder+"/git", "#!/bin/sh\nread -r left <'"+folder+"/left'\necho $((left - 1)) >'"+folder+"/left'\n[ \"$left\" != 1 ] || kill -9 $$\nexec '"+program+"' \"$@\"\n")
 	write(t, folder+"/left", "0\n")
 
-	// A required filter without a command makes womm ask for the attributes once more.
-	configure(t, repo, "[filter \"unused\"]\n\trequired = true\n")
+	// A required filter without a command makes womm ask for the attributes once more,
+	// and one of this name makes it write a setting.
+	configure(t, repo, "[filter \"unused\"]\n\trequired = true\n[filter \"lfs\"]\n\tsmudge = cat\n")
 
 	source := sourceIn(t, repo, t.TempDir(), "PATH="+folder+":/usr/bin:/bin")
 	tested := exact(t, source, commit)
@@ -549,10 +551,10 @@ func TestPointerOnlyOnDisk(t *testing.T) {
 	padded := pointer + strings.Repeat(" ", 5000)
 
 	repo, _ := committed(t, map[string]string{"a": "text\n"})
-	write(t, repo.Dir()+"/.git/info/attributes", "*.filtered filter=pointer\n*.wide working-tree-encoding=UTF-16LE-BOM\n*.ebcdic working-tree-encoding=IBM037\n")
+	write(t, repo.Dir()+"/.git/info/attributes", "*.filtered filter=pointer\n*.ebcdic working-tree-encoding=IBM037\n")
 	configure(t, repo, "[filter \"pointer\"]\n\tsmudge = \"echo 'version https://git-lfs.github.com/spec/v1'; cat\"\n")
 
-	for name, content := range map[string]string{"a.filtered": "text\n", "padded": padded, "a.wide": "\xff\xfe" + padded, "a.ebcdic": pointer} {
+	for name, content := range map[string]string{"a.filtered": "text\n", "padded": padded, "far in": strings.Repeat(" ", 900) + padded, "a.ebcdic": pointer} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
@@ -574,6 +576,101 @@ func TestPointerOnlyOnDisk(t *testing.T) {
 			found, ok := errors.AsType[*unsupported.ContentError](refusedAny(t, source, commit))
 			if !ok || found.Commit != commit || found.LFSFiles.Total != 1 || !slices.Equal(found.LFSFiles.Listed, []string{name}) {
 				t.Errorf("error = %v, want that %s is a pointer", found, name)
+			}
+		})
+	}
+}
+
+// Git writes a mark before the pointer. Which one it writes for UTF-16 depends on
+// the system, but only the file for that order of bytes becomes a pointer.
+func TestPointerBehindMark(t *testing.T) {
+	t.Parallel()
+
+	const padding = 5000
+
+	pointer := []byte("version https://git-lfs.github.com/spec/v1\n" + strings.Repeat(" ", padding+1))
+
+	stored := func(order binary.ByteOrder) string {
+		var text strings.Builder
+		for pair := range slices.Chunk(pointer, 2) {
+			text.WriteRune(rune(order.Uint16(pair)))
+		}
+
+		return text.String()
+	}
+
+	for encoding, want := range map[string][]string{"UTF-16LE-BOM": {"little"}, "UTF-16BE-BOM": {"big"}, "UTF-16": {"little", "big"}} {
+		t.Run(encoding, func(t *testing.T) {
+			t.Parallel()
+
+			repo, commit := committed(t, map[string]string{
+				".gitattributes": "little working-tree-encoding=" + encoding + "\nbig working-tree-encoding=" + encoding + "\n",
+				"little":         stored(binary.LittleEndian), "big": stored(binary.BigEndian),
+			})
+
+			source := sourceOf(t, repo)
+			must(t, unsupported.Check(t.Context(), source.Project, commit))
+
+			found, ok := errors.AsType[*unsupported.ContentError](refusedAny(t, source, commit))
+			if !ok || found.LFSFiles.Total != 1 || !slices.Contains(want, found.LFSFiles.Listed[0]) {
+				t.Errorf("error = %v, want that one of %q is a pointer", found, want)
+			}
+		})
+	}
+}
+
+// What a filter has changed says nothing about the commit, so that comes first.
+func TestPointerAndAlteredFile(t *testing.T) {
+	t.Parallel()
+
+	repo, commit := committed(t, map[string]string{".gitattributes": "z filter=pointer\n", "a": "text\n", "z": "text\n"})
+	configure(t, repo, "[filter \"pointer\"]\n\tsmudge = \"echo other >a; echo 'version https://git-lfs.github.com/spec/v1'\"\n")
+
+	source := sourceOf(t, repo)
+	assertSays(t, refused(t, source, exact(t, source, commit), ErrAltered), `"a": this is not`)
+}
+
+// Git LFS writes a setting into each repository in which it runs, unless it finds
+// it there.
+func TestGitLFSRuns(t *testing.T) {
+	t.Parallel()
+
+	const setting = "lfs.repositoryformatversion"
+
+	filters := map[string]struct{ rule, filter string }{
+		"stand-in":     {"lfs", "smudge = \"git config --local " + setting + " >&2 || git config --local " + setting + " 0; cat\"\n\trequired = true"},
+		"process only": {"other", "process = false"},
+		"another":      {"other", ""},
+	}
+
+	if program, err := exec.LookPath("git-lfs"); err == nil {
+		filters["Git LFS, one by one"] = struct{ rule, filter string }{"lfs", "smudge = '" + program + "' smudge -- %f\n\trequired = true"}
+		filters["Git LFS"] = struct{ rule, filter string }{"lfs", "process = '" + program + "' filter-process\n\trequired = true"}
+	}
+
+	for name, test := range filters {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			repo, commit := committed(t, map[string]string{".gitattributes": "*.bin filter=" + test.rule + "\n", "a.bin": "real content\n", "empty.bin": ""})
+			configure(t, repo, "[filter \"lfs\"]\n\t"+test.filter+"\n[filter \"other\"]\n\tsmudge = cat\n")
+
+			made := created(t, sourceOf(t, repo), commit)
+			assertVerifies(t, made)
+
+			content, err := os.ReadFile(made.Path() + "/a.bin")
+			if err != nil || string(content) != "real content\n" {
+				t.Errorf("a.bin = %q, %v, want its real content", content, err)
+			}
+
+			hooks, err := filepath.Glob(made.Path() + "/.git/hooks/*")
+			if err != nil || len(hooks) > 0 {
+				t.Errorf("hooks = %q, %v, want none", hooks, err)
+			}
+
+			config, err := os.ReadFile(made.Path() + "/.git/config")
+			if has := strings.Contains(string(config), "[lfs]"); err != nil || has != (test.filter != "") {
+				t.Errorf("the setting of Git LFS is there: %t, %v\n%s", has, err, config)
 			}
 		})
 	}
