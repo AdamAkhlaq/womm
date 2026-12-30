@@ -1255,7 +1255,7 @@ func TestKilledDuringCheckout(t *testing.T) {
 		assertHolds(t, created(t, source, head).Path(), ".git", "a", "link", "run.sh", "src")
 	}
 
-	if want := []string{"repository made", "checked out"}; !slices.Equal(steps, want) {
+	if want := []string{"repository made", "checked out", "content compared"}; !slices.Equal(steps, want) {
 		t.Errorf("killed after %q, want %q", steps, want)
 	}
 }
