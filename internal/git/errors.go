@@ -80,6 +80,27 @@ func (e *CommandError) Error() string {
 	return fmt.Sprintf("git %s %s. %s\nCorrect the problem and try again", strings.Join(e.Args, " "), outcome, detail)
 }
 
+// runError means that git could not be started, or that womm could not talk to it.
+// The system says that a file is missing, also when it means the folder, so the
+// text names the folder unless that is empty.
+type runError struct {
+	command, folder string
+	err             error
+}
+
+func (e *runError) Error() string {
+	place := ""
+	if e.folder != "" {
+		place = fmt.Sprintf(" in %q", e.folder)
+	}
+
+	return fmt.Sprintf("could not run %s%s: %v. Check that the folder exists and that git works there, then try again", e.command, place, e.err)
+}
+
+func (e *runError) Unwrap() error {
+	return e.err
+}
+
 func exitedWith(err error, code int) bool {
 	failure, ok := errors.AsType[*CommandError](err)
 

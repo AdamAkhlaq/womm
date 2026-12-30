@@ -153,6 +153,10 @@ func (g *Git) locateInSteps(ctx context.Context, folder string) (*Repository, er
 		err = explainNoRepository(folder, err)
 	}
 
+	if _, named := errors.AsType[*runError](err); named {
+		return nil, err
+	}
+
 	if err != nil {
 		return nil, fmt.Errorf("%q: %w", folder, err)
 	}

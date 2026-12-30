@@ -58,6 +58,15 @@ func TestRunNamesFolderWhereGitDoesNotStart(t *testing.T) {
 	if want := fmt.Sprintf("could not run git version in %q: ", missing); !errors.Is(err, fs.ErrNotExist) || !strings.HasPrefix(err.Error(), want) {
 		t.Errorf("error = %v, want it to start with %s", err, want)
 	}
+
+	// Without a folder git starts in the current one.
+	gone := find(t, gittest.Environ(t))
+	gone.path = missing
+
+	_, err = gone.Run(t.Context(), &Command{Args: []string{"version"}})
+	if want := `could not run git version in ".": `; !errors.Is(err, fs.ErrNotExist) || !strings.HasPrefix(err.Error(), want) {
+		t.Errorf("error = %v, want it to start with %s", err, want)
+	}
 }
 
 func TestRunReturnsOutputWithFailure(t *testing.T) {
