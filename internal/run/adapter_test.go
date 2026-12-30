@@ -497,6 +497,27 @@ func TestCopyThatIsNotAsMade(t *testing.T) {
 	}
 }
 
+// Whatever stops the look at the copy, it does not count as made by womm.
+func TestCopyThatCannotBeCompared(t *testing.T) {
+	t.Parallel()
+
+	c, _ := adapter(t)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	if found, err := c.made.foreign(ctx, nil); found != "" || !errors.Is(err, context.Canceled) {
+		t.Errorf("foreign = %q, %v, want that it was stopped", found, err)
+	}
+
+	// No system can look for this name, not even for root.
+	c.made.copied = append(c.made.copied, copiedFile{Path: strings.Repeat("x", 5000), Content: fingerprint.ContentOf(nil)})
+
+	if got := c.restore(t, t.Context()); got.Done || got.Warning != nil || !strings.Contains(got.Reason, "whether the clean copy") {
+		t.Errorf("Restore = %+v, want a reason about the copy", got)
+	}
+}
+
 func canRead(t *testing.T, path string) bool {
 	t.Helper()
 
