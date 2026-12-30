@@ -1,7 +1,6 @@
 package run_test
 
 import (
-	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -12,7 +11,6 @@ import (
 
 	"github.com/AdamAkhlaq/womm/internal/fingerprint"
 	"github.com/AdamAkhlaq/womm/internal/gittest"
-	"github.com/AdamAkhlaq/womm/internal/pattern"
 	"github.com/AdamAkhlaq/womm/internal/run"
 )
 
@@ -92,9 +90,9 @@ func (p *printed) edit(t *testing.T, old, replacement string) {
 	p.repo.Write("womm.yml", strings.Replace(string(content), old, replacement, 1))
 }
 
-// prints runs the project, and returns the fingerprint of each check and why the others
-// have none. The run passes in any case and warns of nothing.
-func (p *printed) prints(t *testing.T) (made map[string]fingerprint.Check, none map[string]error) {
+// mustPrint runs the project, and returns the fingerprint of each check. The run passes
+// and warns of nothing.
+func (p *printed) mustPrint(t *testing.T) map[string]fingerprint.Check {
 	t.Helper()
 
 	p.options.Environ = append(p.repo.Environ(), "SEEN="+p.seen, "REGION="+p.region, "OTHER="+p.other)
@@ -105,26 +103,21 @@ func (p *printed) prints(t *testing.T) (made map[string]fingerprint.Check, none 
 	outcome := p.test(t, t.Context(), subject, &run.TestOptions{}, 0)
 	assertWarnings(t, outcome)
 
-	made, none = map[string]fingerprint.Check{}, map[string]error{}
+	made := map[string]fingerprint.Check{}
 
 	for name := range outcome.Record.Fingerprints {
 		each := outcome.Record.Fingerprints[name]
-		if check, err := each.Get(); err != nil {
-			none[name] = err
-		} else {
-			made[name] = check
+
+		check, err := each.Get()
+		if err != nil {
+			t.Errorf("%s has no fingerprint: %v", name, err)
 		}
+
+		made[name] = check
 	}
 
-	return made, none
-}
-
-func (p *printed) mustPrint(t *testing.T) map[string]fingerprint.Check {
-	t.Helper()
-
-	made, none := p.prints(t)
-	if len(none) > 0 || len(made) == 0 {
-		t.Fatalf("%d fingerprints, and none for %v", len(made), none)
+	if len(made) == 0 {
+		t.Fatal("no check has a fingerprint")
 	}
 
 	return made
@@ -319,38 +312,114 @@ func TestFingerprintsWithoutSetupFiles(t *testing.T) {
 	}
 }
 
-// The run is as without fingerprints.
-func TestChecksWithoutFingerprints(t *testing.T) {
+// A list that does not fit what is tested is found out before anything runs, whichever
+// checks are to run.
+func TestFilesThatMatchNothing(t *testing.T) {
 	t.Parallel()
 
-	for name, test := range map[string]struct {
-		old, replacement string
-		// none has the checks without one, and texts what each reason says.
-		none  string
-		texts map[string]string
-	}{
-		"setup.files only excludes": {
-			"files: [lock]", `files: ["!lock"]`, everyCheck, map[string]string{"free": "`setup.files` does not say what setup depends on"},
-		},
-		"files with a typo": {
-			"files: [src]", "files: [src, scr]", "last lint",
-			map[string]string{"lint": "`files` of the check \"lint\" does not say what it depends on", "last": `the check "lint", which it needs, has no fingerprint: `},
-		},
-	} {
-		p := newPrinted(t, printedRepo(t))
-		p.edit(t, test.old, test.replacement)
-		p.repo.Commit(name)
+	const (
+		typo      = "pattern 2, \"scr\": this matches no file, so it may be misspelt. Correct it, or remove it\n"
+		lint      = "`files` of the check \"lint\" does not say what it depends on:\n" + typo
+		free      = "`files` of the check \"free\" does not say what it depends on:\n" + typo
+		committed = "Only committed files count, so commit a file that you have just added\n"
+	)
 
-		made, none := p.prints(t)
-		if got := strings.Join(slices.Sorted(maps.Keys(none)), " "); got != test.none || len(made)+len(none) != 5 {
-			t.Errorf("%s: %q have no fingerprint, want %q", name, got, test.none)
+	misspell := func(t *testing.T, p *printed) { t.Helper(); p.edit(t, "files: [src]", "files: [src, scr]") }
+
+	for name, test := range map[string]struct {
+		change func(*testing.T, *printed)
+		only   []string
+		// want is in the error, with and without a commit. Without it the run passes.
+		want string
+	}{
+		"a typo":                       {change: misspell, want: lint},
+		"a check that is not selected": {change: misspell, only: []string{"free"}, want: lint},
+		"two checks": {want: lint + free, change: func(t *testing.T, p *printed) {
+			t.Helper()
+			misspell(t, p)
+			p.edit(t, "[docs], timeout", "[docs, scr], timeout")
+		}},
+		"everything is excluded": {want: "of the check \"lint\" does not say what it depends on:\nthe \"!\" patterns exclude every file", change: func(t *testing.T, p *printed) {
+			t.Helper()
+			p.edit(t, "files: [src]", `files: [src, "!src/a"]`)
+		}},
+		"setup.files": {want: "`setup.files` does not say what setup depends on:\n" + typo, change: func(t *testing.T, p *printed) {
+			t.Helper()
+			p.edit(t, "files: [lock]", "files: [lock, scr]")
+		}},
+		"an exclusion that matches nothing": {change: func(t *testing.T, p *printed) {
+			t.Helper()
+			p.edit(t, "files: [src]", `files: [src, "!scr"]`)
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			p := newPrinted(t, printedRepo(t))
+			p.options.Only = test.only
+			test.change(t, p)
+
+			for _, wip := range []bool{true, false} {
+				want := test.want
+				p.options.WorkInProgress, p.options.Base = wip, nil
+
+				if !wip {
+					p.options.Base = new("none")
+					p.repo.Commit(name)
+
+					want += committed
+				}
+
+				if test.want == "" {
+					p.mustPrint(t)
+
+					continue
+				}
+
+				p.options.Environ = p.repo.Environ()
+
+				_, err := run.Choose(t.Context(), &p.options)
+				if !isA[*run.ConfigError](err) || run.ExitCode(err) != 2 || !strings.Contains(err.Error(), test.want) || strings.Contains(err.Error(), committed) == wip {
+					t.Errorf("Choose = %v, with --wip: %t, want %q", err, wip, want)
+				}
+
+				p.assertLockFree(t)
+			}
+		})
+	}
+}
+
+// What counts is what the run tests, which is the merge.
+func TestFilesThatOnlyOneSideHas(t *testing.T) {
+	t.Parallel()
+
+	repo := printedRepo(t)
+	p := newPrinted(t, repo)
+
+	origin := repo.Clone()
+	origin.Write("scr/b", "one\n")
+	origin.Git("rm", "--quiet", "-r", "docs")
+	origin.Commit("on the base")
+
+	repo.Git("remote", "add", "origin", "file://"+origin.Dir())
+	repo.Git("checkout", "--quiet", "-b", "feature")
+	p.edit(t, "files: [src]", "files: [src, scr]")
+	repo.Commit("on the branch")
+
+	p.options.Environ = repo.Environ()
+
+	for base, want := range map[string][]string{"none": {`"scr"`}, "main": {`"docs"`, "after merging"}} {
+		p.options.Base = &base
+
+		_, err := run.Choose(t.Context(), &p.options)
+		for _, text := range want {
+			if run.ExitCode(err) != 2 || !strings.Contains(err.Error(), text) {
+				t.Errorf("with the base %s: %v, want %q", base, err, text)
+			}
 		}
 
-		for check, text := range test.texts {
-			err := none[check]
-			if _, chosen := errors.AsType[*pattern.SelectError](err); !chosen || !strings.Contains(err.Error(), text) {
-				t.Errorf("%s: %s has none because %v, want %q", name, check, err, text)
-			}
+		if both := []string{`"scr"`, `"docs"`}; strings.Contains(err.Error(), both[0]) == strings.Contains(err.Error(), both[1]) {
+			t.Errorf("with the base %s: %v, want one of %q", base, err, both)
 		}
 	}
 }

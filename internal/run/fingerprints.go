@@ -105,8 +105,7 @@ func (f *fingerprinter) setup(versions []engine.Result) (fingerprint.CheckSetup,
 		err   error
 	)
 
-	// Without setup.cache nobody has looked yet whether the entries fit the snapshot, and
-	// there need not be any. Setup can then read every file, as if "**" stood there.
+	// Without any entries, setup can read every file, as if "**" stood there.
 	if len(settings.Setup.Files) > 0 {
 		files, err = f.subject.setupFiles(f.entries)
 	} else if files, err = f.all(); len(files) > 0 {
@@ -182,7 +181,7 @@ func (f *fingerprinter) definition(check *config.Check) fingerprint.CheckDefinit
 // files returns what the check depends on. The list is never nil without an error.
 func (f *fingerprinter) files(check *config.Check) (fingerprint.Files, error) {
 	if check.Files != nil {
-		files, err := f.subject.selectFiles(f.entries, check.Files, fmt.Sprintf("`files` of the check %q", check.Name), "it")
+		files, err := f.subject.checkFiles(f.entries, check)
 		if err != nil {
 			return nil, err
 		}

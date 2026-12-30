@@ -15,8 +15,11 @@ var ChooseFetching = chooseFetching
 // SetupFiles is what the setup fingerprint covers of the snapshot.
 var SetupFiles = (*Subject).setupFiles
 
-// LookAtSetup is what Choose does for the setup cache.
-var LookAtSetup = (*Subject).lookAtSetup
+// LookAtFiles is what Choose does with the lists of files.
+var LookAtFiles = (*Subject).lookAtFiles
+
+// ForgetFiles makes the next one ask git again.
+func ForgetFiles(s *Subject) { s.entries = nil }
 
 // Prepared prepares a clean copy. It returns the files with their content there, and
 // the path and the SHA-256 of each copy file.

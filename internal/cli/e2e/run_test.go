@@ -1268,6 +1268,44 @@ func TestVersionsCommandThatChangesFiles(t *testing.T) {
 	}
 }
 
+// The other check would pass. Nothing runs, so there is nothing to keep.
+func TestFilesThatMatchNothing(t *testing.T) {
+	t.Parallel()
+
+	const reason = "\n`files` of the check \"lint\" does not say what it depends on:\n" +
+		"pattern 2, \"scr/**\": this matches no file, so it may be misspelt. Correct it, or remove it\n"
+
+	repo := gittest.New(t)
+	ran := filepath.Join(gittest.TempDir(t), "ran")
+	repo.Write("src/a", "one\n")
+	repo.Write("womm.yml", "version: 1\nbase: none\nversions: ['echo > \""+ran+"\"']\n"+
+		"checks: [{name: unit, run: 'true'}, {name: lint, run: 'true', files: [src, 'scr/**']}]\n")
+
+	hash := repo.Commit("first")
+	inCommit := "womm: womm cannot use womm.yml in commit " + hash + ":" + reason +
+		"Only committed files count, so commit a file that you have just added\nwomm reads it from the commit and not from your working files, so commit any correction.\n"
+
+	for _, tt := range []struct {
+		arguments []string
+		want      string
+	}{
+		{[]string{"--no-mark"}, inCommit},
+		{[]string{"--only", "unit", "--no-mark"}, inCommit},
+		{[]string{"--wip"}, "womm: womm cannot use womm.yml as it is in your working files:" + reason + "With `--wip` nothing has to be committed.\n"},
+	} {
+		finish(t, womm(t, repo, tt.arguments...)).assert(t, 2, "", tt.want)
+
+		object := finish(t, womm(t, repo, append(tt.arguments, "--json")...)).object(t)
+		if object.ExitCode != 2 || !strings.Contains(object.Error, reason) {
+			t.Errorf("%q: %+v, want %q", tt.arguments, object, reason)
+		}
+	}
+
+	if _, err := os.Stat(ran); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("a command ran: %v", err)
+	}
+}
+
 func TestVersionsCommandWithoutSetup(t *testing.T) {
 	t.Parallel()
 
