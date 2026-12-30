@@ -65,6 +65,7 @@ type finished struct {
 	// cause is why womm was told to stop, or nil.
 	cause error
 	code  int
+	left  *left
 }
 
 // runChecks tests the last commit and returns the exit code of the run.
@@ -88,7 +89,7 @@ func conduct(ctx context.Context, flags *runFlags, process *Process, text io.Wri
 	if err != nil {
 		report(process.Stderr, "%s\n", sentence(err))
 
-		return finished{outcome: &run.Outcome{Err: err}, code: exitCouldNotRun}
+		return finished{outcome: &run.Outcome{Err: err}, code: exitCouldNotRun, left: &left{}}
 	}
 
 	ctx, stopNow, end := process.Stops(ctx)
@@ -149,16 +150,15 @@ func conduct(ctx context.Context, flags *runFlags, process *Process, text io.Wri
 		summary.verdict(outcome.Record, code)
 	}
 
-	if flags.keep && subject != nil {
-		summary.kept(process.Stderr, outcome)
-	}
+	left := lookAtCopy(ctx, process, subject, outcome)
+	summary.kept(process.Stderr, flags.keep, left)
 
 	// The exit code is about the checks, whoever reads the summary.
 	if summary.out.err != nil && !errors.Is(summary.out.err, syscall.EPIPE) {
 		report(process.Stderr, "could not write all of the summary: %v. Check where the output is being sent. The exit code still says how the run ended.\n", summary.out.err)
 	}
 
-	return finished{subject: subject, outcome: outcome, cause: context.Cause(ctx), code: code}
+	return finished{subject: subject, outcome: outcome, cause: context.Cause(ctx), code: code, left: left}
 }
 
 // test tests the subject and gives up its lock, also after a panic.
