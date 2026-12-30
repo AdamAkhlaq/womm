@@ -10,7 +10,7 @@ git does not compare an object with its name when it checks it out. An object th
 
 What stays as it is, because womm cannot undo what git did to these files:
 
-- **A file with a filter that has a command,** such as git-crypt. That includes one with the filter `lfs`, although womm's checkout does not run it.
+- **A file with a filter that has a command,** such as git-crypt.
 - **A file with a `working-tree-encoding` other than UTF-8,** whether git knows it or not.
 - **A file with `eol=crlf`, or with `text` and `core.eol=crlf`, that was committed with both CRLF and LF, or that git takes for binary.** Which of the CRLF on the disk were in the commit cannot be seen there. A rule that lets git look at the file first, as `core.autocrlf` and `text=auto` do, has no such case.
 - **A file with `ident` that was committed with an `$Id: ...$` written out,** or in which `$Id$` follows directly on `$` or `$I`. What git replaced cannot be seen on the disk either.
@@ -58,6 +58,8 @@ For these four, `Create` compares the object that git stores with its name, as f
   - **Before this,** Git LFS replaced each pointer that `unsupported.Check` does not see: one padded beyond 4,096 bytes, one behind `working-tree-encoding=IBM037`, or one behind a no-break space under UTF-16LE. It took the content from the project's `.git/lfs` or from a server, and the run passed.
   - **`GIT_LFS_SKIP_SMUDGE=1` alone was not enough.** Git LFS still ran, and wrote an empty file for a padded pointer of size 0. The variable is set as well, for a filter of another name that runs Git LFS. womm cannot know such a filter, but Git LFS writes `[lfs] repositoryformatversion = 0` into the copy's `.git/config` when it runs, and `Create` refuses the copy for that, also with only real content. That holds even if the filter's command removes the variable. Then Git LFS can still ask a server before the copy is refused.
   - **Git LFS can delete `/dev/null`.** For a pointer with the hash of empty content and a size other than 0, `git checkout` with Git LFS 3.8.1 did so without womm when root ran it, by `smudge` and by `process`. Another user gets only the error. womm's checkout can no longer cause it through the filter `lfs`, nor through one of another name that keeps the variable.
+  - **Under another filter name, the change time of the project's Git LFS object still moves,** because Git LFS links it into the copy. Its content does not change.
+  - **Not covered:** a filter named `lfs` that is not Git LFS. That name belongs to Git LFS, so womm's checkout does not run it either, and the checks get the stored bytes where the developer's own checkout gets the filter's output.
 - **A check's own git command runs Git LFS,** as in the developer's checkout. The developer's `GIT_LFS_SKIP_SMUDGE` does not reach it.
   - **With real content under `filter=lfs`, `git status` shows the file as modified from the start,** as in the developer's own checkout, because Git LFS would store a pointer. A check that wants a clean tree fails.
   - **What it leaves:** after `git checkout -- <file>` the setting above and four hooks (`post-checkout`, `post-commit`, `post-merge` and `pre-push`) are in the copy, and later git commands of the checks run the hooks. Neither is a change for `Verify`. After `Create` there are none.

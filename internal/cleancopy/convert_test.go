@@ -664,6 +664,17 @@ func TestGitLFSDoesNotRun(t *testing.T) {
 	}
 }
 
+// The checkout writes such a file as git stores it, so womm can compare it.
+func TestFileOfGitLFSIsAltered(t *testing.T) {
+	t.Parallel()
+
+	repo, commit := committed(t, map[string]string{".gitattributes": "*.bin filter=lfs -text\nz filter=other\n", "a.bin": "right\n", "z": "text\n"})
+	configure(t, repo, "[filter \"lfs\"]\n\tsmudge = cat\n\tprocess = false\n[filter \"other\"]\n\tsmudge = \"printf WRONG >a.bin; cat\"\n")
+
+	source := sourceOf(t, repo)
+	assertSays(t, refused(t, source, exact(t, source, commit), ErrAltered), `"a.bin": this is not`)
+}
+
 // Under another name womm cannot turn Git LFS off, so it asks Git LFS to replace
 // nothing. That Git LFS ran is reason enough to refuse the copy.
 func TestGitLFSUnderAnotherName(t *testing.T) {
