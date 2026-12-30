@@ -182,6 +182,8 @@ func fill(t *testing.T, made *Copy) {
 	var err error
 	made.made, err = os.Lstat(made.path)
 	must(t, err)
+
+	made.top = topOf(t, made.path)
 }
 
 func TestVerifyListsTen(t *testing.T) {
@@ -246,40 +248,34 @@ func TestFolderBecomesLinkWhileFilesAreRead(t *testing.T) {
 	assertVerifies(t, made, `"src" is now a link`)
 }
 
-// The disk may give the number of the old folder to what takes its place. Each
-// case runs often enough to meet that, on a disk that does it at all.
+// The disk may not give the number of the old folder to what takes its place. Each
+// case runs often enough to notice that on a disk that would.
 func TestCopyIsLost(t *testing.T) {
 	t.Parallel()
 
-	for name, test := range map[string]struct {
-		again func(made *Copy) error
-		// files are what else the answer can be, where that happens.
-		files string
-	}{
-		"nothing": {func(*Copy) error { return nil }, ""},
-		"folder":  {func(made *Copy) error { return os.Mkdir(made.path, 0o700) }, `".git" is missing`},
-		"other repository": {func(made *Copy) error {
-			return errors.Join(os.MkdirAll(made.path+"/.git", 0o700), os.WriteFile(made.path+"/.git/HEAD", []byte("ref: refs/heads/main\n"), 0o600))
-		}, `".git/HEAD" no longer names`},
-		"file": {func(made *Copy) error { return os.WriteFile(made.path, nil, 0o600) }, ""},
-		"pipe": {func(made *Copy) error { return syscall.Mkfifo(made.path, 0o600) }, ""},
-		"link": {func(made *Copy) error { return os.Symlink(made.path+".kept", made.path) }, ""},
+	for name, again := range map[string]func(made *Copy) error{
+		"nothing":  func(*Copy) error { return nil },
+		"folder":   func(made *Copy) error { return os.Mkdir(made.path, 0o700) },
+		"the same": func(made *Copy) error { return os.CopyFS(made.path, os.DirFS(made.path+".kept")) },
+		"file":     func(made *Copy) error { return os.WriteFile(made.path, nil, 0o600) },
+		"pipe":     func(made *Copy) error { return syscall.Mkfifo(made.path, 0o600) },
+		"link":     func(made *Copy) error { return os.Symlink(made.path+".kept", made.path) },
 	} {
-		made := handmade(t)
-		must(t, os.Mkdir(made.path+".kept", 0o700))
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-		for range 10 {
-			must(t, os.RemoveAll(made.path), test.again(made))
+			made := handmade(t)
+			must(t, os.CopyFS(made.path+".kept", os.DirFS(made.path)))
 
-			changed, err := made.Verify(t.Context())
-			if err != nil || len(changed) == 0 || changed[0] != "the clean copy itself was removed or replaced" && (test.files == "" || !strings.HasPrefix(changed[0], test.files)) {
-				t.Errorf("%s: Verify = %q, %v, want that the copy is lost", name, changed, err)
+			for range 10 {
+				must(t, os.RemoveAll(made.path), again(made))
+				assertVerifies(t, made, "the clean copy itself was removed or replaced")
+
+				must(t, os.RemoveAll(made.path))
+				fill(t, made)
+				assertVerifies(t, made)
 			}
-
-			must(t, os.RemoveAll(made.path))
-			fill(t, made)
-			assertVerifies(t, made)
-		}
+		})
 	}
 }
 

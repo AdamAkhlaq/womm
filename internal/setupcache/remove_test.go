@@ -91,9 +91,9 @@ func TestRemoveIsInterrupted(t *testing.T) {
 			putCache(t, p.to, key, past, "deep/file")
 			putCache(t, p.to, other, past, "file")
 
-			ctx, cancel := context.WithCancel(t.Context())
+			ctx, cancel := context.WithCancelCause(t.Context())
 			if at == "before" {
-				cancel()
+				cancel(errTest)
 			}
 
 			c.step(func(_ int, point string) {
@@ -101,7 +101,7 @@ func TestRemoveIsInterrupted(t *testing.T) {
 					return
 				}
 
-				cancel()
+				cancel(errTest)
 
 				if killed {
 					panic("killed")
@@ -117,9 +117,10 @@ func TestRemoveIsInterrupted(t *testing.T) {
 
 				return c.Remove(ctx)
 			}()
-			cancel()
 
-			if !killed && (!errors.Is(err, context.Canceled) || errors.Is(err, ErrNotRemoved) || !strings.Contains(err.Error(), "No run restores it any more")) {
+			cancel(nil)
+
+			if !killed && (!errors.Is(err, errTest) || errors.Is(err, ErrNotRemoved) || !strings.Contains(err.Error(), "No run restores it any more")) {
 				t.Errorf("%s: error = %v, want that it was stopped and that the cache is gone", at, err)
 			}
 
@@ -129,6 +130,39 @@ func TestRemoveIsInterrupted(t *testing.T) {
 			c.mustSave(t)
 			assertKeys(t, p.to, key, other)
 		}
+	}
+}
+
+// A stop that comes when everything is deleted leaves nothing to tell the user.
+func TestStoppedAfterTheLastFileIsRemoved(t *testing.T) {
+	t.Parallel()
+
+	c, p := caching(t)
+	ctx, cancel := context.WithCancel(t.Context())
+
+	defer cancel()
+
+	last := 0
+
+	for _, stops := range []bool{false, true} {
+		putCache(t, p.to, key, past, "deep/file")
+
+		steps := 0
+		c.step(func(nth int, _ string) {
+			steps = nth
+			if stops && nth == last {
+				cancel()
+			}
+		})
+
+		must(t, c.Remove(ctx))
+		assertTaken(t, p.to, 0)
+
+		last = steps
+	}
+
+	if ctx.Err() == nil {
+		t.Error("nothing stopped it")
 	}
 }
 
