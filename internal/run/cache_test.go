@@ -649,7 +649,7 @@ func TestKeptWithACache(t *testing.T) {
 
 	// The next run removes the copy before anything asks for this folder.
 	top := outcome.KeptCopy
-	outcome = kept(&endsWhenThere{Context: ctx, end: cancel, path: filepath.Join(top, "modules", "made"), gone: filepath.Join(top, "modules")}, 130)
+	outcome = kept(&endsWhenThere{Context: ctx, end: cancel, path: filepath.Join(top, "modules"), gone: filepath.Join(top, "modules")}, 130)
 	assertWarnings(t, outcome)
 
 	if !c.setupStarted(t) {
@@ -660,8 +660,9 @@ func TestKeptWithACache(t *testing.T) {
 		t.Errorf("setup is %+v, want half a restore", setup)
 	}
 
-	if _, err := os.Lstat(filepath.Join(top, "modules", "z", "2")); !errors.Is(err, fs.ErrNotExist) {
-		t.Errorf("all of the cache was restored: %v", err)
+	// A folder lists what it holds in any order, so nothing may be there yet.
+	if entries, err := os.ReadDir(filepath.Join(top, "modules")); err != nil || len(entries) > 0 {
+		t.Errorf("the restore went on after the stop: %v, %v", entries, err)
 	}
 
 	// Half a copy is in nobody's way. The cache went, because nobody can say for certain
