@@ -142,6 +142,10 @@ type Command struct {
 	// fails, and as clean. It is for people to read, and whoever prints it has to
 	// make control characters visible, as for a CommandError.
 	Stderr *string
+
+	// keep is how many bytes of the output are kept. The rest is read and thrown
+	// away. Zero means all.
+	keep int
 }
 
 // Run runs git and returns its standard output. When git exits with a code other
@@ -222,6 +226,8 @@ func (g *Git) start(ctx context.Context, command *Command) (ran outcome) {
 		return ran
 	}
 	defer stdout.close()
+
+	stdout.limit = command.keep
 
 	if stderr, ran.err = newOutput(); ran.err != nil {
 		return ran

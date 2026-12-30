@@ -355,6 +355,39 @@ func TestOutputIsWholeWhenPipeStaysOpen(t *testing.T) {
 	}
 }
 
+func TestFinishKeepsNoMoreThanTheLimit(t *testing.T) {
+	t.Parallel()
+
+	captured, err := newOutput()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	held, err := syscall.Dup(int(captured.writer.Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer func() { _ = syscall.Close(held) }()
+
+	reads := 0
+	captured.limit = 5
+	captured.read = func(_ int, into []byte) (int, error) {
+		reads++
+		if reads > 3 {
+			return 0, syscall.EAGAIN
+		}
+
+		return copy(into, "abc"), nil
+	}
+
+	captured.start()
+
+	if got, err := captured.finish(); err != nil || string(got) != "abcab" {
+		t.Errorf("got %q and %v, want the first 5 bytes", got, err)
+	}
+}
+
 // A background process can write as fast as womm reads. This one always does.
 func TestFinishStopsReadingPipeThatIsFilledAgain(t *testing.T) {
 	t.Parallel()
