@@ -39,3 +39,6 @@ checks:
     run: go test -race -shuffle=on -timeout 7m ./...
     needs: [build]
     timeout: 15m
+
+  - name: hangs
+    run: echo this check never ends; exec sleep 1200
