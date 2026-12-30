@@ -940,8 +940,8 @@ func TestDeepestCopy(t *testing.T) {
 	}
 
 	for level, files := range open {
-		if files > open[0]+level*filesPerLevel {
-			t.Fatalf("%d files are open %d levels down and %d at the top, want at most %d more for each level", files, level, open[0], filesPerLevel)
+		if files != open[0]+level*filesPerLevel {
+			t.Fatalf("%d files are open %d levels down and %d at the top, want %d more for each level", files, level, open[0], filesPerLevel)
 		}
 	}
 
