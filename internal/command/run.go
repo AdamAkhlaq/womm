@@ -25,7 +25,8 @@ type runner struct {
 // to end, and killed if it has not ended after the grace period. Closing c.StopNow
 // stops the command too, and leaves out the grace period or what remains of it. Run
 // gives up on a group that is still not empty a few seconds after it was first
-// killed, and the result has an error.
+// killed, and the result has an error. It also has one, at once, if womm had a
+// wrong number for the group and so sent no signal.
 //
 // Run may be called from many goroutines at once.
 func Run(ctx context.Context, c Command) Result { //nolint:gocritic // a copy cannot change while the command runs
@@ -99,7 +100,9 @@ func (r runner) run(ctx context.Context, c *Command) Result {
 	}
 	err = r.group.stop(process.Pid, grace, c.StopNow)
 
-	if end == nil {
+	// Nothing ends a command that was sent no signal, so there is nothing to wait
+	// for.
+	if end == nil && !errors.Is(err, errNotSignalled) {
 		select {
 		case e := <-ended:
 			end = &e

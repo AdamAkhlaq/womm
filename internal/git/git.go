@@ -158,8 +158,9 @@ type Command struct {
 //
 // Without Network, or when something else killed git, whatever git leaves in its
 // process group is stopped too, and that does not change the result. In every
-// case, an ErrStillRunning means that womm could not see the group empty. It is
-// never a CommandError as well, so nobody takes the exit code for an answer.
+// case, an ErrStillRunning means that womm could not see the group empty, or had a
+// wrong number for it and sent nothing. It is never a CommandError as well, so
+// nobody takes the exit code for an answer.
 //
 // Git looks for the repository from Dir. To run a command in a repository that
 // Discover returned, use Repository.Run.
