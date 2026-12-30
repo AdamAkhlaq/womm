@@ -21,7 +21,7 @@ var LookAtSetup = (*Subject).lookAtSetup
 // Prepared prepares a clean copy. It returns the files with their content there, and
 // the path and the SHA-256 of each copy file.
 func Prepared(ctx context.Context, s *Subject, files fingerprint.Files) (fingerprint.Files, map[string][sha256.Size]byte, error) {
-	made, err := s.prepare(ctx)
+	made, err := s.prepare(ctx, &Outcome{})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -40,7 +40,7 @@ func Prepared(ctx context.Context, s *Subject, files fingerprint.Files) (fingerp
 // versions commands. After spoil, the copy files cannot be compared, also not by root,
 // because no system takes such a name.
 func Untouched(ctx context.Context, s *Subject) (path string, ask func(context.Context) (engine.Touched, error), spoil func(), err error) {
-	made, err := s.prepare(ctx)
+	made, err := s.prepare(ctx, &Outcome{})
 	if err != nil {
 		return "", nil, nil, err
 	}
@@ -61,7 +61,7 @@ func CacheKey(ctx context.Context, s *Subject) (string, error) {
 		return "", err
 	}
 
-	made, err := s.prepare(ctx)
+	made, err := s.prepare(ctx, &Outcome{})
 	if err != nil {
 		return "", err
 	}
@@ -86,4 +86,27 @@ func CacheKey(ctx context.Context, s *Subject) (string, error) {
 	}
 
 	return setup.CacheKey(made.folder.Path())
+}
+
+// RemoveAfter prepares a clean copy, lets act change what is at its path, and returns
+// what womm says when it is told to stop before it has removed that.
+func RemoveAfter(ctx context.Context, s *Subject, act func(path string) error) error {
+	made, err := s.prepare(ctx, &Outcome{})
+	if err != nil {
+		return err
+	}
+
+	if err := act(made.folder.Path()); err != nil {
+		return err
+	}
+
+	stopped, cancel := context.WithCancel(ctx)
+	cancel()
+
+	stopNow := make(chan struct{})
+	close(stopNow)
+
+	s.stopNow = stopNow
+
+	return s.remove(stopped, made.folder, true)
 }

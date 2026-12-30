@@ -544,6 +544,91 @@ func TestVersionsCommandThatChangesTheCopy(t *testing.T) {
 	}
 }
 
+// What is left may be something else than the clean copy, and then that is elsewhere.
+func TestWhatCannotBeRemoved(t *testing.T) {
+	t.Parallel()
+
+	const (
+		secrets = "What is left can include the `copy` files and any secrets in them"
+		moved   = "womm does not remove one that was moved"
+		find    = "which still holds the `copy` files. Look for it and delete it"
+	)
+
+	c := newCached(t)
+	aside := func(path string) error { return os.Rename(path, path+".moved") }
+
+	for name, tt := range map[string]struct {
+		act         func(path string) error
+		wants, nots []string
+	}{
+		"the copy": {func(string) error { return nil }, []string{secrets}, []string{moved, "In the place of"}},
+		"another folder": {
+			func(path string) error { return errors.Join(aside(path), os.Mkdir(path, 0o700)) },
+			[]string{"something that womm did not make", moved, find},
+			[]string{secrets},
+		},
+		"a link to the copy": {
+			func(path string) error { return errors.Join(aside(path), os.Symlink(path+".moved", path)) },
+			[]string{"something that womm did not make", moved, find},
+			[]string{secrets},
+		},
+		"nothing": {
+			func(path string) error {
+				copies := filepath.Dir(path)
+
+				return errors.Join(os.Rename(copies, copies+".moved"), os.Mkdir(copies+".empty", 0o700), os.Symlink(copies+".empty", copies))
+			},
+			[]string{"there is now nothing", moved, find},
+			[]string{secrets},
+		},
+		"nobody knows": {
+			func(path string) error {
+				copies := filepath.Dir(path)
+
+				return errors.Join(os.Rename(copies, copies+".moved"), os.Symlink(copies, copies))
+			},
+			[]string{"Besides that, womm could not find out whether its clean copy is still at", secrets},
+			[]string{moved},
+		},
+	} {
+		// They share a working folder, so one comes after the other.
+		subject := c.choose(t)
+		copies := filepath.Dir(ask(t, subject.Storage.CopyPath))
+		err := run.RemoveAfter(t.Context(), subject, tt.act)
+
+		for _, want := range tt.wants {
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: %v, want %q", name, err, want)
+			}
+		}
+
+		for _, not := range tt.nots {
+			if err != nil && strings.Contains(err.Error(), not) {
+				t.Errorf("%s: %v, want no %q", name, err, not)
+			}
+		}
+
+		if err := errors.Join(os.RemoveAll(copies), os.RemoveAll(copies+".moved"), os.RemoveAll(copies+".empty"), subject.Release()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Without copy files, nothing is said about them.
+	subject := c.choose(t)
+	subject.Config.Copy = nil
+
+	defer func() { _ = subject.Release() }()
+
+	if err := run.RemoveAfter(t.Context(), subject, aside); err != nil {
+		t.Errorf("after the copy went away: %v", err)
+	}
+
+	err := run.RemoveAfter(t.Context(), subject, func(path string) error { return errors.Join(os.RemoveAll(path), os.WriteFile(path, nil, 0o600)) })
+	if err == nil || !strings.HasSuffix(err.Error(), moved) {
+		t.Errorf("a file in its place: %v, want %q at the end", err, moved)
+	}
+}
+
 // All of these change one clean copy, one after the other.
 func TestUntouched(t *testing.T) {
 	t.Parallel()
@@ -780,9 +865,9 @@ func TestKeptWithACache(t *testing.T) {
 
 		outcome := c.test(t, ctx, subject, &run.TestOptions{Keep: true}, wantCode)
 
-		content, err := os.ReadFile(filepath.Join(outcome.KeptCopy, "config", "secret.env"))
-		if outcome.KeptCopy != ask(t, subject.Storage.CopyPath) || err != nil || string(content) != secret {
-			t.Fatalf("KeptCopy = %q, with %q, %v", outcome.KeptCopy, content, err)
+		content, err := os.ReadFile(filepath.Join(assertKept(t, subject, outcome), "config", "secret.env"))
+		if err != nil || string(content) != secret {
+			t.Fatalf("the kept copy has %q, %v", content, err)
 		}
 
 		return outcome
@@ -793,7 +878,7 @@ func TestKeptWithACache(t *testing.T) {
 	assertWarnings(t, outcome, engine.ErrRestoreChanged)
 
 	for name, want := range map[string]string{"config/tracked": "one\n", "modules/made": "one\nagain\n"} {
-		content, err := os.ReadFile(filepath.Join(outcome.KeptCopy, name)) //nolint:gosec // The path is in the test's own folder.
+		content, err := os.ReadFile(filepath.Join(outcome.Kept.Path, name)) //nolint:gosec // The path is in the test's own folder.
 		if err != nil || string(content) != want {
 			t.Errorf("%s holds %q, %v, want %q as in the second copy", name, content, err, want)
 		}
@@ -803,7 +888,7 @@ func TestKeptWithACache(t *testing.T) {
 	defer cancel()
 
 	// The next run removes the copy before anything asks for this folder.
-	top := outcome.KeptCopy
+	top := outcome.Kept.Path
 	outcome = kept(&endsWhenThere{Context: ctx, end: cancel, path: filepath.Join(top, "modules"), gone: filepath.Join(top, "modules")}, 130)
 	assertWarnings(t, outcome)
 

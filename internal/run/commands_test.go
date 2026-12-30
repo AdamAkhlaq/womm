@@ -290,8 +290,8 @@ func fullRun(t *testing.T, c *commands) {
 	assertCopy(t, subject.Storage, false)
 	assertWarnings(t, outcome, errEnded)
 
-	if outcome.Err != nil || outcome.KeptCopy != "" {
-		t.Errorf("Err = %v and KeptCopy = %q, want neither", outcome.Err, outcome.KeptCopy)
+	if outcome.Err != nil || outcome.Kept != nil {
+		t.Errorf("Err = %v and Kept = %+v, want neither", outcome.Err, outcome.Kept)
 	}
 
 	record := outcome.Record
@@ -455,9 +455,9 @@ func keptAndPanics(t *testing.T, c *commands) {
 	outcome := c.test(t, t.Context(), subject, &run.TestOptions{Keep: true}, 1)
 	assertWarnings(t, outcome)
 
-	content, err := os.ReadFile(filepath.Join(outcome.KeptCopy, secretFile))
-	if err != nil || string(content) != secret || outcome.KeptCopy != ask(t, subject.Storage.CopyPath) {
-		t.Errorf("KeptCopy = %q, with %q, %v", outcome.KeptCopy, content, err)
+	content, err := os.ReadFile(filepath.Join(assertKept(t, subject, outcome), secretFile))
+	if err != nil || string(content) != secret {
+		t.Errorf("the kept copy has %q, %v", content, err)
 	}
 
 	progress := make(chan engine.Result)
@@ -475,6 +475,18 @@ func keptAndPanics(t *testing.T, c *commands) {
 
 	c.assertPortsFree(t, subject)
 	assertCopy(t, subject.Storage, false)
+}
+
+// assertKept returns the path of the copy.
+func assertKept(t *testing.T, subject *run.Subject, outcome *run.Outcome) string {
+	t.Helper()
+
+	kept := outcome.Kept
+	if kept == nil || *kept != (run.Kept{Path: ask(t, subject.Storage.CopyPath), Is: cleancopy.Same}) {
+		t.Fatalf("Kept = %+v, want the clean copy", kept)
+	}
+
+	return kept.Path
 }
 
 func checkEdits(t *testing.T, c *commands) {
@@ -495,8 +507,8 @@ func checkEdits(t *testing.T, c *commands) {
 	assertCopy(t, subject.Storage, false)
 	assertWarnings(t, outcome)
 
-	if outcome.KeptCopy != "" {
-		t.Errorf("KeptCopy = %q, want none, because it was moved away", outcome.KeptCopy)
+	if outcome.Kept.Is != cleancopy.Gone || outcome.Kept.Err != nil {
+		t.Errorf("Kept = %+v, want that it is gone", outcome.Kept)
 	}
 
 	if changed := outcome.Record.Changed; len(changed) != 1 || changed[0] != (cleancopy.Change{Kind: cleancopy.RemovedOrReplaced}) {
@@ -542,8 +554,8 @@ func notPrepared(t *testing.T, c *commands) {
 	c.sawNothing(t, outcome)
 	assertCopy(t, subject.Storage, false)
 
-	if !errors.Is(outcome.Err, copyfiles.ErrMissing) || outcome.KeptCopy != "" {
-		t.Errorf("Err = %v and KeptCopy = %q, want ErrMissing and none", outcome.Err, outcome.KeptCopy)
+	if !errors.Is(outcome.Err, copyfiles.ErrMissing) || outcome.Kept != nil {
+		t.Errorf("Err = %v and Kept = %+v, want ErrMissing and none", outcome.Err, outcome.Kept)
 	}
 
 	subject.Config.Copy = listed

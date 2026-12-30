@@ -152,10 +152,23 @@ func TestWaitingEnds(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		if err := s.remove(t.Context(), claimed); err != nil {
+		if err := s.remove(t.Context(), claimed, false); err != nil {
 			t.Error(err)
 		}
 	})
+}
+
+func TestPrintedIsSaidOnce(t *testing.T) {
+	t.Parallel()
+
+	outcome := &Outcome{}
+	for _, text := range []string{"", " \n", "a\nb \n", "a\nb\n", "c"} {
+		outcome.warnOfPrinted(text)
+	}
+
+	if len(outcome.Warnings) != 2 || !strings.HasSuffix(outcome.Warnings[0].Error(), ":\n  a\n  b") || !strings.HasSuffix(outcome.Warnings[1].Error(), ":\n  c") || outcome.ToldOfLeft {
+		t.Errorf("%+v", outcome)
+	}
 }
 
 func TestIsThere(t *testing.T) {
