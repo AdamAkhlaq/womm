@@ -97,17 +97,24 @@ func TestObjectWithOtherContent(t *testing.T) {
 	}
 }
 
-// Git checks these files out with the right bytes, but `git archive` in a check
-// would go by the size.
+// Git checks these out with the right bytes, but other commands of git in a check
+// would show other ones.
 func TestObjectWithWrongSize(t *testing.T) {
 	t.Parallel()
 
-	for size, attributes := range map[string]string{"3": "", "5": "", "99999999999": "b text eol=crlf\n"} {
-		t.Run(size, func(t *testing.T) {
+	for name, test := range map[string]struct{ attributes, object, content, says string }{
+		"too small":  {"", "HEAD:src/deep/b", "blob 3\x00two\n", `"src/deep/b"`},
+		"too large":  {"", "HEAD:src/deep/b", "blob 5\x00two\n", `"src/deep/b"`},
+		"far beyond": {"b text eol=crlf\n", "HEAD:src/deep/b", "blob 99999999999\x00two\n", `"src/deep/b"`},
+		// Git makes the right link of these two.
+		"link too large": {"", "HEAD:link", "blob 2\x00a\x00", `"link"`},
+		"link with more": {"", "HEAD:link", "blob 1\x00ab", `"link"`},
+	} {
+		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
 			repo, commit := inTwoVersions(t, "sha1")
-			write(t, repo.Dir()+"/.git/info/attributes", attributes)
+			write(t, repo.Dir()+"/.git/info/attributes", test.attributes)
 
 			source := sourceOf(t, repo)
 			tested := exact(t, source, commit)
@@ -115,14 +122,14 @@ func TestObjectWithWrongSize(t *testing.T) {
 			var packed bytes.Buffer
 
 			writer := zlib.NewWriter(&packed)
-			_, err := writer.Write([]byte("blob " + size + "\x00two\n"))
+			_, err := writer.Write([]byte(test.content))
 			must(t, err, writer.Close())
 
-			object := objectFile(repo, "HEAD:src/deep/b")
+			object := objectFile(repo, test.object)
 			must(t, os.Remove(object))
 			write(t, object, packed.String())
 
-			assertSays(t, refused(t, source, tested, ErrDamaged), `"src/deep/b"`)
+			assertSays(t, refused(t, source, tested, ErrDamaged), test.says, "hash mismatch")
 		})
 	}
 }
@@ -152,7 +159,7 @@ func TestStoreHidesFile(t *testing.T) {
 		entries = append(entries, git.TreeEntry{Path: path})
 	}
 
-	err = confirmObjects(t.Context(), commit, source.Project, entries, nil, nil)
+	err = confirmObjects(t.Context(), commit, source.Project, repo.Git("ls-tree", "-r", "-t", "-l", "-z", commit), entries)
 	assertSays(t, err, `"1", "2", "3", "4", "5", "a", "link", "src/deep/b", "src/deep/c": womm's`)
 }
 
@@ -208,10 +215,11 @@ func TestContentChangesLate(t *testing.T) {
 
 		// With this, git may convert any file, but never a link.
 		carried := &conversion{values: map[string]string{"core.autocrlf": "true"}}
+		given := map[string]attributes{"run.sh": {}, "src/deep/b": {}}
 		before := &observation{disk: abilities{modes: true, links: true}}
 		repository := source.Git.Bare(filepath.Join(made.Path(), ".git"))
 
-		_, err := before.confirmContent(t.Context(), plain.commit, repository, topOf(t, made.Path()), entries, carried)
+		_, err := before.confirmContent(t.Context(), plain.commit, repository, topOf(t, made.Path()), entries, carried, given)
 		if !errors.Is(err, ErrAltered) {
 			t.Errorf("error = %v, want %v", err, ErrAltered)
 		}
@@ -267,8 +275,8 @@ func TestWritesCRLF(t *testing.T) {
 		names []string
 	)
 
-	for _, text := range []string{"", " text", " -text", " text=auto", " text=input", " text=other", " crlf", " -crlf", " crlf=input"} {
-		for _, eol := range []string{"", " eol=lf", " eol=crlf", " -eol"} {
+	for _, text := range []string{"", " text", " -text", " text=auto", " text=input", " text=other", " crlf", " -crlf", " crlf=input", " crlf=other", " text=other crlf", " text=true -crlf", " text=other crlf=input", " text=other crlf=auto"} {
+		for _, eol := range []string{"", " eol=lf", " eol=crlf", " -eol", " eol=other"} {
 			name := strconv.Itoa(len(names))
 			names = append(names, name)
 			rules.WriteString(name + text + eol + "\n")
@@ -278,6 +286,8 @@ func TestWritesCRLF(t *testing.T) {
 	write(t, repo.Dir()+"/.git/info/attributes", rules.String())
 
 	object := repo.GitInput([]byte("one\ntwo\n"), "hash-object", "-w", "--stdin")
+	// Git may leave these line endings alone.
+	mixed := repo.GitInput([]byte("one\r\ntwo\n"), "hash-object", "-w", "--stdin")
 	source := sourceOf(t, repo)
 
 	var (
@@ -287,7 +297,7 @@ func TestWritesCRLF(t *testing.T) {
 
 	for _, name := range names {
 		entries = append(entries, git.TreeEntry{Mode: "100644", Path: name})
-		wanted.WriteString(object + " " + name + "\n")
+		wanted.WriteString(object + " " + name + "\n" + mixed + " " + name + "\n")
 	}
 
 	given, err := attributesOf(t.Context(), source.Project, entries)
@@ -305,14 +315,22 @@ func TestWritesCRLF(t *testing.T) {
 
 			// Each file comes with an empty line before it and after it.
 			for i, content := range strings.Split(strings.TrimSuffix(string(output), "\n"), "\n\n") {
-				attributes := given[names[i]]
-				if got, want := settings.converts(&attributes), strings.Contains(content, "\r"); got != want {
-					t.Errorf("autocrlf %q, eol %q, attributes %+v: converts = %v, want %v", autocrlf, eol, attributes, got, want)
+				applied := given[names[i/2]]
+
+				got, want := settings.writesCRLF(&applied), strings.HasSuffix(content, "\r")
+				if i%2 == 1 {
+					got = got && !isAuto(&applied)
+				}
+
+				if got != want {
+					t.Errorf("autocrlf %q, eol %q, attributes %+v, content %q: womm expects CRLF: %v, want %v", autocrlf, eol, applied, content, got, want)
 				}
 			}
 		}
 	}
 }
+
+func newHash(int) hash.Hash { return hashFor("") }
 
 // actingHash does something before womm reads the first byte of a file.
 type actingHash struct {
@@ -360,7 +378,7 @@ func TestFileChangesWhileItIsRead(t *testing.T) {
 	} {
 		write(t, path, "content")
 
-		_, err := readFile(ctx, top, "file", &actingHash{hashFor("")(), test.act}, make([]byte, len("content")))
+		_, err := readFile(ctx, top, "file", &actingHash{hashFor(""), test.act}, make([]byte, len("content")))
 		if !errors.Is(err, test.want) {
 			t.Errorf("%s: error = %v, want %v", name, err, test.want)
 		}
@@ -368,7 +386,7 @@ func TestFileChangesWhileItIsRead(t *testing.T) {
 
 	// This one grows as fast as womm reads it.
 	written := 0
-	growing := &growingHash{hashFor("")(), func() {
+	growing := &growingHash{hashFor(""), func() {
 		written++
 		if written < 100 {
 			write(t, path, strings.Repeat("content", written+1))
@@ -379,12 +397,12 @@ func TestFileChangesWhileItIsRead(t *testing.T) {
 		t.Errorf("error = %v after %d reads, want %v at once", err, written, errReplaced)
 	}
 
-	_, err := readFile(ctx, top, "file", &actingHash{hashFor("")(), func() { cancel(cause) }}, make([]byte, len("content")))
+	_, err := readFile(ctx, top, "file", &actingHash{hashFor(""), func() { cancel(cause) }}, make([]byte, len("content")))
 	if !errors.Is(err, cause) {
 		t.Errorf("error = %v, want the cause", err)
 	}
 
-	if _, err = readFiles(ctx, top, []git.TreeEntry{{Path: "file"}}, hashFor(""), func(_ int, err error) error { return err }); !errors.Is(err, cause) {
+	if _, err = readFiles(ctx, top, []git.TreeEntry{{Path: "file"}}, newHash, func(_ int, err error) error { return err }); !errors.Is(err, cause) {
 		t.Errorf("error = %v, want the cause", err)
 	}
 }
@@ -396,7 +414,7 @@ func TestCannotReadFile(t *testing.T) {
 	pipe(t, folder+"/pipe")
 
 	for path, want := range map[string]error{"pipe": errNotRegular, "missing": fs.ErrNotExist} {
-		_, err := readFiles(t.Context(), topOf(t, folder), []git.TreeEntry{{Path: path}}, hashFor(""), func(_ int, err error) error { return cannotRead(path, err) })
+		_, err := readFiles(t.Context(), topOf(t, folder), []git.TreeEntry{{Path: path}}, newHash, func(_ int, err error) error { return cannotRead(path, err) })
 		if !errors.Is(err, want) || !errors.Is(err, ErrAltered) {
 			t.Errorf("%s: error = %v, want %v and %v", path, err, want, ErrAltered)
 		}
@@ -408,7 +426,7 @@ func TestCannotReadFile(t *testing.T) {
 	seen, err := top.Lstat("pipe")
 	must(t, err)
 
-	if now, err := readContent(t.Context(), top.OpenFile, "pipe", seen, hashFor("")(), make([]byte, 1)); !errors.Is(err, errNotRegular) || now.mode != fs.ModeNamedPipe {
+	if now, err := readContent(t.Context(), top.OpenFile, "pipe", seen, hashFor(""), make([]byte, 1)); !errors.Is(err, errNotRegular) || now.mode != fs.ModeNamedPipe {
 		t.Errorf("readContent = %v, %v, want a pipe and %v", now, err, errNotRegular)
 	}
 
@@ -428,7 +446,7 @@ func TestCannotReadFile(t *testing.T) {
 
 	// This can be opened, and reading its first byte is such a failure.
 	if _, err := os.Lstat("/proc/self/mem"); err == nil {
-		_, err = readFiles(t.Context(), topOf(t, "/proc/self"), []git.TreeEntry{{Path: "mem"}}, hashFor(""), func(_ int, err error) error { return cannotRead("mem", err) })
+		_, err = readFiles(t.Context(), topOf(t, "/proc/self"), []git.TreeEntry{{Path: "mem"}}, newHash, func(_ int, err error) error { return cannotRead("mem", err) })
 		if !errors.Is(err, syscall.EIO) || errors.Is(err, ErrAltered) {
 			t.Errorf("error = %v, want %v alone", err, syscall.EIO)
 		}
@@ -475,7 +493,8 @@ func TestSubmoduleInCommit(t *testing.T) {
 	t.Parallel()
 
 	repo := sample(t)
-	repo.Git("update-index", "--add", "--cacheinfo", "160000,"+plain.commit+",module")
+	// Its commit is stored in another repository.
+	repo.Git("update-index", "--add", "--cacheinfo", "160000,"+strings.Repeat("1", len(plain.commit))+",module")
 	repo.Git("commit", "--quiet", "--message", "submodule")
 
 	made := created(t, sourceOf(t, repo), repo.Git("rev-parse", "HEAD"))
@@ -560,9 +579,10 @@ func TestObjectsCannotBeCompared(t *testing.T) {
 
 		source := sourceIn(t, repo, t.TempDir(), path)
 
-		err := refused(t, source, exact(t, source, plain.commit), ErrCheckout)
-		if name == "once" {
-			assertSays(t, err, "the reason")
+		if name == "is killed" {
+			assertSays(t, refused(t, source, exact(t, source, plain.commit), ErrCrashed), "a newer one may work")
+		} else {
+			assertSays(t, refused(t, source, exact(t, source, plain.commit), ErrCheckout), "the reason")
 		}
 	}
 
@@ -572,7 +592,7 @@ func TestObjectsCannotBeCompared(t *testing.T) {
 
 	close(stop)
 
-	if err := confirmObjects(t.Context(), plain.commit, source.Project, nil, nil, nil); !errors.Is(err, git.ErrStopped) {
+	if err := confirmObjects(t.Context(), plain.commit, source.Project, "", nil); !errors.Is(err, git.ErrStopped) {
 		t.Errorf("confirmObjects = %v, want %v", err, git.ErrStopped)
 	}
 
