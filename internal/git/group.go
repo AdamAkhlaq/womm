@@ -15,17 +15,24 @@ type grouper struct {
 	kill func(pid int, signal syscall.Signal) error
 	// limit is how long to wait for killed processes to disappear.
 	limit time.Duration
+	// own returns womm's own process group. Nil means that the system is asked.
+	own func() int
 }
 
 // stop asks a process group to end and kills it after the grace period, or as
 // soon as now is closed. It returns at once when the group is already empty. An
-// ErrStillRunning means that the group was never seen empty.
+// ErrStillRunning means that the group was never seen empty, or that the number
+// cannot be right and nothing was sent.
 //
 // Only ESRCH means that a group is empty. A process that has ended but was never
 // waited for still counts as a member, and for a group of nothing else Linux
 // accepts signals, where macOS answers EPERM. Both also answer EPERM for a group
 // that holds only processes of another user, so EPERM never counts as gone.
 func (g grouper) stop(id int, grace time.Duration, now <-chan struct{}) error {
+	if err := g.check(id); err != nil {
+		return err
+	}
+
 	if err := g.kill(-id, syscall.SIGTERM); errors.Is(err, syscall.ESRCH) {
 		return nil
 	}
@@ -48,6 +55,22 @@ func (g grouper) stop(id int, grace time.Duration, now <-chan struct{}) error {
 	}
 
 	return problem
+}
+
+// check refuses a number that would make a signal reach more than a group that
+// womm started. The system takes 0 for the group of the sender and -1 for every
+// process it may signal, and 1 is the first process.
+func (g grouper) check(id int) error {
+	own := g.own
+	if own == nil {
+		own = syscall.Getpgrp
+	}
+
+	if id > 1 && id != own() {
+		return nil
+	}
+
+	return fmt.Errorf(`%w. The process group to stop had the number %d, and womm sends nothing there, because a signal would reach womm itself or other programs. Find what still runs with "ps -A -o pgid,pid,stat,user,command" and stop it by hand. This is a fault in womm, so please report it at https://github.com/AdamAkhlaq/womm/issues`, ErrStillRunning, id)
 }
 
 // untilGone sends a signal to a group until the group is empty, the limit has

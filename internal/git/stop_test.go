@@ -722,10 +722,20 @@ func TestRunReportsWhatItCouldNotStop(t *testing.T) {
 func killInTheEnd(t *testing.T, group int) {
 	t.Helper()
 	t.Cleanup(func() {
-		if err := syscall.Kill(-group, syscall.SIGKILL); err != nil {
-			t.Errorf("the group was not there until now: %v", err)
+		if err := killGroup(syscall.Kill, group); err != nil {
+			t.Errorf("could not kill process group %d: %v", group, err)
 		}
 	})
+}
+
+// killGroup has a check of its own, so that a fault in womm's cannot make a test
+// signal anything but a group that the test made.
+func killGroup(kill func(int, syscall.Signal) error, group int) error {
+	if own := syscall.Getpgrp(); group <= 1 || group == own {
+		return fmt.Errorf("%d cannot be the group of a program that the test started, and the test's own is %d", group, own)
+	}
+
+	return kill(-group, syscall.SIGKILL)
 }
 
 func TestStoppingGroup(t *testing.T) {

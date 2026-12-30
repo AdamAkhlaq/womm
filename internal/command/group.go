@@ -11,17 +11,28 @@ import (
 // process is a child of womm, so nothing announces the end of the others.
 const groupPoll = 5 * time.Millisecond
 
+// errNotSignalled means that womm refused to send a signal, so the command may
+// still be running.
+var errNotSignalled = errors.New("womm did not stop what the command started, so it may still be running")
+
 type grouper struct {
 	kill func(pid int, signal syscall.Signal) error
 	// limit is how long to wait for killed processes to disappear.
 	limit time.Duration
+	// own returns womm's own process group. Nil means that the system is asked.
+	own func() int
 }
 
 // stop asks a process group to end and kills it after the grace period, or as
 // soon as now is closed. It returns at once when the group is already empty. An
 // error means that the group was never seen empty, so a process may still be
-// running.
+// running. It is errNotSignalled if the number cannot be right, and then nothing
+// was sent.
 func (g grouper) stop(id int, grace time.Duration, now <-chan struct{}) error {
+	if err := g.check(id); err != nil {
+		return err
+	}
+
 	if err := g.kill(-id, syscall.SIGTERM); errors.Is(err, syscall.ESRCH) {
 		return nil
 	}
@@ -47,6 +58,22 @@ func (g grouper) stop(id int, grace time.Duration, now <-chan struct{}) error {
 	}
 
 	return problem
+}
+
+// check refuses a number that would make a signal reach more than a group that
+// womm started. The system takes 0 for the group of the sender and -1 for every
+// process it may signal, and 1 is the first process.
+func (g grouper) check(id int) error {
+	own := g.own
+	if own == nil {
+		own = syscall.Getpgrp
+	}
+
+	if id > 1 && id != own() {
+		return nil
+	}
+
+	return fmt.Errorf(`%w. The process group to stop had the number %d, and womm sends nothing there, because a signal would reach womm itself or other programs. Find what still runs with "ps -A -o pgid,pid,stat,user,command" and stop it by hand. This is a fault in womm, so please report it at https://github.com/AdamAkhlaq/womm/issues`, errNotSignalled, id)
 }
 
 // untilGone sends a signal to a group until the group is empty, the limit has
