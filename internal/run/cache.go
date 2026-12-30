@@ -40,6 +40,8 @@ func (s *Subject) lookAtSetup(ctx context.Context) error {
 		return err
 	}
 
+	s.entries = entries
+
 	found := &caching{tracked: make([]string, len(entries))}
 	for i, entry := range entries {
 		found.tracked[i] = entry.Path
@@ -111,17 +113,7 @@ func (c *setupCache) Restore(ctx context.Context, versions []engine.Result) (eng
 func (c *setupCache) open(versions []engine.Result) (*setupcache.Cache, error) {
 	s := c.subject
 
-	files, err := withContent(s.caching.files, c.made.written)
-	if err != nil {
-		return nil, err
-	}
-
-	input, err := setupInput(s.Config, files, versions, c.env, c.made.copied)
-	if err != nil {
-		return nil, err
-	}
-
-	setup, err := fingerprint.OfSetup(input)
+	setup, err := setupFingerprint(s.Config, c.made, s.caching.files, versions, c.env)
 	if err != nil {
 		return nil, err
 	}

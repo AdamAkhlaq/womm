@@ -2,7 +2,7 @@
 
 29 December 2026
 
-These choices add to sections 5, 6 and 7 of the [build plan](../plan.md). None of them changes a decision in it. They describe `internal/run`, which joins the parts of womm into a run. `Choose` covers steps 1 and 2 of section 7, from the folder womm was started in to a snapshot that can be copied. `Test` covers the clean copy and the commands, and puts everything away. It knows no passes yet, and nothing here prints.
+These choices add to sections 5, 6 and 7 of the [build plan](../plan.md). None of them changes a decision in it. They describe `internal/run`, which joins the parts of womm into a run. `Choose` covers steps 1 and 2 of section 7, from the folder womm was started in to a snapshot that can be copied. `Test` covers the clean copy and the commands, and puts everything away. It makes the fingerprints of the checks but knows no passes yet, and nothing here prints.
 
 ## The shape
 
@@ -82,6 +82,17 @@ The [setup fingerprint](2026-12-29-setup-fingerprint.md) must cover exactly what
 - **The kind and the content of these files** come from `Copy.Written`, which returns what `Create` found on the disk right after the checkout. So no file is read a second time, and no link is followed. It is asked for each clean copy anew, because a setting outside the commit can make git write other bytes the next time, or a file for a link. A path that the clean copy does not know is a fault in womm, and gives an error and no fingerprint. A `versions` command that changes one of these files does not change what `Copy.Written` returns. Such a run [is refused](2026-12-30-versions-change-nothing.md) before setup.
 - **An entry of `setup.files` that selects no file is a mistake in `womm.yml`,** and so is a list that selects none at all. The error is a `ConfigError`, so the exit code is 2. The alternative would be to run without a cache, but then a misspelt lockfile would show only in runs that never get faster. It is asked in `Choose`, so that nothing has run by then, and only when the config has `setup.cache`. It costs one more git command, which lists the tree. An empty list cannot come with a cache, since the config refuses it. If it did, it would be refused here too.
 - **A number of results that is not that of the `versions` commands** gives an error and no fingerprint.
+
+## The fingerprints of the checks
+
+Added on 30 December 2026. Every run makes the [fingerprint](2026-12-30-check-fingerprint.md) of each check that it is to run. Nothing uses them yet: no check is skipped, nothing is saved and nothing is printed.
+
+- **When:** once the `versions` commands have passed and the clean copy was found as it was made, and before setup. Only the engine knows what those commands printed, so it calls `Input.Fingerprints` there. If the run begins again in a second clean copy, they are made anew for it.
+- **`Record.Fingerprints`** has them by the name of the check. Each is a fingerprint or the reason why there is none, and only `Get` tells. It gives an error for the zero value too, so a check that is missing in the map never seems to have one.
+- **No check fails because it has none.** Later it means that no pass of it is saved or used, and that the user is told. These are the reasons: an entry in the check's `files` selects nothing, `setup.files` selects nothing, a check that it needs has none, git cannot list the files, the clean copy does not know one of them, womm lacks the output of a `versions` command, `internal/fingerprint` refuses the input, womm was stopped meanwhile, or the code panicked. If the run ended before that point, there is no map.
+- **By the plan an entry in `files` that matches no file ends the run with exit code 2.** That is still owed, and has to come before a pass is used.
+- **The files** are those of `Snapshot.Commit`, and the commit for a check with `uses_git` is the same one, as in `WOMM_COMMIT`. For a merge result it is the merge that womm made, and with `--wip` the commit that womm made of the working files. So the other checks have the same fingerprints with `--wip` as after a commit of the same files.
+- **What it costs:** no file is read for it, because `Create` has hashed each one, and git lists the files once. What remains is one hash over the list for each check: about 0.1 seconds with 50,000 files, and 1 second for ten checks that all depend on every file. A whole run of ten checks that do nothing took 10 to 20 seconds there, and the difference was lost in that. Sharing the hash of the list between checks would save most of it.
 
 ## The setup cache
 
