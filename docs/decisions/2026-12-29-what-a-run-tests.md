@@ -59,6 +59,10 @@ The first two happen also when the engine panics, and the panic goes on to the c
 
 **A check that moves the copy away** fails the run, because `Verify` then says that the copy itself was removed or replaced. womm removes only what is at the copy's own path, so what the check moved stays where it put it, with the `copy` files.
 
+### The checks of a run
+
+`Options.Only` has the names that `--only` was given. `Choose` refuses a name that no check in the snapshot's `womm.yml` has, with an `UnknownCheckError` that lists the names there are. The exit code is 2, and nothing has run by then. A name may be given twice, because that asks for nothing else than giving it once. [What a partial run is](2026-12-29-engine-commands.md#a-partial-run) has a part of its own in the note on the engine.
+
 ### The exit code of an outcome
 
 `Outcome.ExitCode` is `ExitCode` of `Outcome.Err` if there is one, and otherwise follows the verdict: 0, 1, 4 or 130.
@@ -108,7 +112,7 @@ After a restore that ended half-way, that changed files of the commit, or after 
 - **The command line** fills `Options`, and prints `Decision.Reason`, `Snapshot.Base`, `StaleBase` and `Snapshot.OwnFiles` in the summary. It quotes `Decision.Base`, says when `requires` was not checked, prints a failed `Release` as a warning, shows `Outcome.Err`, every warning and every `Err` in the record, ends with `Outcome.ExitCode`, and passes all text through `report` in `internal/cli`.
 - **Signals:** the first cancels the context, and the second closes `StopNow`. That channel must not come from the run's own context. A third does nothing more, as the note on the [run command](2026-12-29-run-command.md) decides, although a file system that hangs can hold up even the second.
 - **`--wip`** is a further field of `Options`. `take` then reads HEAD itself, does not call `base.Resolve`, and records a snapshot of a third kind.
-- **`--keep`** is `TestOptions.Keep`. **`--only` and `--json`** change nothing here. They act on the `Config` and on what follows.
+- **`--keep`** is `TestOptions.Keep`. **`--json`** changes nothing here. It acts on what follows.
 - **Passes** take the files from `Snapshot.Tree` and their folder from `Storage`. The note on the [content of the clean copy](2026-12-29-clean-copy-content.md) says what a pass stands for.
 - **Marking** needs a snapshot of the kind `Exact`, taken again just before, and compares the trees itself, without trusting `OwnFiles`. A method of `Subject` can also look whether the lock file is still in its place, which needs one on `lock.Lock` first.
 - **`base.Resolve` reads the `womm.yml` at HEAD whole,** without a limit on its size. A limit belongs in `git.Repository.ReadFile`, for every caller.

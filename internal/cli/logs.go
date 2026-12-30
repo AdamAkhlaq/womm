@@ -304,7 +304,7 @@ func unknownName(found []runlog.Command, name string) error {
 		list.WriteString(command.String())
 	}
 
-	return fmt.Errorf("the run has no log called %q. No command of that name started, its result was reused, or the logs of the run are being removed. Ask for one that has a log: %s", name, list.String())
+	return fmt.Errorf("the run has no log called %q. No command of that name started, `--only` left it out, its result was reused, or the logs of the run are being removed. Ask for one that has a log: %s", name, list.String())
 }
 
 func showLog(out *output, run runlog.Run, command runlog.Command, heading, forTerminal bool) error {

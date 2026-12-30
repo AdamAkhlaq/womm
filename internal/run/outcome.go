@@ -36,7 +36,7 @@ func (o *Outcome) ExitCode() int {
 	}
 
 	switch o.Record.Verdict() {
-	case engine.RunPassed:
+	case engine.RunPassed, engine.SelectedPassed:
 		return ExitPassed
 	case engine.RunFailed:
 		return ExitFailed
