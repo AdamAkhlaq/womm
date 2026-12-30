@@ -95,6 +95,20 @@ func (d *SetupDefinition) encode() (encoding, error) {
 // submodule is the mode of one. Its folder is empty in the clean copy.
 const submodule = "160000"
 
+// hasKind reports whether womm can have written something of this kind for the mode.
+// Where git makes no links it writes a file for each, and where the disk has no bit
+// for a program every file can look like one, or none.
+func (f *File) hasKind() bool {
+	switch f.Kind {
+	case "file", "executable":
+		return f.Mode != submodule
+	case "link":
+		return f.Mode == "120000"
+	default:
+		return f.Kind == "" && f.Mode == submodule
+	}
+}
+
 func (f Files) encode() (encoding, error) {
 	files, err := sorted("file", f, func(file File) string { return file.Path })
 	if err != nil {
@@ -114,6 +128,8 @@ func (f Files) encode() (encoding, error) {
 			return nil, refuse("the files %q and %q have object ids of two kinds", files[0].Path, file.Path)
 		case !slices.Contains([]string{"100644", "100755", "120000", submodule}, file.Mode):
 			return nil, refuse("the file %q has the mode %q, which git gives to no file", file.Path, file.Mode)
+		case !file.hasKind():
+			return nil, refuse("the file %q with the mode %s is of the kind %q in the clean copy, which womm never writes for it", file.Path, file.Mode, file.Kind)
 		case file.Mode == submodule && file.Written != "":
 			return nil, refuse("the submodule %q has a hash of its content, and womm writes none", file.Path)
 		case file.Mode != submodule && (objectFormat(file.Written) != format || strings.Trim(file.Written, "0") == ""):
@@ -124,6 +140,7 @@ func (f Files) encode() (encoding, error) {
 		e.text(file.Mode)
 		e.text(format)
 		e.text(file.Hash)
+		e.text(file.Kind)
 		e.text(file.Written)
 	}
 

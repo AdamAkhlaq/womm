@@ -126,6 +126,10 @@ func (s *sources) input() (*fingerprint.SetupInput, error) {
 		return nil, err
 	}
 
+	for i := range files {
+		files[i].Kind = map[string]string{"100644": "file", "100755": "executable", "120000": "link"}[files[i].Mode]
+	}
+
 	env, err := runenv.New(s.shell, s.config.Env, nil, s.run)
 	if err != nil {
 		return nil, err

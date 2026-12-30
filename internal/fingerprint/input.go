@@ -40,10 +40,13 @@ type (
 type File struct {
 	Path string
 	// Mode is six octal digits, for a file, an executable, a symbolic link or a
-	// submodule.
+	// submodule. It says what the commit has, and Kind what the clean copy has.
 	Mode string
 	// Hash is the full object id. Its length says whether it is SHA-1 or SHA-256.
 	Hash string
+	// Kind is what the commands find at the path: "file", "executable" or "link". A
+	// setting or a disk can make another one of it than Mode says. A submodule has none.
+	Kind string
 	// Written is git's hash of what the commands find at the path, which a line ending
 	// setting or a filter can make another one than Hash. For a symbolic link it is the
 	// hash of the text it leads to. A submodule has none.
