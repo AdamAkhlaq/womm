@@ -12,6 +12,7 @@ import (
 
 	"github.com/AdamAkhlaq/womm/internal/command"
 	"github.com/AdamAkhlaq/womm/internal/config"
+	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/schedule"
 )
 
@@ -19,7 +20,7 @@ import (
 type standIn struct {
 	calls   *[]string
 	restore func(context.Context, []Result) (Restored, error)
-	save    func(context.Context) (string, error)
+	save    func(context.Context) (bool, string, error)
 }
 
 func (s *standIn) Restore(ctx context.Context, versions []Result) (Restored, error) {
@@ -28,7 +29,7 @@ func (s *standIn) Restore(ctx context.Context, versions []Result) (Restored, err
 	return s.restore(ctx, versions)
 }
 
-func (s *standIn) Save(ctx context.Context) (string, error) {
+func (s *standIn) Save(ctx context.Context) (saved bool, reason string, err error) {
 	*s.calls = append(*s.calls, "save")
 
 	return s.save(ctx)
@@ -48,7 +49,7 @@ func withCache(t *testing.T, setup string) (f *fixture, cache *standIn, calls *[
 	cache = &standIn{
 		calls:   calls,
 		restore: func(context.Context, []Result) (Restored, error) { return Restored{}, nil },
-		save:    func(context.Context) (string, error) { return "", nil },
+		save:    func(context.Context) (bool, string, error) { return true, "", nil },
 	}
 	f.Cache = cache
 	execute := f.execute
@@ -119,7 +120,7 @@ func TestCache(t *testing.T) {
 		calls    string
 		want     CacheRecord
 	}{
-		{name: "saved", verdict: RunPassed, states: allPassed, calls: untilSave + rest},
+		{name: "saved", verdict: RunPassed, states: allPassed, calls: untilSave + rest, want: CacheRecord{Saved: true}},
 		{
 			name: "restored", restored: Restored{Done: true},
 			verdict: RunPassed, states: restored, calls: untilSetup + "verify " + rest,
@@ -134,7 +135,7 @@ func TestCache(t *testing.T) {
 		},
 		{
 			name: "two problems", restored: Restored{Warning: errCache}, saveErr: errEnd,
-			verdict: RunPassed, states: allPassed, calls: untilSave + rest, want: CacheRecord{Warnings: []error{errCache, errEnd}},
+			verdict: RunPassed, states: allPassed, calls: untilSave + rest, want: CacheRecord{Saved: true, Warnings: []error{errCache, errEnd}},
 		},
 		{
 			name: "half restored", restored: Restored{Done: true}, err: errCache,
@@ -153,7 +154,7 @@ func TestCache(t *testing.T) {
 			verdict: CouldNotRun, states: "versions 1 passed, setup not started" + blocked, calls: untilSetup + "verify", want: CacheRecord{Unusable: true},
 		},
 		{
-			name: "restored files of the commit and not verified", restored: Restored{Done: true}, answers: []answer{{changed: []string{"x.txt is gone"}, err: errCache}},
+			name: "restored files of the commit and not verified", restored: Restored{Done: true}, answers: []answer{{changed: []string{"x.txt is gone", "y.txt is gone"}, err: errCache}},
 			verdict: CouldNotRun, states: "versions 1 passed, setup not started" + blocked, calls: untilSetup + "verify", want: CacheRecord{Unusable: true},
 		},
 		{
@@ -188,13 +189,16 @@ func TestCache(t *testing.T) {
 			f.Config.Before[0] += ";" + test.before
 			f.answers(calls, test.answers...)
 			cache.restore = func(context.Context, []Result) (Restored, error) { return test.restored, test.err }
-			cache.save = func(context.Context) (string, error) { return test.reason, test.saveErr }
+			cache.save = func(context.Context) (bool, string, error) { return test.want.Saved, test.reason, test.saveErr }
 			record := f.run(t.Context())
 			expectCache(t, record, test.verdict, test.states)
 
 			if got := strings.Join(*calls, " "); got != test.calls {
 				t.Errorf("calls are\n%s, want\n%s", got, test.calls)
 			}
+
+			test.want.AskedToRestore = strings.Contains(test.calls, "restore")
+			test.want.AskedToSave = strings.Contains(test.calls, "save")
 
 			if got := record.Cache; fmt.Sprint(got) != fmt.Sprint(test.want) {
 				t.Errorf("Cache = %+v, want %+v", got, test.want)
@@ -229,8 +233,18 @@ func expectBlame(t *testing.T, record *Record, last answer, restoring error) {
 			}
 		}
 
-		if changed := len(last.changed) > 0; errors.Is(setup.Err, ErrRestoreChanged) != changed || changed && !strings.Contains(setup.Err.Error(), last.changed[0]) {
+		changed, said := len(last.changed) > 0, setup.Err.Error()
+		if errors.Is(setup.Err, ErrRestoreChanged) != changed || !strings.Contains(said, strings.Join(last.changed, "\n")) {
 			t.Errorf("Err of setup = %v, want what changed", setup.Err)
+		}
+
+		if restoring == nil && !changed && !strings.HasPrefix(said, "womm restored the saved setup and could not find out") {
+			t.Errorf("Err of setup = %v, want that the files were not compared", setup.Err)
+		}
+
+		// The caller begins again by itself.
+		if both := changed && last.err != nil; strings.Contains(said, "Run womm again") || strings.Contains(said, "\nBesides that, not everything could be compared: ") != both {
+			t.Errorf("Err of setup = %v", setup.Err)
 		}
 	}
 
@@ -326,12 +340,12 @@ func TestCacheThatPanics(t *testing.T) {
 	t.Parallel()
 
 	f, cache, _ := withCache(t, "true")
-	cache.save = func(context.Context) (string, error) { panic("fault") }
+	cache.save = func(context.Context) (bool, string, error) { panic("fault") }
 	record := f.run(t.Context())
 	expect(t, record, RunPassed, allPassed)
 
-	if len(record.Cache.Warnings) != 1 {
-		t.Fatalf("Warnings = %v, want one", record.Cache.Warnings)
+	if len(record.Cache.Warnings) != 1 || !record.Cache.AskedToSave || record.Cache.Saved {
+		t.Fatalf("Cache = %+v, want one warning and nothing saved", record.Cache)
 	}
 
 	if fault, ok := errors.AsType[*schedule.PanicError](record.Cache.Warnings[0]); !ok || fault.Value != "fault" || len(fault.Stack) == 0 {
@@ -384,10 +398,10 @@ func (f *fixture) stopIn(t *testing.T, step string, cache *standIn, stop func())
 
 		return restore(ctx, versions)
 	}
-	cache.save = func(ctx context.Context) (string, error) {
+	cache.save = func(ctx context.Context) (bool, string, error) {
 		reached(ctx, "save")
 
-		return "", context.Cause(ctx)
+		return false, "", context.Cause(ctx)
 	}
 }
 
@@ -528,6 +542,29 @@ func TestProgressWithACache(t *testing.T) {
 
 		if told.After(asked) || answer.Done && !record.Setup[0].Started.Equal(told) {
 			t.Errorf("the restore began at %v, was told at %v, and is in the record at %v", asked, told, record.Setup[0].Started)
+		}
+	}
+}
+
+// Something that is still running has to be known, also when the stop was the reason.
+func TestStillRunningAfterAStop(t *testing.T) {
+	t.Parallel()
+
+	for _, still := range []bool{false, true} {
+		ctx, cancel := context.WithCancel(t.Context())
+		f := setUp(t, parallel(1, check("a", "true")))
+		f.Verify = func(ctx context.Context) ([]string, error) {
+			cancel()
+
+			if still {
+				return nil, errors.Join(context.Cause(ctx), git.ErrStillRunning)
+			}
+
+			return nil, context.Cause(ctx)
+		}
+
+		if record := f.run(ctx); errors.Is(record.Err, git.ErrStillRunning) != still || (record.Err != nil) != still || !record.Interrupted {
+			t.Errorf("still running: %t: Err = %v", still, record.Err)
 		}
 	}
 }

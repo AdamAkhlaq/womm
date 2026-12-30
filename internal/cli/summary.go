@@ -24,6 +24,10 @@ import (
 type summary struct {
 	out     *output
 	subject *run.Subject
+	// restoring is set while setup is being restored.
+	restoring bool
+	// again is set once womm has begun again, after which it restores nothing.
+	again bool
 }
 
 func (s *summary) print(format string, args ...any) {
@@ -95,7 +99,7 @@ func (s *summary) kept(stderr io.Writer, wanted bool, left *left) {
 		return
 	case left.early:
 		if wanted && s.subject != nil {
-			report(stderr, "no clean copy was kept, because the run ended before its first command.\n")
+			report(stderr, "no clean copy was kept, because the run ended before a command could run in it.\n")
 		}
 
 		return
@@ -293,7 +297,7 @@ func notices(subject *run.Subject, outcome *run.Outcome) []notice {
 			each = fmt.Errorf("the base %q could not be fetched, so womm used what the project last fetched of it: %w", subject.Decision.Base, each)
 		}
 
-		add(warning, "%s", sentence(each))
+		add(warning, "%s", afterRestore(each, subject))
 	}
 
 	record := outcome.Record
@@ -304,7 +308,7 @@ func notices(subject *run.Subject, outcome *run.Outcome) []notice {
 	results := all(record)
 	for i := range results {
 		if result := &results[i]; result.Err != nil {
-			add(problem, "%s: %s", label(result.Command), sentence(result.Err))
+			add(problem, "%s: %s", label(result.Command), afterRestore(result.Err, subject))
 		}
 	}
 

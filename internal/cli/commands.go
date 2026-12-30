@@ -62,6 +62,16 @@ func (s *summary) progress(result *engine.Result) {
 		}
 	}
 
+	if s.restoring && result.State == engine.NotStarted {
+		what = " could not be reused, so womm begins again"
+		s.again = true
+	}
+
+	s.restoring = result.State == engine.Restoring
+	if s.restoring && s.again {
+		return
+	}
+
 	s.print("  %s%s\n", label(result.Command), what)
 }
 
@@ -119,6 +129,17 @@ func adviceOnLoss(changed []string, settings *config.Config) string {
 	}
 
 	return "If a command moved the copy, it still holds the `copy` files where it is now, and womm does not remove it. Look for it and delete it.\n"
+}
+
+// afterRestore adds that line to an error of a setup that could not be used, if it
+// says that the clean copy was gone. A path of the project would be in quotes there.
+func afterRestore(err error, subject *run.Subject) string {
+	text := sentence(err)
+	if !errors.Is(err, engine.ErrRestoreChanged) || !slices.Contains(strings.Split(text, "\n"), lostCopy) {
+		return text
+	}
+
+	return strings.TrimSuffix(text+"\n"+adviceOnLoss([]string{lostCopy}, subject.Config), "\n")
 }
 
 func isLost(changed []string) bool {

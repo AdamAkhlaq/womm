@@ -19,6 +19,7 @@ import (
 
 	"github.com/AdamAkhlaq/womm/internal/command"
 	"github.com/AdamAkhlaq/womm/internal/config"
+	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/runenv"
 	"github.com/AdamAkhlaq/womm/internal/runlog"
 	"github.com/AdamAkhlaq/womm/internal/schedule"
@@ -150,7 +151,8 @@ func (r *run) run(ctx context.Context) *Record {
 
 	// By now every check that passed has a clean verification of its own.
 	if r.clean && record.Err == nil && !r.interrupted(ctx) {
-		record.ChangedAtEnd, _, record.Warning = r.ask(ctx)
+		changed, _, err := r.ask(ctx)
+		record.ChangedAtEnd, record.Warning = changed, unverified(err)
 	}
 
 	record.Interrupted = r.interrupted(ctx)
@@ -453,7 +455,16 @@ func (r *run) verify(ctx context.Context) {
 		return
 	}
 
-	r.record.Changed, r.clean, r.record.Err = r.ask(ctx)
+	changed, clean, err := r.ask(ctx)
+	r.record.Changed, r.clean, r.record.Err = changed, clean, unverified(err)
+}
+
+func unverified(err error) error {
+	if err == nil {
+		return nil
+	}
+
+	return fmt.Errorf("womm could not find out whether the project's files are still as they were. Run womm again: %w", err)
 }
 
 // ask calls Verify, and says whether the answer is clean. When it is not, and err
@@ -466,10 +477,10 @@ func (r *run) ask(ctx context.Context) (changed []string, clean bool, err error)
 	switch {
 	case err == nil:
 		return changed, len(changed) == 0, nil
-	case errors.Is(err, context.Cause(ctx)):
+	case errors.Is(err, context.Cause(ctx)) && !errors.Is(err, git.ErrStillRunning):
 		return changed, false, nil
 	default:
-		return changed, false, fmt.Errorf("womm could not find out whether the project's files are still as they were. Run womm again: %w", err)
+		return changed, false, err
 	}
 }
 
