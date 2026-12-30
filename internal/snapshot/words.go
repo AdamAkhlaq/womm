@@ -3,9 +3,9 @@ package snapshot
 import (
 	"cmp"
 	"errors"
-	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -97,19 +97,74 @@ func printable(text string) string {
 	}, escapePattern.ReplaceAllString(text, ""))
 }
 
+// hide puts names in place of secrets. A secret from an address can have other
+// characters written with percent signs than the setting has, in either direction.
 func hide(text string, hidden []secret) string {
 	for _, one := range hidden {
 		text = strings.ReplaceAll(text, one.text, one.name)
+
+		want, _ := decoded(one.text)
+		if len(want) < shortestSecret {
+			continue
+		}
+
+		var shown strings.Builder
+
+		plain, places := decoded(text)
+		done := 0
+
+		for {
+			start := strings.Index(plain[done:], want)
+			if start < 0 {
+				break
+			}
+
+			shown.WriteString(text[places[done]:places[done+start]] + one.name)
+
+			done += start + len(want)
+		}
+
+		text = shown.String() + text[places[done]:]
 	}
 
 	return text
 }
 
+// decoded returns a text without its percent signs, and where in the text each
+// byte of that comes from, with the end of the text as the last place.
+func decoded(text string) (plain string, places []int) {
+	var bytes []byte
+
+	for at := 0; at < len(text); at++ {
+		places = append(places, at)
+		char := text[at]
+
+		if char == '%' && at+2 < len(text) {
+			if code, err := strconv.ParseUint(text[at+1:at+3], 16, 8); err == nil {
+				char = byte(code)
+				at += 2
+			}
+		}
+
+		bytes = append(bytes, char)
+	}
+
+	return string(bytes), append(places, len(text))
+}
+
+// hideEnd hides what is left of a secret at the start of a text. The cut can also
+// have gone through a percent sign and its two digits.
 func hideEnd(text string, hidden []secret) string {
 	for _, one := range hidden {
-		for start := 1; start <= len(one.text)-shortestSecret; start++ {
-			if rest, found := strings.CutPrefix(text, one.text[start:]); found {
-				return one.name + rest
+		want, _ := decoded(one.text)
+
+		for skipped := range min(3, len(text)) {
+			plain, places := decoded(text[skipped:])
+
+			for start := 1; start <= len(want)-shortestSecret; start++ {
+				if strings.HasPrefix(plain, want[start:]) {
+					return one.name + text[skipped+places[len(want)-start]:]
+				}
 			}
 		}
 	}
@@ -181,14 +236,12 @@ func isUnusualInPath(char rune) bool {
 	return !unicode.IsLetter(char) && !unicode.IsDigit(char) && !strings.ContainsRune("/._~+-", char)
 }
 
-// addQuery adds the end of an address and each piece of it. Git prints them as
-// they are, and with percent signs when it asks for a password.
+// addQuery adds the end of an address and each piece of it.
 func addQuery(query string, add func(text string, shortest int)) {
-	pieces := strings.FieldsFunc(query, func(char rune) bool { return strings.ContainsRune("?#&=", char) })
+	pieces := strings.FieldsFunc(query, func(char rune) bool { return strings.ContainsRune("?#&=;,", char) })
 
 	for _, text := range append(pieces, query) {
 		add(text, shortestSecret)
-		add(strings.NewReplacer("+", "%20", "%2F", "/").Replace(url.QueryEscape(text)), shortestSecret)
 	}
 }
 

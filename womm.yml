@@ -1,0 +1,41 @@
+# The checks womm runs on its own code. CONTRIBUTING.md says how to run them.
+version: 1
+
+# Without this, settings that you made with `go env -w` would count in every check.
+env:
+  set:
+    GOENV: "off"
+
+# What a result depends on besides the files.
+versions:
+  - go version
+  - golangci-lint version
+  - git --version
+
+setup:
+  run: go mod download
+  files: [go.mod, go.sum]
+  timeout: 5m
+
+checks:
+  - name: tidy
+    run: go mod tidy -diff
+    files: [go.mod, go.sum, "**/*.go"]
+    timeout: 5m
+
+  - name: build
+    run: go build ./...
+    files: [go.mod, go.sum, "**/*.go"]
+    timeout: 5m
+
+  - name: lint
+    run: golangci-lint run
+    files: [go.mod, go.sum, "**/*.go", .golangci.yml]
+    needs: [build]
+    timeout: 10m
+
+  # No files here: some tests read the plan or the workflows, so any file counts.
+  - name: test
+    run: go test -race -shuffle=on -timeout 7m ./...
+    needs: [build]
+    timeout: 15m
