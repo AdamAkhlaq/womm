@@ -521,3 +521,21 @@ func TestStoppedRun(t *testing.T) {
 	h.finish(t).assert(t, 0, "", "")
 	assertGone(t, h.folder)
 }
+
+// The pointer is too long for the look at the commit, and Git LFS would replace it,
+// as this filter does.
+func TestPointerThatGitLFSCouldReplace(t *testing.T) {
+	t.Parallel()
+
+	repo := gittest.New(t)
+	repo.Write(".gitattributes", "*.bin filter=lfs\n")
+	repo.Write("womm.yml", "version: 1\nbase: none\nchecks: [{name: unit, run: 'true'}]\n")
+	repo.Write("a.bin", "version https://git-lfs.github.com/spec/v1\noid sha256:"+strings.Repeat("1", 64)+"\nsize 5\n"+strings.Repeat(" ", 5000))
+	repo.Commit("start")
+	repo.Git("config", "filter.lfs.smudge", "echo real content")
+
+	got := finish(t, womm(t, repo, "--no-mark"))
+	if got.code != 4 || strings.Contains(got.stdout, "unit") || !strings.Contains(got.stderr, "\nGit LFS files (1):\n  \"a.bin\"\n") {
+		t.Errorf("%+v, want exit code 4 and the pointer", got)
+	}
+}

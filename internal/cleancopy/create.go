@@ -213,7 +213,15 @@ func (s *Source) fill(ctx context.Context, commit string, entries []git.TreeEntr
 
 	// Not `git checkout`, which can leave out a file whose object is missing and
 	// still succeed.
-	_, err = repository.Run(ctx, &git.Command{Args: []string{"read-tree", "-m", "-u", commit}, Stderr: &folder.said})
+	//
+	// The filter of Git LFS is off: it would replace a pointer, which hides it, and
+	// could download the content. If it runs under another name, the variable keeps
+	// it from both. No other git command here runs a filter.
+	_, err = repository.Run(ctx, &git.Command{
+		Args:   []string{"-c", "filter.lfs.smudge=", "-c", "filter.lfs.process=", "-c", "filter.lfs.required=false", "read-tree", "-m", "-u", commit},
+		Env:    []string{"GIT_LFS_SKIP_SMUDGE=1"},
+		Stderr: &folder.said,
+	})
 	if err != nil {
 		return s.explain(ctx, commit, err)
 	}

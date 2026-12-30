@@ -359,9 +359,8 @@ func TestGitIsKilled(t *testing.T) {
 	writeProgram(t, folder+"/git", "#!/bin/sh\nread -r left <'"+folder+"/left'\necho $((left - 1)) >'"+folder+"/left'\n[ \"$left\" != 1 ] || kill -9 $$\nexec '"+program+"' \"$@\"\n")
 	write(t, folder+"/left", "0\n")
 
-	// A required filter without a command makes womm ask for the attributes once more,
-	// and one of this name makes it write a setting.
-	configure(t, repo, "[filter \"unused\"]\n\trequired = true\n[filter \"lfs\"]\n\tsmudge = cat\n")
+	// A required filter without a command makes womm ask for the attributes once more.
+	configure(t, repo, "[filter \"unused\"]\n\trequired = true\n")
 
 	source := sourceIn(t, repo, t.TempDir(), "PATH="+folder+":/usr/bin:/bin")
 	tested := exact(t, source, commit)
@@ -630,30 +629,24 @@ func TestPointerAndAlteredFile(t *testing.T) {
 	assertSays(t, refused(t, source, exact(t, source, commit), ErrAltered), `"a": this is not`)
 }
 
-// Git LFS writes a setting into each repository in which it runs, unless it finds
-// it there.
-func TestGitLFSRuns(t *testing.T) {
+// Git LFS would write a setting into the copy, and so would show that it ran.
+func TestGitLFSDoesNotRun(t *testing.T) {
 	t.Parallel()
 
-	const setting = "lfs.repositoryformatversion"
-
-	filters := map[string]struct{ rule, filter string }{
-		"stand-in":     {"lfs", "smudge = \"git config --local " + setting + " >&2 || git config --local " + setting + " 0; cat\"\n\trequired = true"},
-		"process only": {"other", "process = false"},
-		"another":      {"other", ""},
+	filters := map[string]string{
+		"smudge": "smudge = echo other", "process": "process = false", "both": "smudge = echo other\n\tprocess = false",
 	}
 
 	if program, err := exec.LookPath("git-lfs"); err == nil {
-		filters["Git LFS, one by one"] = struct{ rule, filter string }{"lfs", "smudge = '" + program + "' smudge -- %f\n\trequired = true"}
-		filters["Git LFS"] = struct{ rule, filter string }{"lfs", "process = '" + program + "' filter-process\n\trequired = true"}
+		filters["Git LFS"] = "smudge = '" + program + "' smudge -- %f\n\tprocess = '" + program + "' filter-process"
 	}
 
-	for name, test := range filters {
+	for name, filter := range filters {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			repo, commit := committed(t, map[string]string{".gitattributes": "*.bin filter=" + test.rule + "\n", "a.bin": "real content\n", "empty.bin": ""})
-			configure(t, repo, "[filter \"lfs\"]\n\t"+test.filter+"\n[filter \"other\"]\n\tsmudge = cat\n")
+			repo, commit := committed(t, map[string]string{".gitattributes": "*.bin filter=lfs\n", "a.bin": "real content\n", "empty.bin": ""})
+			configure(t, repo, "[filter \"lfs\"]\n\t"+filter+"\n\trequired = true\n")
 
 			made := created(t, sourceOf(t, repo), commit)
 			assertVerifies(t, made)
@@ -663,17 +656,31 @@ func TestGitLFSRuns(t *testing.T) {
 				t.Errorf("a.bin = %q, %v, want its real content", content, err)
 			}
 
-			hooks, err := filepath.Glob(made.Path() + "/.git/hooks/*")
-			if err != nil || len(hooks) > 0 {
-				t.Errorf("hooks = %q, %v, want none", hooks, err)
-			}
-
 			config, err := os.ReadFile(made.Path() + "/.git/config")
-			if has := strings.Contains(string(config), "[lfs]"); err != nil || has != (test.filter != "") {
-				t.Errorf("the setting of Git LFS is there: %t, %v\n%s", has, err, config)
+			if err != nil || strings.Contains(string(config), "[lfs]") || !strings.Contains(string(config), "[filter \"lfs\"]") {
+				t.Errorf("the copy's configuration, %v, want the filter and no setting of Git LFS:\n%s", err, config)
 			}
 		})
 	}
+}
+
+// Under another name womm cannot turn Git LFS off, so it asks Git LFS to replace
+// nothing. That Git LFS ran is reason enough to refuse the copy.
+func TestGitLFSUnderAnotherName(t *testing.T) {
+	t.Parallel()
+
+	repo, commit := committed(t, map[string]string{".gitattributes": "*.bin filter=other\n", "a.bin": "text\n"})
+	configure(t, repo, "[filter \"lfs\"]\n\tsmudge = cat\n[filter \"other\"]\n\tsmudge = echo skip $GIT_LFS_SKIP_SMUDGE\n")
+
+	source := sourceOf(t, repo)
+
+	content, err := os.ReadFile(created(t, source, commit).Path() + "/a.bin")
+	if err != nil || string(content) != "skip 1\n" {
+		t.Errorf("a.bin = %q, %v, want that the filter has the variable", content, err)
+	}
+
+	configure(t, repo, "[filter \"other\"]\n\tsmudge = git config --local lfs.repositoryformatversion 0 && cat\n")
+	assertSays(t, refused(t, source, exact(t, source, commit), ErrAltered), `".git/config": this is not`)
 }
 
 func refusedAny(t *testing.T, source *Source, commit string) error {

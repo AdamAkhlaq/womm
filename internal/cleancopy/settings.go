@@ -218,14 +218,6 @@ func (c *conversion) apply(ctx context.Context, repository *git.Repository, top 
 		return fmt.Errorf("%s is not the same in womm's clean copy as in the project: %w", name, ErrSetting)
 	}
 
-	// Git LFS writes this into the copy when it is not there, whatever other files
-	// say, and nothing may change the copy's settings during the checkout.
-	if c.has("filter.lfs.smudge") || c.has("filter.lfs.process") {
-		if _, err := repository.Run(ctx, &git.Command{Args: []string{"config", "--local", "lfs.repositoryformatversion", "0"}}); err != nil {
-			return err
-		}
-	}
-
 	if c.attributes == nil {
 		return nil
 	}
