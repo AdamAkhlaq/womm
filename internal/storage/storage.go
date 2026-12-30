@@ -315,6 +315,12 @@ func (s *Storage) PassesDir() (string, error) {
 	return s.makeDir(version, "projects", s.project, "passes")
 }
 
+// LastSeenDir is for what the most recent run saw of each check of the project. Every
+// worktree of the project shares it.
+func (s *Storage) LastSeenDir() (string, error) {
+	return s.makeDir(version, "projects", s.project, "last-seen")
+}
+
 // LogsDir is for the logs of the working folder's recent runs.
 func (s *Storage) LogsDir() (string, error) {
 	return s.makeDir(version, "folders", s.folder, "logs")
