@@ -379,7 +379,7 @@ func (c *commands) assertSources(t *testing.T, subject *run.Subject) {
 	}
 
 	content := strings.ReplaceAll(c.repo.Git("cat-file", "blob", "HEAD:see")+"\n", "\n", "\r\n")
-	want := fingerprint.Files{{Path: "see", Mode: "100644", Hash: files[0].Hash, Written: c.repo.GitInput([]byte(content), "hash-object", "--stdin")}}
+	want := fingerprint.Files{{Path: "see", Mode: "100644", Hash: files[0].Hash, Kind: "file", Written: c.repo.GitInput([]byte(content), "hash-object", "--stdin")}}
 
 	files, copied, err := run.Prepared(t.Context(), subject, files)
 	if !slices.Equal(files, want) {
@@ -388,6 +388,49 @@ func (c *commands) assertSources(t *testing.T, subject *run.Subject) {
 
 	if want := map[string][sha256.Size]byte{secretFile: sha256.Sum256([]byte(secret))}; err != nil || !maps.Equal(copied, want) {
 		t.Errorf("Prepared = %v, %v, want %v", copied, err, want)
+	}
+}
+
+// Setup reads other bytes through a link that git wrote as a file. The setting for that
+// is in no commit, and the hash of what git wrote is the same.
+func TestLinkWrittenAsAFile(t *testing.T) {
+	t.Parallel()
+
+	for _, format := range []string{"sha1", "sha256"} {
+		repo := gittest.New(t, "--object-format="+format)
+		repo.Write("womm.yml", "version: 1\nbase: none\nsetup: {run: cat link, files: [link], cache: [modules]}\nchecks: [{name: unit, run: 'true'}]\n")
+		repo.Write("a.lock", "one\n")
+
+		if err := os.Symlink("a.lock", filepath.Join(repo.Dir(), "link")); err != nil {
+			t.Fatal(err)
+		}
+
+		repo.Commit("a link")
+
+		c := &commands{project: &project{repo: repo, options: run.Options{
+			Dir: repo.Dir(), Environ: repo.Environ(), CacheDir: gittest.TempDir(t), Version: development,
+		}}}
+
+		key := func() string {
+			t.Helper()
+
+			subject := c.choose(t)
+			defer func() { _ = subject.Release() }()
+
+			found, err := run.CacheKey(t.Context(), subject)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			return found
+		}
+
+		before, again := key(), key()
+		repo.Git("config", "--global", "core.symlinks", "false")
+
+		if after := key(); before != again || after == before {
+			t.Errorf("%s: the keys are %s, %s and with a file for the link %s", format, before, again, after)
+		}
 	}
 }
 

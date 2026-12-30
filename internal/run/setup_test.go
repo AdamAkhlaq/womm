@@ -90,6 +90,8 @@ type sources struct {
 	copied   []copyfiles.File
 	// written has git's hash of each file in the clean copy, by its path.
 	written map[string]string
+	// kinds says what each file is there.
+	kinds map[string]string
 }
 
 func someSources() *sources {
@@ -106,6 +108,7 @@ func someSources() *sources {
 		run:      runenv.Run{ID: "rabcdefgh2345", Root: "/copy"},
 		copied:   []copyfiles.File{{Path: ".env", Content: []byte("A=1")}},
 		written:  map[string]string{"a.lock": strings.Repeat("1", 40), "link.lock": strings.Repeat("4", 40)},
+		kinds:    map[string]string{"a.lock": "file", "b.lock": "executable", "link.lock": "link"},
 	}
 }
 
@@ -117,17 +120,13 @@ func (s *sources) input() (*fingerprint.SetupInput, error) {
 		return nil, err
 	}
 
-	files, err = withContent(files, func(path string) (string, bool) {
+	files, err = withContent(files, func(path string) (string, string, bool) {
 		hash, known := s.written[path]
 
-		return hash, known
+		return s.kinds[path], hash, known
 	})
 	if err != nil {
 		return nil, err
-	}
-
-	for i := range files {
-		files[i].Kind = map[string]string{"100644": "file", "100755": "executable", "120000": "link"}[files[i].Mode]
 	}
 
 	env, err := runenv.New(s.shell, s.config.Env, nil, s.run)
@@ -169,6 +168,7 @@ func TestSetupInput(t *testing.T) {
 		"setup.cache":                {func(s *sources) { s.config.Setup.Cache = append(s.config.Setup.Cache, "dist") }, "definition"},
 		"the content of a file":      {func(s *sources) { s.tree[0].Hash = strings.Repeat("9", 40) }, "files"},
 		"other line endings":         {func(s *sources) { s.written["a.lock"] = strings.Repeat("9", 40) }, "files"},
+		"a file for a link":          {func(s *sources) { s.kinds["link.lock"] = "file" }, "files"},
 		"the mode of a file":         {func(s *sources) { s.tree[0].Mode = "100755" }, "files"},
 		"another file":               {func(s *sources) { s.tree[1].Path, s.written["b.lock"] = "b.lock", strings.Repeat("2", 40) }, "files"},
 		"an output":                  {func(s *sources) { s.versions[1].Output = strings.Repeat("c", 64) }, "versions"},
@@ -248,8 +248,10 @@ func TestWithContent(t *testing.T) {
 	files := fingerprint.Files{{Path: "a", Mode: "100644", Hash: "1"}, {Path: "module", Mode: "160000", Hash: "2"}}
 	before := slices.Clone(files)
 
-	got, err := withContent(files, func(path string) (string, bool) { return map[string]string{"a": "3"}[path], true })
-	if want := (fingerprint.Files{{Path: "a", Mode: "100644", Hash: "1", Written: "3"}, before[1]}); err != nil || !slices.Equal(got, want) {
+	got, err := withContent(files, func(path string) (string, string, bool) {
+		return map[string]string{"a": "link"}[path], map[string]string{"a": "3"}[path], true
+	})
+	if want := (fingerprint.Files{{Path: "a", Mode: "100644", Hash: "1", Kind: "link", Written: "3"}, before[1]}); err != nil || !slices.Equal(got, want) {
 		t.Errorf("withContent = %v, %v, want %v", got, err, want)
 	}
 
@@ -257,7 +259,7 @@ func TestWithContent(t *testing.T) {
 		t.Errorf("the files of the caller became %v", files)
 	}
 
-	got, err = withContent(files, func(path string) (string, bool) { return "", path == "a" })
+	got, err = withContent(files, func(path string) (string, string, bool) { return "", "", path == "a" })
 	if got != nil || err == nil || ExitCode(err) != ExitCouldNotRun || !strings.Contains(err.Error(), `"module"`) || !strings.Contains(err.Error(), "please report it") {
 		t.Errorf("withContent = %v, %v, want an error that names the module", got, err)
 	}

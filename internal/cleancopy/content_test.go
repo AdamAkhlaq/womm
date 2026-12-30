@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/AdamAkhlaq/womm/internal/fingerprint"
 	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/gittest"
 	"github.com/AdamAkhlaq/womm/internal/snapshot"
@@ -296,7 +297,12 @@ func TestWritten(t *testing.T) {
 				"plain": "one\n", "link": "a.id",
 				"a.id": "$Id: " + nameOf("$Id$\n") + " $\n", "a.crlf": "one\r\ntwo\r\n", "a.upper": "ONE\n", "a.latin": "caf\xe9\n",
 			} {
-				assertWritten(t, made, path, nameOf(content), true)
+				kind := "file"
+				if path == "link" {
+					kind = "link"
+				}
+
+				assertWritten(t, made, path, kind, nameOf(content))
 
 				converted := strings.HasPrefix(path, "a.")
 				if stored := repo.Git("rev-parse", commit+":"+path); (stored != nameOf(content)) != converted {
@@ -304,22 +310,100 @@ func TestWritten(t *testing.T) {
 				}
 			}
 
-			assertWritten(t, made, "module", "", true)
+			assertWritten(t, made, "module", "", "")
 
 			for _, path := range []string{"", "other", "PLAIN", "./plain", "module/a", ".git", headFile} {
-				assertWritten(t, made, path, "", false)
+				assertNotWritten(t, made, path)
 			}
 		})
 	}
 
-	assertWritten(t, newCopy("/copy"), "plain", "", false)
+	assertNotWritten(t, newCopy("/copy"), "plain")
 }
 
-func assertWritten(t *testing.T, made *Copy, path, want string, isKnown bool) {
+// Git goes by a setting that is in no commit, and the hash alone does not show it.
+func TestWrittenWithoutLinks(t *testing.T) {
+	t.Parallel()
+
+	repo := sample(t)
+	stored := repo.Git("rev-parse", plain.commit+":link")
+
+	assertWritten(t, created(t, sourceOf(t, repo), plain.commit), "link", "link", stored)
+
+	repo.Git("config", "--global", "core.symlinks", "false")
+
+	made := created(t, sourceOf(t, repo), plain.commit)
+	assertWritten(t, made, "link", "file", stored)
+	assertWritten(t, made, "run.sh", "executable", repo.Git("rev-parse", plain.commit+":run.sh"))
+}
+
+// A stand-in for git says that the disk has no bit for programs, and a filter leaves
+// files as such a disk would show them.
+func TestWrittenWithoutModes(t *testing.T) {
+	t.Parallel()
+
+	repo := sample(t)
+	repo.Write(".gitattributes", "src/deep/b filter=changing\n")
+	commit := repo.Commit("filter")
+	repo.Git("config", "--global", "core.symlinks", "false")
+	repo.Git("config", "--global", "filter.changing.smudge", "chmod a-x run.sh; chmod u+x a link; cat")
+
+	program, err := exec.LookPath("git")
+	must(t, err)
+
+	folder := gittest.TempDir(t)
+	writeProgram(t, folder+"/git", "#!/bin/sh\ncase \"$*\" in *--local*core.fileMode*) echo false; exit ;; esac\nexec '"+program+"' \"$@\"\n")
+
+	made := created(t, sourceIn(t, repo, t.TempDir(), "PATH="+folder+":/usr/bin:/bin"), commit)
+
+	for path, kind := range map[string]string{"run.sh": "file", "a": "executable", "link": "executable", "src/deep/b": "file"} {
+		assertWritten(t, made, path, kind, repo.Git("rev-parse", commit+":"+path))
+	}
+}
+
+// The setup fingerprint takes each kind that Create accepts for a mode of the commit,
+// and refuses all others.
+func TestKindsOfTheFingerprint(t *testing.T) {
+	t.Parallel()
+
+	id := strings.Repeat("1", 40)
+
+	for _, mode := range []string{"100644", "100755", "120000", "160000"} {
+		for _, found := range []fs.FileMode{0o600, 0o700, fs.ModeSymlink, fs.ModeDir} {
+			accepted := false
+			for _, disk := range []abilities{{}, {modes: true}, {links: true}, {modes: true, links: true}} {
+				accepted = accepted || disk.match(mode, found)
+			}
+
+			file := fingerprint.File{Path: "a", Mode: mode, Hash: id, Kind: state{mode: found}.kind(), Written: id}
+			if found.IsDir() {
+				file.Written = ""
+			}
+
+			_, err := fingerprint.OfSetup(&fingerprint.SetupInput{
+				Definition: fingerprint.SetupDefinition{Run: "make", Files: []string{"a"}},
+				Files:      fingerprint.Files{file}, Machine: fingerprint.Machine{OS: "linux", Arch: "amd64"},
+			})
+			if (err == nil) != accepted {
+				t.Errorf("%s as %v: Create accepts it: %t, and the fingerprint says %v", mode, found, accepted, err)
+			}
+		}
+	}
+}
+
+func assertWritten(t *testing.T, made *Copy, path, wantKind, wantHash string) {
 	t.Helper()
 
-	if got, known := made.Written(path); got != want || known != isKnown {
-		t.Errorf("Written(%q) = %q, %t, want %q, %t", path, got, known, want, isKnown)
+	if kind, name, known := made.Written(path); kind != wantKind || name != wantHash || !known {
+		t.Errorf("Written(%q) = %q, %q, %t, want %q, %q", path, kind, name, known, wantKind, wantHash)
+	}
+}
+
+func assertNotWritten(t *testing.T, made *Copy, path string) {
+	t.Helper()
+
+	if kind, name, known := made.Written(path); kind != "" || name != "" || known {
+		t.Errorf("Written(%q) = %q, %q, %t, want nothing", path, kind, name, known)
 	}
 }
 

@@ -83,18 +83,23 @@ func (c *Copy) Path() string {
 	return c.path
 }
 
-// Written returns git's hash of what Create found in the copy at a path of the
-// commit: of the bytes of a file, which git may have converted, or of the target of a
-// link. It is empty for a submodule. What commands change later does not show in it.
-// It is not known for any path that is not a file, a link or a submodule of the commit.
-func (c *Copy) Written(path string) (hash string, known bool) {
+// Written returns what Create found in the copy at a path of the commit. The kind is
+// "file", "executable" or "link", which is not always that of the commit: git can write
+// a file for a link. The hash is git's, of the bytes of a file, which git may have
+// converted, or of the target of a link. Both are empty for a submodule. What commands
+// change later does not show in them. Nothing is known for any path that is not a file,
+// a link or a submodule of the commit.
+func (c *Copy) Written(path string) (kind, hash string, known bool) {
 	if path == headFile {
-		return "", false
+		return "", "", false
 	}
 
 	found, known := c.written[path]
+	if !known {
+		return "", "", false
+	}
 
-	return found.hash, known
+	return found.kind(), found.hash, true
 }
 
 // Remove deletes whatever is at the copy's path. It never follows a symbolic

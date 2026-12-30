@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 
 	"github.com/AdamAkhlaq/womm/internal/fingerprint"
+	"github.com/AdamAkhlaq/womm/internal/runenv"
 )
 
 // ChooseFetching is Choose with another way to fetch the base.
@@ -29,4 +30,44 @@ func Prepared(ctx context.Context, s *Subject, files fingerprint.Files) (fingerp
 	}
 
 	return files, sums, err
+}
+
+// CacheKey is the key of the setup cache for a config without versions commands and
+// copy files.
+func CacheKey(ctx context.Context, s *Subject) (string, error) {
+	entries, err := s.Store.Tree(ctx, s.Snapshot.Commit)
+	if err != nil {
+		return "", err
+	}
+
+	files, err := s.setupFiles(entries)
+	if err != nil {
+		return "", err
+	}
+
+	made, err := s.prepare(ctx)
+	if err != nil {
+		return "", err
+	}
+
+	if files, err = withContent(files, made.folder.Written); err != nil {
+		return "", err
+	}
+
+	env, err := runenv.New(s.environ, s.Config.Env, nil, runenv.Run{ID: "rabcdefgh2345", Root: made.folder.Path()})
+	if err != nil {
+		return "", err
+	}
+
+	input, err := setupInput(s.Config, files, nil, env, made.copied)
+	if err != nil {
+		return "", err
+	}
+
+	setup, err := fingerprint.OfSetup(input)
+	if err != nil {
+		return "", err
+	}
+
+	return setup.CacheKey(made.folder.Path())
 }
