@@ -63,9 +63,10 @@ jobs:
       - name: Check that go.mod and go.sum are tidy
         run: go mod tidy -diff
       # The test job runs these tests too, but an edit that weakens its steps could
-      # keep them from saying so there.
+      # keep them from saying so there. A setting for go in an env, which they refuse,
+      # could turn them off here as well, so the step takes none.
       - name: Check the workflows
-        run: go test -count=1 ./internal/tools/cigate
+        run: GOENV=off GOFLAGS= go test -count=1 ./internal/tools/cigate
       - name: Check formatting and lint
         uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
         with:

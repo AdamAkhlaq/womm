@@ -2,6 +2,7 @@ package cigate
 
 import (
 	"fmt"
+	"maps"
 	"os/exec"
 	"regexp"
 	"slices"
@@ -16,12 +17,15 @@ const (
 	eachRunner      = "${{ matrix.os }}"
 
 	lintJob   = "lint"
-	guardStep = "go test -count=1 ./internal/tools/cigate"
+	guardStep = "GOENV=off GOFLAGS= go test -count=1 ./internal/tools/cigate"
 )
 
 // goSettings finds what a script can use to change what the go commands after it
 // do. Such a change does not show in the stand-in for go.
-var goSettings = regexp.MustCompile(`GITHUB_ENV|GITHUB_PATH|(?i:github\s*(\.\s*|\[\s*['"]))(?i:env|path)\b|GOFLAGS|GOENV|GOWORK|GORACE|\bgo\s+env\s+(-\S+\s+)*--?[wu]\b`)
+var goSettings = regexp.MustCompile(`GITHUB_ENV|GITHUB_PATH|(?i:github\s*(\.\s*|\[\s*['"]))(?i:env|path)\b|GOFLAGS|GOENV|GOWORK|GORACE|\bgo\s+env\b`)
+
+// systemValue finds an expression that gives a script the name of its system.
+var systemValue = regexp.MustCompile(`(?i:\$\{\{.*\b(runner|matrix)\b)`)
 
 // systemNames finds what a script can use to do less on one system. These tests see
 // only what it does on the system they run on.
@@ -63,7 +67,7 @@ defaults:
 jobs:
   lint:
     steps:
-      - run: go test -count=1 ./internal/tools/cigate
+      - run: GOENV=off GOFLAGS= go test -count=1 ./internal/tools/cigate
   test:
     strategy:
       matrix:
@@ -94,10 +98,6 @@ jobs:
 
 	if problems := check(t, sound); len(problems) > 0 {
 		t.Fatalf("the sound steps were rejected: %q", problems)
-	}
-
-	if problems := check(t, strings.Replace(sound, "go build ./...", "go env GOVERSION", 1)); len(problems) > 0 {
-		t.Fatalf("a look at the settings of go was rejected: %q", problems)
 	}
 
 	start, _, _ := strings.Cut(sound, "      - run: go build")
@@ -147,12 +147,16 @@ jobs:
 		{"flags for the last step", "go test -race -shuffle=on -timeout 7m ${others:?none}", "GOFLAGS=-short go test -race -shuffle=on -timeout 7m ${others:?none}", `step 4 ("rest") of the test job uses GOFLAGS`},
 		{"file of variables by its expression", "go build ./...", "cat more >> ${{ github.env }}", "uses github.env"},
 		{"file of paths by its expression", "go build ./...", "cat more >> \"${{ GitHub['path'] }}\"", "uses GitHub['path"},
-		{"settings that stay", "go build ./...", "go  env -w $MORE", "uses go  env -w"},
-		{"settings that go", "go build ./...", "go env -json --u $MORE", "uses go env -json --u"},
+		{"settings that stay", "go build ./...", "go  env -w $MORE", "uses go  env"},
+		{"less on one system by the settings of go", " ./internal/a\n", " $([ \"$(go env GOOS)\" = darwin ] || echo ./internal/a)\n", "uses go env"},
 		{"less on one system", " ./internal/a\n", " $([ \"$(uname)\" = Darwin ] || echo ./internal/a)\n", "uses uname"},
 		{"less on one system by its variable", " ./internal/a\n", " $([ \"$RUNNER_OS\" = macOS ] || echo ./internal/a)\n", "uses RUNNER_OS"},
 		{"less on one system by the shell", " ./internal/a\n", " $([[ $OSTYPE = darwin* ]] || echo ./internal/a)\n", "uses OSTYPE"},
 		{"less on one runner", " ./internal/a\n", " $([ '${{ matrix.os }}' = macos-2 ] || echo ./internal/a)\n", "uses matrix."},
+		{"less on one runner by its system", " ./internal/a\n", " $([ '${{ runner.os }}' = macOS ] || echo ./internal/a)\n", "uses runner."},
+		{"system given to a step", "      - name: one\n", "      - name: one\n        env:\n          SYSTEM: ${{ matrix.os }}\n", `step 2 ("one") of the test job sets SYSTEM`},
+		{"system given to the job", "    runs-on: ${{ matrix.os }}\n", "    runs-on: ${{ matrix.os }}\n    env:\n      SYSTEM: ${{ toJSON(Runner) }}\n", "the test job sets SYSTEM"},
+		{"guard whose failure is hidden", "cigate\n", "cigate || true\n", "must have a step without an if"},
 		{"no guard outside the test job", "cigate\n", "prtitle\n", "must have a step without an if"},
 		{"guard that may not run", "cigate\n", "cigate\n        if: github.actor != 'someone'\n", "must have a step without an if"},
 		{"no macOS", "[ubuntu-1, macos-2]", "[ubuntu-1]", "no runner whose name starts with macos-"},
@@ -282,6 +286,15 @@ func checkSurroundings(flow *workflow, tests *job) []string {
 		}
 	}
 
+	checkValues := func(where string, env map[string]string) {
+		for _, name := range slices.Sorted(maps.Keys(env)) {
+			if systemValue.MatchString(env[name]) {
+				problems = append(problems, fmt.Sprintf("%s: %s sets %s to something about the runner, so a script could test less on one system: remove it", gateFile, where, name))
+			}
+		}
+	}
+
+	checkValues(fmt.Sprintf("the %s job", testJob), tests.Env)
 	checkFolder("the workflow", flow.Defaults.Run.WorkingDirectory)
 	checkFolder(fmt.Sprintf("the %s job", testJob), tests.Defaults.Run.WorkingDirectory)
 
@@ -290,6 +303,7 @@ func checkSurroundings(flow *workflow, tests *job) []string {
 		where := fmt.Sprintf("step %d (%q) of the %s job", i+1, current.Name, testJob)
 
 		checkFolder(where, current.WorkingDirectory)
+		checkValues(where, current.Env)
 
 		if found := goSettings.FindString(current.Run); found != "" {
 			problems = append(problems, fmt.Sprintf("%s: %s uses %s, which can change what go commands do, such as which tests they run: remove it", gateFile, where, found))
