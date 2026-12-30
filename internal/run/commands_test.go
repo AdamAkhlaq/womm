@@ -308,12 +308,17 @@ func fullRun(t *testing.T, c *commands) {
 		}
 	}
 
-	if len(progress) != 2*len(states) {
-		t.Errorf("%d messages of progress, want %d", len(progress), 2*len(states))
+	// The two more are about the setup cache, which finds nothing to save.
+	if len(progress) != 2*len(states)+2 {
+		t.Errorf("%d messages of progress, want %d", len(progress), 2*len(states)+2)
 	}
 
 	if len(states) != 7 || strings.Count(strings.Join(states, "\n"), ": passed") != 6 || record.Checks[1].ExitCode != 3 {
 		t.Errorf("states = %q, want all but the advisory check passed", states)
+	}
+
+	if reason := record.Cache.NotSaved; !strings.Contains(reason, "modules") {
+		t.Errorf("NotSaved = %q, want that nothing is there", reason)
 	}
 
 	path := ask(t, subject.Storage.CopyPath)
@@ -370,6 +375,13 @@ func (c *commands) assertSources(t *testing.T, subject *run.Subject) {
 	files, err := run.SetupFiles(subject, entries)
 	if err != nil || len(files) != 1 || files[0].Path != "see" || files[0].Mode != "100644" || files[0].Hash != c.repo.Git("rev-parse", "HEAD:see") {
 		t.Errorf("SetupFiles = %+v, %v, want the file see", files, err)
+	}
+
+	ended, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	if err = run.LookAtSetup(subject, ended); !errors.Is(err, git.ErrStopped) {
+		t.Errorf("LookAtSetup = %v after a stop", err)
 	}
 
 	// Setup would read other bytes, though nothing in the commit says so.

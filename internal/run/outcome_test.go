@@ -33,6 +33,10 @@ func TestConclude(t *testing.T) {
 	withError, withWarning, interrupted := passed(), passed(), passed()
 	withError.Err, withWarning.Warning, interrupted.Interrupted = still, still, true
 
+	inSetup, inCache := passed(), passed()
+	inSetup.Setup = []engine.Result{{Command: runlog.Setup(), State: engine.SetupRestored, Err: still}}
+	inCache.Cache.Warnings = []error{errors.New("a warning"), still}
+
 	other := errors.New("something else")
 
 	for name, test := range map[string]struct {
@@ -54,6 +58,8 @@ func TestConclude(t *testing.T) {
 		"still running, in a warning":     {outcome: Outcome{Record: passed(), Warnings: []error{other, still}}, want: 4, running: true},
 		"still running, in the record":    {outcome: Outcome{Record: withError}, want: 4, running: true},
 		"still running, at the end":       {outcome: Outcome{Record: withWarning}, want: 4, running: true},
+		"still running, in setup":         {outcome: Outcome{Record: inSetup}, want: 4, running: true},
+		"still running, in the cache":     {outcome: Outcome{Record: inCache}, want: 4, running: true},
 		"still running, at the end, stop": {outcome: Outcome{Record: withWarning}, err: git.ErrStopped, want: 130, running: true},
 	} {
 		test.outcome.copyPath = "/the/copy"

@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/AdamAkhlaq/womm/internal/cleancopy"
 	"github.com/AdamAkhlaq/womm/internal/copyfiles"
@@ -29,7 +30,8 @@ var (
 type TestOptions struct {
 	// Keep leaves the clean copy in place once the commands have run.
 	Keep bool
-	// Progress is that of engine.Input, and can be nil.
+	// Progress is that of engine.Input, and can be nil. The commands can run twice,
+	// so it needs twice the room.
 	Progress chan<- engine.Result
 }
 
@@ -99,10 +101,41 @@ func (s *Subject) test(ctx context.Context, options *TestOptions, outcome *Outco
 	// Before the copy goes, because that can take long and be stopped.
 	defer func() { outcome.warn(reserved.Release()) }()
 
-	input := engine.Input{
-		Config: s.Config, Root: made.folder.Path(), Commit: s.Snapshot.Commit,
-		Verify: made.folder.Verify, StopNow: s.stopNow, Progress: options.Progress,
+	first := &setupCache{subject: s, made: made}
+
+	err = s.runIn(ctx, options, outcome, reserved, first)
+	if err != nil {
+		return err
 	}
+
+	started := outcome.Record.Started
+
+	if !first.startsAfresh(ctx, outcome) {
+		return nil
+	}
+
+	// This removes the copy that cannot be used.
+	if made, err = s.prepare(ctx); err != nil {
+		return err
+	}
+
+	if err = s.runIn(ctx, options, outcome, reserved, &setupCache{subject: s, made: made, afresh: true}); err == nil {
+		outcome.Record.Started, outcome.Record.Duration = started, time.Since(started)
+	}
+
+	return err
+}
+
+// runIn runs the commands once in the clean copy that the cache is for, under an id and
+// with logs of their own.
+func (s *Subject) runIn(ctx context.Context, options *TestOptions, outcome *Outcome, reserved *ports.Reservation, cache *setupCache) error {
+	folder := cache.made.folder
+	input := engine.Input{
+		Config: s.Config, Root: folder.Path(), Commit: s.Snapshot.Commit,
+		Verify: folder.Verify, StopNow: s.stopNow, Progress: options.Progress,
+	}
+
+	var err error
 
 	if outcome.RunID, err = runenv.NewRunID(); err != nil {
 		return err
@@ -117,6 +150,10 @@ func (s *Subject) test(ctx context.Context, options *TestOptions, outcome *Outco
 		return err
 	}
 
+	if s.caching != nil {
+		cache.env, input.Cache = input.Env, cache
+	}
+
 	outcome.Record = engine.Run(ctx, input)
 
 	return nil
@@ -125,8 +162,9 @@ func (s *Subject) test(ctx context.Context, options *TestOptions, outcome *Outco
 // prepared is a clean copy in which commands can run.
 type prepared struct {
 	folder *cleancopy.Copy
-	// copied is for the setup cache, which womm does not use yet.
-	copied []copiedFile
+	// written is that of folder.
+	written func(path string) (kind, hash string, known bool)
+	copied  []copiedFile
 }
 
 // prepare makes the clean copy, with the copy files in it. After an error the caller
@@ -148,7 +186,7 @@ func (s *Subject) prepare(ctx context.Context) (*prepared, error) {
 		return nil, err
 	}
 
-	return &prepared{folder: folder, copied: hashed(files)}, nil
+	return &prepared{folder: folder, written: folder.Written, copied: hashed(files)}, nil
 }
 
 func (s *Subject) reserve() (*ports.Reservation, error) {

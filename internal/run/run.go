@@ -64,6 +64,7 @@ type Subject struct {
 	// Config is the womm.yml of the snapshot.
 	Config *config.Config
 
+	caching  *caching
 	lock     *lock.Lock
 	released bool
 
@@ -130,7 +131,11 @@ func (s *Subject) choose(ctx context.Context, options *Options, fetch fetcher) e
 		return err
 	}
 
-	if err = s.checkSupported(ctx); err != nil && s.Config.RequiresUnchecked {
+	if err = s.lookAtSetup(ctx); err == nil {
+		err = s.checkSupported(ctx)
+	}
+
+	if err != nil && s.Config.RequiresUnchecked {
 		return &uncheckedError{err: err}
 	}
 

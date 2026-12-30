@@ -53,7 +53,7 @@ This was looked at on Linux, with a home folder made for it.
 
 None stops this repository from using womm. Those about womm are not changed here.
 
-- **`setup.cache` is accepted and does nothing yet.** A run with it shows setup as passed and does not mention the cache. With `--json`, `setup_cache` holds only `null`. The next pull request for the setup cache changes that.
+- **`setup.cache` was accepted and did nothing** when this was written. It works now, as the note on [what a run tests](2026-12-29-what-a-run-tests.md#the-setup-cache) says. This file does not use it: `go mod download` writes to Go's module cache in the home folder, and only paths in the clean copy can be saved.
 - **A proxy is not passed on.** `HTTPS_PROXY`, `NO_PROXY` and `SSL_CERT_FILE` do not reach a command, as the plan lists what does. Behind a proxy `go mod download` can fail with an error about the network that does not hint at womm. This was read from the list and not tried. A project can name them in `env.inherit_untracked`. This file does not, because most people need none.
 - **`XDG_CACHE_HOME` and `XDG_CONFIG_HOME` are not passed on either.** womm's own files follow the first, but Go in a check uses `~/.cache`. With another folder there, the first run starts with an empty build cache in a second place.
 - **`CI` is not passed on,** so three tests are not as strict under womm in CI as they are in the `test` job. Where `jq`, enough open files or, on macOS, a disk that ignores capitals is missing, they skip or go on instead of failing. The `test` job still fails.

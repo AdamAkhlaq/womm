@@ -576,6 +576,10 @@ func TestLastVerification(t *testing.T) {
 			if (record.ChangedAtEnd != nil) != (name == "changed") || (record.Warning != nil) != (name == "error" || name == "panic") || record.Changed != nil || record.Err != nil || f.looks != 3 {
 				t.Errorf("record = %+v after %d looks", record, f.looks)
 			}
+
+			if record.Warning != nil && !strings.Contains(record.Warning.Error(), "could not find out whether the project's files are still as they were. Run womm again: ") {
+				t.Errorf("Warning = %v", record.Warning)
+			}
 		})
 	}
 }
