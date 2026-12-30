@@ -33,7 +33,7 @@ These choices add to sections 5 and 7 of the [build plan](../plan.md) and to the
 - **The output of a failed command** is its last 40 lines, for setup, `versions`, `before` and `after` as well. A failed advisory check has only its line, and the verdict names it. The lines can hold secrets that the command printed, such as the content of a `copy` file or an inherited variable. They are shown as they are, since they are on the user's own machine, as with `womm logs`. Removing secrets is for what goes to GitHub.
 - **What changed in the clean copy** is listed above the logs, because a check that edits a tracked file can exit with 0 and have a log that looks like a success. If the copy itself was removed or replaced and there are `copy` files, womm says that they may lie where a command moved it. It does not say so of a copy that can no longer be opened, because that one is still in its place and womm removes it. It says so whenever a comparison of the files finds the copy gone, whether a check, an earlier command or `after` moved it.
 - **A moved copy goes unnoticed for now** when nothing compares the files after the move: when the run was stopped, whoever moved it, when `after` moves it and the files had changed earlier, or when a `versions`, `setup` or `before` command moves it and then fails. The clean copy will have to say so when it is removed, by asking whether the folder at its path is still the one that womm made.
-- **The setup cache** has its words already, though no run uses one yet: `reused`, as in the plan's example, a line while setup is restored or saved, the reasons why it was not, and its warnings on standard error. `womm --json` should keep `restored` for setup apart from `reused` for a check, which will mean a saved pass.
+- **The setup cache** has its words already, though no run uses one yet: `reused`, as in the plan's example, a line while setup is restored or saved, the reasons why it was not, and its warnings on standard error.
 - **Everything from the project is made visible** as in womm's messages, whatever standard output is, because the summary is womm's own text. `womm logs` gives the exact bytes.
 
 ## Keeping the clean copy
@@ -46,3 +46,53 @@ These choices add to sections 5 and 7 of the [build plan](../plan.md) and to the
 - **The path is on one line.** A line break or a tab in it is shown as `^J` or `^I`.
 - **If the run ended before its first command,** such as when a `copy` file is missing, nothing is kept: a copy that is not finished explains no failure. Standard error says so, after the reason. It does not if something is still at the path, such as what a second stop left, because the error or the warning about that has said so. An error from before the clean copy was begun, such as a mistake in `womm.yml`, stands alone.
 - **A kept copy stays without a word if the output is lost,** because its path is the last thing printed: with `womm --no-mark --keep | head`, on a full disk, or when a signal ends womm while it waits for a reader after the commands. Only an error in writing is shown, on standard error. The next run removes the copy as always.
+
+## One JSON object
+
+- **`womm --json` prints one object on one line of standard output when the run is over,** and nothing else there. All that a run says without it, the summary included, goes to standard error in the same words.
+- **There is an object for every run that was begun,** whatever came of it: also when `womm.yml` or the base is wrong, another run holds the folder, or womm was told to stop. Its `exit_code` is that of womm.
+- **No object means that nothing was run or that nobody can say what came of it.** With exit code 2, the command line was wrong. Otherwise womm was killed, or standard output could not be written, which standard error says and which changes no exit code. A script takes an object for complete only if it parses.
+- **`version` is that of the shape,** now 1. It goes up when a field goes away or changes its meaning. A new field or a new value does not change it, so a script passes over what it does not know. The plan does not protect the shape until 1.0, so until then it can change with any release.
+- **Every field is always there,** and is `null` if it does not apply. Lists are empty and never `null`.
+- **Text is that of womm's messages,** for people and not for comparing. What a script needs to decide on has a field or a fixed word of its own. Nothing in the object is the value of a variable, the content of a `copy` file or the output of a command. `womm logs` shows the output.
+- **Characters that could drive a terminal are escaped** as `\u001b` is, and a parser gives them back. A byte that is not UTF-8 becomes U+FFFD, the replacement character. Only a path or a message with one can have such a byte, and such a path no longer leads to the file.
+
+| Field | What it holds |
+|---|---|
+| `result` | `passed` (0), `failed` (1), `invalid` (2), `could_not_run` (4) or `interrupted` (130) |
+| `error` | Why the run came to no result. `null` if the commands say it, as when one of `versions` failed |
+| `marked`, `not_marked_reason` | Always `false` and `no_mark` for now |
+| `run_id`, `started`, `duration_ms` | `null` if no command was reached. Times are in UTC, and durations in whole milliseconds |
+| `tested` | `null` if womm did not get as far. The full hash of the commit at HEAD, its branch, the hash of the tree that was tested, and whether that is the commit's own. `exact_reason` is `detached`, `no_base` or `on_base`, or `null` if the base counted. `base_commit` is what the base was then, and `base_stale` says that it could not be fetched |
+| `commands` | All commands of the config, in its order: `versions`, `setup`, `before`, the checks, `after`. `kind` is one of these, or `check` |
+| `changes` | What no longer matched the commit in the clean copy, and `when`: `before_checks`, `during_checks` or `after_checks`. Only the last changes no result. At most ten files, and then how many more |
+| `setup_cache` | Why setup was not restored or not saved, if that was tried |
+| `warnings` | What standard error warns of |
+| `kept_copy` | With `--keep`, the path where the clean copy was made. `null` if nothing is there, or if womm knows that what is there is not the clean copy or cannot look at it. If something is there, `warnings` then has the path and what it is |
+
+A command has the `name` that `womm logs` takes, if `has_log` is true. Its `state` is `passed`, `failed`, `timed_out`, `blocked` (`blocked_by` names the command), `interrupted`, `unverified` (files changed or could not be compared), `not_started`, or `restored` for a setup that came from the cache. `exit_code` is `null` if the command did not run or did not end by itself.
+
+An example, with line breaks added:
+
+```json
+{
+  "version": 1, "result": "failed", "exit_code": 1, "error": null, "marked": false, "not_marked_reason": "no_mark",
+  "run_id": "r1f0c2ab93d7e", "started": "2026-12-29T18:20:31.120Z", "duration_ms": 7312,
+  "tested": {
+    "commit": "3f9c2ab0c1d2e3f405162738495a6b7c8d9e0f12", "branch": "feature/login", "tree": "9d8c7b6a5f4e3d2c1b0a99887766554433221100", "own_files": true,
+    "exact_reason": null, "base": "main", "base_commit": "77aa01e5b4c3d2e1f00918273645546372819a0b", "base_stale": false
+  },
+  "commands": [
+    {"name": "unit", "kind": "check", "advisory": false, "state": "failed", "exit_code": 1, "signal": null, "blocked_by": null, "error": null, "started": "2026-12-29T18:20:31.402Z", "duration_ms": 7003, "has_log": true},
+    {"name": "e2e", "kind": "check", "advisory": false, "state": "blocked", "exit_code": null, "signal": null, "blocked_by": "unit", "error": null, "started": null, "duration_ms": null, "has_log": false}
+  ],
+  "changes": [], "setup_cache": {"not_restored_reason": null, "not_saved_reason": null}, "warnings": [], "kept_copy": null
+}
+```
+
+**`kept_copy` can lead to another folder** that took the place of the clean copy if no comparison of the files saw that, since a comparison finds it only if it runs after the replacement. That nothing is there, or no folder, womm always sees. `leftAt` in `internal/cli` decides this for the summary and for the object. Once the clean copy can say whether the folder at its path is still the one that womm made, `internal/run` will decide it, and the field will be exact.
+
+What comes later adds and renames nothing:
+
+- **Saved passes** add the state `reused` for a check, apart from `restored` for setup, and a field of the command for when it passed.
+- **Marking** makes `marked` true and `not_marked_reason` `null`, or adds reasons, such as that the files tested are not the commit's own. Exit code 3 keeps `result` as `passed`, since the checks did pass.

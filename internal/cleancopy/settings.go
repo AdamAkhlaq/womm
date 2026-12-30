@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"unique"
 
 	"github.com/AdamAkhlaq/womm/internal/git"
 )
@@ -25,6 +26,8 @@ const (
 
 	// maxValue keeps a value below what a system takes as one argument.
 	maxValue = 64 << 10
+	// maxAsked is for how many files git is asked for attributes at once.
+	maxAsked = 50_000
 )
 
 // conversion is what a project says about how its files are written.
@@ -88,7 +91,7 @@ func carriedIn(ctx context.Context, repository *git.Repository, where ...string)
 	values := make(map[string]string)
 
 	output, err := repository.Run(ctx, &git.Command{Args: append(append([]string{"config"}, where...), "--null", "--get-regexp", carriedNames)})
-	if failure, ok := errors.AsType[*git.CommandError](err); ok && failure.ExitCode == 1 {
+	if isNo(err) {
 		return values, nil
 	}
 
@@ -118,7 +121,7 @@ func carriedIn(ctx context.Context, repository *git.Repository, where ...string)
 // that is only in the project and that git would not find from the copy.
 func (s *Source) checkAttributesFile(ctx context.Context, entries []git.TreeEntry) error {
 	output, err := s.Project.Run(ctx, &git.Command{Args: []string{"config", "--null", "--type=path", "--get", attributesFile}})
-	if failure, ok := errors.AsType[*git.CommandError](err); ok && failure.ExitCode == 1 {
+	if isNo(err) {
 		// Newer versions know optional paths, and this one is not there.
 		return nil
 	}
@@ -242,7 +245,7 @@ func different(want, found map[string]string) string {
 // checkFilters looks for a file whose filter is required and has no command at
 // all. Git leaves such a file as it is stored and reports success. It fails by
 // itself when a command does not work, or when there is only one for clean.
-func (c *conversion) checkFilters(ctx context.Context, repository *git.Repository, entries []git.TreeEntry) error {
+func (c *conversion) checkFilters(ctx context.Context, repository *git.Repository, entries []git.TreeEntry, given map[string]attributes) error {
 	unusable := make(map[string]bool)
 
 	for name := range c.values {
@@ -257,15 +260,6 @@ func (c *conversion) checkFilters(ctx context.Context, repository *git.Repositor
 		}
 
 		unusable[strings.TrimPrefix(filter, "filter.")] = required
-	}
-
-	if len(unusable) == 0 {
-		return nil
-	}
-
-	given, err := attributesOf(ctx, repository, entries)
-	if err != nil {
-		return err
 	}
 
 	for _, entry := range entries {
@@ -285,6 +279,19 @@ func isFile(entry git.TreeEntry) bool { return strings.HasPrefix(entry.Mode, "10
 // attributesOf asks git for the attributes that the checkout went by, for the
 // files among these entries.
 func attributesOf(ctx context.Context, repository *git.Repository, entries []git.TreeEntry) (map[string]attributes, error) {
+	// Git's answer has the path of each file six times.
+	if len(entries) > maxAsked {
+		given, err := attributesOf(ctx, repository, entries[:maxAsked])
+		if err != nil {
+			return nil, err
+		}
+
+		others, err := attributesOf(ctx, repository, entries[maxAsked:])
+		maps.Copy(given, others)
+
+		return given, err
+	}
+
 	var paths strings.Builder
 
 	for _, entry := range entries {
@@ -312,41 +319,116 @@ func attributesOf(ctx context.Context, repository *git.Repository, entries []git
 		return nil, err
 	}
 
-	// Each attribute of a file gives the path, its own name and its value.
+	// Each attribute of a file gives the path, its own name and its value. What is
+	// kept must not hold on to the whole answer.
 	for f := range slices.Chunk(strings.Split(string(output), "\x00"), 6*3) {
 		if len(f) == 6*3 {
-			given[f[0]] = attributes{f[2], f[5], f[8], f[11], f[14], f[17]}
+			given[strings.Clone(f[0])] = unique.Make(attributes{f[2], f[5], f[8], f[11], f[14], f[17]}).Value()
 		}
 	}
 
 	return given, nil
 }
 
-// isValue says whether an attribute has a value of its own. Git shows one of the
-// other words also when that is the value, which nobody uses.
+// refuseWords refuses a rule such as `text=set`. Git knows no such value, and does
+// something else than for a plain `text`, but check-attr shows both as "set". Only
+// a pathspec tells them apart.
+func (c *conversion) refuseWords(ctx context.Context, repository *git.Repository, given map[string]attributes) error {
+	rules := []string{"text=set", "text=unset", "crlf=set", "crlf=unset", "ident=set"}
+	possible := false
+
+	for _, word := range []string{"set", "unset", "unspecified"} {
+		// Without a filter of that name, git does nothing for either form.
+		if c.has("filter."+word+".smudge") || c.has("filter."+word+".process") || c.has("filter."+word+".required") {
+			rules = append(rules, "filter="+word)
+			possible = true
+		}
+	}
+
+	for _, shown := range given {
+		possible = possible || shown.ident == "set" || slices.Contains([]string{"set", "unset"}, shown.text) || slices.Contains([]string{"set", "unset"}, shown.crlf)
+	}
+
+	if !possible {
+		return nil
+	}
+
+	found, err := withRules(ctx, repository, given, rules)
+	if err != nil || len(found) == 0 {
+		return err
+	}
+
+	// Only now does it matter which rule it is.
+	for _, rule := range rules {
+		some, err := withRules(ctx, repository, given, []string{rule})
+		if err != nil {
+			return err
+		}
+
+		if len(some) > 0 {
+			name, word, _ := strings.Cut(rule, "=")
+			instead := "write `" + map[string]string{"set": "", "unset": "-"}[word] + name + "`"
+
+			if name == "filter" {
+				instead = "give the filter another name"
+			}
+
+			return fmt.Errorf("%s, with the attribute `%s`: %w. For this one, %s", listed(some), rule, ErrAttribute, instead)
+		}
+	}
+
+	return fmt.Errorf("%s: %w", listed(found), ErrAttribute)
+}
+
+// withRules lists the files with one of these attributes and values written out. It
+// goes by the same attributes as attributesOf.
+func withRules(ctx context.Context, repository *git.Repository, given map[string]attributes, rules []string) ([]string, error) {
+	args := []string{"ls-files", "--cached", "-z", "--"}
+	for _, rule := range rules {
+		args = append(args, ":(attr:"+rule+")")
+	}
+
+	outside := *repository
+	outside.Root = ""
+
+	output, err := outside.Run(ctx, &git.Command{Args: args})
+
+	// Git converts no link.
+	return slices.DeleteFunc(strings.Split(string(output), "\x00"), func(path string) bool {
+		_, isFile := given[path]
+
+		return !isFile
+	}), err
+}
+
+// isValue says whether an attribute has a value of its own.
 func isValue(attribute string) bool {
 	return !slices.Contains([]string{"", "unspecified", "unset", "set"}, attribute)
 }
 
-// converts says whether git may write a file with other bytes than it stores. An
-// encoding counts even if git does not know it and leaves the file as it is.
-func (c *conversion) converts(given *attributes) bool {
+// hasFilter says whether a command writes the file.
+func (c *conversion) hasFilter(given *attributes) bool {
 	filter := "filter." + given.filter
-	hasFilter := isValue(given.filter) && (c.values[filter+".smudge"] != "" || c.values[filter+".process"] != "")
 
-	encoding := strings.ToLower(given.encoding)
-	hasEncoding := isValue(encoding) && encoding != "utf-8" && encoding != "utf8"
+	return isValue(given.filter) && (c.values[filter+".smudge"] != "" || c.values[filter+".process"] != "")
+}
 
-	return hasFilter || hasEncoding || given.ident == "set" || c.writesCRLF(given)
+// isEncoded says whether the file has another encoding on the disk than in git.
+func (a *attributes) isEncoded() bool {
+	encoding := strings.ToLower(a.encoding)
+
+	return isValue(encoding) && encoding != "utf-8" && encoding != "utf8"
+}
+
+// isOpaque says whether git converts the file in a way that womm does not undo.
+func (c *conversion) isOpaque(given *attributes) bool {
+	return c.hasFilter(given) || given.isEncoded()
 }
 
 // writesCRLF says whether git may change line endings, by the rules of git's
 // convert.c for a system on which lines end with LF.
 func (c *conversion) writesCRLF(given *attributes) bool {
-	text := given.text
-	if text == "unspecified" {
-		text = given.crlf
-	}
+	text := given.textOrCRLF()
 
 	switch {
 	case text == "unset" || given.eol == "lf":
@@ -367,11 +449,36 @@ func (c *conversion) writesCRLF(given *attributes) bool {
 	}
 }
 
+// textOrCRLF is the rule about line endings, which had another name once.
+func (a *attributes) textOrCRLF() string {
+	// Git takes any value that it does not know as if there were none.
+	if slices.Contains([]string{"set", "unset", "auto", "input"}, a.text) {
+		return a.text
+	}
+
+	return a.crlf
+}
+
+// isAuto says whether git looks at the file before it writes CRLF.
+func isAuto(given *attributes) bool {
+	text := given.textOrCRLF()
+
+	return text == "auto" || text != "set" && given.eol != "crlf"
+}
+
 // isOn reads a setting that is on or off, and on when nothing sets it.
 func isOn(ctx context.Context, repository *git.Repository, args ...string) (bool, error) {
 	value, err := repository.Run(ctx, &git.Command{Args: append([]string{"config", "--type=bool", "--default=true", "--get"}, args...)})
 
 	return string(value) == "true\n", err
+}
+
+// isNo says whether git ended with 1, by which some commands mean that they found
+// nothing.
+func isNo(err error) bool {
+	failure, ok := errors.AsType[*git.CommandError](err)
+
+	return ok && failure.ExitCode == 1
 }
 
 func (c *conversion) has(name string) bool {

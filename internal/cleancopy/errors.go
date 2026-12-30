@@ -25,10 +25,14 @@ var (
 
 	// ErrCheckout means that git could not write the files of the snapshot.
 	ErrCheckout = errors.New("womm could not check out the files to test. Make sure that the disk is not full. If git names a filter, make sure that its program is installed, and that its command holds no path relative to the project, because the filter runs in womm's clean copy")
+	// ErrCrashed means that a signal ended git, which womm did not send.
+	ErrCrashed = errors.New("git itself crashed or was killed, so womm could not make its clean copy. Try again, and make sure that the machine has enough memory. If it happens each time, womm cannot test this commit with this version of git, and a newer one may work")
 	// ErrSnapshot means that the parts of a snapshot do not belong together.
 	ErrSnapshot = errors.New("this snapshot does not agree with itself, so womm does not test it. This is a mistake in womm. Please report it")
 	// ErrSetting means that womm cannot give the copy a setting of the project's.
 	ErrSetting = errors.New("womm's clean copy has to be checked out with the same git settings as the project, and with this one it cannot be. Correct the setting in the project's or your own git configuration and try again. To name a file that only the project's folder holds, write its absolute path")
+	// ErrAttribute means that womm cannot tell how git converts a file.
+	ErrAttribute = errors.New("git shows this attribute like one without a value and treats it in another way, so womm cannot tell which bytes a checkout writes. Correct the rule in `.gitattributes`, in the project's `info/attributes` or in your own attributes file, and try again")
 	// ErrFilter means that a file needs a filter that has no command.
 	ErrFilter = errors.New("this filter is required and has no command, so git left the file as it is stored. Set the filter up as the tool that it belongs to describes, or turn its `required` setting off, and try again")
 	// ErrMalformedCommit means that git read other files from the commit than the
@@ -46,7 +50,7 @@ var (
 
 	// ErrDamaged means that git's storage holds something else under the name of a
 	// part of the commit.
-	ErrDamaged = errors.New("git stores something else than this name stands for, so it was damaged or changed after git wrote it. `git fsck` in the project shows what is wrong. Get it again, for example from a fresh clone, and try again")
+	ErrDamaged = errors.New("git stores something else than this name stands for, so it was damaged or changed after git wrote it. `git fsck` in the project may show more. Get it again, for example from a fresh clone, and try again")
 
 	errReplaced = errors.New("another program replaced it at that moment")
 )

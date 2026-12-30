@@ -54,12 +54,13 @@ type Source struct {
 // the copy is removed.
 //
 // Besides the errors of Claim it returns ErrSnapshot when the snapshot does not
-// agree with itself, ErrSetting or ErrFilter when the project's settings do not
-// work in the copy, ErrCheckout, ErrMalformedCommit, ErrIncomplete, ErrAltered,
-// ErrClash or ErrDamaged when the files are not all there as in the commit, and
-// those of snapshot.Store.Exact when the project has lost some of the commit. It
-// then removes what it had made, also when the context has ended or something that
-// git started is still running, which git.ErrStillRunning says. If womm is killed
+// agree with itself, ErrSetting, ErrAttribute or ErrFilter when the project's
+// settings do not work in the copy, ErrCheckout, ErrMalformedCommit,
+// ErrIncomplete, ErrAltered, ErrClash or ErrDamaged when the files are not all
+// there as in the commit, ErrCrashed when git did, and those of
+// snapshot.Store.Exact when the project has lost some of the commit. It then
+// removes what it had made, also when the context has ended or something that git
+// started is still running, which git.ErrStillRunning says. If womm is killed
 // instead, a later Create does that, but not while a git command of the killed
 // womm is still running.
 //
@@ -102,7 +103,7 @@ func (c *Copy) discard(ctx context.Context, err error) error {
 // a git command, and give advice that has nothing to do with the reason.
 func stopped(ctx context.Context, err error) error {
 	if ctx.Err() == nil {
-		return err
+		return crashed(err)
 	}
 
 	reason := fmt.Errorf("womm was stopped before its clean copy was ready: %w. The next run makes a new one", context.Cause(ctx))
@@ -111,18 +112,33 @@ func stopped(ctx context.Context, err error) error {
 	case errors.Is(err, git.ErrStillRunning):
 		return fmt.Errorf("%w\n%w", reason, err)
 	case errors.Is(err, git.ErrStopped):
-		return &stoppedError{reason}
+		return &causedError{reason, git.ErrStopped}
 	default:
 		return reason
 	}
 }
 
-// stoppedError is git.ErrStopped too, without its words, which say the same.
-type stoppedError struct{ error }
+// crashed replaces what womm says about a failure of git if a signal ended git. The
+// advice would be about the disk or a filter.
+func crashed(err error) error {
+	if failure, ok := errors.AsType[*git.CommandError](err); ok && failure.ExitCode < 0 {
+		said := ""
+		if failure.Stderr != "" {
+			said = "\nBefore that it printed:\n" + failure.Stderr
+		}
 
-func (e *stoppedError) Unwrap() []error {
-	return []error{e.error, git.ErrStopped}
+		return &causedError{fmt.Errorf("git %s: %w%s", strings.Join(failure.Args, " "), ErrCrashed, said), failure}
+	}
+
+	return err
 }
+
+// causedError has a cause too, without its words, which say the same or give other
+// advice.
+type causedError struct{ error, cause error }
+
+func (e *causedError) Error() string   { return e.error.Error() }
+func (e *causedError) Unwrap() []error { return []error{e.error, e.cause} }
 
 // read lists the files of a snapshot. It refuses one without a full hash, and one
 // with a path that is too deep.
@@ -202,11 +218,20 @@ func (s *Source) fill(ctx context.Context, commit string, entries []git.TreeEntr
 		return s.explain(ctx, commit, confirmErr)
 	}
 
-	if filterErr := carried.checkFilters(ctx, repository, entries); filterErr != nil {
+	given, err := attributesOf(ctx, repository, entries)
+	if err != nil {
+		return s.explain(ctx, commit, err)
+	}
+
+	if wordErr := carried.refuseWords(ctx, repository, given); wordErr != nil {
+		return s.explain(ctx, commit, wordErr)
+	}
+
+	if filterErr := carried.checkFilters(ctx, repository, entries, given); filterErr != nil {
 		return filterErr
 	}
 
-	folder.written, err = before.confirmContent(ctx, commit, repository, top, entries, carried)
+	folder.written, err = before.confirmContent(ctx, commit, repository, top, entries, carried, given)
 	if err != nil {
 		return s.explain(ctx, commit, err)
 	}
@@ -219,7 +244,7 @@ func (s *Source) fill(ctx context.Context, commit string, entries []git.TreeEntr
 // confirmIndex makes sure that git read from the commit what it lists.
 func confirmIndex(ctx context.Context, commit string, repository *git.Repository) error {
 	_, err := repository.Run(ctx, &git.Command{Args: []string{"diff-index", "--cached", "--quiet", commit, "--"}})
-	if failure, ok := errors.AsType[*git.CommandError](err); ok && failure.ExitCode == 1 {
+	if isNo(err) {
 		return fmt.Errorf("commit %s: %w", commit, ErrMalformedCommit)
 	}
 
@@ -566,7 +591,8 @@ func (d abilities) match(mode string, found fs.FileMode) bool {
 // explain says why a checkout failed, as far as womm can find out for itself.
 // Git gives every reason the same exit code and only words tell them apart.
 func (s *Source) explain(ctx context.Context, commit string, err error) error {
-	if isStop(err) {
+	failure, failed := errors.AsType[*git.CommandError](err)
+	if isStop(err) || failed && failure.ExitCode < 0 {
 		return err
 	}
 
@@ -575,7 +601,7 @@ func (s *Source) explain(ctx context.Context, commit string, err error) error {
 		return lost
 	}
 
-	if failure, ok := errors.AsType[*git.CommandError](err); ok {
+	if failed {
 		return fmt.Errorf("%w: %w", ErrCheckout, failure)
 	}
 

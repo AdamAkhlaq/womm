@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io/fs"
 	"maps"
 	"os"
@@ -22,7 +23,7 @@ var errNotMade = errors.New("it is not the folder that womm made")
 
 // headOf is what the file has to be. It names no branch.
 func headOf(commit string) state {
-	content := hashFor(commit)()
+	content := hashFor(commit)
 	_, _ = fmt.Fprintf(content, "blob %d\x00%s\n", len(commit)+1, commit)
 
 	return state{hash: hex.EncodeToString(content.Sum(nil))}
@@ -210,7 +211,7 @@ func (c *Copy) differences(ctx context.Context, top *os.Root) (map[string]string
 	problems := make([]error, len(files))
 
 	// Any hash is as long as those of the repository.
-	states, err := readFiles(ctx, top, files, hashFor(c.written[headFile].hash), func(i int, err error) error {
+	states, err := readFiles(ctx, top, files, func(int) hash.Hash { return hashFor(c.written[headFile].hash) }, func(i int, err error) error {
 		problems[i] = err
 
 		return systemFailure(files[i].Path, err)
