@@ -169,11 +169,20 @@ func TestKeep(t *testing.T) {
 		},
 		{
 			"replaced", "copy: [.env]\nchecks: [{name: unit, run: " + moved + "2\"; mkdir \"$WOMM_ROOT\"'}]", run.ExitFailed,
-			"Kept what is now in the place of the clean copy: " + path + "\n" + until, "", true,
+			"Kept what is now in the place of the clean copy, a folder: " + path + "\n" + until, "", true,
+		},
+		{
+			"moved before the checks", "before: [" + moved + "4\"; exit 1']\nchecks: [{name: unit, run: 'true'}]", run.ExitFailed,
+			"No clean copy was kept: something moved or removed it. womm does not remove one that was moved\n", "", false,
+		},
+		{
+			// No comparison sees this one.
+			"replaced before the checks", "copy: [.env]\nbefore: [" + moved + "5\"; ln -s / \"$WOMM_ROOT\"; exit 1']\nchecks: [{name: unit, run: 'true'}]", run.ExitFailed,
+			"Kept what is now in the place of the clean copy, a link: " + path + "\n" + until, "", true,
 		},
 		{
 			"replaced at the end", "copy: [.env]\nafter: [" + moved + "3\"; mkdir \"$WOMM_ROOT\"']\nchecks: [{name: unit, run: 'true'}]", exitOK,
-			"Kept what is now in the place of the clean copy: " + path + "\n" + until, "womm: warning: the clean copy no longer matched", true,
+			"Kept what is now in the place of the clean copy, a folder: " + path + "\n" + until, "womm: warning: the clean copy no longer matched", true,
 		},
 		{
 			"missing copy file", "copy: [.missing]\nchecks: [{name: unit, run: 'true'}]", exitCouldNotRun,
@@ -211,6 +220,63 @@ func TestKeep(t *testing.T) {
 
 		if _, err := os.Lstat(path); tt.name != "invalid" && (err == nil) != tt.there {
 			t.Errorf("the clean copy: %v", err)
+		}
+	}
+}
+
+func TestKeptWithoutARun(t *testing.T) {
+	t.Parallel()
+
+	folder := t.TempDir()
+
+	place, err := storage.Open(t.TempDir(), &git.Repository{Root: folder, CommonDir: folder})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	path, err := place.CopyPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for i, want := range []string{"womm: no clean copy was kept, because the run ended before its first command.\n", ""} {
+		var stdout, stderr strings.Builder
+
+		(&summary{out: &output{to: &stdout}, subject: &run.Subject{Storage: place}}).kept(&stderr, &run.Outcome{})
+
+		if stdout.Len() > 0 || stderr.String() != want {
+			t.Errorf("%q and %q, want %q", stdout.String(), stderr.String(), want)
+		}
+
+		// The second time, something is left of a copy.
+		if i == 0 {
+			if err := os.Mkdir(path, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
+func TestKeptPath(t *testing.T) {
+	t.Parallel()
+
+	folder := t.TempDir() + "/a\n\tb"
+	shown := strings.NewReplacer("\n", "^J", "\t", "^I").Replace(folder)
+
+	if err := errors.Join(os.Mkdir(folder, 0o700), os.WriteFile(folder+"/file", nil, 0o600)); err != nil {
+		t.Fatal(err)
+	}
+
+	for path, want := range map[string]string{
+		"": "Kept the clean copy: " + shown + "\nThe next", "/file": "Kept what is now in the place of the clean copy, a file: " + shown + "/file\nThe next",
+		"/file/x": "the clean copy, which womm cannot look at: ", "/gone": "No clean copy was kept: ",
+	} {
+		var out strings.Builder
+
+		(&summary{out: &output{to: &out}, subject: &run.Subject{Config: &config.Config{}}}).kept(nil, &run.Outcome{Record: &engine.Record{}, KeptCopy: folder + path})
+
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("%q, want %q", out.String(), want)
 		}
 	}
 }

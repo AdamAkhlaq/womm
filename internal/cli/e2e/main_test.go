@@ -8,10 +8,12 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -29,6 +31,14 @@ func TestMain(m *testing.M) {
 }
 
 func buildAndRun(m *testing.M) int {
+	// Every womm would inherit one that the tests were started without, as with
+	// nohup, and not hear it. Once it is caught, a new program starts with it.
+	for _, each := range []os.Signal{os.Interrupt, syscall.SIGHUP} {
+		if signal.Ignored(each) {
+			signal.Notify(make(chan os.Signal, 1), each)
+		}
+	}
+
 	folder, err := os.MkdirTemp("", "womm-e2e-")
 	if err != nil {
 		_, _ = fmt.Fprintln(os.Stderr, err)
