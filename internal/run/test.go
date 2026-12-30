@@ -193,7 +193,11 @@ func (s *Subject) prepare(ctx context.Context, outcome *Outcome) (*prepared, err
 
 	made.copied = hashed(files)
 
-	return made, hideFromGit(folder.Path(), s.Config.Copy)
+	if err := hideFromGit(folder.Path(), s.Config.Copy); err != nil {
+		return made, err
+	}
+
+	return made, folder.KeepExclude(ctx)
 }
 
 func (s *Subject) reserve() (*ports.Reservation, error) {
