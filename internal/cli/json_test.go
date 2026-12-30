@@ -94,7 +94,7 @@ func TestObject(t *testing.T) {
 		},
 		"failed": {
 			finished{subject: merged, code: 1, outcome: &run.Outcome{
-				RunID: "r1", KeptCopy: folder, Warnings: []error{merged.StaleBase}, Record: &engine.Record{
+				RunID: "r1", Kept: &run.Kept{Path: folder, Is: cleancopy.Same}, Warnings: []error{merged.StaleBase}, Record: &engine.Record{
 					Versions: []engine.Result{result(runlog.Versions(1), engine.Passed, 0)}, Before: []engine.Result{result(runlog.Before(2), engine.TimedOut, -1)},
 					Checks: []engine.Result{killed, {Command: runlog.Check("lint"), State: engine.Blocked, By: runlog.Before(2)}}, After: []engine.Result{result(runlog.After(1), engine.Passed, 0)},
 					Changed: []cleancopy.Change{{Path: "x\n", Kind: cleancopy.Missing}}, ChangedAtEnd: []cleancopy.Change{{Path: "z", Kind: cleancopy.OtherContent}}, Cache: engine.CacheRecord{AskedToRestore: true, NotRestored: "none fits", AskedToSave: true, NotSaved: "it is empty"}, Started: at, Duration: 61500 * time.Millisecond,
@@ -116,25 +116,25 @@ func TestObject(t *testing.T) {
 		},
 		"changed before": {
 			// A file is no clean copy.
-			finished{subject: onBase, code: 1, outcome: &run.Outcome{RunID: "r1", KeptCopy: file, Record: &engine.Record{
+			finished{subject: onBase, code: 1, outcome: &run.Outcome{RunID: "r1", Kept: &run.Kept{Path: file, Is: cleancopy.Other}, Record: &engine.Record{
 				Checks: []engine.Result{{Command: runlog.Check("unit"), State: engine.Unverified}}, Changed: []cleancopy.Change{{Path: "x", Kind: cleancopy.OtherTarget}}, ChangedBefore: true, Started: at, Duration: 61500 * time.Millisecond,
 			}}},
 			`{"version":1,"womm_version":"` + currentVersion() + `","result":"failed","exit_code":1,` + noError + `"run_id":"r1",` + times + exact +
 				`"commands":[{"name":"unit","kind":"check","advisory":false,"state":"unverified","exit_code":null,"signal":null,"signal_name":null,"blocked_by":null,"error":null,"started":null,"duration_ms":null,"has_log":false}],` +
-				strings.NewReplacer(`"changes":[]`, `"changes":[{"path":"x","path_base64":null,"change":"other_target","when":"before_checks","text":"\"x\" leads somewhere else"}]`, `"warnings":[]`, `"warnings":["Kept what is now in the place of the clean copy, a file: `+file+later+`\nIf something moved the clean copy, womm does not remove it where it is now"]`).Replace(nothing),
+				strings.NewReplacer(`"changes":[]`, `"changes":[{"path":"x","path_base64":null,"change":"other_target","when":"before_checks","text":"\"x\" leads somewhere else"}]`, `"warnings":[]`, `"warnings":["In the place of the clean copy there is now a file that womm did not make: `+file+later+`\nIf something moved the clean copy, womm does not remove it where it is now"]`).Replace(nothing),
 		},
 		"copy replaced": {
-			finished{subject: onBase, code: 1, outcome: &run.Outcome{RunID: "r1", KeptCopy: folder, Record: &engine.Record{Changed: lostCopy, Started: at, Duration: 61500 * time.Millisecond}}},
-			`{"version":1,"womm_version":"` + currentVersion() + `","result":"failed","exit_code":1,` + noError + `"run_id":"r1",` + times + exact + `"commands":[],` + strings.NewReplacer(`"changes":[]`, `"changes":[{"path":null,"path_base64":null,"change":"removed_or_replaced","when":"during_checks","text":"`+lostCopy[0].String()+`"}]`, `"warnings":[]`, `"warnings":["Kept what is now in the place of the clean copy, a folder: `+folder+later+`"]`).Replace(nothing),
+			finished{subject: onBase, code: 1, outcome: &run.Outcome{RunID: "r1", Kept: &run.Kept{Path: folder, Is: cleancopy.Other}, Record: &engine.Record{Changed: lostCopy, Started: at, Duration: 61500 * time.Millisecond}}},
+			`{"version":1,"womm_version":"` + currentVersion() + `","result":"failed","exit_code":1,` + noError + `"run_id":"r1",` + times + exact + `"commands":[],` + strings.NewReplacer(`"changes":[]`, `"changes":[{"path":null,"path_base64":null,"change":"removed_or_replaced","when":"during_checks","text":"`+lostCopy[0].String()+`"}]`, `"warnings":[]`, `"warnings":["In the place of the clean copy there is now a folder that womm did not make: `+folder+later+`\nIf something moved the clean copy, womm does not remove it where it is now"]`).Replace(nothing),
 		},
 		"copy moved": {
-			finished{subject: onBase, code: 1, outcome: &run.Outcome{RunID: "r1", KeptCopy: folder + "/gone", Record: &engine.Record{Started: at, Duration: 61500 * time.Millisecond}}},
+			finished{subject: onBase, code: 1, outcome: &run.Outcome{RunID: "r1", Kept: &run.Kept{Path: folder, Is: cleancopy.Gone}, Record: &engine.Record{Started: at, Duration: 61500 * time.Millisecond}}},
 			`{"version":1,"womm_version":"` + currentVersion() + `","result":"failed","exit_code":1,` + noError + `"run_id":"r1",` + times + exact + `"commands":[],` + nothing,
 		},
 		"cannot look at the copy": {
-			finished{subject: onBase, code: 1, outcome: &run.Outcome{RunID: "r1", KeptCopy: file + "/x", Record: &engine.Record{Started: at, Duration: 61500 * time.Millisecond}}},
+			finished{subject: onBase, code: 1, outcome: &run.Outcome{RunID: "r1", Kept: &run.Kept{Path: folder, Err: errors.New("nobody knows whose it is")}, Record: &engine.Record{Started: at, Duration: 61500 * time.Millisecond}}},
 			`{"version":1,"womm_version":"` + currentVersion() + `","result":"failed","exit_code":1,` + noError + `"run_id":"r1",` + times + exact + `"commands":[],` +
-				strings.Replace(nothing, `"warnings":[]`, `"warnings":["womm could not look at the place of the clean copy, `+file+`/x: not a directory"]`, 1),
+				strings.Replace(nothing, `"warnings":[]`, `"warnings":["nobody knows whose it is."]`, 1),
 		},
 		"could not run": {
 			finished{subject: onBase, code: 4, outcome: &run.Outcome{RunID: "r1", Record: &engine.Record{
@@ -205,8 +205,12 @@ func TestObject(t *testing.T) {
 			`"base_unused_reason":"no_base"}`,
 		},
 		"left by an earlier run": {
-			finished{code: 2, outcome: &run.Outcome{Err: errors.New("odd"), KeptCopy: folder}},
+			finished{code: 2, outcome: &run.Outcome{Err: errors.New("odd")}, left: leftBefore(folder)},
 			`"warnings":["something is in the place of the clean copy, a folder: ` + folder + `\nIt can hold ` + "`copy`" + ` files and any secrets`,
+		},
+		"filter that printed": {
+			finished{outcome: &run.Outcome{Warnings: []error{&run.PrintedError{Text: "odd: token\nfailed"}}}},
+			`"warnings":["git or one of its filters printed this while womm made the clean copy, and git reported no failure:\n  odd: token\n  failed"]`,
 		},
 		"cache unusable": {
 			finished{subject: onBase, code: 4, outcome: &run.Outcome{Record: &engine.Record{Cache: engine.CacheRecord{AskedToRestore: true, Unusable: true}}}},
@@ -225,7 +229,7 @@ func TestObject(t *testing.T) {
 			`"setup_cache":{"restored":false,"not_restored_reason":"none yet","saved":true,"not_saved_reason":null}`,
 		},
 		"copy at a path with a line break": {
-			finished{subject: onBase, outcome: &run.Outcome{KeptCopy: broken, Record: &engine.Record{}}},
+			finished{subject: onBase, outcome: &run.Outcome{Kept: &run.Kept{Path: broken, Is: cleancopy.Same}, Record: &engine.Record{}}},
 			`"kept_copy":"` + strings.ReplaceAll(broken, "\n", `\n`) + `"}`,
 		},
 		"invalid": {
@@ -233,9 +237,8 @@ func TestObject(t *testing.T) {
 			`{"version":1,"womm_version":"` + currentVersion() + `","result":"invalid","exit_code":2,"error":"no womm.yml.","marked":false,"not_marked_reason":"no_mark","only":null,` + noRecord + `"warnings":["odd \u001b\u009b\u202e\udb40\udc01<é�."],"kept_copy":null}`,
 		},
 	} {
-		tt.finished.left = &left{}
-		if tt.finished.outcome.KeptCopy != "" {
-			tt.finished.left = leftAt(tt.finished.outcome.KeptCopy, tt.finished.outcome.Record)
+		if tt.finished.left == nil {
+			tt.finished.left = leftOf(tt.finished.outcome.Kept)
 		}
 
 		// Some look at one field only.

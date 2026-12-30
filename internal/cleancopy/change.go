@@ -4,7 +4,7 @@ import "fmt"
 
 // Change is one thing that is not as Create left it.
 type Change struct {
-	// Path is that of the commit, whole and with whatever bytes it has, or .git/HEAD.
+	// Path is that of the commit, whole and with whatever bytes it has, or one in .git.
 	// It is empty for the copy itself.
 	Path string
 	Kind ChangeKind
@@ -40,6 +40,14 @@ const (
 	OtherCommit ChangeKind = "other_commit"
 	// RemovedOrReplaced is for the copy itself alone, and is then the only change.
 	RemovedOrReplaced ChangeKind = "removed_or_replaced"
+	// Added is for a path in .git alone, such as that of a new tag.
+	Added ChangeKind = "added"
+	// OtherIndexEntry means that git's index does not have the path as the commit does:
+	// with other content or another mode, not at all, or although the commit lacks it.
+	OtherIndexEntry ChangeKind = "other_index_entry"
+	// IndexMark means that the index tells git to take no notice of the file on the
+	// disk, as `git update-index --assume-unchanged` and `--skip-worktree` do.
+	IndexMark ChangeKind = "index_mark"
 )
 
 // String is the line that Verify has for the change. The path is quoted there, and
@@ -78,6 +86,12 @@ func (c Change) words() string {
 		return "no longer names the commit that womm tests, so a git command has moved it"
 	case RemovedOrReplaced:
 		return "was removed or replaced"
+	case Added:
+		return "was added, and git can give other answers because of it"
+	case OtherIndexEntry:
+		return "is not in git's index as it is in the commit"
+	case IndexMark:
+		return "is marked in git's index, so that git does not look at the file"
 	default:
 		return "is different: " + string(c.Kind)
 	}

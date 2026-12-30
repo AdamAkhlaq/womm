@@ -46,12 +46,14 @@ These choices add to sections 5, 6 and 7 of the [build plan](../plan.md). None o
 ### Putting away
 
 1. **The ports go first.** Nothing uses them after `after`, their release is immediate, and removing the copy can take long or be stopped.
-2. **Then the clean copy,** unless `Keep` is set and the engine has run. A copy that was never finished is always removed. One that was kept is in the outcome, unless a command moved or deleted it, and the next run removes it.
+2. **Then the clean copy,** unless `Keep` is set and the engine has run. A copy that was never finished is always removed. For one that was kept, `Outcome.Kept` says whether the folder that womm made is still at the path, and the next run removes what is there.
 3. **The lock last, by the caller,** with `Subject.Release`, whatever `Test` returned. `Test` refuses a `Subject` that was released, even if the release failed.
 
 The first two happen also when the engine panics, and the panic goes on to the caller. A failure in either is a warning and changes no exit code.
 
 **The first stop does not stop the removal,** whether it is the end of the context or the closed channel. Only when both have ended does womm leave the rest of the copy. It can hold the `copy` files, and the warning says so. The next run removes it. `cleancopy.Create` removes an unfinished copy of its own whatever has ended.
+
+**The copy that `Create` returned is kept or removed,** and not the one from `Claim`, whose folder `Create` has replaced. Only that one knows which folder womm made. If its removal fails or is stopped, the warning says whose the rest is. If something else is there, it says that the clean copy was moved or removed, and that one that was moved still holds the `copy` files. If `Create` itself failed, womm removes what there is through the claimed one, and says nothing of that kind.
 
 **The same holds for a copy that an earlier run left.** One stop once `Test` has begun lets womm finish removing it, although the run is already over, because it holds the same secrets. After the second stop the rest stays. Whenever something is still there and the run was stopped in either way, that is a warning as well as the error of the run, also when it could not be removed for another reason, since the command does not show why a run was interrupted. This warning always names the `copy` files, as womm does not know what the config of the earlier run was.
 
@@ -107,7 +109,6 @@ After a restore that ended half-way, that changed files of the commit, or after 
 
 ## For the pull requests that follow
 
-- **What an optional filter printed when it failed** is in `Copy.Warning`, but `Test` does not add it to the warnings yet.
 - **Commands of a killed run** can still be alive when the next run makes its copy at the same path, as the note on the [folder of the clean copy](2026-12-28-clean-copy-folder.md) says. Nothing settles that yet, and it has to be settled before a pass or a tick can rest on a run.
 - **The command line** fills `Options`, and prints `Decision.Reason`, `Snapshot.Base`, `StaleBase` and `Snapshot.OwnFiles` in the summary. It quotes `Decision.Base`, says when `requires` was not checked, prints a failed `Release` as a warning, shows `Outcome.Err`, every warning and every `Err` in the record, ends with `Outcome.ExitCode`, and passes all text through `report` in `internal/cli`.
 - **Signals:** the first cancels the context, and the second closes `StopNow`. That channel must not come from the run's own context. A third does nothing more, as the note on the [run command](2026-12-29-run-command.md) decides, although a file system that hangs can hold up even the second.

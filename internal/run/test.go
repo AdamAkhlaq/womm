@@ -58,7 +58,7 @@ func (s *Subject) Test(ctx context.Context, options *TestOptions) *Outcome {
 
 	// Whoever shows the outcome need not show why a run was interrupted.
 	if outcome.oldCopy != nil && errors.Is(err, git.ErrStopped) {
-		outcome.warn(leftWithSecrets(outcome.oldCopy))
+		outcome.warnOfLeft(leftWithSecrets(outcome.oldCopy))
 	}
 
 	outcome.conclude(err)
@@ -80,16 +80,21 @@ func (s *Subject) test(ctx context.Context, options *TestOptions, outcome *Outco
 
 	outcome.copyPath = claimed.Path()
 
+	// Create makes a folder of its own, and only the copy from it knows which one that is.
+	var made *prepared
+
 	defer func() {
 		switch {
+		case made == nil:
+			outcome.warnOfLeft(s.remove(ctx, claimed, false))
 		case !options.Keep || outcome.Record == nil:
-			outcome.warn(s.remove(ctx, claimed))
-		case isThere(claimed.Path()):
-			outcome.KeptCopy = claimed.Path()
+			outcome.warnOfLeft(s.remove(ctx, made.folder, true))
+		default:
+			outcome.Kept = lookAt(made.folder)
 		}
 	}()
 
-	made, err := s.prepare(ctx)
+	made, err = s.prepare(ctx, outcome)
 	if err != nil {
 		return err
 	}
@@ -115,7 +120,7 @@ func (s *Subject) test(ctx context.Context, options *TestOptions, outcome *Outco
 	}
 
 	// This removes the copy that cannot be used.
-	if made, err = s.prepare(ctx); err != nil {
+	if made, err = s.prepare(ctx, outcome); err != nil {
 		return err
 	}
 
@@ -168,8 +173,8 @@ type prepared struct {
 }
 
 // prepare makes the clean copy, with the copy files in it. After an error the caller
-// removes what there is of it.
-func (s *Subject) prepare(ctx context.Context) (*prepared, error) {
+// removes what there is of it, and gets the folder for that if Create had made one.
+func (s *Subject) prepare(ctx context.Context, outcome *Outcome) (*prepared, error) {
 	source := &cleancopy.Source{Git: s.Git, Project: s.Project, Storage: s.Storage, Store: s.Store}
 
 	folder, err := cleancopy.Create(ctx, source, s.Snapshot)
@@ -177,16 +182,18 @@ func (s *Subject) prepare(ctx context.Context) (*prepared, error) {
 		return nil, err
 	}
 
+	outcome.warnOfPrinted(folder.Warning())
+
+	made := &prepared{folder: folder, written: folder.Written}
+
 	files, err := copyfiles.Copy(ctx, s.Project, s.Config.Copy, folder.Path())
 	if err != nil {
-		return nil, err
+		return made, err
 	}
 
-	if err := hideFromGit(folder.Path(), s.Config.Copy); err != nil {
-		return nil, err
-	}
+	made.copied = hashed(files)
 
-	return &prepared{folder: folder, written: folder.Written, copied: hashed(files)}, nil
+	return made, hideFromGit(folder.Path(), s.Config.Copy)
 }
 
 func (s *Subject) reserve() (*ports.Reservation, error) {
@@ -238,17 +245,52 @@ func isThere(path string) bool {
 	return !errors.Is(err, fs.ErrNotExist)
 }
 
-// remove deletes the copy, also after the stop that ended the run.
-func (s *Subject) remove(ctx context.Context, folder *cleancopy.Copy) error {
+// remove deletes the copy, also after the stop that ended the run. The error says whose
+// the rest is, if the copy knows its folder.
+func (s *Subject) remove(ctx context.Context, folder *cleancopy.Copy, known bool) error {
 	removal, cancel := untilSecondStop(ctx, s.stopNow)
 	defer cancel(nil)
 
 	err := folder.Remove(removal)
-	if err != nil && len(s.Config.Copy) > 0 {
+	if err == nil {
+		return nil
+	}
+
+	found := &Kept{Is: cleancopy.Same}
+	if known {
+		found = lookAt(folder)
+	}
+
+	secrets := len(s.Config.Copy) > 0
+
+	switch {
+	case found.Err != nil:
+		err = fmt.Errorf("%w.\nBesides that, %w", err, found.Err)
+	case found.Is != cleancopy.Same:
+		now := "something that womm did not make"
+		if found.Is == cleancopy.Gone {
+			now = "nothing"
+		}
+
+		err = fmt.Errorf("%w.\nIn the place of the clean copy there is now %s, so something moved or removed the copy. womm does not remove one that was moved", err, now)
+		if secrets {
+			err = fmt.Errorf("%w, which still holds the `copy` files. Look for it and delete it", err)
+		}
+
+		return err
+	}
+
+	if secrets {
 		err = leftWithSecrets(err)
 	}
 
 	return err
+}
+
+func lookAt(folder *cleancopy.Copy) *Kept {
+	is, err := folder.Identity()
+
+	return &Kept{Path: folder.Path(), Is: is, Err: err}
 }
 
 func leftWithSecrets(err error) error {
