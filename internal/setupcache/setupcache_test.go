@@ -358,6 +358,12 @@ func TestRecordLimit(t *testing.T) {
 	t.Parallel()
 
 	c, p, _ := saved(t)
+
+	// The number is written out to notice a change of the limit.
+	if c.maxRecord != 64<<20 {
+		t.Errorf("a record may hold %d bytes, want 64 MiB", c.maxRecord)
+	}
+
 	write(t, p.from+"/node_modules/made", p.from+"/packages/a/node_modules/made")
 	c.mustSave(t)
 
