@@ -100,9 +100,10 @@ func (o *observation) confirmContent(ctx context.Context, commit string, reposit
 			different = append(different, entry)
 		}
 
-		// Git may have read an object that was damaged on purpose, which already
-		// held what git would write. It reads this one from start to end.
-		if rules := given[entry.Path]; !right || states[i].hash != entry.Hash && (rules.ident == "set" || !isAuto(&rules)) {
+		// By these rules git can write the right bytes from a wrong object. By all
+		// others, right bytes mean that the object holds the right content.
+		rules := given[entry.Path]
+		if !right || isFile(entry) && carried.isOpaque(&rules) || undoings[i] != nil && (rules.ident == "set" || !isAuto(&rules)) {
 			objects = append(objects, entry)
 		}
 	}

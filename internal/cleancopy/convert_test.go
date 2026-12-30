@@ -461,30 +461,50 @@ func TestWordsForAttributes(t *testing.T) {
 	}
 }
 
-// An object that was made by hand can already hold what git would write, and git
-// then writes the right bytes.
+// Git can write the right bytes from a wrong object, or wrong ones that have the
+// name from the commit.
 func TestObjectHoldsConvertedFile(t *testing.T) {
 	t.Parallel()
 
-	for rule, contents := range map[string][2]string{
-		"a.i text eol=crlf\n": {"a\nb\n", "a\r\nb\r\n"},
-		"a.i ident\n":         {"$Id$ x\n", "$Id: old $ x\n"},
+	const (
+		lf, crlf     = "a\nb\n", "a\r\nb\r\n"
+		native, auto = "[core]\n\teol = crlf\n", "[core]\n\tautocrlf = true\n"
+		swap, upper  = "[filter \"f\"]\n\tsmudge = tr a-z n-za-m\n", "[filter \"f\"]\n\tsmudge = tr a-z A-Z\n"
+	)
+
+	for name, test := range map[string]struct{ rule, settings, right, wrong string }{
+		"already converted":     {"text eol=crlf", "", lf, crlf},
+		"ident written out":     {"ident", "", "$Id$ x\n", "$Id: old $ x\n"},
+		"filter undoes it":      {"filter=f", swap, lf, "n\no\n"},
+		"filter does it":        {"filter=f", upper, "NOP\n", "nop\n"},
+		"text eol=crlf":         {"text eol=crlf", "", crlf, lf},
+		"eol=crlf":              {"eol=crlf", "", crlf, "a\nb\r\n"},
+		"text, core.eol":        {"text", native, crlf, lf},
+		"crlf, core.autocrlf":   {"crlf", auto, crlf, "a\nb\r\n"},
+		"ident, text, eol=crlf": {"ident text eol=crlf", "", crlf, lf},
 	} {
-		repo, commit := committed(t, map[string]string{".gitattributes": rule, "a.i": contents[0]})
-		source := sourceOf(t, repo)
-		tested := exact(t, source, commit)
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-		var packed bytes.Buffer
+			repo, commit := committed(t, map[string]string{".gitattributes": "a.i " + test.rule + "\n", "a.i": test.right})
+			configure(t, repo, test.settings)
 
-		writer := zlib.NewWriter(&packed)
-		_, err := fmt.Fprintf(writer, "blob %d\x00%s", len(contents[0]), contents[1])
-		must(t, err, writer.Close())
+			source := sourceOf(t, repo)
+			tested := exact(t, source, commit)
 
-		object := objectFile(repo, commit+":a.i")
-		must(t, os.Remove(object))
-		write(t, object, packed.String())
+			var packed bytes.Buffer
 
-		assertSays(t, refused(t, source, tested, ErrDamaged), `"a.i"`)
+			// The size is that of the right content.
+			writer := zlib.NewWriter(&packed)
+			_, err := fmt.Fprintf(writer, "blob %d\x00%s", len(test.right), test.wrong)
+			must(t, err, writer.Close())
+
+			object := objectFile(repo, commit+":a.i")
+			must(t, os.Remove(object))
+			write(t, object, packed.String())
+
+			assertSays(t, refused(t, source, tested, ErrDamaged), `"a.i"`)
+		})
 	}
 }
 
@@ -498,6 +518,13 @@ func TestCrashIsTold(t *testing.T) {
 	}
 
 	killed := &git.CommandError{Args: []string{"some-command"}, ExitCode: -1, Stderr: "the reason"}
+
+	// The project has lost this commit, but that is not why git crashed.
+	source := sourceOf(t, sample(t))
+	if err := source.explain(t.Context(), strings.Repeat("1", len(plain.commit)), killed); !errors.Is(err, error(killed)) {
+		t.Errorf("explain = %v, want %v", err, killed)
+	}
+
 	err := stopped(t.Context(), fmt.Errorf("advice about the disk: %w", killed))
 	assertSays(t, err, "git some-command: ", "a newer one may work", "the reason")
 
