@@ -25,6 +25,7 @@ A `versions` command could change a file of the commit, setup could build from t
 - **In the summary** the `versions` commands have passed, everything after them was "not started, because files changed or could not be compared", and the verdict says the same of everything after the `versions` commands.
 - **In `--json`** `result` is `could_not_run` and the state of all that did not start is `unverified`. `changes` stays empty, because it is for changes that count against the project.
 - **`engine.Record.Err`** is an `ErrTouched`. After a stop during the comparison the run is interrupted, with exit code 130, whatever the comparison found.
+- **`engine.Record.Touched`** has the same as data: the changed files of the commit as entries, or the path of the `copy` file in a field of its own. A `copy` file is not of the commit, and womm says only that it differs and not how, so it is no entry. The advice about a copy that was moved is given for what stands there, and not for what the text says.
 
 ## A changed file after a restore
 

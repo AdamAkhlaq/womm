@@ -292,5 +292,10 @@ func (s *Subject) checkSupported(ctx context.Context) error {
 		return err
 	}
 
-	return unsupported.Check(ctx, s.Git.Bare(path), s.Snapshot.Commit)
+	err = unsupported.Check(ctx, s.Git.Bare(path), s.Snapshot.Commit)
+	if found, ok := errors.AsType[*unsupported.ContentError](err); ok && s.Snapshot.Kind == snapshot.WorkInProgress {
+		found.Commit = ""
+	}
+
+	return err
 }

@@ -351,7 +351,7 @@ func notices(subject *run.Subject, outcome *run.Outcome) []notice {
 	}
 
 	if record.Err != nil {
-		add(problem, "%s", sentence(afterVersions(record.Err, subject)))
+		add(problem, "%s", sentence(problemOf(record, subject)))
 	}
 
 	if record.Warning != nil {
@@ -360,7 +360,7 @@ func notices(subject *run.Subject, outcome *run.Outcome) []notice {
 
 	if len(record.ChangedAtEnd) > 0 {
 		text := fmt.Sprintf("the clean copy no longer matched %s after the last check had passed. It changes no result, but look at what the `after` commands and anything left running do:\n  %s\n%s",
-			source(subject), strings.Join(record.ChangedAtEnd, "\n  "), adviceOnLoss(record.ChangedAtEnd, subject.Config))
+			source(subject), indented(record.ChangedAtEnd), adviceOnLoss(record.ChangedAtEnd, subject.Config))
 		add(warning, "%s", strings.TrimSuffix(text, "\n"))
 	}
 

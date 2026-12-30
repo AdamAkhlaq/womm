@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 
+	"github.com/AdamAkhlaq/womm/internal/engine"
 	"github.com/AdamAkhlaq/womm/internal/fingerprint"
 	"github.com/AdamAkhlaq/womm/internal/runenv"
 )
@@ -38,7 +39,7 @@ func Prepared(ctx context.Context, s *Subject, files fingerprint.Files) (fingerp
 // Untouched prepares a clean copy. It returns its path and what the engine asks after the
 // versions commands. After spoil, the copy files cannot be compared, also not by root,
 // because no system takes such a name.
-func Untouched(ctx context.Context, s *Subject) (path string, ask func(context.Context) ([]string, error), spoil func(), err error) {
+func Untouched(ctx context.Context, s *Subject) (path string, ask func(context.Context) (engine.Touched, error), spoil func(), err error) {
 	made, err := s.prepare(ctx)
 	if err != nil {
 		return "", nil, nil, err
