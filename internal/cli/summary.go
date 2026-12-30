@@ -38,9 +38,10 @@ func (s *summary) print(format string, args ...any) {
 func (s *summary) verdict(record *engine.Record, code int) {
 	took := duration(record.Duration)
 	total, missing, advisory := 0, names{}, names{}
+	selected, partial := record.Selected(), len(record.Only) > 0
 
-	for i := range record.Checks {
-		result := &record.Checks[i]
+	for i := range selected {
+		result := &selected[i]
 		if !result.Advisory {
 			total++
 		}
@@ -54,9 +55,11 @@ func (s *summary) verdict(record *engine.Record, code int) {
 		}
 	}
 
-	checks := fmt.Sprintf("%d checks", total)
-	if total == 1 {
-		checks = "1 check"
+	checks, left, praise := count(total, "check"), "", "LGTM  "
+	if partial {
+		// Nobody may take this for a pass of the project.
+		checks, praise = count(total, "selected check"), ""
+		left = fmt.Sprintf(", %d not selected", len(record.Checks)-len(selected))
 	}
 
 	// These run in order, so the first that did not pass is why the rest did not run.
@@ -68,23 +71,40 @@ func (s *summary) verdict(record *engine.Record, code int) {
 	switch {
 	case code == exitInterrupted:
 		s.print("Stopped after %s, so no result counts\n", took)
+	case code == run.ExitPassed && total == 0:
+		s.print("Only advisory checks ran, in %s%s\n", took, left)
 	case code == run.ExitPassed && !s.subject.Snapshot.OwnFiles:
-		s.print("LGTM  %s passed in %s, for the merge result\n", checks, took)
+		s.print("%s%s passed in %s, for the merge result%s\n", praise, checks, took, left)
 	case code == run.ExitPassed:
-		s.print("LGTM  %s passed in %s\n", checks, took)
+		s.print("%s%s passed in %s%s\n", praise, checks, took, left)
 	case stopper >= 0:
 		s.print("%s did not pass, so no check was started, after %s\n", label(first[stopper].Command), took)
 	case code != run.ExitFailed:
 		s.print("womm could not find out whether the checks pass\n")
+	case total == 0:
+		s.print("Files changed in the clean copy, so the selected checks do not count, after %s%s\n", took, left)
 	default:
-		s.print("%d of %s did not pass, after %s: %s\n", len(missing), checks, took, missing)
+		s.print("%d of %s did not pass, after %s: %s%s\n", len(missing), checks, took, missing, left)
 	}
 
 	if len(advisory) > 0 && code != exitInterrupted {
 		s.print("Advisory only: %s did not pass\n", advisory)
 	}
 
-	s.print("Not marked: --no-mark was given\n")
+	reason := "--no-mark"
+	if partial {
+		reason = "--only"
+	}
+
+	s.print("Not marked: %s was given\n", reason)
+}
+
+func count(number int, what string) string {
+	if number != 1 {
+		what += "s"
+	}
+
+	return fmt.Sprintf("%d %s", number, what)
 }
 
 // kept says what is left at the path of the clean copy. After a run it is part of
