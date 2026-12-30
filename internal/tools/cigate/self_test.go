@@ -81,6 +81,7 @@ func TestCheckSelfFindsEachWeakness(t *testing.T) {
 	tests := []struct {
 		name, file, old, replacement, want string
 	}{
+		{"not a workflow", gateFile, "\njobs:\n", "\njobs: [\n", "cannot be read"},
 		{"no job", gateFile, job, "  other:\n", "has no job called self"},
 		{"another branch", gateFile, checkout, checkout + "          ref: main\n", steps},
 		{"another repository", gateFile, checkout, checkout + "          repository: someone/womm\n", steps},
