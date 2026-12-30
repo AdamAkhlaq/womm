@@ -64,6 +64,20 @@ An error means the worst, and a harmless problem has to be named as one. A calle
 
 **Progress** tells setup as `Restoring` before a restore, and as `Saving` before a save. Its last result comes when the save is over.
 
+## A partial run
+
+Added on 30 December 2026. `Input.Only` names the checks that `womm --only` was given. They and every check that they need, directly or not, are selected. All other steps run as in a full run.
+
+- **The selection is made before anything runs,** and not between `versions` and setup, where this note first put it together with reuse. It depends on nothing that a command prints. If it were made later, a run whose `versions` command failed or that was stopped early would have a record that looks like that of a full run, with every check "blocked".
+- **A check that is left out is "not selected"** from the start to the end. It is not started, has no log and is never told as progress. The checks that are selected keep their order and run as many at once as in a full run.
+- **`Record.Only` says that a run was partial,** with the names that were given. It is set also when every check was selected, because the user did not ask for the whole project then either. Whatever reads a record, such as the store of passes or marking, asks `len(record.Only) > 0`.
+- **A partial run never comes to `RunPassed`.** Its verdict is `SelectedPassed`, with exit code 0. So code that marks on `RunPassed` cannot mark a partial run by forgetting to ask. A record with a check that is "not selected" and without `Only` contradicts itself, and its verdict is `CouldNotRun`.
+- **Every other verdict** is reached as in a full run, from the selected checks alone.
+- **If only advisory checks are selected,** none can fail the run, as always. But no blocking check is there to show that files changed, so any change fails the run, also one that the advisory check made. And if such a check could not be started, the exit code is 4 and not 0.
+- **The setup cache** is used as in a full run, and either may restore what the other saved. A partial run saves nothing that is less certain, because setup, the verification after it and the save all come before the first check.
+- **The passes of the selected checks** will be saved in milestone 3, as the plan says. Nothing saves one yet.
+- **A name that no check has** is refused by `internal/run`. Should one reach the engine all the same, nothing runs, and `Record.Err` says so.
+
 ## What is kept
 
 - **Of a `versions` command's output, its SHA-256.** That is bounded and exact. A text cut short could make two outputs look the same, and the whole text is in the log. The log has no size limit, so the hashing ends when the run is stopped. If the log cannot be read, the command has failed.
@@ -76,4 +90,4 @@ An error means the worst, and a harmless problem has to be named as one. A calle
 - **Passes** are saved after the last look for an interruption, and not where a check settles, because that look can still take the pass away.
 - **For milestone 3,** the record should also say whether a check's own verification was clean. An advisory check that exited with code 3, and one that did so after changing files, now both read "failed".
 - **Signals:** the first cancels the context, and the second closes `StopNow`. `Verify` hears only the first. The summary and `womm --json` read the `Record`.
-- **Planning,** and with it `--only` and reuse, goes between `versions` and setup, as a function in `Input` that is given the hashes. It adds the states "reused" and "not selected".
+- **Reuse of passes** goes between `versions` and setup, as a function in `Input` that is given the hashes. It adds the state "reused", and is asked only about the checks that are still "not started", so never about one that is "not selected". Nothing of what a [partial run](#a-partial-run) is has to change for that.

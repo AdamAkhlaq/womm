@@ -48,6 +48,7 @@ func TestConclude(t *testing.T) {
 		"nothing ran":                     {want: 4},
 		"passed":                          {outcome: Outcome{Record: passed()}, want: 0},
 		"passed, with warnings":           {outcome: Outcome{Record: passed(), Warnings: []error{other}}, want: 0},
+		"passed, of those selected":       {outcome: Outcome{Record: &engine.Record{Only: []string{"unit"}, Checks: passed().Checks}}, want: 0},
 		"failed":                          {outcome: Outcome{Record: failed}, want: 1},
 		"could not run":                   {outcome: Outcome{Record: &engine.Record{}}, want: 4},
 		"interrupted":                     {outcome: Outcome{Record: interrupted}, want: 130},

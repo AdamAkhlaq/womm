@@ -41,6 +41,10 @@ type Input struct {
 	// uses_git are told.
 	Commit string
 	Logs   runlog.Run
+	// Only, if not empty, names checks of Config. Then only they and every check that
+	// they need, directly or not, are run. The others are NotSelected from the start,
+	// and the run never comes to RunPassed. If Config lacks one, nothing runs.
+	Only []string
 	// Verify compares the tracked files in Root with what was prepared, and returns
 	// a line for each that has changed. A list without lines, nil or not, means that
 	// none has. An error means that it could not find out. Calls never overlap. It
@@ -116,6 +120,10 @@ func newRun(in *Input, execute func(context.Context, command.Command) command.Re
 		record.Checks[i].Advisory = in.Config.Checks[i].Advisory
 	}
 
+	if len(in.Only) > 0 {
+		record.selectOnly(in.Config.Checks, in.Only)
+	}
+
 	return &run{Input: in, execute: execute, record: record, env: in.Env.Variables()}
 }
 
@@ -130,6 +138,9 @@ func results(count int, name func(n int) runlog.Command) []Result {
 
 func (r *run) run(ctx context.Context) *Record {
 	record := r.record
+	if record.Err != nil {
+		return record
+	}
 
 	begun := r.prepare(ctx) && !r.interrupted(ctx)
 	if begun && r.inOrder(ctx, record.Before, r.Config.Before, nil) {
@@ -327,15 +338,14 @@ func (r *run) keepOutput(ctx context.Context, result *Result) {
 
 // checks runs the checks. Verify has just found every file as it was.
 func (r *run) checks(ctx context.Context) {
-	checks, results := r.Config.Checks, r.record.Checks
-	tasks := make([]schedule.Task, len(checks))
+	results := r.record.Checks
+	tasks := make([]schedule.Task, 0, len(results))
+	index := func(name string) int { return indexOf(r.Config.Checks, name) }
 
-	for i := range checks {
-		tasks[i] = schedule.Task{Name: checks[i].Name, Needs: checks[i].Needs}
-	}
-
-	index := func(name string) int {
-		return slices.IndexFunc(checks, func(check config.Check) bool { return check.Name == name })
+	for i := range results {
+		if check := &r.Config.Checks[i]; results[i].State != NotSelected {
+			tasks = append(tasks, schedule.Task{Name: check.Name, Needs: check.Needs})
+		}
 	}
 
 	parallel := defaultParallel(runtime.NumCPU())
@@ -351,21 +361,32 @@ func (r *run) checks(ctx context.Context) {
 		r.record.Err, r.Progress = errors.Join(r.record.Err, err), nil
 	}
 
-	for i := range outcomes {
-		first := i
-		for outcomes[first].State == schedule.Blocked {
-			first = index(outcomes[first].Need)
-		}
+	needs := make(map[string]string, len(outcomes))
 
-		switch {
-		case first == i:
-		case results[first].State == Interrupted:
-			// What the need would have come to is not known.
-			results[i].State = Interrupted
-		default:
-			results[i].State, results[i].By = Blocked, runlog.Check(outcomes[i].Need)
+	for _, outcome := range outcomes {
+		if outcome.State == schedule.Blocked {
+			needs[outcome.Name] = outcome.Need
 		}
 	}
+
+	for name, need := range needs {
+		first := need
+		for needs[first] != "" {
+			first = needs[first]
+		}
+
+		result := &results[index(name)]
+		if results[index(first)].State == Interrupted {
+			// What the need would have come to is not known.
+			result.State = Interrupted
+		} else {
+			result.State, result.By = Blocked, runlog.Check(need)
+		}
+	}
+}
+
+func indexOf(checks []config.Check, name string) int {
+	return slices.IndexFunc(checks, func(check config.Check) bool { return check.Name == name })
 }
 
 func defaultParallel(cores int) int { return max(cores/2, 1) }
