@@ -43,10 +43,11 @@ The plan gives a record seven hashes: files, definition, setup, environment, cop
 
 None of these has a place in the input. A test holds the whole list of what has one.
 
-- **The name of the check.** The plan does not list it. No command is told it, so two checks that are equal in everything above do the same thing, and a check that is only renamed can keep its result. Two checks of a project therefore share a fingerprint only when all of that is equal. A record has the name beside the fingerprint, and the store must use both, as said below.
+- **The name of the check.** The plan does not list it. No command is told it, so two checks that are equal in everything above do the same thing, and a check that is only renamed can keep its result. Two checks of a project therefore share a fingerprint only when all of that is equal, and are then the same check under two names. The name is in the record for people to read, and never used to find a pass, as said below.
 - **`advisory`,** as the plan says. The result of a check is the same either way.
 - **`env.inherit_untracked`, the repository's name and location, and the bytes of `womm.yml`,** as the plan says. `womm.yml` counts as a file only for a check that lists it by name.
 - **`max_age` and `parallel`.** The age of a pass is looked at when it is used. How many checks run at once can matter to a check that disturbs another one, but the plan does not list it.
+- **The variables that womm always passes, and the `umask`.** They are `PATH`, `HOME`, `USER`, `SHELL`, `TERM`, `TMPDIR`, `LANG`, those that start with `LC_`, and womm's own, such as `WOMM_ROOT`, the run id and the port numbers. The setup note says the same for a setup. A check can depend on them all the same: another `LC_ALL` can change the order in which `sort` puts lines, and a pass from before is still used.
 
 A setting that is added to a check or to the top of the config makes a test fail until somebody decides whether it counts.
 
@@ -60,8 +61,8 @@ It stays 2. The rule is to raise it when the same input gives other bytes, or wh
 
 ## What the pull requests that follow owe
 
-- **The store finds a pass by the name of the check and its fingerprint together.** With the fingerprint alone, a check that is about to run would delete the pass of another one that is equal to it.
-- **A record must say whether the check passed.** The plan records the result of an advisory check whatever its exit code, and `advisory` is not in the fingerprint. So once a check is no longer advisory, or when a blocking check has the same definition and name as an advisory one had, the store finds the failed result under the right fingerprint. It must never count as a pass.
+- **The store keys a pass by the fingerprint alone.** Two checks with one fingerprint are the same check under two names, because everything that their commands see and that counts is equal. So one may use the pass of the other, and a check that is about to run deletes the pass of its fingerprint, whatever name saved it, as section 8 of the plan says. With the name in the key there would be a false pass: `a` passes, is renamed to `b`, runs and fails, and only the pass of `b` is deleted. Renamed back to `a`, it would find its old pass.
+- **A record must say whether the check passed.** The plan records the result of an advisory check whatever its exit code, and `advisory` is not in the fingerprint. So once a check is no longer advisory, or when a blocking check is equal to an advisory one in everything that counts, the store finds the failed result under the right fingerprint. It must never count as a pass.
 - **A reader refuses a record in which any of the eight fingerprints is zero,** and reads each record into a new variable. The setup note says why.
 - **The caller makes the checks in the order of their needs,** since each needs the fingerprints of the others.
 - **The files of a check** are gathered like those of a setup. For a check without `files` they are all those of the snapshot but `womm.yml`, and `Select` is not called.
@@ -69,9 +70,10 @@ It stays 2. The rule is to raise it when the same input gives other bytes, or wh
 
 ## Still open
 
-These change what a tick means and are for the maintainer to decide.
+These change what a tick means and are for the maintainer to decide. Each is a way to a reused pass that should not be.
 
-- **Filters and settings outside the repository.** What they do to a listed file counts, as said above. The settings themselves do not. So a check that calls git gets another answer after a change in `~/.gitconfig`, and its old pass is still used.
+- **Git settings that are in no commit, also those in the project's `.git`.** They can be in the project's own `.git/config` and `.git/info/attributes`, both of which reach the clean copy, or in the user's git config, aliases included. What they do to a listed file on the disk counts, as said above. The settings themselves do not. So a check that calls git can get another answer after one of them has changed, and its old pass is still used.
+- **A shallow clone.** The commit of a check with `uses_git` does not fix how much of the history the clean copy shows. In a clone made with `--depth 1`, `git rev-list --count HEAD` gave 1, and after `git fetch --unshallow` it gave 3 at the same commit. A pass of a check that looks at the history is still used after that.
 - **Settings of tools below `HOME`,** such as `~/.npmrc`. The commands get the real `HOME`, and nothing below it counts.
 
 One question is left to the pull request that gathers the input. A project can have `setup.files: ['!a']` without a `setup.cache`. It selects nothing, so there is no setup fingerprint, and then no check has one either. `NoSetup` would be wrong for it. Without a fingerprint no pass can be saved or used, which is safe, but it has to be said to the user.
