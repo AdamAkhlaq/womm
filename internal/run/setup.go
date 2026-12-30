@@ -203,11 +203,23 @@ func setupInput(settings *config.Config, files fingerprint.Files, versions []eng
 
 // commonInput has what counts for setup and for every check alike.
 func commonInput(settings *config.Config, versions []engine.Result, env *runenv.Environment, copied []copiedFile) (*fingerprint.CheckInput, error) {
-	if len(versions) != len(settings.Versions) {
-		return nil, fmt.Errorf("womm has the output of %d `versions` commands, and womm.yml has %d. This is a fault in womm, so please report it at https://github.com/AdamAkhlaq/womm/issues", len(versions), len(settings.Versions))
+	set, inherited := env.Counted()
+
+	// One too few would leave out something that a result depends on.
+	for _, count := range []struct {
+		what          string
+		found, listed int
+	}{
+		{"the output of %d `versions` commands", len(versions), len(settings.Versions)},
+		{"the values of %d variables of `env.set`", len(set), len(settings.Env.Set)},
+		{"the values of %d variables of `env.inherit`", len(inherited), len(settings.Env.Inherit)},
+		{"the content of %d `copy` files", len(copied), len(settings.Copy)},
+	} {
+		if count.found != count.listed {
+			return nil, fmt.Errorf("womm has "+count.what+", and womm.yml has %d. This is a fault in womm, so please report it at https://github.com/AdamAkhlaq/womm/issues", count.found, count.listed)
+		}
 	}
 
-	set, inherited := env.Counted()
 	input := &fingerprint.CheckInput{
 		Machine:     fingerprint.Machine{OS: runtime.GOOS, Arch: runtime.GOARCH},
 		Environment: fingerprint.Environment{Set: counted(set), Inherited: counted(inherited)},

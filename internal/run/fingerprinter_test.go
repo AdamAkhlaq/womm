@@ -122,12 +122,33 @@ func TestFingerprinter(t *testing.T) {
 		"its own files": {versions: passed, change: func(f *fingerprinter) {
 			f.leave(t, "bin/install")
 			f.leave(t, "a.env")
+			f.subject.Config.Copy = []string{"a.env"}
 			f.made.copied = []copiedFile{{Path: "a.env", Content: fingerprint.ContentOf(nil)}}
 		}},
 		"no way to tell": {versions: passed, none: "a b c", want: "womm could not find out whether anything else was", change: func(f *fingerprinter) {
 			if err := os.RemoveAll(f.made.folder.Path()); err != nil {
 				t.Fatal(err)
 			}
+		}},
+		"a missing copy file": {versions: passed, none: "a b c", want: "the content of 0 `copy` files, and womm.yml has 1", change: func(f *fingerprinter) {
+			f.subject.Config.Copy = []string{"a.env"}
+		}},
+		"a copy file too many": {versions: passed, none: "a b c", want: "the content of 1 `copy` files, and womm.yml has 0", change: func(f *fingerprinter) {
+			f.made.copied = make([]copiedFile, 1)
+		}},
+		"a missing value": {versions: passed, none: "a b c", want: "the values of 0 variables of `env.set`, and womm.yml has 1", change: func(f *fingerprinter) {
+			f.subject.Config.Env.Set = map[string]string{"CI": "1"}
+		}},
+		"a missing variable": {versions: passed, none: "a b c", want: "the values of 0 variables of `env.inherit`, and womm.yml has 1", change: func(f *fingerprinter) {
+			f.subject.Config.Env.Inherit = []string{"REGION"}
+		}},
+		"a commit of another kind": {versions: passed, none: "a b", want: "hashes of two kinds", change: func(f *fingerprinter) {
+			f.subject.Config.Checks[1].UsesGit = true
+			f.subject.Snapshot.Commit = strings.Repeat("1", 64)
+		}},
+		"a commit of the same kind": {versions: passed, change: func(f *fingerprinter) {
+			f.subject.Config.Checks[1].UsesGit = true
+			f.subject.Snapshot.Commit = strings.Repeat("1", 40)
 		}},
 		"a stop":         {change: func(*fingerprinter) {}, versions: passed, stopped: true, none: "a b c", want: "womm was stopped"},
 		"no list of git": {change: func(f *fingerprinter) { f.subject.entries, f.subject.Store = nil, &snapshot.Store{} }, versions: passed, none: "a b c", want: snapshot.ErrNotFullHash.Error()},
