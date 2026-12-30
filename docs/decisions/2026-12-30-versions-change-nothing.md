@@ -10,22 +10,26 @@ A `versions` command could change a file of the commit, setup could build from t
 
 ## What womm does
 
-- **When every `versions` command has passed, and before anything else runs, womm compares the files of the commit and the `copy` files with what it made.** If one differs, or cannot be compared, the run ends. Nothing else runs, and that includes `after`, because `before` has not begun.
+- **When every `versions` command has passed, and before anything else runs, womm compares the files of the commit, the `copy` files and what git keeps in the clean copy with what it made.** If one differs, or cannot be compared, the run ends. Nothing else runs, and that includes `after`, because `before` has not begun.
 - **The exit code is 4** and not 1. Like a `versions` command that fails, this says nothing about whether the project's checks pass.
 - **With and without a cache,** and again when the commands run a second time because a cache could not be used. The cache stays as it is, because nothing has been restored from it yet.
 - **Without a `versions` command there is nothing to compare,** and womm does not.
 - **The files of the commit come first.** If any of them differs, the `copy` files are not looked at, because the run ends anyway. Of the `copy` files only the first that differs is named. A `copy` file differs in its content, in whether its owner can run it, or because something else has its place or that of a folder above it.
+- **What git keeps in the clean copy comes last,** if neither of the two differs. That is its index, HEAD, references, settings and whatever else in `.git` it answers by, as the note on [what git keeps in the clean copy](2026-12-30-clean-copy-git-state.md) says. A setup could otherwise build from what `git show :path` or `git describe` says after a `versions` command has staged a file or made a tag, and with `setup.cache` later runs would restore that.
+  - **Refused are** `git add` of a changed file, `git config` with a value, `git tag` with a name, `git stash`, `git reset`, `git lfs track`, `git update-ref` and others that write there. `git reset` is refused also if it moves nothing, because it leaves `ORIG_HEAD`.
+  - **Fine are** `git status`, `git describe`, `git rev-parse`, `git log`, `git diff`, `git gc` and `git lfs version`. Only in a shallow clone with other branches is `git gc` a change.
+  - **womm's own list of the `copy` files** in `.git/info/exclude` is no change, because `KeepExclude` is called after it is written.
 - **A folder of the clean copy that was moved or replaced** is such a change. womm removes only what is at the copy's own path, so the message then says that the copy that was moved still holds the `copy` files.
 
 **Something that is left behind,** such as a folder that a tool makes when it is asked for its version, does not end the run. womm made nothing there that could have changed. The checks run, and no setup is restored or saved, as [before](2026-12-29-what-a-run-tests.md#the-setup-cache).
 
 ## What is shown
 
-- **On standard error** and in `error` of `--json`: that the clean copy was no longer as womm had made it, which files differ and how, and that the `versions` command has to be corrected. womm cannot tell which one it was if there are several.
+- **On standard error** and in `error` of `--json`: that the clean copy was no longer as womm had made it, what differs and how, and that the `versions` command has to be corrected. What git keeps is named by its path in `.git`, or by that of the file in the index. womm cannot tell which one it was if there are several.
 - **In the summary** the `versions` commands have passed, everything after them was "not started, because files changed or could not be compared", and the verdict says the same of everything after the `versions` commands.
 - **In `--json`** `result` is `could_not_run` and the state of all that did not start is `unverified`. `changes` stays empty, because it is for changes that count against the project.
 - **`engine.Record.Err`** is an `ErrTouched`. After a stop during the comparison the run is interrupted, with exit code 130, whatever the comparison found.
-- **`engine.Record.Touched`** has the same as data: the changed files of the commit as entries, or the path of the `copy` file in a field of its own. A `copy` file is not of the commit, and womm says only that it differs and not how, so it is no entry. The advice about a copy that was moved is given for what stands there, and not for what the text says.
+- **`engine.Record.Touched`** has the same as data: what changed in the files of the commit or in what git keeps, as entries, or the path of the `copy` file in a field of its own. A `copy` file is not of the commit, and womm says only that it differs and not how, so it is no entry. The advice about a copy that was moved is given for what stands there, and not for what the text says.
 
 ## A changed file after a restore
 
@@ -35,11 +39,13 @@ The files are now compared just before a restore if there is any `versions` comm
 
 One more reading of every tracked file and every `copy` file, in each run with a `versions` command. On Linux, with 50,000 files of about 2 KB and one `versions` command, the median of seven runs went from 0.64 to 0.91 seconds. Without a `versions` command there was no difference.
 
+The look at what git keeps comes once per run, after that reading. With the same number of files the median of nine was 70 milliseconds, where the comparison of the files beside it took 427. In whole runs of about 5.6 seconds on that machine it did not show.
+
 A stop ends the comparison of the tracked files at once. The `copy` files are read to their end first, as before a save, because they are few and small in almost every project.
 
 ## What stays open
 
-- **Changes inside `.git`** of the clean copy are not seen, but for HEAD, which must still name the commit. So a false pass is still possible, and can still be saved: a `versions` command changes only the index or adds a tag, and setup builds from what `git show :path` or `git describe` then says. With `setup.cache`, later runs restore the result, although nothing is changed any more.
+- **Some of what is in `.git`** is not compared, because git does not answer by it, or only if somebody forges it: what git remembers of a conflict that was resolved, new objects, and an object or an index that was written by hand to contradict itself. The note on [what git keeps in the clean copy](2026-12-30-clean-copy-git-state.md#what-is-left-out) has the list.
 - **A process that left its process group** can outlive the `versions` command that started it. It can change a file after the comparison, while setup reads it, and put it back before the next one. Nothing notices, and what setup made of it is saved too.
 - **Changes outside the clean copy** are not seen, such as in the home folder or in a tool's own cache. Nor are they after any other command.
 - **What a `versions` command does and undoes itself** cannot be seen, and changes nothing for what follows.

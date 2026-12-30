@@ -669,8 +669,11 @@ func TestUntouched(t *testing.T) {
 		{"mv config/secret.env config/real && ln -s real config/secret.env", copyChanged},
 		{"rm config/secret.env && mkdir config/secret.env", copyChanged},
 		{"echo > config/new; echo > new", ""},
+		{"git update-ref refs/new HEAD", `".git/refs/new" was added, and git can give other answers because of it`},
+		{"git update-ref refs/new HEAD; echo more >> config/secret.env", copyChanged},
+		{"git rm -q --cached lock", `"lock" is not in git's index as it is in the commit`},
 	} {
-		restore := "rm -rf lock real new config && mkdir config && printf 'one\\n' > lock && printf 'one\\n' > config/tracked && printf " + secret + " > config/secret.env"
+		restore := "git update-ref -d refs/new; git read-tree HEAD; rm -rf lock real new config && mkdir config && printf 'one\\n' > lock && printf 'one\\n' > config/tracked && printf " + secret + " > config/secret.env"
 
 		for _, step := range []struct{ command, want string }{{tt.change, tt.want}, {restore, ""}} {
 			cmd := exec.CommandContext(t.Context(), "sh", "-c", step.command) //nolint:gosec // The commands are those above.
@@ -690,6 +693,26 @@ func TestUntouched(t *testing.T) {
 			if got != step.want || err != nil {
 				t.Errorf("%s, then %s: %q, %v, want %q", tt.change, step.command, got, err, step.want)
 			}
+		}
+	}
+
+	index := filepath.Join(top, ".git", "index")
+
+	good, unread := os.ReadFile(index) //nolint:gosec // The path is in the clean copy.
+	if unread != nil {
+		t.Fatal(unread)
+	}
+
+	for _, tt := range []struct {
+		content []byte
+		want    string
+	}{{[]byte("no index"), "could not compare git's index"}, {good, ""}} {
+		if err := os.WriteFile(index, tt.content, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if changed, err := untouched(t.Context()); (err != nil) != (tt.want != "") || !strings.Contains(fmt.Sprint(err), tt.want) || len(changed.Changes) > 0 {
+			t.Errorf("an index of %d bytes: %+v, %v, want %q", len(tt.content), changed, err, tt.want)
 		}
 	}
 
