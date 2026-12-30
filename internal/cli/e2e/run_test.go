@@ -241,8 +241,11 @@ type printed struct {
 	Result, Error string
 	ExitCode      int    `json:"exit_code"`
 	KeptCopy      string `json:"kept_copy"`
-	Tested        struct{ Commit string }
-	Commands      []struct{ Kind, Name, State string }
+	Tested        struct {
+		Commit string
+		Base   string `json:"base_commit"`
+	}
+	Commands []struct{ Kind, Name, State string }
 }
 
 // object returns what --json printed, which has to be all of the output.
@@ -298,7 +301,7 @@ func TestJSON(t *testing.T) {
 			t.Errorf("exit code %d and the object %v", got.code, object)
 		}
 
-		if tt.code != 2 && object.Tested.Commit != commit {
+		if object.Tested.Commit != commit {
 			t.Errorf("the commit %q, want %q", object.Tested.Commit, commit)
 		}
 
@@ -329,9 +332,12 @@ func TestRunOnABranch(t *testing.T) {
 	finish(t, womm(t, project, "logs", "unit")).assert(t, 0, "from the base\nfrom the branch\n", "")
 
 	origin.Write("b.txt", "from the base\n")
-	origin.Commit("conflict")
+	conflict := origin.Commit("conflict")
 
-	finish(t, womm(t, project, "--no-mark")).assert(t, 4, "", "the branch conflicts with its base")
+	got := finish(t, womm(t, project, "--no-mark", "--json"))
+	if object := got.object(t); got.code != 4 || !strings.HasPrefix(object.Tested.Commit, commit) || object.Tested.Base != conflict || !strings.Contains(got.stderr, "the branch conflicts with its base") {
+		t.Errorf("the object %+v and standard error %q", object, got.stderr)
+	}
 }
 
 // held is a womm whose check has started and goes on.
@@ -450,7 +456,7 @@ func TestStoppedRun(t *testing.T) {
 
 	h := hold(t, womm(t, repo, "--no-mark"), events)
 	second := finish(t, womm(t, repo, "--no-mark", "--json"))
-	if object := second.object(t); second.code != 4 || object.Result != "could_not_run" || !strings.Contains(object.Error, "is in use, most likely by another womm run") {
+	if object := second.object(t); second.code != 4 || object.Result != "could_not_run" || !strings.Contains(object.Error, "is in use, most likely by another womm run") || strings.Contains(second.stderr, "in the place of") {
 		t.Errorf("exit code %d and the object %v", second.code, object)
 	}
 
