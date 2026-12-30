@@ -141,6 +141,10 @@ func TestCheckSelfFindsEachWeakness(t *testing.T) {
 		{"tests that depend on some files", configFile, last, last + "    files: [go.mod]\n", `the check "test" has files`},
 	}
 
+	if len(checkSelf(selfFiles(t))) > 0 {
+		t.Fatal("the files have a problem already, which TestWommRunsOnItself names: correct that first")
+	}
+
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()

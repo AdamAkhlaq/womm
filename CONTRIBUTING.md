@@ -45,7 +45,7 @@ go build ./cmd/womm              # build the womm binary
 ./womm logs test                 # show everything that a check printed
 ```
 
-womm reads `womm.yml` and all other files from the commit, so commit a change before you run it. The clean copy and the logs are in a folder named `womm` in your user cache folder, and the checks use the same Go caches as you do. Your working folder stays as it is.
+womm reads `womm.yml` and all other files from the commit, so commit a change before you run it. The clean copy and the logs are in a folder named `womm` in your user cache folder, and the checks use the same Go caches as you do. Your working folder stays as it is. Settings made with `go env -w` do not count there, so if you need them to download modules, run `go mod download` first.
 
 CI runs the same checks on every pull request, with the tests on both macOS and Linux. One test needs `jq` and is skipped locally without it.
 
