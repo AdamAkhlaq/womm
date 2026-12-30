@@ -14,6 +14,9 @@ var ChooseFetching = chooseFetching
 // SetupFiles is what the setup fingerprint covers of the snapshot.
 var SetupFiles = (*Subject).setupFiles
 
+// LookAtSetup is what Choose does for the setup cache.
+var LookAtSetup = (*Subject).lookAtSetup
+
 // Prepared prepares a clean copy. It returns the files with their content there, and
 // the path and the SHA-256 of each copy file.
 func Prepared(ctx context.Context, s *Subject, files fingerprint.Files) (fingerprint.Files, map[string][sha256.Size]byte, error) {
@@ -22,7 +25,7 @@ func Prepared(ctx context.Context, s *Subject, files fingerprint.Files) (fingerp
 		return nil, nil, err
 	}
 
-	files, err = withContent(files, made.folder.Written)
+	files, err = withContent(files, made.written)
 
 	sums := map[string][sha256.Size]byte{}
 	for i := range made.copied {

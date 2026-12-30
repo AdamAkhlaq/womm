@@ -60,7 +60,10 @@ func (o *Outcome) conclude(err error) {
 
 	all := errors.Join(o.Warnings...)
 	if o.Record != nil {
-		all = errors.Join(all, o.Record.Err, o.Record.Warning)
+		all = errors.Join(all, o.Record.Err, o.Record.Warning, errors.Join(o.Record.Cache.Warnings...))
+		for i := range o.Record.Setup {
+			all = errors.Join(all, o.Record.Setup[i].Err)
+		}
 	}
 
 	if !errors.Is(err, git.ErrStillRunning) {

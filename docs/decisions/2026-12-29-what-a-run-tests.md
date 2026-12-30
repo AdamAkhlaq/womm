@@ -2,7 +2,7 @@
 
 29 December 2026
 
-These choices add to sections 5, 6 and 7 of the [build plan](../plan.md). None of them changes a decision in it. They describe `internal/run`, which joins the parts of womm into a run. `Choose` covers steps 1 and 2 of section 7, from the folder womm was started in to a snapshot that can be copied. `Test` covers the clean copy and the commands, and puts everything away. It knows no passes and no setup cache yet, and nothing here prints.
+These choices add to sections 5, 6 and 7 of the [build plan](../plan.md). None of them changes a decision in it. They describe `internal/run`, which joins the parts of womm into a run. `Choose` covers steps 1 and 2 of section 7, from the folder womm was started in to a snapshot that can be copied. `Test` covers the clean copy and the commands, and puts everything away. It knows no passes yet, and nothing here prints.
 
 ## The shape
 
@@ -68,21 +68,43 @@ The first two happen also when the engine panics, and the panic goes on to the c
 
 ## What the setup fingerprint is made from
 
-The [setup fingerprint](2026-12-29-setup-fingerprint.md) must cover exactly what the commands got. `internal/run` now gathers that, but no run asks for it yet.
+The [setup fingerprint](2026-12-29-setup-fingerprint.md) must cover exactly what the commands got. `internal/run` gathers that, in `Choose` and just before setup.
 
 - **The variables** come from `runenv.Environment.Counted`, which looks each name up in what the commands get. So the two cannot differ, and the shell's environment is not read a second time. The variables of `env.inherit_untracked` and those that womm always passes are not in it.
 - **The `copy` files** are hashed as soon as they are copied, and their content is let go. Two hashes stay in memory while `Test` runs: the one for the fingerprint, which can be neither read nor compared, and a SHA-256 for finding out before a save whether setup has changed the file in the clean copy. Neither is in the `Outcome`, because whoever reads the hash of a short secret can guess it.
 - **The files** are those of the snapshot's tree that `setup.files` selects, with `womm.yml` only if an entry is exactly its name, as for a check.
 - **The kind and the content of these files** come from `Copy.Written`, which returns what `Create` found on the disk right after the checkout. So no file is read a second time, and no link is followed. It is asked for each clean copy anew, because a setting outside the commit can make git write other bytes the next time, or a file for a link. A path that the clean copy does not know is a fault in womm, and gives an error and no fingerprint. A `versions` command that changes one of these files does not change what `Copy.Written` returns. The change is found all the same, because the tracked files are compared before a cache is saved and after one is restored. Only if setup itself puts the file back, or the command does, is there nothing left to find.
-- **An entry of `setup.files` that selects no file is a mistake in `womm.yml`,** and so is a list that selects none at all. The error is a `ConfigError`, so the exit code is 2. The alternative would be to run without a cache, but then a misspelt lockfile would show only in runs that never get faster. It will be asked in `Choose`, so that nothing has run by then, and only when the config has `setup.cache`. The pull request that connects the cache does that, because until then such a project loses nothing. An empty list cannot come with a cache, since the config refuses it. If it did, it would be refused here too.
+- **An entry of `setup.files` that selects no file is a mistake in `womm.yml`,** and so is a list that selects none at all. The error is a `ConfigError`, so the exit code is 2. The alternative would be to run without a cache, but then a misspelt lockfile would show only in runs that never get faster. It is asked in `Choose`, so that nothing has run by then, and only when the config has `setup.cache`. It costs one more git command, which lists the tree. An empty list cannot come with a cache, since the config refuses it. If it did, it would be refused here too.
 - **A number of results that is not that of the `versions` commands** gives an error and no fingerprint.
+
+## The setup cache
+
+With `setup.cache` in `womm.yml`, `Test` gives the engine a cache. [What a cache holds](2026-12-28-setup-cache.md) and [when the engine asks for it](2026-12-29-engine-commands.md#the-setup-cache) have notes of their own. Without it, none is passed and nothing below happens.
+
+- **No key, no cache.** The key is made in `Restore`, because it covers the output of the `versions` commands. Whatever goes wrong while it is made is a warning. Then setup runs, and nothing is restored or saved. There is no key to fall back to.
+- **What a cache leaves out:** every path of the snapshot and every `copy` file, in git's own spelling. On a disk that ignores capitals, setup can leave a file under another spelling. The saved cache can then hold it, and the restore finds something in its way and refuses that cache before it writes. That costs one setup each time and overwrites nothing. It follows from the code, and was not tried on macOS.
+- **Nothing is saved when a `copy` file has changed,** in its content, in whether its owner can run it, or because something else has its place or that of a folder above it. The engine compares only the tracked files. The comparison is with what was copied and not with what setup found. The reason names the file and never its content.
+- **A `versions` command that changed the clean copy** means that nothing is restored and nothing is saved, and the reason names the path. The key covers what womm put there, and setup could make something else of what it finds. So before a restore womm compares the `copy` files with what it copied, and looks for any file, link or folder that is neither of the commit nor a `copy` file. Before a save would be too late, because by then setup has made files of its own and can have put a `copy` file back. The second attempt is asked too, since it saves. A `versions` command that leaves something behind in every run, such as a folder of its own cache, means that setup is never reused, and the summary says why each time.
+- **What that does not see:** changes inside `.git`, and anything outside the clean copy, such as in the home folder. A tracked file that a `versions` command changed is found after setup, but not if setup puts it back.
+- **`setup.files` has to name all that setup reads.** If setup builds from a source that is not listed there, a change to it restores the old result, and a check can pass on that where it would fail without the cache. That is by design and the most likely way to a wrong pass, so the documentation for users has to say it.
+- **What is among the caches and is none** is a warning in each run until it is gone, with at most five names. `.DS_Store` is passed over.
+
+### When a cache cannot be used
+
+After a restore that ended half-way, that changed files of the commit, or after which they could not be compared, nothing may run in that copy. The run then begins again, once: a new clean copy, all `versions` commands, no restore, setup, and then as always. The user gets one result, and a warning with the reason.
+
+- **The bad cache goes first,** before the copy that it was restored into. So a kill in between leaves no cache that would do the same again. It goes whatever the cause was, because that costs one setup. This holds for half a restore too: the cause can be that another program changed the cache at that moment. A later restore compares only counts and sizes, so it might not notice, and the save after the new setup replaces the cache only if that setup passes and has the same key.
+- **After a stop nothing begins again.** The cache goes all the same. After half a restore the error names the stop as its cause whenever the run was stopped by then, also if something else had failed just before. So nothing says for certain that only the stop was in the way. A stop in the middle of a restore therefore costs one setup.
+- **If the cache could not be removed,** a warning says so and where it is. The save after the fresh setup tries again and replaces it if the cause has gone. Otherwise the next run goes the same way again: it restores, finds the changed files, and runs setup afresh. That is never a false pass and only costs time, and the warning comes each time until the cause is removed.
+- **Who changed the files is not known.** A `versions` command that changes a file of the commit looks like a restore that did. The cache is then lost for nothing, and the second time the change is found after setup, which fails.
+- **The second time has an id and logs of its own,** and the `Outcome` names those. Logs are only ever added to, so under the same id the output of a `versions` command would be there twice, and its hash would be another. The logs of the first time stay as an older run, with only its `versions` commands in it. `womm logs` shows the last run, and that is the one that counted. The ports stay reserved for both, so `WOMM_PORT_*` is the same.
+- **There is no third time.** The second restores nothing, so nothing can be unusable. If making the new copy fails, the run ends with that error.
+- **The duration** is that of both together.
 
 ## For the pull requests that follow
 
 - **`cleancopy.Create`** still has to return what an optional filter printed when it failed. `Test` then adds it to the warnings.
 - **Commands of a killed run** can still be alive when the next run makes its copy at the same path, as the note on the [folder of the clean copy](2026-12-28-clean-copy-folder.md) says. Nothing settles that yet, and it has to be settled before a pass or a tick can rest on a run.
-- **The setup cache** goes into the engine, between `versions` and `setup`. `Test` only has to hand it over.
-- **The setup fingerprint** needs the tree of the snapshot, which `Store.Tree` lists with one more git command, and then `setupFiles` in `Choose`, and `withContent` and `setupInput` in `Cache.Restore`.
 - **The command line** fills `Options`, and prints `Decision.Reason`, `Snapshot.Base`, `StaleBase` and `Snapshot.OwnFiles` in the summary. It quotes `Decision.Base`, says when `requires` was not checked, prints a failed `Release` as a warning, shows `Outcome.Err`, every warning and every `Err` in the record, ends with `Outcome.ExitCode`, and passes all text through `report` in `internal/cli`.
 - **Signals:** the first cancels the context, and the second closes `StopNow`. That channel must not come from the run's own context. A third does nothing more, as the note on the [run command](2026-12-29-run-command.md) decides, although a file system that hangs can hold up even the second.
 - **`--wip`** is a further field of `Options`. `take` then reads HEAD itself, does not call `base.Resolve`, and records a snapshot of a third kind.
