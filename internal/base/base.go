@@ -15,6 +15,9 @@ const (
 	configFile = "womm.yml"
 	// none is the value that stands for no base branch.
 	none = "none"
+	// longestRead is in bytes, and far above what config.Parse accepts. It only
+	// keeps womm from holding a huge file in memory.
+	longestRead = 1 << 20
 )
 
 // Source says where the base came from, in words that can be printed.
@@ -159,13 +162,15 @@ func (d *Decision) choose(ctx context.Context, repository *git.Repository, value
 // readSetting returns base as womm.yml sets it in a commit, or nothing when the
 // file or the setting is not there.
 func readSetting(ctx context.Context, repository *git.Repository, commit, running string) (string, error) {
-	content, err := repository.ReadFile(ctx, commit, configFile)
+	content, err := repository.ReadFileUpTo(ctx, commit, configFile, longestRead)
 
 	switch {
 	case errors.Is(err, git.ErrFileNotInCommit):
 		return "", nil
 	case errors.Is(err, git.ErrNotRegularFile):
 		return "", &FileError{Commit: commit, Err: git.ErrNotRegularFile}
+	case errors.Is(err, git.ErrFileTooLarge):
+		return "", &FileError{Commit: commit, Err: errHuge}
 	case err != nil:
 		return "", err
 	}

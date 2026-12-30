@@ -32,6 +32,9 @@ var (
 	// ErrNotRegularFile means that a commit holds something other than a regular
 	// file at the path: a folder, a symbolic link or a submodule.
 	ErrNotRegularFile = errors.New("the path is not a regular file in the commit. Replace it with a regular file, commit it and try again")
+	// ErrFileTooLarge means that a file of a commit is larger than the caller
+	// wanted to read.
+	ErrFileTooLarge = errors.New("the file is too large for womm to read. Check that it is the right file, make it smaller, commit it and try again")
 	// ErrMoved means that the path to a repository no longer leads there, or that
 	// the repository is gone.
 	ErrMoved = errors.New("the path no longer leads to the repository that womm found there. Go to the project's folder again and run womm there")
@@ -78,6 +81,27 @@ func (e *CommandError) Error() string {
 	}
 
 	return fmt.Sprintf("git %s %s. %s\nCorrect the problem and try again", strings.Join(e.Args, " "), outcome, detail)
+}
+
+// runError means that git could not be started, or that womm could not talk to it.
+// The system says that a file is missing, also when it means the folder, so the
+// text names the folder unless that is empty.
+type runError struct {
+	command, folder string
+	err             error
+}
+
+func (e *runError) Error() string {
+	place := ""
+	if e.folder != "" {
+		place = fmt.Sprintf(" in %q", e.folder)
+	}
+
+	return fmt.Sprintf("could not run %s%s: %v. Check that the folder exists and that git works there, then try again", e.command, place, e.err)
+}
+
+func (e *runError) Unwrap() error {
+	return e.err
 }
 
 func exitedWith(err error, code int) bool {
