@@ -218,7 +218,8 @@ var ErrTouched = errors.New("after the `versions` commands")
 
 // Touched is what Input.Untouched found.
 type Touched struct {
-	// Changes are those of the files of the commit, or of the folder as a whole.
+	// Changes are those of the files of the commit, of the folder as a whole, or of what
+	// git keeps in it.
 	Changes []cleancopy.Change
 	// CopyFile is the path of a `copy` file that is not as it was copied, or empty. If
 	// there are Changes, nobody need have looked.
@@ -251,12 +252,12 @@ func (r *run) untouched(ctx context.Context) bool {
 
 	switch {
 	case len(lines) > 0:
-		r.record.Err = fmt.Errorf("%w, the clean copy was no longer as womm had made it, so womm ran nothing else in it:\n%s\nCorrect the `versions` command that does this. It may change neither the files that are tested nor `copy` files", ErrTouched, strings.Join(lines, "\n"))
+		r.record.Err = fmt.Errorf("%w, the clean copy was no longer as womm had made it, so womm ran nothing else in it:\n%s\nCorrect the `versions` command that does this. It may change neither the files that are tested nor `copy` files, and nothing by which git answers in the clean copy, such as its index, tags, branches or settings", ErrTouched, strings.Join(lines, "\n"))
 		if err != nil {
 			r.record.Err = fmt.Errorf("%w\nBesides that, not everything could be compared: %w", r.record.Err, err)
 		}
 	case err != nil:
-		r.record.Err = fmt.Errorf("%w, womm could not find out whether the clean copy was still as womm had made it, so womm ran nothing else in it. Make sure that no `versions` command changes files there, and run womm again: %w", ErrTouched, err)
+		r.record.Err = fmt.Errorf("%w, womm could not find out whether the clean copy was still as womm had made it, so womm ran nothing else in it. Make sure that no `versions` command changes files there, or what git keeps there, and run womm again: %w", ErrTouched, err)
 	}
 
 	return clean && len(lines) == 0 && !r.interrupted(ctx)
