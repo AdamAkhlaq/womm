@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -678,7 +679,7 @@ func killInTheEnd(t *testing.T, id string) int {
 // killGroup has a check of its own, so that a fault in womm's cannot make a test
 // signal anything but a group that the test made.
 func killGroup(kill func(int, syscall.Signal) error, group int) error {
-	if own := syscall.Getpgrp(); group <= 1 || group == own {
+	if own := syscall.Getpgrp(); group <= 1 || group > math.MaxInt32 || group == own {
 		return fmt.Errorf("%d cannot be the group of a program that the test started, and the test's own is %d", group, own)
 	}
 

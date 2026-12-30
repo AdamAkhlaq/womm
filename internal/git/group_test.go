@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"syscall"
@@ -24,7 +25,7 @@ func (r *recorder) kill(pid int, signal syscall.Signal) error {
 
 // unsafeGroups are the numbers that no signal may go to.
 func unsafeGroups() []int {
-	return []int{1, 0, -1, -7, syscall.Getpgrp()}
+	return []int{1, 0, -1, -7, syscall.Getpgrp(), math.MaxInt32 + 1, 1<<32 + 1, 1<<32 + 7}
 }
 
 func TestUnsafeGroupIsRefused(t *testing.T) {
@@ -40,16 +41,20 @@ func TestUnsafeGroupIsRefused(t *testing.T) {
 			continue
 		}
 
-		for _, want := range []string{fmt.Sprintf("had the number %d,", id), "fault in womm", "please report it"} {
+		for _, want := range []string{fmt.Sprintf("had the number %d,", id), `"ps -A -o pgid,pid,stat,user,command"`, "fault in womm", "report it at https://github.com/AdamAkhlaq/womm/issues"} {
 			if !strings.Contains(err.Error(), want) {
 				t.Errorf("group %d: error = %v, want it to contain %q", id, err, want)
 			}
 		}
 	}
 
-	record := &recorder{}
-	if err := (grouper{kill: record.kill}).stop(2, 0, nil); err != nil || !slices.Equal(record.sent, []string{"-2 15"}) {
-		t.Errorf("group 2: error = %v, sent %q, want one request to end", err, record.sent)
+	for _, id := range []int{2, math.MaxInt32} {
+		record := &recorder{}
+
+		group := grouper{kill: record.kill, own: func() int { return 99 }}
+		if err := group.stop(id, 0, nil); err != nil || !slices.Equal(record.sent, []string{fmt.Sprintf("%d 15", -id)}) {
+			t.Errorf("group %d: error = %v, sent %q, want one request to end", id, err, record.sent)
+		}
 	}
 }
 
@@ -103,7 +108,12 @@ func TestKillGroupRefusesUnsafeGroups(t *testing.T) {
 		record.sent = nil
 	}
 
-	if err := killGroup(record.kill, 2); !errors.Is(err, syscall.ESRCH) || !slices.Equal(record.sent, []string{"-2 9"}) {
-		t.Errorf("group 2: error = %v, sent %q, want one kill", err, record.sent)
+	id := 2
+	if id == syscall.Getpgrp() {
+		id = 3
+	}
+
+	if err := killGroup(record.kill, id); !errors.Is(err, syscall.ESRCH) || !slices.Equal(record.sent, []string{fmt.Sprintf("%d 9", -id)}) {
+		t.Errorf("group %d: error = %v, sent %q, want one kill", id, err, record.sent)
 	}
 }

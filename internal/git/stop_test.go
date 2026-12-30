@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -731,7 +732,7 @@ func killInTheEnd(t *testing.T, group int) {
 // killGroup has a check of its own, so that a fault in womm's cannot make a test
 // signal anything but a group that the test made.
 func killGroup(kill func(int, syscall.Signal) error, group int) error {
-	if own := syscall.Getpgrp(); group <= 1 || group == own {
+	if own := syscall.Getpgrp(); group <= 1 || group > math.MaxInt32 || group == own {
 		return fmt.Errorf("%d cannot be the group of a program that the test started, and the test's own is %d", group, own)
 	}
 
@@ -773,7 +774,7 @@ func TestStoppingGroup(t *testing.T) {
 				limit = 5 * groupPoll
 			}
 
-			group := grouper{limit: limit, kill: func(id int, signal syscall.Signal) error {
+			group := grouper{limit: limit, own: func() int { return 99 }, kill: func(id int, signal syscall.Signal) error {
 				if id != -7 {
 					t.Errorf("signal sent to %d, want the group", id)
 				}
@@ -791,7 +792,8 @@ func TestStoppingGroup(t *testing.T) {
 				t.Errorf("error = %v, want %v", err, test.want)
 			}
 
-			if test.all && !slices.Equal(sent, test.signals) || !test.all && (!slices.Equal(sent[:len(test.signals)], test.signals) || sent[len(sent)-1] != kill) {
+			first := sent[:min(len(sent), len(test.signals))]
+			if !slices.Equal(first, test.signals) || test.all && len(sent) > len(first) || !test.all && sent[len(sent)-1] != kill {
 				t.Errorf("signals = %v", sent)
 			}
 		})

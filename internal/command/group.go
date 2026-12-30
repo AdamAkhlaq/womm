@@ -3,6 +3,7 @@ package command
 import (
 	"errors"
 	"fmt"
+	"math"
 	"syscall"
 	"time"
 )
@@ -62,14 +63,15 @@ func (g grouper) stop(id int, grace time.Duration, now <-chan struct{}) error {
 
 // check refuses a number that would make a signal reach more than a group that
 // womm started. The system takes 0 for the group of the sender and -1 for every
-// process it may signal, and 1 is the first process.
+// process it may signal, and 1 is the first process. It keeps only 32 bits, so a
+// larger number would become another one.
 func (g grouper) check(id int) error {
 	own := g.own
 	if own == nil {
 		own = syscall.Getpgrp
 	}
 
-	if id > 1 && id != own() {
+	if id > 1 && id <= math.MaxInt32 && id != own() {
 		return nil
 	}
 
