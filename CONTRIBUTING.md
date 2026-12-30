@@ -49,7 +49,9 @@ womm reads `womm.yml` and all other files from the commit, so commit a change be
 
 CI runs the same checks on every pull request, with the tests on both macOS and Linux. One test needs `jq` and is skipped locally without it.
 
-A new job in `.github/workflows/ci.yml` must also be added to the `needs` list of the `required` job, and to the table `jobShapes` in `internal/tools/cigate`, which says what each job has to look like. A test fails if it is not. That test runs in the `test` job, and an edit that weakens `required` can leave `required` green while `test` is red, so a pull request with a red `test` is never merged, whatever `required` says.
+A new job in `.github/workflows/ci.yml` must also be added to the `needs` list of the `required` job. A test fails if it is not. That test runs in the `test` job, and an edit that weakens `required` can leave `required` green while `test` is red, so a pull request with a red `test` is never merged, whatever `required` says.
+
+When you change something else in `ci.yml` or `womm.yml`, such as how the test steps are grouped, or add a check, make the same change in the copy of that file in `internal/tools/cigate/testdata`. The copy says what the file must contain, so that no check is weakened without a reviewer seeing it. A failed test names the file to edit. Names, time limits, versions of actions, new jobs, and `needs`, `uses_git` and the `files` and `cache` of `setup` in `womm.yml` need no change there.
 
 A separate workflow scans for known vulnerabilities with [govulncheck](https://go.dev/doc/security/vuln/) on every pull request and once a day. It is not required, so a failure there does not block a merge. If your change brought the finding in, fix it in the same pull request. If not, the maintainer deals with it separately.
 

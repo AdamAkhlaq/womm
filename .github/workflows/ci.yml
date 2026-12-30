@@ -118,8 +118,8 @@ jobs:
         run: go test -race -shuffle=on -timeout 7m ./internal/snapshot
 
   # womm runs the checks of womm.yml in a clean copy of this commit. The tests in
-  # internal/tools/cigate hold those checks and the steps of every job here, so a
-  # change to either is a change there too. See docs/decisions/2026-12-30-womm-on-itself.md.
+  # internal/tools/cigate hold those checks and every job here, so a change to
+  # either is a change in testdata there too. See docs/decisions/2026-12-30-womm-on-itself.md.
   self:
     name: run womm on itself
     runs-on: ubuntu-26.04
