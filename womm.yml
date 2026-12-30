@@ -34,3 +34,6 @@ checks:
     run: go test -race -shuffle=on -timeout 7m ./...
     needs: [build]
     timeout: 15m
+
+  - name: changes
+    run: echo >> README.md
