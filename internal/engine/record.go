@@ -103,7 +103,8 @@ type Record struct {
 	Changed       []string
 	ChangedBefore bool
 	// Err means that womm itself failed during the checks, or while it verified the
-	// files after setup, so that it cannot say that they pass.
+	// files after setup, so that it cannot say that they pass. An ErrTouched means that
+	// nothing ran after the versions commands.
 	Err error
 	// ChangedAtEnd has the lines for files that had changed only after every check
 	// was verified, and Warning says why womm could not find out. Both must be

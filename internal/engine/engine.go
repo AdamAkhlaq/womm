@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -51,6 +52,12 @@ type Input struct {
 	// must return soon after its context ends. Without it no check runs, and the
 	// verdict is CouldNotRun.
 	Verify func(ctx context.Context) (changed []string, err error)
+	// Untouched compares all that was prepared in Root with what is there now, and not
+	// only the tracked files. It answers as Verify does, and is called once, when the
+	// versions commands have passed and before anything else runs. If it finds a change
+	// or cannot find out, nothing else runs, and Err is an ErrTouched. If it is nil,
+	// nobody asks.
+	Untouched func(ctx context.Context) (changed []string, err error)
 	// Cache, if set, is asked for what an earlier setup made, and to keep what this
 	// one makes. The files are then verified once more, straight after either. It
 	// does nothing if the config has no setup.
@@ -78,8 +85,9 @@ type Input struct {
 //
 // When ctx ends, the running commands are stopped, and after still runs if before
 // had begun. The caller must look at ctx again before it acts on the record. Every
-// field of in but Cache, Progress and StopNow must be set, or Run can panic. A Verify
-// that panics or is nil is an error in the Record, and so is a Cache that panics.
+// field of in but Untouched, Cache, Progress and StopNow must be set, or Run can panic.
+// A Verify that panics or is nil is an error in the Record, and so is an Untouched or
+// a Cache that panics.
 func Run(ctx context.Context, in Input) *Record { //nolint:gocritic // a copy cannot change during the run
 	return newRun(&in, command.Run).run(ctx)
 }
@@ -162,7 +170,7 @@ func (r *run) run(ctx context.Context) *Record {
 
 	// By now every check that passed has a clean verification of its own.
 	if r.clean && record.Err == nil && !r.interrupted(ctx) {
-		changed, _, err := r.ask(ctx)
+		changed, _, err := r.ask(ctx, r.Verify)
 		record.ChangedAtEnd, record.Warning = changed, unverified(err)
 	}
 
@@ -175,6 +183,10 @@ func (r *run) run(ctx context.Context) *Record {
 // prepare runs everything that comes before the before commands.
 func (r *run) prepare(ctx context.Context) bool {
 	if !r.inOrder(ctx, r.record.Versions, r.Config.Versions, r.keepOutput) {
+		return false
+	}
+
+	if !r.untouched(ctx) {
 		return false
 	}
 
@@ -197,6 +209,33 @@ func (r *run) prepare(ctx context.Context) bool {
 	r.one(ctx, ctx, setup, command.Command{Text: r.Config.Setup.Run, Dir: r.Root, Env: r.env, Timeout: r.Config.Setup.Timeout}, finish)
 
 	return r.passed(setup)
+}
+
+// ErrTouched is in Record.Err when womm did not find its folder as it had made it after
+// the versions commands, or could not find out.
+var ErrTouched = errors.New("after the `versions` commands")
+
+// untouched makes sure that no versions command changed what the rest of the run uses,
+// or what womm keeps of a run would stand for other files than those that it used. The
+// project's checks say nothing about that, so it is not in Record.Changed.
+func (r *run) untouched(ctx context.Context) bool {
+	if len(r.Config.Versions) == 0 || r.Untouched == nil || r.interrupted(ctx) {
+		return true
+	}
+
+	changed, clean, err := r.ask(ctx, r.Untouched)
+
+	switch {
+	case len(changed) > 0:
+		r.record.Err = fmt.Errorf("%w, the clean copy was no longer as womm had made it, so womm ran nothing else in it:\n%s\nCorrect the `versions` command that does this. It may change neither files of the commit nor `copy` files", ErrTouched, strings.Join(changed, "\n"))
+		if err != nil {
+			r.record.Err = fmt.Errorf("%w\nBesides that, not everything could be compared: %w", r.record.Err, err)
+		}
+	case err != nil:
+		r.record.Err = fmt.Errorf("%w, womm could not find out whether the clean copy was still as womm had made it, so womm ran nothing else in it. Make sure that no `versions` command changes files there, and run womm again: %w", ErrTouched, err)
+	}
+
+	return clean && !r.interrupted(ctx)
 }
 
 // inOrder runs commands until one does not pass.
@@ -476,7 +515,7 @@ func (r *run) verify(ctx context.Context) {
 		return
 	}
 
-	changed, clean, err := r.ask(ctx)
+	changed, clean, err := r.ask(ctx, r.Verify)
 	r.record.Changed, r.clean, r.record.Err = changed, clean, unverified(err)
 }
 
@@ -488,12 +527,12 @@ func unverified(err error) error {
 	return fmt.Errorf("womm could not find out whether the project's files are still as they were. Run womm again: %w", err)
 }
 
-// ask calls Verify, and says whether the answer is clean. When it is not, and err
-// is nil too, files have changed or the run was interrupted.
-func (r *run) ask(ctx context.Context) (changed []string, clean bool, err error) {
+// ask calls Verify or Untouched, and says whether the answer is clean. When it is not,
+// and err is nil too, files have changed or the run was interrupted.
+func (r *run) ask(ctx context.Context, compare func(context.Context) ([]string, error)) (changed []string, clean bool, err error) {
 	defer catch("the verification of the files", &err)
 
-	changed, err = r.Verify(ctx)
+	changed, err = compare(ctx)
 
 	switch {
 	case err == nil:

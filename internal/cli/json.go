@@ -129,7 +129,7 @@ func (f *finished) object() *object {
 func (f *finished) reason() error {
 	errs := []error{f.outcome.Err}
 	if f.outcome.Record != nil {
-		errs = append(errs, f.outcome.Record.Err)
+		errs = append(errs, afterVersions(f.outcome.Record.Err, f.subject))
 	}
 
 	if f.cause == nil {

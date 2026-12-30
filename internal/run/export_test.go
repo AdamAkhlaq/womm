@@ -35,6 +35,17 @@ func Prepared(ctx context.Context, s *Subject, files fingerprint.Files) (fingerp
 	return files, sums, err
 }
 
+// Untouched prepares a clean copy. It returns its path and what the engine asks after the
+// versions commands.
+func Untouched(ctx context.Context, s *Subject) (path string, ask func(context.Context) ([]string, error), err error) {
+	made, err := s.prepare(ctx)
+	if err != nil {
+		return "", nil, err
+	}
+
+	return made.folder.Path(), made.untouched, nil
+}
+
 // CacheKey is the key of the setup cache for a config without versions commands and
 // copy files.
 func CacheKey(ctx context.Context, s *Subject) (string, error) {

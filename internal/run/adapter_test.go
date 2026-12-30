@@ -176,6 +176,13 @@ func TestCopiedFileIsIn(t *testing.T) {
 		"a pipe": {change: func(top string) error {
 			return errors.Join(os.Remove(top+"/a/b/file"), syscall.Mkfifo(top+"/a/b/file", 0o600))
 		}},
+		"no file": {change: func(top string) error { return os.Remove(top + "/a/b/file") }},
+		"a folder": {change: func(top string) error {
+			return errors.Join(os.Remove(top+"/a/b/file"), os.Mkdir(top+"/a/b/file", 0o700))
+		}},
+		"a link": {change: func(top string) error {
+			return errors.Join(os.Rename(top+"/a/b/file", top+"/a/b/moved"), os.Symlink("moved", top+"/a/b/file"))
+		}},
 		"a file for a folder": {change: func(top string) error {
 			return errors.Join(os.RemoveAll(top+"/a"), os.WriteFile(top+"/a", nil, 0o600))
 		}},
@@ -406,12 +413,7 @@ func TestAdapterWarns(t *testing.T) {
 		t.Errorf("Save = %t, %q, %v, want an error about the copy files", saved, reason, err)
 	}
 
-	if got := c.restore(t, t.Context()); got.Done || got.Warning != nil || !strings.Contains(got.Reason, "whether the clean copy") || !strings.Contains(got.Reason, "`versions`") {
-		t.Errorf("Restore = %+v, want a reason about the copy", got)
-	}
-
-	c.made.copied = nil
-	if got := c.restore(t, t.Context()); got.Done || !strings.Contains(got.Reason, "whether the clean copy") {
+	if got := c.restore(t, t.Context()); got.Done || got.Warning != nil || !strings.Contains(got.Reason, "whether anything else") || !strings.Contains(got.Reason, "`versions`") {
 		t.Errorf("Restore = %+v, want a reason about the copy", got)
 	}
 }
@@ -432,7 +434,6 @@ func TestCopyThatIsNotAsMade(t *testing.T) {
 		"as made":         {change: func(string) error { return nil }},
 		"in .git":         {change: write(".git/file")},
 		"a file for .git": {change: func(top string) error { return errors.Join(os.RemoveAll(top+"/.git"), write(".git")(top)) }},
-		"a copy file":     {change: write("b.env"), want: `"b.env"`},
 		"a file":          {change: write("zz"), want: `"zz"`},
 		"after such a .git": {change: func(top string) error {
 			return errors.Join(os.RemoveAll(top+"/.git"), write(".git")(top), write("zz")(top))
@@ -474,16 +475,12 @@ func TestCopyThatIsNotAsMade(t *testing.T) {
 		// Setup can have put it back.
 		c.setUp(t)
 
-		if err := os.WriteFile(filepath.Join(top, "b.env"), []byte("b.env"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-
 		if saved, reason, err := c.Save(t.Context()); saved || !strings.Contains(reason, test.want) || err != nil {
 			t.Errorf("%s: Save = %t, %q, %v, want a reason with %q", name, saved, reason, err, test.want)
 		}
 
 		// The second time restores nothing anyway, and must not save either.
-		c.afresh, c.spoiled = true, ""
+		c.afresh, c.foreign = true, ""
 
 		if err := errors.Join(os.RemoveAll(top+"/modules"), test.change(top)); err != nil && !errors.Is(err, fs.ErrExist) {
 			t.Fatal(err)
@@ -491,14 +488,13 @@ func TestCopyThatIsNotAsMade(t *testing.T) {
 
 		c.restore(t, t.Context())
 
-		if c.spoiled == "" {
+		if c.foreign == "" {
 			t.Errorf("%s: the second time does not notice it", name)
 		}
 	}
 }
 
-// Whatever stops the look at the copy, it does not count as made by womm.
-func TestCopyThatCannotBeCompared(t *testing.T) {
+func TestLookAtACopyCanBeStopped(t *testing.T) {
 	t.Parallel()
 
 	c, _ := adapter(t)
@@ -510,11 +506,8 @@ func TestCopyThatCannotBeCompared(t *testing.T) {
 		t.Errorf("foreign = %q, %v, want that it was stopped", found, err)
 	}
 
-	// No system can look for this name, not even for root.
-	c.made.copied = append(c.made.copied, copiedFile{Path: strings.Repeat("x", 5000), Content: fingerprint.ContentOf(nil)})
-
-	if got := c.restore(t, t.Context()); got.Done || got.Warning != nil || !strings.Contains(got.Reason, "whether the clean copy") {
-		t.Errorf("Restore = %+v, want a reason about the copy", got)
+	if changed, err := c.made.untouched(ctx); changed != nil || !errors.Is(err, context.Canceled) {
+		t.Errorf("untouched = %q, %v, want that it was stopped", changed, err)
 	}
 }
 
