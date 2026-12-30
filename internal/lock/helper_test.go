@@ -237,8 +237,6 @@ func startHelper(tb testing.TB, role, path string, extra ...*os.File) *helper {
 	cmd.Stdin = stdin
 	cmd.Stdout = stdout
 	cmd.ExtraFiles = extra
-	// A group of its own lets the cleanup end the helper's child as well.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	if err := cmd.Start(); err != nil {
 		tb.Fatal(err)
@@ -249,16 +247,12 @@ func startHelper(tb testing.TB, role, path string, extra ...*os.File) *helper {
 
 	h := &helper{tb: tb, cmd: cmd, input: input, output: bufio.NewReader(output)}
 
+	// A child of the helper ends when the pipes are closed, which comes after this. So
+	// no test sends a signal to a process group, whose number can belong to a stranger
+	// once the helper has been waited for.
 	tb.Cleanup(func() {
-		// Once the helper has been waited for and its group is empty, the group's
-		// number can belong to a stranger. A child that was left behind has to be
-		// ended all the same. Whether it has ended already is not known here, so
-		// for that role a small risk remains.
-		if !h.ended || role == roleHoldWithChild {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		}
-
 		if !h.ended {
+			_ = cmd.Process.Kill()
 			_ = cmd.Wait()
 		}
 	})
