@@ -50,7 +50,7 @@ var (
 
 	// ErrDamaged means that git's storage holds something else under the name of a
 	// part of the commit.
-	ErrDamaged = errors.New("git stores something else than this name stands for, so it was damaged or changed after git wrote it. `git fsck` in the project shows what is wrong. Get it again, for example from a fresh clone, and try again")
+	ErrDamaged = errors.New("git stores something else than this name stands for, so it was damaged or changed after git wrote it. `git fsck` in the project may show more. Get it again, for example from a fresh clone, and try again")
 
 	errReplaced = errors.New("another program replaced it at that moment")
 )

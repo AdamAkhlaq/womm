@@ -42,7 +42,7 @@ type state struct {
 
 // confirmContent compares the bytes of every file and link with the commit. It
 // returns what is on the disk, by path. Only a file that git converts in a way that
-// womm cannot undo may differ, and then what git stores for it has to be right.
+// womm cannot undo may differ. What git stores has to be right for all of them.
 func (o *observation) confirmContent(ctx context.Context, commit string, repository *git.Repository, top *os.Root, entries []git.TreeEntry, carried *conversion, given map[string]attributes) (map[string]state, error) {
 	// Unlike the content, the size comes from the header of the object.
 	stored, err := repository.Run(ctx, &git.Command{Args: []string{"ls-tree", "-r", "-t", "-l", "-z", commit}})
@@ -74,8 +74,8 @@ func (o *observation) confirmContent(ctx context.Context, commit string, reposit
 	}
 
 	var (
-		altered            []string
-		different, objects []git.TreeEntry
+		altered   []string
+		different []git.TreeEntry
 	)
 
 	written := make(map[string]state, len(entries))
@@ -99,17 +99,10 @@ func (o *observation) confirmContent(ctx context.Context, commit string, reposit
 		} else if !right {
 			different = append(different, entry)
 		}
-
-		// By these rules git can write the right bytes from a wrong object. By all
-		// others, right bytes mean that the object holds the right content.
-		rules := given[entry.Path]
-		if !right || isFile(entry) && carried.isOpaque(&rules) || undoings[i] != nil && (rules.ident == "set" || !isAuto(&rules)) {
-			objects = append(objects, entry)
-		}
 	}
 
 	// A wrong object explains a wrong file, so it comes first.
-	if damageErr := confirmObjects(ctx, commit, repository, string(stored), entries, objects, written); damageErr != nil {
+	if damageErr := confirmObjects(ctx, commit, repository, string(stored), entries); damageErr != nil {
 		return nil, damageErr
 	}
 
@@ -241,18 +234,19 @@ func hashFor(commit string) hash.Hash {
 	return sha1.New() //nolint:gosec // Git names what it stores with it.
 }
 
-// confirmObjects makes sure that git stores the commit, its folders and the files
-// that are given here under the right names. Git itself compares the two in few of
+// confirmObjects makes sure that git stores the commit and all its folders, files
+// and links under the right names. The bytes on the disk do not show it: git can
+// write the right ones from a wrong object. Git itself compares the two in few of
 // its commands, and a checkout is none of them. The entries come from womm's store,
 // which may read other objects than the copy, so they have to be the same as in
 // what git ls-tree -l says here.
-func confirmObjects(ctx context.Context, commit string, repository *git.Repository, stored string, entries, files []git.TreeEntry, written map[string]state) error {
+func confirmObjects(ctx context.Context, commit string, repository *git.Repository, stored string, entries []git.TreeEntry) error {
 	missing := make(map[git.TreeEntry]bool, len(entries))
 	for _, entry := range entries {
 		missing[entry] = true
 	}
 
-	var disputed, wrongSize []string
+	var disputed []string
 
 	objects := []object{{commit, "the commit itself"}, {commit + "^{tree}", "the top folder"}}
 
@@ -265,15 +259,14 @@ func confirmObjects(ctx context.Context, commit string, repository *git.Reposito
 		}
 
 		entry := git.TreeEntry{Mode: f[0], Type: f[1], Hash: f[2], Path: path}
-		onDisk := written[path]
 
-		switch {
-		case entry.Type == "tree":
+		// The commit of a submodule is stored in another repository.
+		if entry.Type != git.TypeCommit {
 			objects = append(objects, object{entry.Hash, strconv.Quote(shorten(path))})
-		case !missing[entry]:
+		}
+
+		if entry.Type != "tree" && !missing[entry] {
 			disputed = append(disputed, path)
-		case onDisk.hash == entry.Hash && f[3] != strconv.FormatInt(onDisk.size, 10):
-			wrongSize = append(wrongSize, path)
 		}
 
 		delete(missing, entry)
@@ -281,10 +274,6 @@ func confirmObjects(ctx context.Context, commit string, repository *git.Reposito
 
 	for entry := range missing {
 		disputed = append(disputed, entry.Path)
-	}
-
-	for _, file := range files {
-		objects = append(objects, object{file.Hash, strconv.Quote(shorten(file.Path))})
 	}
 
 	err := findDamaged(objects, func(objects []object) error {
@@ -309,8 +298,6 @@ func confirmObjects(ctx context.Context, commit string, repository *git.Reposito
 		return err
 	case len(disputed) > 0:
 		return fmt.Errorf("%s: womm's own storage and the project disagree about commit %s. If `git fsck` finds nothing in the project, remove womm's cache folder, which womm makes again: %w", listed(disputed), commit, ErrDamaged)
-	case len(wrongSize) > 0:
-		return fmt.Errorf("%s, stored with a wrong size: %w", listed(wrongSize), ErrDamaged)
 	default:
 		return nil
 	}

@@ -97,17 +97,24 @@ func TestObjectWithOtherContent(t *testing.T) {
 	}
 }
 
-// Git checks these files out with the right bytes, but `git archive` in a check
-// would go by the size.
+// Git checks these out with the right bytes, but other commands of git in a check
+// would show other ones.
 func TestObjectWithWrongSize(t *testing.T) {
 	t.Parallel()
 
-	for size, attributes := range map[string]string{"3": "", "5": "", "99999999999": "b text eol=crlf\n"} {
-		t.Run(size, func(t *testing.T) {
+	for name, test := range map[string]struct{ attributes, object, content, says string }{
+		"too small":  {"", "HEAD:src/deep/b", "blob 3\x00two\n", `"src/deep/b"`},
+		"too large":  {"", "HEAD:src/deep/b", "blob 5\x00two\n", `"src/deep/b"`},
+		"far beyond": {"b text eol=crlf\n", "HEAD:src/deep/b", "blob 99999999999\x00two\n", `"src/deep/b"`},
+		// Git makes the right link of these two.
+		"link too large": {"", "HEAD:link", "blob 2\x00a\x00", `"link"`},
+		"link with more": {"", "HEAD:link", "blob 1\x00ab", `"link"`},
+	} {
+		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
 			repo, commit := inTwoVersions(t, "sha1")
-			write(t, repo.Dir()+"/.git/info/attributes", attributes)
+			write(t, repo.Dir()+"/.git/info/attributes", test.attributes)
 
 			source := sourceOf(t, repo)
 			tested := exact(t, source, commit)
@@ -115,14 +122,14 @@ func TestObjectWithWrongSize(t *testing.T) {
 			var packed bytes.Buffer
 
 			writer := zlib.NewWriter(&packed)
-			_, err := writer.Write([]byte("blob " + size + "\x00two\n"))
+			_, err := writer.Write([]byte(test.content))
 			must(t, err, writer.Close())
 
-			object := objectFile(repo, "HEAD:src/deep/b")
+			object := objectFile(repo, test.object)
 			must(t, os.Remove(object))
 			write(t, object, packed.String())
 
-			assertSays(t, refused(t, source, tested, ErrDamaged), `"src/deep/b"`)
+			assertSays(t, refused(t, source, tested, ErrDamaged), test.says, "hash mismatch")
 		})
 	}
 }
@@ -152,7 +159,7 @@ func TestStoreHidesFile(t *testing.T) {
 		entries = append(entries, git.TreeEntry{Path: path})
 	}
 
-	err = confirmObjects(t.Context(), commit, source.Project, repo.Git("ls-tree", "-r", "-t", "-l", "-z", commit), entries, nil, nil)
+	err = confirmObjects(t.Context(), commit, source.Project, repo.Git("ls-tree", "-r", "-t", "-l", "-z", commit), entries)
 	assertSays(t, err, `"1", "2", "3", "4", "5", "a", "link", "src/deep/b", "src/deep/c": womm's`)
 }
 
@@ -486,7 +493,8 @@ func TestSubmoduleInCommit(t *testing.T) {
 	t.Parallel()
 
 	repo := sample(t)
-	repo.Git("update-index", "--add", "--cacheinfo", "160000,"+plain.commit+",module")
+	// Its commit is stored in another repository.
+	repo.Git("update-index", "--add", "--cacheinfo", "160000,"+strings.Repeat("1", len(plain.commit))+",module")
 	repo.Git("commit", "--quiet", "--message", "submodule")
 
 	made := created(t, sourceOf(t, repo), repo.Git("rev-parse", "HEAD"))
@@ -584,7 +592,7 @@ func TestObjectsCannotBeCompared(t *testing.T) {
 
 	close(stop)
 
-	if err := confirmObjects(t.Context(), plain.commit, source.Project, "", nil, nil, nil); !errors.Is(err, git.ErrStopped) {
+	if err := confirmObjects(t.Context(), plain.commit, source.Project, "", nil); !errors.Is(err, git.ErrStopped) {
 		t.Errorf("confirmObjects = %v, want %v", err, git.ErrStopped)
 	}
 

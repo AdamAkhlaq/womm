@@ -482,6 +482,12 @@ func TestObjectHoldsConvertedFile(t *testing.T) {
 		"text, core.eol":        {"text", native, crlf, lf},
 		"crlf, core.autocrlf":   {"crlf", auto, crlf, "a\nb\r\n"},
 		"ident, text, eol=crlf": {"ident text eol=crlf", "", crlf, lf},
+		// The object goes on after its end. By most rules git leaves that out.
+		"more, no rule":             {"", "", lf, lf + "c\n"},
+		"more, text=auto":           {"text=auto", "", lf, lf + "c\n"},
+		"more, text=auto, eol=crlf": {"text=auto eol=crlf", "", lf, lf + "c\n"},
+		"more, core.autocrlf":       {"", auto, lf, lf + "c\n"},
+		"more, filter with clean":   {"filter=f", "[filter \"f\"]\n\tclean = cat\n", lf, lf + "c\n"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
