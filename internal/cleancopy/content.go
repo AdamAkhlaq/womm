@@ -1,6 +1,7 @@
 package cleancopy
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha1" //nolint:gosec // Git names what it stores with it.
 	"crypto/sha256"
@@ -19,6 +20,7 @@ import (
 	"syscall"
 
 	"github.com/AdamAkhlaq/womm/internal/git"
+	"github.com/AdamAkhlaq/womm/internal/unsupported"
 )
 
 const (
@@ -28,6 +30,8 @@ const (
 	maxReaders = 4
 	// readAtOnce is also how much womm still reads after the context has ended.
 	readAtOnce = 128 << 10
+	// pointerStart is how much of a file Git LFS reads to find a pointer.
+	pointerStart = 1024
 )
 
 // state is what a file or link is on the disk.
@@ -38,6 +42,22 @@ type state struct {
 	// hash names the bytes of the file, or the target of the link, as git does.
 	hash string
 	size int64
+	// pointer is true for a file that starts as a Git LFS pointer.
+	pointer bool
+}
+
+// kind is the word for it in the setup fingerprint. A submodule has none.
+func (s state) kind() string {
+	switch {
+	case s.mode.IsDir():
+		return ""
+	case s.mode.Type() == fs.ModeSymlink:
+		return "link"
+	case s.mode&0o100 != 0:
+		return "executable"
+	default:
+		return "file"
+	}
 }
 
 // confirmContent compares the bytes of every file and link with the commit. It
@@ -74,8 +94,8 @@ func (o *observation) confirmContent(ctx context.Context, commit string, reposit
 	}
 
 	var (
-		altered   []string
-		different []git.TreeEntry
+		altered, pointers []string
+		different         []git.TreeEntry
 	)
 
 	written := make(map[string]state, len(entries))
@@ -99,6 +119,10 @@ func (o *observation) confirmContent(ctx context.Context, commit string, reposit
 		} else if !right {
 			different = append(different, entry)
 		}
+
+		if states[i].pointer {
+			pointers = append(pointers, entry.Path)
+		}
 	}
 
 	// A wrong object explains a wrong file, so it comes first.
@@ -119,6 +143,12 @@ func (o *observation) confirmContent(ctx context.Context, commit string, reposit
 
 	if len(altered) > 0 {
 		return nil, fmt.Errorf("%s: %w", listed(altered), ErrAltered)
+	}
+
+	if len(pointers) > 0 {
+		found := unsupported.Paths{Listed: pointers[:min(len(pointers), maxListed)], Total: len(pointers)}
+
+		return nil, &unsupported.ContentError{Commit: commit, LFSFiles: found}
 	}
 
 	return written, nil
@@ -175,7 +205,7 @@ func readFile(ctx context.Context, top *os.Root, name string, content hash.Hash,
 		target, linkErr := top.Readlink(name)
 		_, _ = fmt.Fprintf(content, "blob %d\x00%s", len(target), target)
 
-		return state{fs.ModeSymlink, hex.EncodeToString(content.Sum(nil)), int64(len(target))}, linkErr
+		return state{mode: fs.ModeSymlink, hash: hex.EncodeToString(content.Sum(nil)), size: int64(len(target))}, linkErr
 	}
 
 	if !info.Mode().IsRegular() {
@@ -200,6 +230,8 @@ func readContent(ctx context.Context, open opener, name string, seen fs.FileInfo
 
 	_, _ = fmt.Fprintf(content, "blob %d\x00", info.Size())
 
+	now := state{mode: info.Mode() & 0o100, size: info.Size()}
+
 	// A file that grows all the time has no end.
 	left := info.Size()
 	for err == nil && left >= 0 {
@@ -211,6 +243,13 @@ func readContent(ctx context.Context, open opener, name string, seen fs.FileInfo
 
 		count, err = file.Read(buffer)
 		_, _ = content.Write(buffer[:count])
+
+		if left == info.Size() {
+			// Git writes this mark before some encodings, also before a pointer.
+			start := bytes.TrimPrefix(buffer[:min(count, pointerStart)], []byte("\xff\xfe"))
+			now.pointer = unsupported.StartsPointer(start)
+		}
+
 		left -= int64(count)
 	}
 
@@ -222,7 +261,9 @@ func readContent(ctx context.Context, open opener, name string, seen fs.FileInfo
 		err = errReplaced
 	}
 
-	return state{info.Mode() & 0o100, hex.EncodeToString(content.Sum(nil)), info.Size()}, err
+	now.hash = hex.EncodeToString(content.Sum(nil))
+
+	return now, err
 }
 
 // hashFor returns the hash that a repository with a commit of this name uses.
@@ -248,7 +289,7 @@ func confirmObjects(ctx context.Context, commit string, repository *git.Reposito
 
 	var disputed []string
 
-	objects := []object{{commit, "the commit itself"}, {commit + "^{tree}", "the top folder"}}
+	objects := []object{{commit, theCommit}, {commit + "^{tree}", "the top folder"}}
 
 	for line := range strings.SplitSeq(stored, "\x00") {
 		facts, path, _ := strings.Cut(line, "\t")
@@ -282,11 +323,10 @@ func confirmObjects(ctx context.Context, commit string, repository *git.Reposito
 			names.WriteString(object.hash + "\n")
 		}
 
-		// Git compares only the objects that are named here. The filter keeps it
-		// from looking for all the other files, and a commit in the commit graph
-		// would not be read.
+		// Git compares only the objects that are named here. Without the two options
+		// it would also fail for a missing one that none of them names.
 		_, verifyErr := repository.Run(ctx, &git.Command{
-			Args:  []string{"-c", "core.commitGraph=false", "rev-list", "--objects", "--verify-objects", "--quiet", "--no-walk", "--filter=blob:none", "--stdin"},
+			Args:  []string{"rev-list", "--objects", "--verify-objects", "--quiet", "--no-walk", "--filter=blob:none", "--stdin"},
 			Stdin: []byte(names.String()),
 		})
 
@@ -305,6 +345,8 @@ func confirmObjects(ctx context.Context, commit string, repository *git.Reposito
 
 // object has the name of an object for git, and one for people.
 type object struct{ hash, name string }
+
+const theCommit = "the commit itself"
 
 // findDamaged looks by halves for an object that git refuses, since only git's
 // words name it.
@@ -329,7 +371,12 @@ func findDamaged(objects []object, verify func([]object) error) error {
 		case err != nil && !ok:
 			return err
 		case ok && len(half) == 1:
-			return fmt.Errorf("%s, object %s: %w\ngit says: %s", half[0].name, half[0].hash, ErrDamaged, failure.Stderr)
+			var advice string
+			if half[0].name == theCommit {
+				advice = ". But git read this commit a moment before, so git itself may be what fails. If `git fsck` finds nothing, try another version of git"
+			}
+
+			return fmt.Errorf("%s, object %s: %w%s\ngit says: %s", half[0].name, half[0].hash, ErrDamaged, advice, failure.Stderr)
 		case ok:
 			objects = half
 		case len(objects) == 1:

@@ -3,6 +3,9 @@ package run
 import (
 	"context"
 	"crypto/sha256"
+
+	"github.com/AdamAkhlaq/womm/internal/fingerprint"
+	"github.com/AdamAkhlaq/womm/internal/runenv"
 )
 
 // ChooseFetching is Choose with another way to fetch the base.
@@ -11,17 +14,60 @@ var ChooseFetching = chooseFetching
 // SetupFiles is what the setup fingerprint covers of the snapshot.
 var SetupFiles = (*Subject).setupFiles
 
-// Copied prepares a clean copy and returns the path and the SHA-256 of each copy file.
-func Copied(ctx context.Context, s *Subject) (map[string][sha256.Size]byte, error) {
+// Prepared prepares a clean copy. It returns the files with their content there, and
+// the path and the SHA-256 of each copy file.
+func Prepared(ctx context.Context, s *Subject, files fingerprint.Files) (fingerprint.Files, map[string][sha256.Size]byte, error) {
 	made, err := s.prepare(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+
+	files, err = withContent(files, made.folder.Written)
 
 	sums := map[string][sha256.Size]byte{}
 	for i := range made.copied {
 		sums[made.copied[i].Path] = made.copied[i].sum
 	}
 
-	return sums, nil
+	return files, sums, err
+}
+
+// CacheKey is the key of the setup cache for a config without versions commands and
+// copy files.
+func CacheKey(ctx context.Context, s *Subject) (string, error) {
+	entries, err := s.Store.Tree(ctx, s.Snapshot.Commit)
+	if err != nil {
+		return "", err
+	}
+
+	files, err := s.setupFiles(entries)
+	if err != nil {
+		return "", err
+	}
+
+	made, err := s.prepare(ctx)
+	if err != nil {
+		return "", err
+	}
+
+	if files, err = withContent(files, made.folder.Written); err != nil {
+		return "", err
+	}
+
+	env, err := runenv.New(s.environ, s.Config.Env, nil, runenv.Run{ID: "rabcdefgh2345", Root: made.folder.Path()})
+	if err != nil {
+		return "", err
+	}
+
+	input, err := setupInput(s.Config, files, nil, env, made.copied)
+	if err != nil {
+		return "", err
+	}
+
+	setup, err := fingerprint.OfSetup(input)
+	if err != nil {
+		return "", err
+	}
+
+	return setup.CacheKey(made.folder.Path())
 }

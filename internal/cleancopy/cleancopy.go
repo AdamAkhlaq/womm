@@ -4,7 +4,7 @@
 //
 // Create compares the copy with the commit, and Verify does so again after each
 // check. The decision note on the content of the clean copy says what neither of
-// them notices yet, and what the copy may therefore be used for.
+// them notices.
 package cleancopy
 
 import (
@@ -15,6 +15,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
+	"unicode"
 
 	"github.com/AdamAkhlaq/womm/internal/storage"
 )
@@ -32,6 +34,11 @@ type Copy struct {
 	// of the commit and HEAD, all as Create found them after the checkout.
 	made    fs.FileInfo
 	written map[string]state
+	// top is that folder too. It stays open until Remove, so that the disk cannot
+	// give its number to another one.
+	top *os.Root
+	// said is what git and the filters printed during the checkout.
+	said string
 
 	// The rest is replaced in tests.
 
@@ -83,6 +90,39 @@ func (c *Copy) Path() string {
 	return c.path
 }
 
+// Written returns what Create found in the copy at a path of the commit. The kind is
+// "file", "executable" or "link", which is not always that of the commit: git can write
+// a file for a link. The hash is git's, of the bytes of a file, which git may have
+// converted, or of the target of a link. Both are empty for a submodule. What commands
+// change later does not show in them. Nothing is known for any path that is not a file,
+// a link or a submodule of the commit.
+func (c *Copy) Written(path string) (kind, hash string, known bool) {
+	if path == headFile {
+		return "", "", false
+	}
+
+	found, known := c.written[path]
+	if !known {
+		return "", "", false
+	}
+
+	return found.kind(), found.hash, true
+}
+
+// Warning is the end of what git and the developer's filters printed as errors
+// while Create wrote the files, although git reported success. It is empty when
+// they printed nothing. A filter that is not required and fails is one reason, and
+// then the copy holds the file as the developer's own checkout would.
+func (c *Copy) Warning() string {
+	return strings.Map(func(char rune) rune {
+		if char == '\n' || unicode.IsPrint(char) {
+			return char
+		}
+
+		return '\uFFFD'
+	}, strings.ReplaceAll(c.said, "\t", " "))
+}
+
 // Remove deletes whatever is at the copy's path. It never follows a symbolic
 // link, and stops between two entries when the context ends. A copy that is gone
 // already is not an error.
@@ -92,8 +132,13 @@ func (c *Copy) Path() string {
 // each other.
 //
 // No program should still be using the copy. A folder that one moves out of the
-// copy during the removal may lose what it holds.
+// copy during the removal may lose what it holds. Verify has no meaning afterwards,
+// even if something is left.
 func (c *Copy) Remove(ctx context.Context) error {
+	if c.top != nil {
+		defer func() { _ = c.top.Close() }()
+	}
+
 	parent, err := c.openParent()
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil

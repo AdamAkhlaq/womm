@@ -155,8 +155,8 @@ func (c *Cache) Save(ctx context.Context) (Saved, error) {
 	return saved, nil
 }
 
-func (c *Cache) save(ctx context.Context, folder, copied string) (Saved, error) {
-	caches, err := openTop(folder)
+func (c *Cache) save(ctx context.Context, folder, copied place) (Saved, error) {
+	caches, err := c.open(folder)
 	if err != nil {
 		return Saved{}, err
 	}
@@ -233,8 +233,8 @@ func (c *Cache) publish(ctx context.Context, caches *os.Root, name string) error
 }
 
 // build makes a whole cache under a name that no reader takes for one.
-func (c *Cache) build(ctx context.Context, caches *os.Root, copied, name string) (Saved, error) {
-	from, err := openTop(copied)
+func (c *Cache) build(ctx context.Context, caches *os.Root, copied place, name string) (Saved, error) {
+	from, err := c.open(copied)
 	if err != nil {
 		return Saved{}, &failure{path: ".", cause: reason(err)}
 	}
@@ -323,15 +323,4 @@ func uninterrupted(call func() error) error {
 	}
 
 	return err
-}
-
-// openTop opens a folder by its path, unless it is a link.
-func openTop(path string) (*os.Root, error) {
-	parent, err := os.OpenRoot(filepath.Dir(path))
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = parent.Close() }()
-
-	return newTransfer(nil).open(parent, filepath.Base(path))
 }
