@@ -24,6 +24,10 @@ type place struct {
 type search struct {
 	text        text
 	steps, most int
+	// next holds where a secret may go on after the line break at lineBreak, which
+	// is the last one that was looked at.
+	lineBreak int
+	next      []int
 }
 
 // Limits on the steps of a search. An ordinary log takes a few for a character.
@@ -33,7 +37,7 @@ const (
 )
 
 func newSearch(output text) *search {
-	return &search{text: output, most: leastSteps + stepsByCharacter*len(output)}
+	return &search{text: output, most: leastSteps + stepsByCharacter*len(output), lineBreak: -1}
 }
 
 // gaveUp reports whether the search took too long, so that secrets may be left.
@@ -112,18 +116,13 @@ func (s *search) match(i int, want []rune) (end int, ok bool) {
 				break
 			}
 
-			if ends := s.text.skips(at.text); len(ends) > 0 {
+			if next := s.skip(at, want); len(next) > 0 {
 				if seen == nil {
 					seen = map[place]bool{}
 				}
 
 				seen[at] = true
-				// This takes about as long as ten comparisons.
-				s.steps += 10 + len(ends)
-
-				for _, end := range ends {
-					left = append(left, place{end, at.want})
-				}
+				left = append(left, next...)
 			}
 
 			if s.text[at.text] != want[at.want] {
@@ -135,31 +134,91 @@ func (s *search) match(i int, want []rune) (end int, ok bool) {
 	return 0, false
 }
 
-// skips returns up to where the text at i can be skipped inside a secret.
-func (t text) skips(i int) []int {
-	end := i
+// skip returns from where to go on if the text at a place is no part of the secret.
+func (s *search) skip(at place, want []rune) []place {
+	ends := s.skips(at.text)
+	next := make([]place, 0, len(ends))
 
-	switch {
-	case t[i] == '\n':
-		// A long line may be wrapped, with an indent.
-		for end++; end < len(t) && (t[end] == ' ' || t[end] == '\t'); {
-			end++
+	for ; len(ends) > 0; at.want++ {
+		// This takes about as long as ten comparisons.
+		s.steps += 10 + len(ends)
+
+		for _, end := range ends {
+			next = append(next, place{end, at.want})
 		}
 
-		// This was the end of a paragraph.
-		if end < len(t) && (t[end] == '\n' || t[end] == '\r') {
-			return nil
+		// A line is wrapped at a blank, which is then gone, a secret of several lines
+		// may be indented, and a sequence can move over a blank instead of printing it.
+		if !unicode.IsSpace(want[at.want]) || at.want+1 == len(want) {
+			break
 		}
-	case invisible(t[i]):
-		end = t.sequenceEnd(i)
 	}
 
-	ends := make([]int, 0, end-i)
-	for i++; i <= end; i++ {
-		ends = append(ends, i)
+	return next
+}
+
+// skips returns where a secret may go on after the text at i.
+func (s *search) skips(i int) []int {
+	switch char := s.text[i]; {
+	case char == '\n':
+		if s.lineBreak != i {
+			s.lineBreak, s.next = i, s.afterLineBreak(i)
+		}
+
+		return s.next
+	case invisible(char):
+		end := s.text.sequenceEnd(i)
+		ends := make([]int, 0, end-i)
+
+		for i++; i <= end; i++ {
+			ends = append(ends, i)
+		}
+
+		return ends
+	// A terminal writes over this character.
+	case i+1 < len(s.text) && s.text[i+1] == '\b':
+		return []int{i + 2}
+	default:
+		return nil
 	}
+}
+
+// afterLineBreak returns where a secret may go on after the line break at i,
+// because a long line may be wrapped. That is after an indent, which may have
+// escape sequences in it, and also after each carriage return on the next line,
+// since what is before that is written over. If the next line is empty, this was
+// the end of a paragraph.
+func (s *search) afterLineBreak(i int) []int {
+	var ends []int
+
+	start := i + 1
+
+	for i = start; i < len(s.text) && s.text[i] != '\n'; {
+		for i < len(s.text) && (isBlank(s.text[i]) || invisible(s.text[i])) {
+			// A blank ends after itself.
+			for end := s.text.sequenceEnd(i); i < end; i++ {
+				if !invisible(s.text[i]) {
+					ends = append(ends, i)
+				}
+			}
+		}
+
+		if i < len(s.text) && s.text[i] != '\n' {
+			ends = append(ends, i)
+		}
+
+		for i < len(s.text) && s.text[i] != '\n' && s.text[i] != '\r' {
+			i++
+		}
+	}
+
+	s.steps += i - start
 
 	return ends
+}
+
+func isBlank(char rune) bool {
+	return char == ' ' || char == '\t'
 }
 
 // sequenceEnd returns where the escape sequence at i ends, as ECMA-48 defines

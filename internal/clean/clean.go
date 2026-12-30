@@ -7,10 +7,13 @@ package clean
 
 import (
 	"errors"
+	"fmt"
+	"io"
 	"maps"
 	"slices"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // Private is what must not be seen in cleaned output.
@@ -22,7 +25,10 @@ type Private struct {
 }
 
 // ErrTooHard means that output may still hold secrets, so it must not be shown.
-var ErrTooHard = errors.New("the output cannot be searched for secrets, because it holds too many unfinished colour codes or other characters that are not shown")
+var ErrTooHard = errors.New("the output cannot be searched for secrets, because it is longer than a million characters or holds too many colour codes and other characters that are not shown")
+
+// longestText is how many characters are searched at most.
+const longestText = 1 << 20
 
 // Cleaner cleans output. It may be used from several goroutines.
 type Cleaner struct {
@@ -31,6 +37,11 @@ type Cleaner struct {
 	starting map[rune][]int
 	// names holds the names of the secrets by their marks.
 	names map[rune]string
+}
+
+// Format keeps the secrets out of every message that a cleaner is printed in.
+func (Cleaner) Format(state fmt.State, _ rune) {
+	_, _ = io.WriteString(state, "clean.Cleaner")
 }
 
 // New returns a cleaner, and the sorted names of the copy files that are not
@@ -64,7 +75,9 @@ func New(private Private) (cleaner *Cleaner, unreadable []string) {
 		cleaner.starting[secret.want[0]] = append(cleaner.starting[secret.want[0]], i)
 		cleaner.secrets[i].mark = mark
 		// A file may have any name.
-		cleaner.names[mark] = string(slices.DeleteFunc([]rune(secret.name), unicode.IsControl))
+		cleaner.names[mark] = string(slices.DeleteFunc([]rune(secret.name), func(char rune) bool {
+			return invisible(char) || char == '\n' || char == '\t'
+		}))
 		mark--
 	}
 
@@ -73,10 +86,15 @@ func New(private Private) (cleaner *Cleaner, unreadable []string) {
 
 // Clean replaces every secret in output by its name in brackets, and removes what
 // a terminal does not show. The only error is ErrTooHard.
-func (c *Cleaner) Clean(output string) (string, error) {
+func (c Cleaner) Clean(output string) (string, error) {
+	if utf8.RuneCountInString(output) > longestText {
+		return "", ErrTooHard
+	}
+
 	hidden := text(output)
 
-	// What the first search takes out may have been in the middle of a secret.
+	// The first search looks past everything that is then taken out. The second one
+	// is there in case it missed a way.
 	for range 2 {
 		var err error
 
@@ -101,9 +119,9 @@ func (c *Cleaner) Clean(output string) (string, error) {
 
 // hide replaces every secret by its mark,
 // and removes what a terminal does not show.
-func (c *Cleaner) hide(output text) (text, error) {
+func (c Cleaner) hide(output text) (text, error) {
 	search := newSearch(output)
-	secrets := search.regions(c)
+	secrets := search.regions(&c)
 
 	if search.gaveUp() {
 		return nil, ErrTooHard
