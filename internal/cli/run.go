@@ -23,7 +23,7 @@ var (
 
 // runFlags are the flags of a run.
 type runFlags struct {
-	noMark, keep, json bool
+	noMark, wip, keep, json bool
 	// base is nil if the flag was not given.
 	base *string
 	// only has the names of checks that were given, each once.
@@ -32,6 +32,7 @@ type runFlags struct {
 
 func (f *runFlags) addTo(flags *flag.FlagSet) {
 	onOff(flags, "no-mark", &f.noMark)
+	onOff(flags, "wip", &f.wip)
 	onOff(flags, "keep", &f.keep)
 	onOff(flags, "json", &f.json)
 	flags.Func("base", errBase.Error(), func(value string) error {
@@ -81,14 +82,16 @@ type finished struct {
 	cause error
 	code  int
 	left  *left
-	// only has the checks that --only named. It is set for the object alone.
+	// only has the checks that --only named, and wip says that --wip was given. Both
+	// are set for the object alone.
 	only []string
+	wip  bool
 }
 
-// runChecks tests the last commit and returns the exit code of the run.
+// runChecks tests the last commit, or the working files, and returns the exit code of the run.
 func runChecks(ctx context.Context, flags *runFlags, process *Process) int {
-	// A run with --only never marks, whatever else is given.
-	if !flags.noMark && len(flags.only) == 0 {
+	// A run with --wip or --only never marks, whatever else is given.
+	if !flags.noMark && !flags.wip && len(flags.only) == 0 {
 		report(process.Stderr, "this build cannot mark a commit yet, so nothing was run. Use `womm --no-mark` to run the checks without marking.\n")
 
 		return exitUsage
@@ -122,7 +125,8 @@ func conduct(ctx context.Context, flags *runFlags, process *Process, text io.Wri
 	summary := &summary{out: &output{to: text}}
 
 	subject, err := run.Choose(ctx, &run.Options{
-		Dir: process.Dir, Environ: process.Environ, CacheDir: cacheDir, Base: flags.base, Only: flags.only, Version: currentVersion(), StopNow: stopNow,
+		Dir: process.Dir, Environ: process.Environ, CacheDir: cacheDir, Base: flags.base, WorkInProgress: flags.wip, Only: flags.only,
+		Version: currentVersion(), StopNow: stopNow,
 	})
 
 	outcome := &run.Outcome{Err: err}

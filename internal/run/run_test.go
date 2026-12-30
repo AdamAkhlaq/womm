@@ -1,6 +1,7 @@
 package run_test
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -28,6 +29,8 @@ func TestChoose(t *testing.T) {
 
 	t.Run("a subject", chooseSubject)
 	t.Run("an error", chooseError)
+	t.Run("the working files", workingFiles)
+	t.Run("an error of the working files", workingFilesError)
 	t.Run("a check that is not there", unknownCheck)
 	t.Run("HEAD moves", headMoves)
 	t.Run("the project moves", projectMoves)
@@ -261,6 +264,117 @@ func chooseError(t *testing.T) {
 	}
 }
 
+// The commit at HEAD, its womm.yml and its base do not matter to the working files.
+func workingFiles(t *testing.T) {
+	t.Parallel()
+
+	for name, test := range map[string]struct {
+		branch string
+		change func(p *project, t *testing.T)
+	}{
+		"on a branch":           {branch: "feature"},
+		"on a detached HEAD":    {branch: "conflict", change: (*project).detach},
+		"a broken file at HEAD": {branch: "broken"},
+		"no file at HEAD":       {branch: "early"},
+		"origin is gone":        {branch: "feature", change: (*project).withoutOrigin},
+		"HEAD moves":            {branch: "feature", change: (*project).moveHead},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			p := copyAt(t, onBranch(test.branch))
+			if test.change != nil {
+				test.change(p, t)
+			}
+
+			// The base would be refused if anything looked at it.
+			p.options.WorkInProgress, p.options.Base, p.options.Only = true, new("origin/main"), []string{"working-folder"}
+
+			subject, err := run.Choose(t.Context(), &p.options)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			head := made.commits[test.branch]
+			if got := subject.Snapshot; got.Kind != snapshot.WorkInProgress || got.OwnFiles || got.Base != "" || got.Commit == head || subject.StaleBase != nil {
+				t.Errorf("the snapshot is %+v", got)
+			}
+
+			if want := (base.Decision{Head: git.Head{Commit: head, Branch: subject.Decision.Head.Branch}}); *subject.Decision != want {
+				t.Errorf("the decision is %+v, want nothing but HEAD at %s", subject.Decision, head)
+			}
+
+			if *subject.Config.Parallel != 99 || checks(subject.Config) != "working-folder" {
+				t.Errorf("the config is %+v, want that of the working files", subject.Config)
+			}
+
+			p.assertHeldUntilReleased(t, subject)
+		})
+	}
+}
+
+func (p *project) detach(t *testing.T) {
+	t.Helper()
+	p.repo.Write(".git/HEAD", p.repo.Git("rev-parse", "HEAD")+"\n")
+}
+
+func workingFilesError(t *testing.T) {
+	t.Parallel()
+
+	for name, test := range map[string]struct {
+		// content is that of womm.yml, and a link for "link" or no file if it is empty.
+		content, only, branch string
+		want                  func(error) bool
+		wantCode              int
+		wantText              string
+	}{
+		"an unknown check": {content: workFile, only: "unit", want: isA[*run.UnknownCheckError], wantCode: 2, wantText: "Its checks are: working-folder. Give `--only` one of these names"},
+		"a broken file":    {content: "version: 1\ncheck: []\n", want: isA[*config.ParseError], wantCode: 2, wantText: "as it is in your working files:\nwomm.yml:"},
+		"a huge file":      {content: strings.Repeat("#", largest+1), want: isA[*run.ConfigError], wantCode: 2, wantText: "your working files:\nthe file is far too large"},
+		"no file":          {want: is(git.ErrFileNotInCommit), wantCode: 2, wantText: "your working files:\nthere is no such file, or git ignores it"},
+		"a link":           {content: "link", want: is(git.ErrNotRegularFile), wantCode: 2, wantText: "your working files:\nit is not a regular file"},
+		"no commit":        {content: workFile, branch: "none", want: is(git.ErrNoCommits), wantCode: 4},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			p := copyAt(t, onBranch(cmp.Or(test.branch, "feature")))
+			p.options.WorkInProgress = true
+
+			if test.only != "" {
+				p.options.Only = []string{test.only}
+			}
+
+			path := filepath.Join(p.repo.Dir(), "womm.yml")
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+
+			switch test.content {
+			case "":
+			case "link":
+				if err := os.Symlink("src/a.txt", path); err != nil {
+					t.Fatal(err)
+				}
+			default:
+				p.repo.Write("womm.yml", test.content)
+			}
+
+			subject, err := run.Choose(t.Context(), &p.options)
+			if subject != nil || !test.want(err) || run.ExitCode(err) != test.wantCode || !strings.Contains(err.Error(), test.wantText) {
+				t.Fatalf("Choose = %v, %v, with the exit code %d, want another error, %d or %q", subject, err, run.ExitCode(err), test.wantCode, test.wantText)
+			}
+
+			// The advice for a commit has both.
+			if test.wantCode == 2 && (strings.Contains(err.Error(), "commit it") || strings.Contains(err.Error(), "from the commit")) {
+				t.Errorf("error = %v, which asks for a commit", err)
+			}
+
+			p.assertLockFree(t)
+		})
+	}
+}
+
 func unknownCheck(t *testing.T) {
 	t.Parallel()
 
@@ -276,7 +390,7 @@ func unknownCheck(t *testing.T) {
 		}
 
 		text := fmt.Sprintf("no check named %q. Its checks are: unit. ", problem.Name)
-		if first := slices.DeleteFunc(slices.Clone(names), func(name string) bool { return name == "unit" })[0]; problem.Name != first || !strings.Contains(err.Error(), text) {
+		if first := slices.DeleteFunc(slices.Clone(names), func(name string) bool { return name == "unit" })[0]; problem.Name != first || !strings.Contains(err.Error(), text) || !strings.HasSuffix(err.Error(), "so commit a check that you have just added") {
 			t.Errorf("%q: error = %v, want it to contain %q", names, err, text)
 		}
 
@@ -294,6 +408,14 @@ func isA[E error](err error) bool {
 	return ok
 }
 
+// moveHead makes HEAD lead to another branch just after womm has read it.
+func (p *project) moveHead(t *testing.T) {
+	t.Helper()
+
+	// This is the first command after that.
+	p.useStandIn(t, " --show-object-format ", "echo '"+onBranch("conflict")+"' >'"+filepath.Join(p.repo.Dir(), ".git", "HEAD")+"'")
+}
+
 func headMoves(t *testing.T) {
 	t.Parallel()
 
@@ -306,8 +428,7 @@ func headMoves(t *testing.T) {
 
 			p := copyAt(t, onBranch("feature"))
 			p.options.Base = &test.base
-			// This is the first command after HEAD was read.
-			p.useStandIn(t, " --show-object-format ", "echo '"+onBranch("conflict")+"' >'"+filepath.Join(p.repo.Dir(), ".git", "HEAD")+"'")
+			p.moveHead(t)
 
 			subject, err := run.Choose(t.Context(), &p.options)
 			if err != nil {

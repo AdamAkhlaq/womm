@@ -33,13 +33,16 @@ Usage:
   womm --no-mark     run the checks of the last commit, and mark nothing
   womm --only <check>
                      run one check and what it needs, and mark nothing
+  womm --wip         run the checks on your files as they are now, committed or
+                     not, and mark nothing
   womm logs [name]   show the output of the last run in this folder
   womm --version     print the version
   womm --help        print this help
 
-With --no-mark or --only:
+With --no-mark, --wip or --only:
   --base <branch>    test the commit as merged into this branch of origin
   --base none        test the commit exactly as it is
+                     (--base does not go with --wip)
   --only <check>     give it once for each check that is to run
   --keep             keep the clean copy until the next run in this folder
   --json             print the result as one JSON object, and the rest on standard error
@@ -76,6 +79,8 @@ func Main(ctx context.Context, args []string, process *Process) int {
 		return usageError(stderr, "womm", fmt.Sprintf("unexpected argument %q", names[0]))
 	case *showVersion:
 		return printResult(stdout, stderr, "womm "+currentVersion()+"\n")
+	case chosen.wip && chosen.base != nil:
+		return usageError(stderr, "womm", "--wip and --base do not go together, because --wip tests your files as they are and merges them into no branch. Leave one of them out.")
 	default:
 		return runChecks(ctx, &chosen, process)
 	}

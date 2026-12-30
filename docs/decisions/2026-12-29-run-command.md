@@ -6,12 +6,13 @@ These choices add to sections 5 and 7 of the [build plan](../plan.md) and to the
 
 ## The command line
 
-- **Until marking exists, `womm` with neither `--no-mark` nor `--only` does nothing** and exits with 2. The message says so. A run that looked like the finished `womm` and marked nothing would mislead.
+- **Until marking exists, `womm` with none of `--no-mark`, `--wip` and `--only` does nothing** and exits with 2. The message says so. A run that looked like the finished `womm` and marked nothing would mislead.
 - **A flag is given once,** and `--no-mark` takes no value. A base cannot be empty or start with a dash, which no branch does, so `womm --base --no-mark` is a mistake and not a base called `--no-mark`.
 - **`parse` reads the arguments itself** and takes from the `flag` package only the list of flags. It knows which ones take a value, so a `--` that is one does not end the flags, and its messages write a flag as the user does, with two dashes. An on/off flag takes no value, also `--version` and `--raw`.
 - **One dash works like two,** as it did from the start and does in other Go programs, so `-no-mark` runs the checks too. Nothing else does: `---no-mark`, `--no-mark=` and `--no-mark=true` are mistakes. Once `womm` marks, a spelling that is only nearly right must not decide whether it does.
 - **`womm --only <check>` runs without `--no-mark`,** because the plan has it mark nothing. It can be given together with it, and "Not marked" then names `--only`, which alone is reason enough.
 - **`--only` takes one name each time** and may be given again. The same name twice is accepted without a word, since it asks for nothing else. There are no lists with commas: a name has only lowercase letters, digits and dashes, so `--only a,b` is refused like any name that no check has, with exit code 2 and the names there are. An empty name, or one that starts with a dash, is a mistake too.
+- **`womm --wip` tests the working files,** and has [a note of its own](2026-12-30-wip-runs.md).
 
 ## Stopping
 
@@ -26,7 +27,7 @@ These choices add to sections 5 and 7 of the [build plan](../plan.md) and to the
 
 ## What is printed
 
-- **The verdict is the last thing on standard output** but for what `--keep` adds, and says that nothing was marked because of `--no-mark` or `--only`. Every error and warning goes to standard error, after the run.
+- **The verdict is the last thing on standard output** but for what `--keep` adds, and says that nothing was marked because of `--no-mark`, `--wip` or `--only`. Every error and warning goes to standard error, after the run.
 - **A failure says how many checks did not pass,** and not how many failed as in the plan's example, because it also counts and names those that never started. When a `versions`, `setup` or `before` command stopped the run, the verdict names that instead.
 - **A run with `--only` cannot be read as a pass of the project.** The verdict speaks of "selected checks", which are those that were named and those they need, and says how many checks were not selected, also if that is 0. It never has `LGTM`, which is for a run where every blocking check passed. Every check that was left out has its line, "not selected".
 - **`womm logs` with the name of a check that was left out** says that the last run has no log of it and that `--only` may be why. It does not show the log of an earlier run.
@@ -72,11 +73,11 @@ These choices add to sections 5 and 7 of the [build plan](../plan.md) and to the
 |---|---|
 | `result` | `passed` (0), `failed` (1), `invalid` (2), `could_not_run` (4) or `interrupted` (130) |
 | `error` | Why the run came to no result. `null` if the commands say it, as when one of `versions` failed |
-| `marked`, `not_marked_reason` | `false` for now, and `no_mark` or `only`. With both flags it is `only` |
+| `marked`, `not_marked_reason` | `false` for now, and `no_mark`, `wip` or `only`. With several flags it is `wip` before `only`, and `only` before `no_mark` |
 | `only` | The names that `--only` was given, each once. `null` for a full run. If it is not `null`, `result` and `exit_code` are about the selected checks alone and not about the project, also if every check was named |
 | `run_id`, `started`, `duration_ms` | `null` if no command was reached. Times are in UTC, and durations in whole milliseconds |
 | `womm_version` | What `womm --version` prints after the name |
-| `tested` | What was tested, or was to be. The full hash of the commit at HEAD, its branch, the hash of the tree that was tested, and whether that is the commit's own. `base_commit` is what the base was then, and `base_stale` says that it could not be fetched. `base_unused_reason` is `detached`, `no_base` or `on_base`, or `null` if the base counted. After a mistake in `womm.yml` or a merge conflict, the commit is there, and whatever womm does not know is `null`. `tested` itself is `null` after any other error that ends the run before womm has settled what to test. For some of these womm does know the commit: one with Git LFS files or a submodule, a base that could not be fetched, or no shared history with the base |
+| `tested` | What was tested, or was to be. The full hash of the commit at HEAD, its branch, the hash of the tree that was tested, and whether that is the commit's own. `base_commit` is what the base was then, and `base_stale` says that it could not be fetched. `base_unused_reason` is `detached`, `no_base`, `on_base` or `wip`, or `null` if the base counted. With `wip` the [working files were tested](2026-12-30-wip-runs.md) and not the commit. After a mistake in `womm.yml` or a merge conflict, the commit is there, and whatever womm does not know is `null`. `tested` itself is `null` after any other error that ends the run before womm has settled what to test. For some of these womm does know the commit: one with Git LFS files or a submodule, a base that could not be fetched, or no shared history with the base |
 | `commands` | All commands of the config, in its order: `versions`, `setup`, `before`, the checks, `after`. `kind` is one of these, or `check` |
 | `changes` | What no longer matched the commit in the clean copy, as described below |
 | `changes_omitted` | How many more changes there were. A comparison names at most ten |

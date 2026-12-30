@@ -26,12 +26,20 @@ func headOf(commit string) state {
 	return state{hash: hex.EncodeToString(content.Sum(nil))}
 }
 
-// Verify compares the copy with what Create found there. It returns a line for
-// each path of the commit that is different now, in the order of the paths: the
-// first ten, and then how many more there are. No line means that every file and
+// Verify returns what Changes finds as text: a line for each of the first ten, and
+// then how many more there are.
+func (c *Copy) Verify(ctx context.Context) (changed []string, err error) {
+	changes, err := c.Changes(ctx)
+
+	return Lines(changes), err
+}
+
+// Changes compares the copy with what Create found there. It returns an entry for
+// each path of the commit that is different now, in the order of the bytes of the
+// paths, and all of them, however many there are. No entry means that every file and
 // link is as it was, that a folder is there for each submodule, and that HEAD still
-// names the commit. A folder that is gone or no longer one has a line, and what it
-// held has none. So has the copy itself.
+// names the commit. A folder that is gone or no longer one has an entry, and what it
+// held has none. So has the copy itself, whose path is empty.
 //
 // It takes no notice of a path that the commit does not have, such as a file that
 // a check adds, of the rest of .git, the index included, or of the permissions of
@@ -42,23 +50,23 @@ func headOf(commit string) state {
 //
 // An error means that womm could not find out. If the context has ended, it wraps
 // the cause.
-func (c *Copy) Verify(ctx context.Context) (changed []string, err error) {
-	changed, err = c.compare(ctx)
+func (c *Copy) Changes(ctx context.Context) ([]Change, error) {
+	changes, err := c.compare(ctx)
 	if ctx.Err() != nil {
 		return nil, fmt.Errorf("womm was stopped while it compared its clean copy with the commit: %w", context.Cause(ctx))
 	}
 
-	return changed, err
+	return changes, err
 }
 
-func (c *Copy) compare(ctx context.Context) (changed []string, err error) {
+func (c *Copy) compare(ctx context.Context) ([]Change, error) {
 	top, lost, err := c.reopen()
 	if err != nil {
 		return nil, err
 	}
 
-	if lost != "" {
-		return []string{"the clean copy itself " + lost}, nil
+	if lost != nil {
+		return []Change{*lost}, nil
 	}
 	defer func() { _ = top.Close() }()
 
@@ -67,17 +75,21 @@ func (c *Copy) compare(ctx context.Context) (changed []string, err error) {
 		return nil, err
 	}
 
+	var changes []Change
+
 	for _, name := range slices.Sorted(maps.Keys(differences)) {
-		changed = append(changed, fmt.Sprintf("%q %s", shorten(name), differences[name]))
+		change := differences[name]
+		change.Path = name
+		changes = append(changes, change)
 	}
 
-	return bounded(changed), nil
+	return changes, nil
 }
 
 // reopen opens the top folder once more by its path, or says how it was lost.
-func (c *Copy) reopen() (top *os.Root, lost string, err error) {
+func (c *Copy) reopen() (top *os.Root, lost *Change, err error) {
 	if c.made == nil {
-		return nil, "", errNoCopy
+		return nil, nil, errNoCopy
 	}
 
 	err = c.confirmFolder()
@@ -101,13 +113,13 @@ func (c *Copy) reopen() (top *os.Root, lost string, err error) {
 
 	switch failure := systemFailure(c.path, err); {
 	case err == nil:
-		return top, "", nil
+		return top, nil, nil
 	case failure != nil:
-		return nil, "", failure
+		return nil, nil, failure
 	case errors.Is(err, errNotMade) || isGone(err):
-		return nil, "was removed or replaced", nil
+		return nil, &Change{Kind: RemovedOrReplaced}, nil
 	default:
-		return nil, fmt.Sprintf("can no longer be opened: %v", reason(err)), nil
+		return nil, &Change{Kind: Unreadable, Detail: reason(err).Error()}, nil
 	}
 }
 
@@ -198,8 +210,8 @@ func numbersOf(top *os.Root, names map[string]bool) (map[uint64]bool, error) {
 	return numbers, nil
 }
 
-// differences says how each path differs that does.
-func (c *Copy) differences(ctx context.Context, top *os.Root) (map[string]string, error) {
+// differences says how each path differs that does. The changes do not have it.
+func (c *Copy) differences(ctx context.Context, top *os.Root) (map[string]Change, error) {
 	folders, files := c.tracked()
 	problems := make([]error, len(files))
 
@@ -215,7 +227,7 @@ func (c *Copy) differences(ctx context.Context, top *os.Root) (map[string]string
 
 	c.reached("files read")
 
-	differences := make(map[string]string)
+	differences := make(map[string]Change)
 	lost := make(map[string]bool)
 
 	// The folders come last, so that one shows which was a link by the time womm
@@ -240,7 +252,7 @@ func (c *Copy) differences(ctx context.Context, top *os.Root) (map[string]string
 			return nil, failure
 		}
 
-		if difference := (state{mode: fs.ModeDir}).difference(now, err); difference != "" {
+		if difference := (state{mode: fs.ModeDir}).difference(now, err); difference.Kind != "" {
 			differences[folder], lost[folder] = difference, true
 		}
 	}
@@ -249,9 +261,9 @@ func (c *Copy) differences(ctx context.Context, top *os.Root) (map[string]string
 		difference := c.written[file.Path].difference(states[i], problems[i])
 
 		switch {
-		case difference == "" || lost[path.Dir(file.Path)]:
-		case file.Path == headFile && difference == otherContent:
-			differences[headFile] = "no longer names the commit that womm tests, so a git command has moved it"
+		case difference.Kind == "" || lost[path.Dir(file.Path)]:
+		case file.Path == headFile && difference.Kind == OtherContent:
+			differences[headFile] = Change{Kind: OtherCommit}
 		default:
 			differences[file.Path] = difference
 		}
@@ -260,29 +272,27 @@ func (c *Copy) differences(ctx context.Context, top *os.Root) (map[string]string
 	return differences, nil
 }
 
-const otherContent = "has other content"
-
-// difference says how a path is not what it was, or nothing if it is.
-func (s state) difference(now state, problem error) string {
+// difference says how a path is not what it was. It has no kind if it is.
+func (s state) difference(now state, problem error) Change {
 	switch {
 	case errors.Is(problem, fs.ErrNotExist):
-		return "is missing"
+		return Change{Kind: Missing}
 	case errors.Is(problem, errReplaced):
-		return "changed while womm read it"
+		return Change{Kind: Changing}
 	case problem != nil && !errors.Is(problem, errNotRegular):
-		return fmt.Sprintf("can no longer be read: %v", reason(problem))
+		return Change{Kind: Unreadable, Detail: reason(problem).Error()}
 	case now.mode.Type() != s.mode.Type():
-		return "is now " + kindOf(now.mode)
+		return Change{Kind: OtherKind, Detail: kindOf(now.mode)}
 	case now.mode != s.mode && s.mode == 0:
-		return "is now a program"
+		return Change{Kind: NowExecutable}
 	case now.mode != s.mode:
-		return "is no longer a program"
+		return Change{Kind: NotExecutable}
 	case now.hash != s.hash && s.mode == fs.ModeSymlink:
-		return "leads somewhere else"
+		return Change{Kind: OtherTarget}
 	case now.hash != s.hash:
-		return otherContent
+		return Change{Kind: OtherContent}
 	default:
-		return ""
+		return Change{}
 	}
 }
 

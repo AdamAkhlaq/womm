@@ -39,6 +39,20 @@ func (e *ConfigError) Error() string {
 		return fmt.Sprintf("womm cannot use womm.yml as it is after merging commit %s into its base %s:\n%v\nThe base may have changed the file. Correct it on your branch and commit it, or, if the base has a correction, merge the base into your branch. With --base none womm tests your commit exactly as it is", e.Head, e.Snapshot.Base, e.Err)
 	}
 
+	if e.Snapshot.Kind == snapshot.WorkInProgress {
+		reason := e.Err.Error()
+
+		// The words of these are for a commit.
+		switch {
+		case errors.Is(e.Err, git.ErrFileNotInCommit):
+			reason = "there is no such file, or git ignores it. Add it, or take it out of .gitignore, and try again"
+		case errors.Is(e.Err, git.ErrNotRegularFile):
+			reason = "it is not a regular file. Put a regular file in its place and try again"
+		}
+
+		return fmt.Sprintf("womm cannot use womm.yml as it is in your working files:\n%s\nWith `--wip` nothing has to be committed", reason)
+	}
+
 	return fmt.Sprintf("womm cannot use womm.yml in commit %s:\n%v\nwomm reads it from the commit and not from your working files, so commit any correction", e.Snapshot.Commit, e.Err)
 }
 
@@ -51,10 +65,17 @@ type UnknownCheckError struct {
 	Name string
 	// Checks has the names that there are, in the order of womm.yml.
 	Checks []string
+	// Kind is that of the snapshot that has the womm.yml.
+	Kind snapshot.Kind
 }
 
 func (e *UnknownCheckError) Error() string {
-	return fmt.Sprintf("womm.yml has no check named %q. Its checks are: %s. Give `--only` one of these names. womm reads womm.yml from the commit and not from your working files, so commit a check that you have just added", e.Name, strings.Join(e.Checks, ", "))
+	text := fmt.Sprintf("womm.yml has no check named %q. Its checks are: %s. Give `--only` one of these names", e.Name, strings.Join(e.Checks, ", "))
+	if e.Kind != snapshot.WorkInProgress {
+		text += ". womm reads womm.yml from the commit and not from your working files, so commit a check that you have just added"
+	}
+
+	return text
 }
 
 // uncheckedError is an error that came after womm.yml was found to be good, but

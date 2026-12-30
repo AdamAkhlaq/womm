@@ -12,6 +12,7 @@ import (
 	"github.com/AdamAkhlaq/womm/internal/engine"
 	"github.com/AdamAkhlaq/womm/internal/run"
 	"github.com/AdamAkhlaq/womm/internal/runlog"
+	"github.com/AdamAkhlaq/womm/internal/snapshot"
 )
 
 // excerptLines is how many lines of a failed command's log are shown.
@@ -21,17 +22,21 @@ const excerptLines = 40
 const lostCopy = "the clean copy itself was removed or replaced"
 
 func (s *summary) header() {
-	decision, snapshot := s.subject.Decision, s.subject.Snapshot
+	decision, tested := s.subject.Decision, &s.subject.Snapshot
 
 	name := short(decision.Head.Commit)
 	if decision.Head.Branch != "" {
 		name = decision.Head.Branch + " @ " + name
 	}
 
-	from := decision.Base + " @ " + short(snapshot.Base)
+	from := decision.Base + " @ " + short(tested.Base)
 
 	switch {
-	case !decision.Exact() && snapshot.OwnFiles:
+	case isWIP(s.subject) && tested.OwnFiles:
+		name += "  (your files are those of the commit)"
+	case isWIP(s.subject):
+		name += ", with your files as they are now"
+	case !decision.Exact() && tested.OwnFiles:
 		name += "  (contains " + from + ")"
 	case !decision.Exact():
 		name += ", merged with " + from
@@ -99,7 +104,7 @@ func (s *summary) commands(outcome *run.Outcome) {
 			when = "before the first check, so none was started"
 		}
 
-		s.print("\nThe clean copy no longer matched the commit %s:\n  %s\n", when, strings.Join(record.Changed, "\n  "))
+		s.print("\nThe clean copy no longer matched %s %s:\n  %s\n", source(s.subject), when, strings.Join(record.Changed, "\n  "))
 
 		s.print("%s", adviceOnLoss(record.Changed, s.subject.Config))
 	}
@@ -119,6 +124,18 @@ func (s *summary) commands(outcome *run.Outcome) {
 	}
 
 	s.print("\n")
+}
+
+// isWIP reports whether the working files were tested, and not a commit.
+func isWIP(subject *run.Subject) bool { return subject.Snapshot.Kind == snapshot.WorkInProgress }
+
+// source says what the clean copy was made from.
+func source(subject *run.Subject) string {
+	if isWIP(subject) {
+		return "the files that womm took in"
+	}
+
+	return "the commit"
 }
 
 // adviceOnLoss returns a line about the `copy` files if the clean copy is gone and

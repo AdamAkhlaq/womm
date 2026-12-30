@@ -73,6 +73,8 @@ func (s *summary) verdict(record *engine.Record, code int) {
 		s.print("Stopped after %s, so no result counts\n", took)
 	case code == run.ExitPassed && total == 0:
 		s.print("Only advisory checks ran, in %s%s\n", took, left)
+	case code == run.ExitPassed && isWIP(s.subject):
+		s.print("%s%s passed in %s, for your files as they were%s\n", praise, checks, took, left)
 	case code == run.ExitPassed && !s.subject.Snapshot.OwnFiles:
 		s.print("%s%s passed in %s, for the merge result%s\n", praise, checks, took, left)
 	case code == run.ExitPassed:
@@ -94,7 +96,11 @@ func (s *summary) verdict(record *engine.Record, code int) {
 	}
 
 	reason := "--no-mark"
-	if partial {
+
+	switch {
+	case isWIP(s.subject):
+		reason = "--wip"
+	case partial:
 		reason = "--only"
 	}
 
@@ -353,8 +359,8 @@ func notices(subject *run.Subject, outcome *run.Outcome) []notice {
 	}
 
 	if len(record.ChangedAtEnd) > 0 {
-		text := fmt.Sprintf("the clean copy no longer matched the commit after the last check had passed. It changes no result, but look at what the `after` commands and anything left running do:\n  %s\n%s",
-			strings.Join(record.ChangedAtEnd, "\n  "), adviceOnLoss(record.ChangedAtEnd, subject.Config))
+		text := fmt.Sprintf("the clean copy no longer matched %s after the last check had passed. It changes no result, but look at what the `after` commands and anything left running do:\n  %s\n%s",
+			source(subject), strings.Join(record.ChangedAtEnd, "\n  "), adviceOnLoss(record.ChangedAtEnd, subject.Config))
 		add(warning, "%s", strings.TrimSuffix(text, "\n"))
 	}
 

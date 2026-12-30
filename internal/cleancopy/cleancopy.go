@@ -139,7 +139,9 @@ func (c *Copy) Warning() string {
 func (c *Copy) Remove(ctx context.Context) error {
 	err := c.remove(ctx)
 	if err == nil {
+		// In this order: once the top folder is closed, another can have its number.
 		c.removed.Store(true)
+		c.reached("removal known")
 
 		if c.top != nil {
 			_ = c.top.Close()

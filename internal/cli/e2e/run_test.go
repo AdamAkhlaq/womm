@@ -3,6 +3,7 @@ package e2e
 import (
 	"bufio"
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -245,8 +246,10 @@ type printed struct {
 	ExitCode      int    `json:"exit_code"`
 	KeptCopy      string `json:"kept_copy"`
 	Tested        struct {
-		Commit string
-		Base   string `json:"base_commit"`
+		Commit   string
+		Base     string `json:"base_commit"`
+		Unused   string `json:"base_unused_reason"`
+		OwnFiles bool   `json:"own_files"`
 	}
 	Commands []struct{ Kind, Name, State string }
 }
@@ -391,6 +394,231 @@ checks:
 		if strings.Contains(got.stderr, "LGTM") {
 			t.Errorf("%s: standard error %q", tt.args, got.stderr)
 		}
+	}
+}
+
+// assertUnchanged reports what an action changes in the project. Git may renew the
+// time of an object that is there already, and nothing else.
+func assertUnchanged(t *testing.T, dir string, action func()) {
+	t.Helper()
+
+	describe := func() map[string]string {
+		found := gittest.Fingerprint(t, dir)
+
+		for path, facts := range found {
+			if parts := strings.SplitN(facts, " ", 3); strings.HasPrefix(path, filepath.Join(".git", "objects")) && strings.HasPrefix(facts, "-") {
+				found[path] = parts[0] + " " + parts[2]
+			}
+		}
+
+		return found
+	}
+
+	before := describe()
+
+	action()
+
+	for _, path := range gittest.Changes(before, describe()) {
+		t.Errorf("%q in the project was changed, added or removed", path)
+	}
+}
+
+func remove(t *testing.T, repo *gittest.Repo, name string) {
+	t.Helper()
+
+	if err := os.Remove(filepath.Join(repo.Dir(), name)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWorkInProgress(t *testing.T) {
+	t.Parallel()
+
+	const (
+		list   = "parallel: 1\nchecks: [{name: unit, run: 'git status --porcelain; git log --format=%s; grep -r . --exclude-dir=.git --exclude=womm.yml . | sort'}"
+		reason = "Not marked: --wip was given\n"
+	)
+
+	repo := gittest.New(t)
+	repo.Write("womm.yml", "version: 1\n"+list+"]\n")
+	repo.Write(".gitignore", "ignored\n")
+
+	for _, name := range []string{"deleted", "same", "staged", "twice", "unstaged"} {
+		repo.Write(name, "committed\n")
+	}
+
+	commit := repo.Commit("first")
+	header := "womm  main @ " + commit[:7]
+
+	repo.MakeIndexStale("same")
+
+	// There is no base, which only a run on a commit needs.
+	finish(t, womm(t, repo, "--no-mark")).assert(t, 2, "", "base")
+	assertUnchanged(t, repo.Dir(), func() {
+		finish(t, womm(t, repo, "--wip")).assert(t, 0, header+"  (your files are those of the commit)\n\n  unit started\n  unit ended: 0s\n\n  ✓ unit   0s\n"+
+			"\nLGTM  1 check passed in 0s, for your files as they were\n"+reason, "")
+	})
+
+	repo.Write("staged", "staged\n")
+	repo.Write("twice", "staged\n")
+	repo.Git("add", "staged", "twice")
+	repo.Write("twice", "edited\n")
+	repo.Write("unstaged", "edited\n")
+	repo.Write("folder/new", "untracked\n")
+	repo.Write("ignored", "ignored\n")
+	repo.Write("womm.yml", "version: 1\n"+list+", {name: lint, run: exit 3}]\n")
+	remove(t, repo, "deleted")
+
+	const seen = "./.gitignore:ignored\n./folder/new:untracked\n./same:committed\n./staged:staged\n./twice:edited\n./unstaged:edited\n"
+
+	assertUnchanged(t, repo.Dir(), func() {
+		finish(t, womm(t, repo, "--wip", "--no-mark")).assert(t, 1, header+", with your files as they are now\n\n"+
+			"  unit started\n  unit ended: 0s\n  lint started\n  lint ended: 0s, exit 3\n\n  ✓ unit   0s\n  ✗ lint   0s, exit 3\n"+
+			"\nlint printed nothing.\n\n1 of 2 checks did not pass, after 0s: lint\n"+reason, "")
+	})
+
+	// Git finds nothing to report, and the commit of the run is on top of HEAD.
+	finish(t, womm(t, repo, "logs", "unit")).assert(t, 0, "Work in progress on "+commit+"\nfirst\n"+seen, "womm: these logs are from run r")
+
+	assertUnchanged(t, repo.Dir(), func() {
+		got := finish(t, womm(t, repo, "--json", "--keep", "--only", "unit", "--wip"))
+
+		object := got.object(t)
+		if got.code != 0 || object.Marked || object.NotMarked != "wip" || strings.Join(object.Only, " ") != "unit" || object.Tested.Commit != commit || object.Tested.Unused != "wip" || object.Tested.OwnFiles {
+			t.Errorf("the object %+v", object)
+		}
+
+		if want := "\n1 selected check passed in 0s, for your files as they were, 1 not selected\n" + reason + "Kept the clean copy: " + object.KeptCopy + keptUntil; !strings.HasSuffix(durations.ReplaceAllString(got.stderr, "0s"), want) {
+			t.Errorf("standard error %q, want the end %q", got.stderr, want)
+		}
+
+		assertHolds(t, object.KeptCopy, "twice", "edited\n")
+		assertGone(t, filepath.Join(object.KeptCopy, "ignored"))
+		assertGone(t, filepath.Join(object.KeptCopy, "deleted"))
+	})
+
+	repo.Write("womm.yml", "version: 1\nchecks: [{name: unit, run: echo >> same}]\n")
+	finish(t, womm(t, repo, "--wip")).assert(t, 1, header+", with your files as they are now\n\n"+unverified+
+		"\nThe clean copy no longer matched the files that womm took in during the checks, so no check that was running counts:\n  \"same\" has other content\n"+
+		"\n1 of 1 check did not pass, after 0s: unit\n"+reason, "")
+}
+
+// Git reports nothing wrong with these projects, but for the last one, where some
+// commands work and others crash.
+func TestWorkInProgressIsRefused(t *testing.T) {
+	t.Parallel()
+
+	const lost = "an index that lost its larger part"
+
+	for name, tt := range map[string]struct {
+		change func(t *testing.T, repo *gittest.Repo)
+		wants  []string
+	}{
+		"a repository in the folder": {
+			func(t *testing.T, repo *gittest.Repo) {
+				t.Helper()
+				gittest.NewIn(t, filepath.Join(repo.Dir(), "other")).Commit("first")
+			},
+			[]string{`"other": this untracked folder is a git repository of its own`, "add it to .gitignore"},
+		},
+		"a worktree in the folder": {
+			func(_ *testing.T, repo *gittest.Repo) { repo.Git("worktree", "add", "--quiet", "--detach", "other") },
+			[]string{`"other": this untracked folder is a git repository of its own`},
+		},
+		"rules behind a link": {
+			func(t *testing.T, repo *gittest.Repo) {
+				t.Helper()
+
+				if err := os.Symlink("file", filepath.Join(repo.Dir(), ".gitignore")); err != nil {
+					t.Fatal(err)
+				}
+			},
+			[]string{"git could not take in the working files as they are. Correct what git reports", ".gitignore"},
+		},
+		"a filter that may fail": {
+			func(_ *testing.T, repo *gittest.Repo) {
+				repo.Write(".gitattributes", "new filter=odd\n")
+				repo.Git("config", "filter.odd.clean", "false")
+			},
+			[]string{"git could not take in the working files", "new: clean filter 'odd' failed"},
+		},
+		"a file for Git LFS": {
+			func(_ *testing.T, repo *gittest.Repo) { repo.Write(".gitattributes", "new filter=lfs\n") },
+			[]string{"a working file belongs to Git LFS", "Take `filter=lfs` off its line"},
+		},
+		lost: {loseIndex, []string{"has lost its larger part", "git read-tree HEAD"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			repo := gittest.New(t)
+			repo.Write("womm.yml", "version: 1\nchecks: [{name: unit, run: 'true'}]\n")
+			repo.Write("file", "committed\n")
+			repo.Commit("checks")
+			repo.Write("new", "new\n")
+			tt.change(t, repo)
+
+			if name != lost {
+				repo.Git("status")
+			}
+
+			assertUnchanged(t, repo.Dir(), func() {
+				got := finish(t, womm(t, repo, "--wip", "--json"))
+
+				object := got.object(t)
+				if got.code != 4 || object.Result != "could_not_run" || object.NotMarked != "wip" || object.Tested.Commit != "" || len(object.Commands) != 0 {
+					t.Errorf("exit code %d and the object %+v", got.code, object)
+				}
+
+				for _, want := range tt.wants {
+					if !strings.Contains(got.stderr, want) || !strings.Contains(object.Error, want) {
+						t.Errorf("standard error %q and the object %+v, want %q", got.stderr, object, want)
+					}
+				}
+			})
+
+			finish(t, womm(t, repo, "logs")).assert(t, 4, "", "no run")
+		})
+	}
+}
+
+// loseIndex does what git does to a split index when index.skipHash is on. Git 2.38
+// does not know that setting.
+func loseIndex(t *testing.T, repo *gittest.Repo) {
+	t.Helper()
+
+	repo.Git("update-index", "--split-index")
+	shared := repo.Git("rev-parse", "--path-format=absolute", "--shared-index-path")
+
+	name, err := hex.DecodeString(strings.TrimPrefix(filepath.Base(shared), "sharedindex."))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	content, err := os.ReadFile(filepath.Join(repo.Dir(), ".git", "index"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	repo.Write(".git/index", strings.Replace(string(content), string(name), strings.Repeat("\x00", len(name)), 1))
+}
+
+// The filter makes a file after git has listed them. womm does not try again by
+// itself, or the first run would pass as the second one does.
+func TestWorkInProgressWhileFilesChange(t *testing.T) {
+	t.Parallel()
+
+	repo := gittest.New(t)
+	repo.Write("womm.yml", "version: 1\nchecks: [{name: unit, run: cat made}]\n")
+	repo.Write(".gitattributes", "new filter=busy\n")
+	repo.Commit("checks")
+	repo.Git("config", "filter.busy.clean", "test -e made || echo made > made; cat")
+	repo.Write("new", "new\n")
+
+	finish(t, womm(t, repo, "--wip")).assert(t, 4, "", `womm: "made": this file changed, appeared or went away while womm was reading the working files, so what womm read is not what is there now. Wait until nothing writes to them`)
+
+	if got := finish(t, womm(t, repo, "--wip")); got.code != 0 || got.stderr != "" {
+		t.Errorf("once nothing changes: %+v", got)
 	}
 }
 
@@ -783,6 +1011,22 @@ func TestVersionsCommandThatChangesFiles(t *testing.T) {
 		// This is what the commit is worth.
 		if got := finish(t, womm(t, repo, "--no-mark")); got.code != 1 {
 			t.Errorf("without the change: %+v", got)
+		}
+	}
+}
+
+func TestVersionsCommandWithoutSetup(t *testing.T) {
+	t.Parallel()
+
+	repo := gittest.New(t)
+
+	for command, code := range map[string]int{"echo v1": 0, "echo v1 >> file": 4} {
+		repo.Write("file", "committed\n")
+		repo.Write("womm.yml", "version: 1\nbase: none\nversions: ["+command+"]\nchecks: [{name: unit, run: 'true'}]\n")
+		repo.Commit("checks")
+
+		if got := finish(t, womm(t, repo, "--no-mark")); got.code != code || strings.Contains(got.stdout, "unit started") != (code == 0) {
+			t.Errorf("%s: %+v, want exit code %d", command, got, code)
 		}
 	}
 }
