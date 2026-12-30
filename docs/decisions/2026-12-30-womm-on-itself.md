@@ -60,5 +60,5 @@ None stops this repository from using womm. Those about womm are not changed her
 - **Settings of Go below the home folder count, and womm does not know.** Here `GOENV` turns them off. Any other Go project that uses womm meets the same, and so may other tools that read settings from the home folder.
 - **golangci-lint does not find in the clean copy what it kept for the same code in another folder.** In CI it took 36 seconds although its cache was restored. The copy has the same path in every run for a folder, so on a developer's machine the second run took 2 seconds.
 - **When a check changes a tracked file,** womm names the file and not the check that did it, because it cannot tell. Every check that was running at that moment is shown with a cross, also one that did nothing wrong.
-- **After a run that ends before its first command,** such as one with an unusable `womm.yml`, `womm logs` shows the logs of the run before, without a word about it.
+- **After a run that ends before its first command,** such as one with an unusable `womm.yml`, `womm logs` shows the logs of the run before. It names that run and the time when its log folder last changed, but it cannot say that a later run left no logs, only that this is possible.
 - **`- run: a | b`** hides a failure of `a`, as the plan says, because `sh` has no `pipefail`. None of the commands here has a pipe.
