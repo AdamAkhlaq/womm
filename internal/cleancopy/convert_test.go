@@ -17,6 +17,7 @@ import (
 
 	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/gittest"
+	"github.com/AdamAkhlaq/womm/internal/unsupported"
 )
 
 // committed makes a commit of these files in a new repository, with exactly the
@@ -537,5 +538,129 @@ func TestCrashIsTold(t *testing.T) {
 	found, ok := errors.AsType[*git.CommandError](err)
 	if !ok || found != killed || !errors.Is(err, ErrCrashed) || strings.Contains(err.Error(), "disk") || strings.Contains(err.Error(), "Correct the problem") {
 		t.Errorf("error = %v, want only the advice of %v", err, ErrCrashed)
+	}
+}
+
+// womm finds no pointer in what git stores for any of these.
+func TestPointerOnlyOnDisk(t *testing.T) {
+	t.Parallel()
+
+	pointer := "version https://git-lfs.github.com/spec/v1\noid sha256:" + strings.Repeat("1", 64) + "\nsize 5\n"
+	padded := pointer + strings.Repeat(" ", 5000)
+
+	repo, _ := committed(t, map[string]string{"a": "text\n"})
+	write(t, repo.Dir()+"/.git/info/attributes", "*.filtered filter=pointer\n*.wide working-tree-encoding=UTF-16LE-BOM\n*.ebcdic working-tree-encoding=IBM037\n")
+	configure(t, repo, "[filter \"pointer\"]\n\tsmudge = \"echo 'version https://git-lfs.github.com/spec/v1'; cat\"\n")
+
+	for name, content := range map[string]string{"a.filtered": "text\n", "padded": padded, "a.wide": "\xff\xfe" + padded, "a.ebcdic": pointer} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			hash := repo.GitInput([]byte(content), "-c", "core.safecrlf=false", "hash-object", "-w", "--stdin", "--path="+name)
+			// Git LFS leaves links alone.
+			link := repo.GitInput([]byte(pointer), "hash-object", "-w", "--no-filters", "--stdin")
+			tree := repo.GitInput([]byte("100644 blob "+hash+"\t"+name+"\n120000 blob "+link+"\tlink\n"), "mktree")
+			commit := repo.Git("commit-tree", "-m", name, tree)
+
+			source := sourceOf(t, repo)
+			if err := unsupported.Check(t.Context(), source.Project, commit); err != nil {
+				if name == "a.ebcdic" {
+					t.Skip("git does not know this encoding here")
+				}
+
+				t.Fatal(err)
+			}
+
+			found, ok := errors.AsType[*unsupported.ContentError](refusedAny(t, source, commit))
+			if !ok || found.Commit != commit || found.LFSFiles.Total != 1 || !slices.Equal(found.LFSFiles.Listed, []string{name}) {
+				t.Errorf("error = %v, want that %s is a pointer", found, name)
+			}
+		})
+	}
+}
+
+func refusedAny(t *testing.T, source *Source, commit string) error {
+	t.Helper()
+
+	made, err := Create(t.Context(), source, exact(t, source, commit))
+	if made != nil || err == nil {
+		t.Fatalf("Create = %v, %v, want no copy", made, err)
+	}
+
+	assertNothingLeft(t, source)
+
+	return err
+}
+
+func TestManyPointers(t *testing.T) {
+	t.Parallel()
+
+	files := map[string]string{".gitattributes": "* filter=pointer\n"}
+	for i := range 12 {
+		files["f"+strconv.Itoa(10+i)] = "text\n"
+	}
+
+	repo, commit := committed(t, files)
+	configure(t, repo, "[filter \"pointer\"]\n\tsmudge = echo '  version https://git-lfs.github.com/spec/v1'\n")
+
+	err := refusedAny(t, sourceOf(t, repo), commit)
+	assertSays(t, err, "Git LFS files (13):", "f18")
+
+	if strings.Contains(err.Error(), "f19") {
+		t.Errorf("error = %v, want only ten names", err)
+	}
+}
+
+func TestWarning(t *testing.T) {
+	t.Parallel()
+
+	repo, commit := committed(t, map[string]string{
+		".gitattributes": "a filter=failing\n", "a": "text\n",
+		// Git LFS does not read this far.
+		"late": strings.Repeat(" ", 1024) + "version https://git-lfs.github.com/spec/v1\n",
+	})
+
+	for name, test := range map[string]struct {
+		command string
+		want    []string
+	}{
+		"nothing":                   {"cat", nil},
+		"fails":                     {"exit 3", []string{"external filter", "failed", "\nerror: "}},
+		"prints much":               {"head -c 1000000 /dev/zero | tr '\\\\0' 0 >&2; echo the end >&2; exit 1", []string{"...", "000", "the end"}},
+		"prints control characters": {"printf 'one\\\\ttwo \\\\033[31m\\\\r\\\\007\\\\302\\\\233\\\\342\\\\200\\\\256\\\\377 three\\\\n' >&2; cat", []string{"one two \uFFFD[31m\uFFFD\uFFFD\uFFFD\uFFFD\uFFFD three"}},
+	} {
+		repo.Git("config", "filter.failing.smudge", strings.ReplaceAll(test.command, `\\`, `\`))
+
+		made := created(t, sourceOf(t, repo), commit)
+		got := made.Warning()
+
+		if (len(test.want) == 0) != (got == "") || len(got) > 1100 {
+			t.Errorf("%s: Warning has %d bytes: %.300q", name, len(got), got)
+		}
+
+		for _, want := range test.want {
+			if !strings.Contains(got, want) {
+				t.Errorf("%s: Warning = %.300q, want %q in it", name, got, want)
+			}
+		}
+
+		must(t, made.Remove(t.Context()))
+	}
+}
+
+// womm makes a folder for a submodule, which is one more for Remove.
+func TestSubmoduleThatIsTooDeep(t *testing.T) {
+	t.Parallel()
+
+	repo := sample(t)
+	source := sourceOf(t, repo)
+
+	for folders, want := range map[int]bool{1022: true, 1023: false} {
+		repo.GitInput([]byte("commit refs/heads/deep\ncommitter A <a@example.invalid> 1 +0000\ndata 0\nM 160000 "+plain.commit+" "+strings.Repeat("d/", folders)+"m\n\n"), "fast-import", "--quiet", "--force")
+
+		entries, err := source.read(t.Context(), exact(t, source, repo.Git("rev-parse", "deep")))
+		if (err == nil) != want || want && (len(entries) != 1 || entries[0].Type != git.TypeCommit) {
+			t.Errorf("read = %d entries, %v for a submodule inside %d folders", len(entries), err, folders)
+		}
 	}
 }

@@ -59,7 +59,3 @@ So a developer can get other settings below the top folder than in it. That is h
 - **`Command.Stderr`** receives what git printed on standard error, also when git succeeds. It is what `CommandError.Stderr` holds after a failure: at most the last 1,024 bytes, without credentials. A filter that is not `required` and fails is the reason, because git then exits with 0 and only prints a warning.
 - **It is a field that the caller sets,** so nothing changes for a caller that does not ask. `CommandError` could not carry it, since there is no error.
 - **It is for people to read.** womm must not decide anything by its words. Control characters stay in it, as in `CommandError`, so whoever prints it has to make them visible, as `internal/cli` does for errors.
-
-## Owed elsewhere
-
-- **`Create` in `internal/cleancopy`** has to set `Command.Stderr` for the checkout and return what a failed optional filter printed, so that the developer is warned.
