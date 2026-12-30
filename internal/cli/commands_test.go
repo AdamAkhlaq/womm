@@ -164,9 +164,9 @@ func TestCommands(t *testing.T) {
 		},
 		"copy moved": {
 			firstID,
-			engine.Record{Checks: []engine.Result{{Command: runlog.Check("lint"), State: engine.Unverified}}, Changed: []string{lostCopy + "is gone"}, ChangedBefore: true},
+			engine.Record{Checks: []engine.Result{{Command: runlog.Check("lint"), State: engine.Unverified}}, Changed: []string{lostCopy}, ChangedBefore: true},
 			"\n  - lint   not started, because files changed or could not be compared\n" +
-				"\nThe clean copy no longer matched the commit before the first check, so none was started:\n  the clean copy itself is gone\n" +
+				"\nThe clean copy no longer matched the commit before the first check, so none was started:\n  the clean copy itself was removed or replaced\n" +
 				"If a command moved the copy, it still holds the `copy` files where it is now, and womm does not remove it. Look for it and delete it.\n\n",
 		},
 		"setup reused": {
@@ -190,13 +190,25 @@ func TestCommands(t *testing.T) {
 			t.Errorf("%s: %q, want %q", name, got, tt.want)
 		}
 	}
+}
 
-	var out strings.Builder
+func TestAdviceOnLoss(t *testing.T) {
+	t.Parallel()
 
-	record := &engine.Record{Changed: []string{lostCopy + "is gone"}}
-	(&summary{out: &output{to: &out}, subject: &run.Subject{Config: &config.Config{}}}).commands(&run.Outcome{Record: record})
-
-	if strings.Contains(out.String(), "`copy` files") {
-		t.Errorf("%q speaks of `copy` files, and there are none", out.String())
+	for _, tt := range []struct {
+		changed string
+		copied  []string
+		want    bool
+	}{
+		{lostCopy, []string{".env"}, true},
+		{lostCopy, nil, false},
+		// The copy is where it was, and womm removes it.
+		{"the clean copy itself can no longer be opened: permission denied", []string{".env"}, false},
+		// A file can have any name.
+		{`"` + lostCopy + `" is gone`, []string{".env"}, false},
+	} {
+		if got := adviceOnLoss([]string{tt.changed}, &config.Config{Copy: tt.copied}); (got != "") != tt.want {
+			t.Errorf("%s, with the `copy` files %q: the advice %q", tt.changed, tt.copied, got)
+		}
 	}
 }

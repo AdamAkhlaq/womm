@@ -21,6 +21,7 @@ var durations = regexp.MustCompile(`\b(\d+m )?\d+s\b`)
 
 const (
 	notMarked = "Not marked: --no-mark was given\n"
+	keptUntil = "\nThe next run in this folder removes it\n"
 	// unverified is what the output has for the only check, if the copy changed.
 	unverified = "  unit started\n  unit ended: 0s, " + changed + "\n\n  ✗ unit   0s, " + changed + "\n"
 	changed    = "does not count, because files changed or could not be compared"
@@ -174,6 +175,63 @@ func TestRun(t *testing.T) {
 			finish(t, womm(t, repo, "logs", "unit")).assert(t, 0, "first\n"+strings.Repeat("y\n", 40), "")
 		}
 	}
+}
+
+func assertHolds(t *testing.T, folder, name, want string) {
+	t.Helper()
+
+	if content, err := os.ReadFile(filepath.Join(folder, name)); err != nil || !strings.Contains(string(content), want) { //nolint:gosec // womm named the folder.
+		t.Errorf("%s in the clean copy has %q and %v, want %q", name, content, err, want)
+	}
+}
+
+func TestKeep(t *testing.T) {
+	t.Parallel()
+
+	repo := gittest.New(t)
+	repo.Write(".gitignore", "secret\n")
+	repo.Write("secret", "hush\n")
+	repo.Write("file", "committed\n")
+	repo.Write("womm.yml", "version: 1\ncopy: [secret]\nchecks: [{name: unit, run: 'echo \"$WOMM_ROOT\"; echo made > result; test -e gone'}]\n")
+	repo.Commit("checks")
+	repo.Write("file", "not committed\n")
+
+	keep := func() (folder string) {
+		gittest.AssertUnchanged(t, repo.Dir(), func() {
+			got := finish(t, womm(t, repo, "--no-mark", "--base", "none", "--keep"))
+
+			_, output, _ := strings.Cut(got.stdout, "unit, its output:\n  ")
+			folder, _, _ = strings.Cut(output, "\n")
+
+			if want := "\n" + notMarked + "Kept the clean copy, with the `copy` files and any secrets in them: " + folder + keptUntil; got.code != 1 || got.stderr != "" || !strings.HasSuffix(got.stdout, want) {
+				t.Errorf("exit code %d, standard error %q and standard output %q, want the end %q", got.code, got.stderr, got.stdout, want)
+			}
+		})
+
+		if !filepath.IsAbs(folder) {
+			t.Fatalf("the check ran in %q", folder)
+		}
+
+		assertHolds(t, folder, "file", "committed\n")
+		assertHolds(t, folder, "secret", "hush\n")
+		assertHolds(t, folder, "result", "made\n")
+
+		return folder
+	}
+
+	mine := filepath.Join(keep(), "mine")
+	if err := os.WriteFile(mine, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	folder := keep()
+	assertGone(t, mine)
+
+	if got := finish(t, womm(t, repo, "--no-mark", "--base", "none")); got.code != 1 || strings.Contains(got.stdout, "Kept") {
+		t.Errorf("exit code %d and standard output %q", got.code, got.stdout)
+	}
+
+	assertGone(t, folder)
 }
 
 func TestRunOnABranch(t *testing.T) {
@@ -330,14 +388,16 @@ func TestStoppedRun(t *testing.T) {
 
 	t.Log("two signals")
 
-	h = hold(t, womm(t, repo, "--no-mark"), events)
+	h = hold(t, womm(t, repo, "--no-mark", "--keep"), events)
 	h.signal(t, syscall.SIGTERM)
 	h.next(t, "clearing")
 	h.signal(t, syscall.SIGHUP)
 
-	if got := h.finish(t); got.code != 130 || !strings.HasPrefix(got.stderr, first+"womm: stopping at once. ") || !strings.HasSuffix(got.stderr, "womm: stopped (terminated signal)"+last) {
-		t.Errorf("exit code %d and standard error %q", got.code, got.stderr)
+	if got := h.finish(t); got.code != 130 || !strings.HasSuffix(got.stdout, "\nKept the clean copy: "+h.folder+keptUntil) || !strings.HasPrefix(got.stderr, first+"womm: stopping at once. ") || !strings.HasSuffix(got.stderr, "womm: stopped (terminated signal)"+last) {
+		t.Errorf("exit code %d, standard output %q and standard error %q", got.code, got.stdout, got.stderr)
 	}
+
+	assertHolds(t, h.folder, "check", "started")
 
 	commit(started+"read -r line < \"$RELEASE\"\n", "true\n")
 
