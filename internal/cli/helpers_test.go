@@ -82,7 +82,7 @@ func writeLog(t *testing.T, run runlog.Run, command runlog.Command, content stri
 }
 
 // which is the line that names the run whose logs are shown.
-var which = regexp.MustCompile(`^womm: these logs are from run r[a-z2-7]{12}, which started its last command at \d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4}\. A later run that ended before its first command left no logs\.\n`)
+var which = regexp.MustCompile(`^womm: these logs are from run r[a-z2-7]{12}\. Its log folder last changed at \d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4}\. If a later run ended before its first command, it left no logs\.\n`)
 
 // result is what a user gets from womm.
 type result struct {

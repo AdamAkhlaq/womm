@@ -189,6 +189,32 @@ func TestLogsCannotBeFound(t *testing.T) {
 	}
 }
 
+//nolint:paralleltest // It changes the time zone, which other tests read.
+func TestLogsSayWhen(t *testing.T) {
+	local := time.Local //nolint:gosmopolitan // The user reads it.
+	time.Local = time.FixedZone("", 5*3600+1800)
+
+	t.Cleanup(func() { time.Local = local })
+
+	run := newRun(t)
+	writeLog(t, run, runlog.Check("unit"), "ok\n")
+
+	at := time.Date(2026, 12, 30, 10, 11, 12, 0, time.UTC)
+	if err := os.Chtimes(filepath.Dir(logPath(t, run, runlog.Check("unit"))), at, at); err != nil {
+		t.Fatal(err)
+	}
+
+	want := "womm: these logs are from run " + firstID + ". Its log folder last changed at 2026-12-30 15:41:12 +0530. If a later run ended before its first command, it left no logs.\n"
+	if got := show(&Process{}, run); got.stderr != want {
+		t.Errorf("standard error %q, want %q", got.stderr, want)
+	}
+
+	help := execute(t, &Process{}, "logs", "--help").stdout
+	if !strings.Contains(help, "Standard error says\nwhich run it is. A run that ended before its first command has no logs, and the\nrun before it is shown.\n") {
+		t.Errorf("the help %q", help)
+	}
+}
+
 func TestLogsSayWhichRun(t *testing.T) {
 	t.Parallel()
 
@@ -197,12 +223,7 @@ func TestLogsSayWhichRun(t *testing.T) {
 	writeLog(t, run, runlog.Check("lint"), "")
 	writeLog(t, run, runlog.Check("unit"), "ok\n")
 
-	at := time.Date(2026, 12, 30, 7, 41, 12, 0, time.Local) //nolint:gosmopolitan // The user reads it.
-	if err := os.Chtimes(filepath.Dir(logPath(t, run, runlog.Setup())), at, at); err != nil {
-		t.Fatal(err)
-	}
-
-	want := "womm: these logs are from run " + firstID + ", which started its last command at " + at.Format("2006-01-02 15:04:05 -0700") + ". A later run that ended before its first command left no logs.\n"
+	want := "womm: these logs are from run " + firstID + ". Its log folder last changed at "
 
 	p.repo.Write("file", "")
 	p.repo.Commit("no womm.yml")

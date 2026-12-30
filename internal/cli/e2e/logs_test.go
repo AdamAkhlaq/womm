@@ -38,7 +38,7 @@ func TestLogs(t *testing.T) {
 		{[]string{"logs"}, "==> check \"unit\" <==\n" + logged},
 		{[]string{"logs", "unit"}, logged},
 	} {
-		finish(t, womm(t, repo, tt.args...)).assert(t, 0, tt.want, "womm: these logs are from run raaaaaaaaaaaa, ")
+		finish(t, womm(t, repo, tt.args...)).assert(t, 0, tt.want, "womm: these logs are from run raaaaaaaaaaaa. ")
 	}
 }
 
@@ -153,6 +153,30 @@ func TestReaderGoesAway(t *testing.T) {
 
 	if !strings.HasPrefix(stderr.String(), "womm: these logs are from run ") || strings.Count(stderr.String(), "\n") != 1 {
 		t.Errorf("unexpected standard error: %q", stderr.String())
+	}
+}
+
+func TestReaderOfStandardErrorIsGone(t *testing.T) {
+	t.Parallel()
+
+	repo := gittest.New(t)
+	addLog(t, repo, "ok\n")
+
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close() //nolint:errcheck // nothing goes through it
+
+	if err = reader.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := womm(t, repo, "logs", "unit")
+	cmd.Stderr = writer
+
+	if output, err := cmd.Output(); err != nil || string(output) != "ok\n" {
+		t.Errorf("%v, with the output %q", err, output)
 	}
 }
 

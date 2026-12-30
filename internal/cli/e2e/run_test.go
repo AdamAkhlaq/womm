@@ -340,7 +340,7 @@ func TestRunOnABranch(t *testing.T) {
 	}
 
 	// That run has no logs, so these are still those of the first.
-	finish(t, womm(t, project, "logs", "unit")).assert(t, 0, "from the base\nfrom the branch\n", "A later run that ended before its first command left no logs.")
+	finish(t, womm(t, project, "logs", "unit")).assert(t, 0, "from the base\nfrom the branch\n", "If a later run ended before its first command, it left no logs.")
 }
 
 // held is a womm whose check has started and goes on.

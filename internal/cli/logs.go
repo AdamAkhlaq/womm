@@ -103,7 +103,7 @@ func showLogs(process *Process, run runlog.Run, names []string, raw bool) int {
 }
 
 // sayWhich names the run whose logs follow. A later run can have ended without any,
-// and nothing records that yet, so it says so each time. It says nothing if there
+// and nothing records that yet, so it says each time what that would mean. It says nothing if there
 // are no logs or they cannot be read, because an error follows then.
 func sayWhich(stderr io.Writer, run runlog.Run) {
 	commands, err := run.Commands()
@@ -116,14 +116,21 @@ func sayWhich(stderr io.Writer, run runlog.Run) {
 		return
 	}
 
-	// A folder changes when something is made in it, and here that is only the log
-	// of a command that starts.
+	// Nothing records when the run began. The folder changes when a log is made in
+	// it, and also when anything else is, so the text says no more than that.
 	folder, err := os.Stat(filepath.Dir(path))
 	if err != nil {
 		return
 	}
 
-	report(stderr, "these logs are from run %s, which started its last command at %s. A later run that ended before its first command left no logs.\n",
+	// A reader of standard error that went away must not keep the logs from being
+	// shown. A write to it would end womm if nothing caught this signal.
+	broken := make(chan os.Signal, 1)
+	signal.Notify(broken, syscall.SIGPIPE)
+
+	defer signal.Stop(broken)
+
+	report(stderr, "these logs are from run %s. Its log folder last changed at %s. If a later run ended before its first command, it left no logs.\n",
 		run.ID, folder.ModTime().Format("2006-01-02 15:04:05 -0700"))
 }
 
