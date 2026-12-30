@@ -3,7 +3,10 @@ package run
 import (
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 
+	"github.com/AdamAkhlaq/womm/internal/cleancopy"
 	"github.com/AdamAkhlaq/womm/internal/engine"
 	"github.com/AdamAkhlaq/womm/internal/git"
 )
@@ -20,13 +23,34 @@ type Outcome struct {
 	Err error
 	// Warnings are to be shown, in this order, and do not change the exit code.
 	Warnings []error
-	// KeptCopy is the path of the clean copy if it was kept and something is still
-	// there. It holds the `copy` files. The next run in the working folder removes it.
-	KeptCopy string
+	// Kept says what became of a clean copy that was to stay. It is nil if none was.
+	Kept *Kept
+	// ToldOfLeft is set if one of the Warnings says that something could not be removed
+	// from the path of the clean copy.
+	ToldOfLeft bool
 
 	copyPath string
 	// oldCopy is why something that an earlier run left is still at the copy's path.
 	oldCopy error
+}
+
+// Kept is what was at the path of a clean copy when the run was over. If that is the
+// copy, it holds the `copy` files, and the next run in the working folder removes it.
+type Kept struct {
+	Path string
+	// Is is empty if womm could not find out, and Err then says why.
+	Is  cleancopy.Identity
+	Err error
+}
+
+// PrintedError is a warning with what git, or a filter that git started, printed while
+// it wrote the files of a clean copy and succeeded. womm does not judge it.
+type PrintedError struct {
+	Text string
+}
+
+func (e *PrintedError) Error() string {
+	return "git or one of its filters printed this while womm made the clean copy, and git reported no failure:\n  " + strings.ReplaceAll(e.Text, "\n", "\n  ")
 }
 
 // ExitCode returns the exit code for the whole run.
@@ -51,6 +75,25 @@ func (o *Outcome) warn(err error) {
 	if err != nil {
 		o.Warnings = append(o.Warnings, err)
 	}
+}
+
+func (o *Outcome) warnOfLeft(err error) {
+	o.warn(err)
+	o.ToldOfLeft = o.ToldOfLeft || err != nil
+}
+
+// warnOfPrinted says the same only once if womm had to make a second copy.
+func (o *Outcome) warnOfPrinted(text string) {
+	text = strings.TrimRight(text, " \n")
+	if text == "" || slices.ContainsFunc(o.Warnings, func(err error) bool {
+		said, ok := errors.AsType[*PrintedError](err)
+
+		return ok && said.Text == text
+	}) {
+		return
+	}
+
+	o.warn(&PrintedError{text})
 }
 
 // conclude sets Err. No result counts if a git command may still be running,

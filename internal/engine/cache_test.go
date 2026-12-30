@@ -235,7 +235,7 @@ func expectBlame(t *testing.T, record *Record, last answer, restoring error) {
 		}
 
 		changed, said := len(last.changed) > 0, setup.Err.Error()
-		if errors.Is(setup.Err, ErrRestoreChanged) != changed || !strings.Contains(said, strings.Join(cleancopy.Lines(last.changed), "\n")) {
+		if errors.Is(setup.Err, ErrRestoreChanged) != changed || strings.Contains(said, "changed files that are tested, so womm ran nothing on them:\n") != changed || !strings.Contains(said, strings.Join(cleancopy.Lines(last.changed), "\n")) {
 			t.Errorf("Err of setup = %v, want what changed", setup.Err)
 		}
 

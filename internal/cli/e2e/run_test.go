@@ -247,6 +247,7 @@ type printed struct {
 	Only          []string
 	ExitCode      int    `json:"exit_code"`
 	KeptCopy      string `json:"kept_copy"`
+	Warnings      []string
 	Tested        struct {
 		Commit   string
 		Base     string `json:"base_commit"`
@@ -558,7 +559,7 @@ func TestWorkInProgressIsRefused(t *testing.T) {
 			func(_ *testing.T, repo *gittest.Repo) {
 				repo.Write("new", "version https://git-lfs.github.com/spec/v1\noid sha256:"+strings.Repeat("1", 64)+"\nsize 5\n")
 			},
-			[]string{"womm cannot test your files as they are now, because git does not seem to hold", "Run `git add --renormalize .` and commit, unless you use --wip."},
+			[]string{"womm cannot test your files as they are now, because git does not seem to hold", "Run `git add --renormalize .` and commit, unless you use --wip.", "Put a line of other text above that beginning and commit, unless you use --wip"},
 		},
 		lost: {loseIndex, []string{"has lost its larger part", "git read-tree HEAD"}},
 	} {
@@ -597,24 +598,71 @@ func TestWorkInProgressIsRefused(t *testing.T) {
 }
 
 // The advice has to work: the same run passes when it is followed, without a commit.
-func TestCopyFileThatIsNotIgnored(t *testing.T) {
+func TestAdviceNeedsNoCommit(t *testing.T) {
 	t.Parallel()
 
-	const checks = "checks: [{name: unit, run: 'test -e new'}]\n"
+	const (
+		checks = "checks: [{name: unit, run: 'test -e new'}]\n"
+		inside = "version: 1\nchecks: [{name: unit, run: 'true', dir: sub}]\n"
+	)
+
+	for name, tt := range map[string]struct {
+		config, want string
+		follow       func(repo *gittest.Repo)
+	}{
+		"a copy file that is not ignored": {
+			"version: 1\ncopy: [new]\n" + checks, "Remove it from `copy` in womm.yml and commit both, unless you use --wip.",
+			func(repo *gittest.Repo) { repo.Write("womm.yml", "version: 1\n"+checks) },
+		},
+		"a copy file that git tracks": {
+			"version: 1\ncopy: [tracked]\n" + checks, "run `git rm --cached` on it, add it to .gitignore and commit, unless you use --wip.",
+			func(repo *gittest.Repo) {
+				repo.Git("rm", "--quiet", "--cached", "tracked")
+				repo.Write(".gitignore", "tracked\n")
+			},
+		},
+		"a dir that is missing": {
+			inside, "Correct dir in womm.yml or add the folder, commit that unless you use --wip,",
+			func(repo *gittest.Repo) { repo.Write("sub/file", "new\n") },
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			repo := gittest.New(t)
+			repo.Write("tracked", "committed\n")
+			repo.Commit("first")
+			repo.Write("womm.yml", tt.config)
+			repo.Write("new", "new\n")
+
+			if got := finish(t, womm(t, repo, "--wip")); got.code == 0 || !strings.Contains(got.stdout+got.stderr, tt.want) {
+				t.Errorf("%+v, want %q", got, tt.want)
+			}
+
+			tt.follow(repo)
+
+			if got := finish(t, womm(t, repo, "--wip")); got.code != 0 {
+				t.Errorf("%+v after what womm advised", got)
+			}
+		})
+	}
+}
+
+// No disk has to hold such a path, because only git's own files have it.
+func TestPathThatIsTooDeep(t *testing.T) {
+	t.Parallel()
+
+	const config = "version: 1\nbase: none\nchecks: [{name: unit, run: 'true'}]\n"
 
 	repo := gittest.New(t)
 	repo.Commit("first")
-	repo.Write("womm.yml", "version: 1\ncopy: [new]\n"+checks)
-	repo.Write("new", "new\n")
+	repo.GitInput([]byte(fmt.Sprintf("commit refs/heads/deep\ncommitter A <a@example.invalid> 1 +0000\ndata 0\nM 100644 inline womm.yml\ndata %d\n%s\nM 100644 inline %sfile\ndata 0\n\n",
+		len(config), config, strings.Repeat("d/", 1024))), "fast-import", "--quiet")
+	repo.Git("update-ref", "HEAD", "refs/heads/deep")
 
-	if got := finish(t, womm(t, repo, "--wip")); got.code != 4 || !strings.Contains(got.stderr, "Remove it from `copy` in womm.yml and commit both, unless you use --wip.") {
-		t.Errorf("%+v, want advice", got)
-	}
-
-	repo.Write("womm.yml", "version: 1\n"+checks)
-
-	if got := finish(t, womm(t, repo, "--wip")); got.code != 0 {
-		t.Errorf("%+v after what womm advised", got)
+	const want = "Move it to a folder further up, commit that unless you use --wip, and try again"
+	if got := finish(t, womm(t, repo, "--no-mark")); got.code != 4 || !strings.Contains(got.stderr, want) {
+		t.Errorf("%+v, want %q", got, want)
 	}
 }
 
@@ -964,6 +1012,175 @@ const large = "head -c 2000000 /dev/zero > modules/large"
 func limitFiles(cmd *exec.Cmd) {
 	cmd.Args = append([]string{"sh", "-c", `ulimit -f 1000 && exec "$0" "$@"`, cmd.Path}, cmd.Args[1:]...)
 	cmd.Path = "/bin/sh"
+}
+
+// The last command decides what is at the path of the clean copy when womm looks.
+func TestKeptIsWhatWommMade(t *testing.T) {
+	t.Parallel()
+
+	const (
+		moved = `mv "$WOMM_ROOT" "$WOMM_ROOT.$WOMM_RUN_ID"`
+		gone  = "No clean copy was kept: something moved or removed it. womm does not remove one that was moved\n"
+	)
+
+	repo := gittest.New(t)
+	path := filepath.Join(gittest.TempDir(t), "path")
+
+	for _, tt := range []struct{ after, what string }{
+		{"true", ""},
+		{moved + `; cp -R "$WOMM_ROOT.$WOMM_RUN_ID" "$WOMM_ROOT"`, "a folder"},
+		{moved + `; ln -s "$WOMM_ROOT.$WOMM_RUN_ID" "$WOMM_ROOT"`, "a link"},
+		{moved + `; echo > "$WOMM_ROOT"`, "a file"},
+		{moved, "nothing"},
+		{`rm -rf "$WOMM_ROOT"`, "nothing"},
+		// It is the same folder again.
+		{moved + `; mv "$WOMM_ROOT.$WOMM_RUN_ID" "$WOMM_ROOT"`, ""},
+	} {
+		repo.Write("after", tt.after+"\n")
+		repo.Write("womm.yml", "version: 1\nbase: none\nbefore: ['echo \"$WOMM_ROOT\" > \""+path+"\"']\nchecks: [{name: unit, run: 'true'}]\nafter: [sh after]\n")
+		repo.Commit("checks")
+
+		text := finish(t, womm(t, repo, "--no-mark", "--keep"))
+		object := finish(t, womm(t, repo, "--no-mark", "--keep", "--json")).object(t)
+
+		content, err := os.ReadFile(path) //nolint:gosec // The path is the test's own.
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		folder := strings.TrimSuffix(string(content), "\n")
+		want, kept, warned := "Kept the clean copy: "+folder+keptUntil, folder, 0
+
+		switch tt.what {
+		case "":
+		case "nothing":
+			want, kept = gone, ""
+		default:
+			want = "In the place of the clean copy there is now " + tt.what + " that womm did not make: " + folder + keptUntil + "If something moved the clean copy, womm does not remove it where it is now\n"
+			kept, warned = "", 1
+		}
+
+		if text.code != 0 || !strings.HasSuffix(text.stdout, "\n"+notMarked+want) {
+			t.Errorf("%s: %+v, want the end %q", tt.after, text, want)
+		}
+
+		said := 0
+
+		for _, each := range object.Warnings {
+			if each+"\n" == want {
+				said++
+			}
+		}
+
+		if object.KeptCopy != kept || said != warned {
+			t.Errorf("%s: kept_copy is %q and the warnings %q, want %q and %d warning", tt.after, object.KeptCopy, object.Warnings, kept, warned)
+		}
+	}
+}
+
+// Not even root removes a copy when the folder of all copies is a link.
+func TestCopyThatCannotBeRemoved(t *testing.T) {
+	t.Parallel()
+
+	const (
+		link    = `copies="$(dirname "$WOMM_ROOT")"; mv "$copies" "$copies.moved"; ln -s "$copies.moved" "$copies"` + "\n"
+		secrets = "What is left can include the `copy` files and any secrets in them"
+	)
+
+	repo := gittest.New(t)
+	path := filepath.Join(gittest.TempDir(t), "path")
+	filter := filepath.Join(gittest.TempDir(t), "filter")
+
+	if err := os.WriteFile(filter, []byte("WOMM_ROOT=\"$(pwd -P)\"; echo \"$WOMM_ROOT\" > \""+path+"\"\n"+link+"exit 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	repo.Write(".gitignore", "secret\n")
+	repo.Write("secret", "hush\n")
+	repo.Write("file", "committed\n")
+	repo.Write("womm.yml", "version: 1\nbase: none\ncopy: [secret]\nbefore: ['echo \"$WOMM_ROOT\" > \""+path+"\"']\nchecks: [{name: unit, run: 'true'}]\nafter: [sh after]\n")
+
+	for _, tt := range []struct {
+		name, after string
+		code        int
+		want, not   string
+	}{
+		{"as it was made", link, 0, secrets, "did not make"},
+		{
+			"another folder", `mv "$WOMM_ROOT" "$WOMM_ROOT.moved"; mkdir "$WOMM_ROOT"; ` + link, 0,
+			"there is now something that womm did not make, so something moved or removed the copy. womm does not remove one that was moved, which still holds the `copy` files", secrets,
+		},
+		// The copy was never finished, and nobody can say more of it.
+		{"a filter that fails", "true\n", 4, secrets, "mistake in womm"},
+	} {
+		if tt.code != 0 {
+			repo.Write(".gitattributes", "file filter=odd\n")
+			repo.Git("config", "filter.odd.required", "true")
+			repo.Git("config", "filter.odd.clean", "cat")
+			repo.Git("config", "filter.odd.smudge", "sh '"+filter+"'")
+		}
+
+		repo.Write("after", tt.after)
+		repo.Commit(tt.name)
+
+		got := finish(t, womm(t, repo, "--no-mark", "--json"))
+
+		content, err := os.ReadFile(path) //nolint:gosec // The path is the test's own.
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		copies := filepath.Dir(string(content))
+		if err := errors.Join(os.Remove(copies), os.RemoveAll(copies+".moved")); err != nil { //nolint:gosec // As above.
+			t.Fatal(err)
+		}
+
+		object := got.object(t)
+		if warnings := strings.Join(object.Warnings, "\n"); got.code != tt.code || object.KeptCopy != "" || !strings.Contains(warnings, tt.want) || strings.Contains(warnings, tt.not) ||
+			!strings.Contains(got.stderr, tt.want) || strings.Contains(got.stderr, "something is in the place") {
+			t.Errorf("%s: %+v, want %q", tt.name, got, tt.want)
+		}
+	}
+}
+
+// What a filter prints is shown as such, and cannot drive a terminal. It is said also
+// if the copy could not be finished.
+func TestWhatFiltersPrint(t *testing.T) {
+	t.Parallel()
+
+	const (
+		start = "git or one of its filters printed this while womm made the clean copy, and git reported no failure:\n  "
+		shown = "odd \ufffd[31mred\ufffd token."
+	)
+
+	repo := gittest.New(t)
+	repo.Write(".gitattributes", "file filter=odd\n")
+	repo.Write("file", "committed\n")
+	repo.Write("womm.yml", "version: 1\nbase: none\nchecks: [{name: unit, run: 'true'}]\n")
+	repo.Commit("checks")
+	repo.Git("config", "filter.odd.smudge", `printf 'odd \033[31mred\007 token.\n' >&2; cat`)
+
+	if got := finish(t, womm(t, repo, "--no-mark")); got.code != 0 || got.stderr != "womm: warning: "+start+shown+"\n" {
+		t.Errorf("%+v", got)
+	}
+
+	if object := finish(t, womm(t, repo, "--no-mark", "--json")).object(t); len(object.Warnings) != 1 || object.Warnings[0] != start+shown {
+		t.Errorf("%+v", object)
+	}
+
+	// Such a filter may fail, and the file is then as it is stored.
+	repo.Git("config", "filter.odd.smudge", "false")
+
+	if got := finish(t, womm(t, repo, "--no-mark")); got.code != 0 || !strings.HasPrefix(got.stderr, "womm: warning: "+start) || !strings.Contains(got.stderr, "'false' failed") {
+		t.Errorf("%+v", got)
+	}
+
+	repo.Write("womm.yml", "version: 1\nbase: none\ncopy: [none]\nchecks: [{name: unit, run: 'true'}]\n")
+	repo.Commit("copy")
+
+	if got := finish(t, womm(t, repo, "--no-mark")); got.code != 4 || !strings.Contains(got.stderr, start) || !strings.Contains(got.stderr, "this `copy` file does not exist") {
+		t.Errorf("%+v", got)
+	}
 }
 
 // Between the two attempts a file that the second copy needs goes away.

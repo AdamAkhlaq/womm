@@ -16,6 +16,7 @@ import (
 	"unicode/utf16"
 
 	"github.com/AdamAkhlaq/womm/internal/base"
+	"github.com/AdamAkhlaq/womm/internal/cleancopy"
 	"github.com/AdamAkhlaq/womm/internal/engine"
 	"github.com/AdamAkhlaq/womm/internal/run"
 	"github.com/AdamAkhlaq/womm/internal/snapshot"
@@ -120,9 +121,9 @@ func (f *finished) object() *object {
 	}
 
 	switch {
-	case f.left.isCopy:
+	case f.left.is == cleancopy.Same:
 		made.KeptCopy = &f.left.path
-	case f.left.what != "":
+	case f.left.isOdd():
 		made.Warnings = append(made.Warnings, f.left.String())
 	}
 

@@ -8,10 +8,10 @@ import (
 	"io/fs"
 	"os"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
+	"github.com/AdamAkhlaq/womm/internal/cleancopy"
 	"github.com/AdamAkhlaq/womm/internal/engine"
 	"github.com/AdamAkhlaq/womm/internal/lock"
 	"github.com/AdamAkhlaq/womm/internal/run"
@@ -121,7 +121,7 @@ func (s *summary) kept(stderr io.Writer, wanted bool, left *left) {
 	switch {
 	case left.told:
 		return
-	case left.early && left.what != "":
+	case left.early && left.isOdd():
 		report(stderr, "%s\n", left)
 
 		return
@@ -133,11 +133,11 @@ func (s *summary) kept(stderr io.Writer, wanted bool, left *left) {
 		return
 	case !wanted:
 		return
-	case left.what == "":
+	case left.is == cleancopy.Gone:
 		s.print("No clean copy was kept: something moved or removed it. womm does not remove one that was moved\n")
 
 		return
-	case !left.isCopy:
+	case left.is != cleancopy.Same:
 		s.print("%s\n", left)
 
 		return
@@ -159,33 +159,40 @@ const (
 // left is what is at the path of the clean copy when a run is over.
 type left struct {
 	path string
-	// what is empty if there is nothing to say of it.
+	// is says whether that is the copy of this run. It is empty if womm could not find
+	// out, if no copy was to stay, or if the run ended early.
+	is cleancopy.Identity
+	// what is there, if that has to be said because it is not the copy of this run.
 	what string
-	// err is why womm could not look. What is there is then notSeen.
+	// err is why womm could not find out.
 	err error
-	// isCopy is true if what is there passes for the clean copy of this run.
-	isCopy bool
 	// early is true if the run ended before its first command. What is there is then
 	// from another run, or what is left of an unfinished copy.
 	early bool
 	// told is true if a warning of the run already says what is left there.
 	told bool
-	// unnoticed is true if something else is there and no comparison saw that.
-	unnoticed bool
 }
 
-// leftAt alone decides what passes for the clean copy, for every output. Another
-// folder does if no comparison of the files saw it, because nothing here can ask
-// whether the folder is still the one that womm made.
-func leftAt(path string, record *engine.Record) *left {
-	found := &left{path: path, early: record == nil}
-	found.what, found.err = standing(path)
-
-	if record != nil {
-		replaced := isLost(record.Changed) || isLost(record.ChangedAtEnd)
-		found.isCopy = found.what == aFolder && !replaced
-		found.unnoticed = found.what != aFolder && !replaced
+// leftOf takes over what the run found, and adds only a word for something else.
+func leftOf(kept *run.Kept) *left {
+	if kept == nil {
+		return &left{}
 	}
+
+	found := &left{path: kept.Path, is: kept.Is, err: kept.Err}
+	if found.is == cleancopy.Other {
+		if found.what, _ = standing(kept.Path); found.what == "" {
+			found.is = cleancopy.Gone
+		}
+	}
+
+	return found
+}
+
+// leftBefore looks at the path after a run that made no copy, or could not finish it.
+func leftBefore(path string) *left {
+	found := &left{path: path, early: true}
+	found.what, found.err = standing(path)
 
 	return found
 }
@@ -194,8 +201,11 @@ func leftAt(path string, record *engine.Record) *left {
 // ended early, it says nothing about a folder that another run is using. Once womm
 // was told to stop, no git starts any more, so a path that needs one is not found.
 func lookAtCopy(ctx context.Context, process *Process, subject *run.Subject, outcome *run.Outcome) *left {
-	if outcome.Record != nil {
-		return leftAt(outcome.KeptCopy, outcome.Record)
+	switch {
+	case outcome.Record != nil:
+		return leftOf(outcome.Kept)
+	case outcome.ToldOfLeft:
+		return &left{early: true, told: true}
 	}
 
 	var (
@@ -209,27 +219,19 @@ func lookAtCopy(ctx context.Context, process *Process, subject *run.Subject, out
 	case subject != nil:
 		place = subject.Storage
 	case held:
-		return leftAt("", nil)
+		return &left{early: true}
 	default:
 		place, err = openStorage(ctx, process)
 	}
 
 	if err != nil {
-		return leftAt("", nil)
+		return &left{early: true}
 	}
 
 	// Without a path there is nothing.
 	path, _ := place.CopyPath()
 
-	// Such a warning quotes the path, or that of something below it.
-	quoted := strings.TrimSuffix(strconv.Quote(path), `"`)
-	for _, each := range outcome.Warnings {
-		if path != "" && strings.Contains(each.Error(), quoted) {
-			return &left{path: path, early: true, told: true}
-		}
-	}
-
-	return leftAt(path, nil)
+	return leftBefore(path)
 }
 
 // shown returns the path so that nothing in it ends the line.
@@ -237,22 +239,22 @@ func (l *left) shown() string {
 	return strings.NewReplacer("\n", "^J", "\t", "^I").Replace(l.path)
 }
 
+// isOdd reports whether there is something to say that is not about the copy of this run.
+func (l *left) isOdd() bool { return l.what != "" || l.err != nil }
+
 // String says what is there if it is not the clean copy of this run.
 func (l *left) String() string {
 	switch {
-	case l.err != nil:
+	case l.early && l.err != nil:
 		return fmt.Sprintf("womm could not look at the place of the clean copy, %s: %v", l.shown(), l.err)
 	case l.early:
 		// Nothing here knows which run it is from.
 		return fmt.Sprintf("something is in the place of the clean copy, %s: %s\nIt can hold `copy` files and any secrets in them. The next run that gets as far as making its own copy removes it.", l.what, l.shown())
+	case l.err != nil:
+		return sentence(l.err)
+	default:
+		return fmt.Sprintf("In the place of the clean copy there is now %s that womm did not make: %s\n%s\nIf something moved the clean copy, womm does not remove it where it is now", l.what, l.shown(), removedLater)
 	}
-
-	text := fmt.Sprintf("Kept what is now in the place of the clean copy, %s: %s\n%s", l.what, l.shown(), removedLater)
-	if l.unnoticed {
-		text += "\nIf something moved the clean copy, womm does not remove it where it is now"
-	}
-
-	return text
 }
 
 // standing says what is at a path, and nothing if that is nothing. It follows no
@@ -321,6 +323,13 @@ func notices(subject *run.Subject, outcome *run.Outcome) []notice {
 	}
 
 	for _, each := range outcome.Warnings {
+		if printed, ok := errors.AsType[*run.PrintedError](each); ok {
+			// These are not womm's words, so nothing is added to them.
+			add(warning, "%s", printed)
+
+			continue
+		}
+
 		if subject != nil && errors.Is(each, subject.StaleBase) {
 			each = fmt.Errorf("the base %q could not be fetched, so womm used what the project last fetched of it: %w", subject.Decision.Base, each)
 		}
