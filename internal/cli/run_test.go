@@ -775,6 +775,7 @@ func TestVerdict(t *testing.T) {
 			4, true,
 			"Nothing ran after the `versions` commands, because files changed or could not be compared\n",
 		},
+		{engine.Record{Versions: []engine.Result{lint}, Checks: []engine.Result{lint}, Err: errors.New("disk full")}, 4, true, "womm could not find out whether the checks pass\n"},
 		{engine.Record{Versions: []engine.Result{lint}, Err: engine.ErrTouched}, 130, true, "Stopped after 0s, so no result counts\n"},
 		{engine.Record{Versions: []engine.Result{unit}, Checks: []engine.Result{lint, advisory}}, 130, true, "Stopped after 0s, so no result counts\n"},
 	} {

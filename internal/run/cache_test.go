@@ -552,7 +552,7 @@ func TestUntouched(t *testing.T) {
 
 	defer func() { _ = subject.Release() }()
 
-	top, untouched, err := run.Untouched(t.Context(), subject)
+	top, untouched, spoil, err := run.Untouched(t.Context(), subject)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -589,6 +589,12 @@ func TestUntouched(t *testing.T) {
 				t.Errorf("%s, then %s: %q, %v, want %q", tt.change, step.command, got, err, step.want)
 			}
 		}
+	}
+
+	spoil()
+
+	if changed, err := untouched(t.Context()); err == nil || !strings.Contains(err.Error(), "`copy` files could not be compared") {
+		t.Errorf("a file that cannot be compared: %q, %v, want an error", changed, err)
 	}
 }
 

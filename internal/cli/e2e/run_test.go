@@ -1015,6 +1015,22 @@ func TestVersionsCommandThatChangesFiles(t *testing.T) {
 	}
 }
 
+func TestVersionsCommandWithoutSetup(t *testing.T) {
+	t.Parallel()
+
+	repo := gittest.New(t)
+
+	for command, code := range map[string]int{"echo v1": 0, "echo v1 >> file": 4} {
+		repo.Write("file", "committed\n")
+		repo.Write("womm.yml", "version: 1\nbase: none\nversions: ["+command+"]\nchecks: [{name: unit, run: 'true'}]\n")
+		repo.Commit("checks")
+
+		if got := finish(t, womm(t, repo, "--no-mark")); got.code != code || strings.Contains(got.stdout, "unit started") != (code == 0) {
+			t.Errorf("%s: %+v, want exit code %d", command, got, code)
+		}
+	}
+}
+
 // The pointer is too long for the look at the commit, and Git LFS would replace it,
 // as this filter does.
 func TestPointerThatGitLFSCouldReplace(t *testing.T) {

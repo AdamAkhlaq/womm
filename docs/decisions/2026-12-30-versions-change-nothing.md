@@ -28,7 +28,7 @@ A `versions` command could change a file of the commit, setup could build from t
 
 ## A changed file after a restore
 
-The files are now compared just before a restore if there is any `versions` command, and nothing else has run in the clean copy if there is none. Between that comparison and the one after the restore, only womm itself works there. So a file that differs then was changed by the restore, and the message says so again. The one exception is another program that changes the clean copy at that moment, such as a process that a `versions` command started and that left its process group. womm cannot tell that apart. It costs the cache and one setup, and is never a false pass.
+The files are now compared just before a restore if there is any `versions` command, and nothing else has run in the clean copy if there is none. Between that comparison and the one after the restore, only womm itself works there. So a file that differs then was changed by the restore, and the message says so again. The one exception is another program that changes the clean copy at that moment, such as a process that a `versions` command started and that left its process group. womm cannot tell that apart. After a restore that costs the cache and one setup, and is never a false pass. During setup it can be one, as the last section says.
 
 ## What it costs
 
@@ -38,7 +38,8 @@ A stop ends the comparison of the tracked files at once. The `copy` files are re
 
 ## What stays open
 
-- **Changes inside `.git`** of the clean copy are not seen, but for HEAD, which must still name the commit. A setup that asks git can get another answer because of them.
+- **Changes inside `.git`** of the clean copy are not seen, but for HEAD, which must still name the commit. So a false pass is still possible, and can still be saved: a `versions` command changes only the index or adds a tag, and setup builds from what `git show :path` or `git describe` then says. With `setup.cache`, later runs restore the result, although nothing is changed any more.
+- **A process that left its process group** can outlive the `versions` command that started it. It can change a file after the comparison, while setup reads it, and put it back before the next one. Nothing notices, and what setup made of it is saved too.
 - **Changes outside the clean copy** are not seen, such as in the home folder or in a tool's own cache. Nor are they after any other command.
 - **What a `versions` command does and undoes itself** cannot be seen, and changes nothing for what follows.
 - **Setup and `before`** can still change a file, use it, and put it back. What the checks see then comes from commands that the commit itself names, with the files of the commit, and is the same in each run.
