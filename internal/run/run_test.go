@@ -390,7 +390,7 @@ func unknownCheck(t *testing.T) {
 		}
 
 		text := fmt.Sprintf("no check named %q. Its checks are: unit. ", problem.Name)
-		if first := slices.DeleteFunc(slices.Clone(names), func(name string) bool { return name == "unit" })[0]; problem.Name != first || !strings.Contains(err.Error(), text) {
+		if first := slices.DeleteFunc(slices.Clone(names), func(name string) bool { return name == "unit" })[0]; problem.Name != first || !strings.Contains(err.Error(), text) || !strings.HasSuffix(err.Error(), "so commit a check that you have just added") {
 			t.Errorf("%q: error = %v, want it to contain %q", names, err, text)
 		}
 
