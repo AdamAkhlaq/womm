@@ -406,11 +406,12 @@ func isValue(attribute string) bool {
 	return !slices.Contains([]string{"", "unspecified", "unset", "set"}, attribute)
 }
 
-// hasFilter says whether a command writes the file.
+// hasFilter says whether a command writes the file. The checkout runs none for the
+// filter of Git LFS.
 func (c *conversion) hasFilter(given *attributes) bool {
 	filter := "filter." + given.filter
 
-	return isValue(given.filter) && (c.values[filter+".smudge"] != "" || c.values[filter+".process"] != "")
+	return isValue(given.filter) && given.filter != "lfs" && (c.values[filter+".smudge"] != "" || c.values[filter+".process"] != "")
 }
 
 // isEncoded says whether the file has another encoding on the disk than in git.
