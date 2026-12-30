@@ -498,6 +498,10 @@ func TestLookAtACopyCanBeStopped(t *testing.T) {
 	if found, err := c.made.foreign(ctx, nil); found != "" || !errors.Is(err, context.Canceled) {
 		t.Errorf("foreign = %q, %v, want that it was stopped", found, err)
 	}
+
+	if changed, err := c.made.untouched(ctx); changed != nil || !errors.Is(err, context.Canceled) {
+		t.Errorf("untouched = %q, %v, want that it was stopped", changed, err)
+	}
 }
 
 func canRead(t *testing.T, path string) bool {

@@ -275,7 +275,7 @@ func TestCopyFileThatChanged(t *testing.T) {
 		c.put(t, "setup-hook", change)
 
 		outcome, started := c.run(t, t.Context(), 0)
-		if got := outcome.Record.Cache; !started || !strings.Contains(got.NotSaved, `"config/secret.env" is no longer as womm copied it`) || len(got.Warnings) > 0 {
+		if got := outcome.Record.Cache; !started || !strings.Contains(got.NotSaved, `"config/secret.env" is no longer as womm copied it, and a later run would not have that change. Let setup not change it`) || len(got.Warnings) > 0 {
 			t.Errorf("%s: setup started: %t, Cache = %+v", change, started, got)
 		}
 
@@ -425,6 +425,7 @@ func TestVersionsCommandThatChangesTheCopy(t *testing.T) {
 
 		for _, tt := range []struct{ change, want string }{
 			{"echo more >> lock", `"lock" has other content`},
+			{"echo more >> lock; echo more >> config/secret.env", `"lock" has other content`},
 			{"chmod u+x lock", `"lock"`},
 			{"rm lock", `"lock" is missing`},
 			{"mv lock real && ln -s real lock", `"lock"`},
@@ -443,6 +444,10 @@ func TestVersionsCommandThatChangesTheCopy(t *testing.T) {
 			assertWarnings(t, outcome)
 
 			record := outcome.Record
+			if text := fmt.Sprint(record.Err); strings.Count(text, "\n") != 2 {
+				t.Errorf("%s: %s, want one line for what changed", tt.change, text)
+			}
+
 			if started || !errors.Is(record.Err, engine.ErrTouched) || !strings.Contains(record.Err.Error(), tt.want) || record.Changed != nil || fmt.Sprint(record.Cache) != fmt.Sprint(engine.CacheRecord{}) {
 				t.Errorf("%s: setup started: %t, record = %+v", tt.change, started, record)
 			}
