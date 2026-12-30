@@ -571,6 +571,12 @@ func TestMessagesCannotDriveATerminal(t *testing.T) {
 
 	stand := func(script string) []string {
 		path := t.TempDir()
+
+		// A process forked by another test while the file is open for writing would
+		// hold it open too, and Linux refuses to run a file in that state.
+		syscall.ForkLock.RLock()
+		defer syscall.ForkLock.RUnlock()
+
 		if err := os.WriteFile(filepath.Join(path, "git"), []byte("#!/bin/sh\n"+script), 0o700); err != nil { //nolint:gosec // It has to be executable.
 			t.Fatal(err)
 		}

@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -248,16 +247,15 @@ func interruptWhileGitRuns(t *testing.T, command string, sent syscall.Signal) {
 	defer events.Close() //nolint:errcheck // nothing is kept in it
 
 	// It ends by itself soon after womm would be killed, even if this test is
-	// killed too.
+	// killed too. So no test sends a signal to its process group, whose number would
+	// have to come from what the script prints.
 	script := `#!/bin/sh
 case " $* " in
-*" ` + command + ` "*) echo "started $$" > '` + path + `'; exec sleep 40 ;;
+*" ` + command + ` "*) echo started > '` + path + `'; exec sleep 40 ;;
 *" version "*) echo "git version 2.38.0" ;;
 esac
 `
-	if err := os.WriteFile(filepath.Join(folder, "git"), []byte(script), 0o700); err != nil { //nolint:gosec // It has to be executable.
-		t.Fatal(err)
-	}
+	writeProgram(t, filepath.Join(folder, "git"), script)
 
 	cmd := womm(t, gittest.Open(t, folder), "logs")
 	cmd.Env = append(cmd.Env, "PATH="+folder+":/usr/bin:/bin")
@@ -279,9 +277,7 @@ esac
 	}()
 
 	event, readErr := bufio.NewReader(events).ReadString('\n')
-
-	var group int
-	if _, scanErr := fmt.Sscanf(event, "started %d", &group); readErr != nil || scanErr != nil {
+	if readErr != nil || event != "started\n" {
 		t.Fatalf("womm did not start git: %v, %q, it ended with %v and the output %q", readErr, event, <-ended, output.String())
 	}
 
@@ -292,9 +288,19 @@ esac
 	err := <-ended
 	if exit, ok := errors.AsType[*exec.ExitError](err); !ok || exit.ExitCode() != 130 || output.Len() > 0 {
 		t.Errorf("womm ended with %v and the output %q, want exit code 130 and nothing", err, output.String())
+	}
+}
 
-		// A womm that was killed has not stopped git, which leads its own group.
-		_ = syscall.Kill(-group, syscall.SIGKILL)
+func writeProgram(t *testing.T, path, content string) {
+	t.Helper()
+
+	// A process forked by another test while the file is open for writing would
+	// hold it open too, and Linux refuses to run a file in that state.
+	syscall.ForkLock.RLock()
+	defer syscall.ForkLock.RUnlock()
+
+	if err := os.WriteFile(path, []byte(content), 0o700); err != nil { //nolint:gosec // It has to be executable.
+		t.Fatal(err)
 	}
 }
 
