@@ -610,14 +610,14 @@ func TestWorkInProgressWhileFilesChange(t *testing.T) {
 	}
 
 	repo, _ := committed(t)
-	repo.Write(".gitignore", "ignored\n")
+	repo.Write(".gitignore", "ignored\nloop\n")
 	repo.Write(".gitattributes", "noisy filter=noisy\n")
 	repo.Write("new", "one\n")
 	repo.Write("noisy", "content\n")
 
-	for _, name := range []string{"edited", "marked", "there", "away"} {
+	for _, name := range []string{"edited", "marked", "there", "away", "loop/file"} {
 		repo.Write(name, "one\n")
-		repo.Git("add", name)
+		repo.Git("add", "--force", name)
 	}
 
 	repo.Git("commit", "--quiet", "--message=more")
@@ -627,8 +627,8 @@ func TestWorkInProgressWhileFilesChange(t *testing.T) {
 	set(repo, "core.ignoreStat", "true")
 	repo.Write("edited", "two\n")
 	repo.Git("update-index", "--assume-unchanged", "marked")
-	repo.Git("update-index", "--skip-worktree", "there", "away")
-	remove(t, filepath.Join(repo.Dir(), "away"))
+	repo.Git("update-index", "--skip-worktree", "there", "away", "loop/file")
+	inFolder(t, repo, removing("away"), removing("loop"))
 
 	set(repo, "filter.noisy.clean", "echo noise >&2; cat")
 	// Every command warns about this one.
@@ -658,7 +658,9 @@ func TestWorkInProgressWhileFilesChange(t *testing.T) {
 		{first: "rm there", want: ErrFilesChanged, says: `"there": `, undo: "echo one >there"},
 		{first: "echo two >away", then: "rm away"},
 		// Git does not follow the link, and only warns that it has no rules now.
-		{then: "rm .gitignore; ln -s missing .gitignore", want: ErrNotTakenIn, says: ".gitignore", undo: "rm .gitignore; echo ignored >.gitignore"},
+		{then: "rm .gitignore; ln -s missing .gitignore", want: ErrNotTakenIn, says: ".gitignore", undo: "rm .gitignore; printf 'ignored\\nloop\\n' >.gitignore"},
+		// Nobody can say whether the file behind this link is there.
+		{then: "ln -s ./loop loop", want: ErrNotTakenIn, says: "loop/file", undo: "rm loop"},
 	} {
 		run := prepared(t, repo, cacheDir, "PATH="+filepath.Dir(fake)+":/usr/bin:/bin", "WOMM_TEST_FIRST="+test.first, "WOMM_TEST_THEN="+test.then)
 
