@@ -554,6 +554,12 @@ func TestWorkInProgressIsRefused(t *testing.T) {
 			func(_ *testing.T, repo *gittest.Repo) { repo.Write(".gitattributes", "new filter=lfs\n") },
 			[]string{"a working file belongs to Git LFS", "Take `filter=lfs` off its line"},
 		},
+		"a pointer of Git LFS": {
+			func(_ *testing.T, repo *gittest.Repo) {
+				repo.Write("new", "version https://git-lfs.github.com/spec/v1\noid sha256:"+strings.Repeat("1", 64)+"\nsize 5\n")
+			},
+			[]string{"womm cannot test your files as they are now, because git does not seem to hold", "Run `git add --renormalize .` and commit, unless you use --wip."},
+		},
 		lost: {loseIndex, []string{"has lost its larger part", "git read-tree HEAD"}},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -587,6 +593,28 @@ func TestWorkInProgressIsRefused(t *testing.T) {
 
 			finish(t, womm(t, repo, "logs")).assert(t, 4, "", "no run")
 		})
+	}
+}
+
+// The advice has to work: the same run passes when it is followed, without a commit.
+func TestCopyFileThatIsNotIgnored(t *testing.T) {
+	t.Parallel()
+
+	const checks = "checks: [{name: unit, run: 'test -e new'}]\n"
+
+	repo := gittest.New(t)
+	repo.Commit("first")
+	repo.Write("womm.yml", "version: 1\ncopy: [new]\n"+checks)
+	repo.Write("new", "new\n")
+
+	if got := finish(t, womm(t, repo, "--wip")); got.code != 4 || !strings.Contains(got.stderr, "Remove it from `copy` in womm.yml and commit both, unless you use --wip.") {
+		t.Errorf("%+v, want advice", got)
+	}
+
+	repo.Write("womm.yml", "version: 1\n"+checks)
+
+	if got := finish(t, womm(t, repo, "--wip")); got.code != 0 {
+		t.Errorf("%+v after what womm advised", got)
 	}
 }
 
@@ -1000,7 +1028,7 @@ func TestVersionsCommandThatChangesFiles(t *testing.T) {
 
 		const (
 			never = "not started, because files changed or could not be compared\n"
-			text  = "after the `versions` commands, the clean copy was no longer as womm had made it, so womm ran nothing else in it:\n\"src/a\" has other content\nCorrect the `versions` command that does this. It may change neither files of the commit nor `copy` files."
+			text  = "after the `versions` commands, the clean copy was no longer as womm had made it, so womm ran nothing else in it:\n\"src/a\" has other content\nCorrect the `versions` command that does this. It may change neither the files that are tested nor `copy` files."
 		)
 
 		finish(t, womm(t, repo, "--no-mark")).assert(t, 4, "womm  main @ "+hash+"  (the base is none)\n\n"+

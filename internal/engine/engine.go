@@ -251,7 +251,7 @@ func (r *run) untouched(ctx context.Context) bool {
 
 	switch {
 	case len(lines) > 0:
-		r.record.Err = fmt.Errorf("%w, the clean copy was no longer as womm had made it, so womm ran nothing else in it:\n%s\nCorrect the `versions` command that does this. It may change neither files of the commit nor `copy` files", ErrTouched, strings.Join(lines, "\n"))
+		r.record.Err = fmt.Errorf("%w, the clean copy was no longer as womm had made it, so womm ran nothing else in it:\n%s\nCorrect the `versions` command that does this. It may change neither the files that are tested nor `copy` files", ErrTouched, strings.Join(lines, "\n"))
 		if err != nil {
 			r.record.Err = fmt.Errorf("%w\nBesides that, not everything could be compared: %w", r.record.Err, err)
 		}

@@ -156,7 +156,7 @@ func (s *Source) read(ctx context.Context, tested snapshot.Snapshot) ([]git.Tree
 
 		// womm could not remove such a copy again.
 		if depth >= maxDepth {
-			return nil, fmt.Errorf("%q is in the commit, inside %d folders or more, and womm's clean copy can hold no path that deep. Move it to a folder further up, commit that and try again", shorten(entry.Path), maxDepth)
+			return nil, fmt.Errorf("%q is inside %d folders or more, and womm's clean copy can hold no path that deep. Move it to a folder further up, commit that unless you use --wip, and try again", shorten(entry.Path), maxDepth)
 		}
 	}
 

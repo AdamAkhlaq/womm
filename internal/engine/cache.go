@@ -15,7 +15,7 @@ import (
 
 // ErrRestoreChanged is in the Err of setup when a restore changed files of the
 // commit. The same cache would do so again, and must never be restored any more.
-var ErrRestoreChanged = errors.New("restoring the saved setup changed files of the commit")
+var ErrRestoreChanged = errors.New("restoring the saved setup changed files that are tested")
 
 // Cache keeps what setup made for a later run. Its methods are called at most once
 // in a run, when nothing else runs in Root. As with Verify, each must return soon

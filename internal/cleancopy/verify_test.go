@@ -433,6 +433,10 @@ func TestDifference(t *testing.T) {
 		if got.String() != `"a" `+want {
 			t.Errorf("difference = %q, want %q", got, want)
 		}
+
+		if (got.Kind == Changing) != (now.problem == errReplaced) || got.Kind == Changing && got.Detail != "" { //nolint:errorlint // It is the one above.
+			t.Errorf("%s: %+v, want no detail for a file that was replaced", want, got)
+		}
 	}
 }
 
