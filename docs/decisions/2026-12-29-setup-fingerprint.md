@@ -2,7 +2,7 @@
 
 29 December 2026. Format version 2 was added on 30 December, before any womm stored a fingerprint.
 
-These choices add to section 8 of the [build plan](../plan.md). None of them changes a decision in it. They describe `internal/fingerprint`, which makes the hash by which a setup cache will be found. It takes values and returns hashes, and reads nothing by itself. The fingerprint of a check will be made in the same way.
+These choices add to section 8 of the [build plan](../plan.md). None of them changes a decision in it. They describe `internal/fingerprint`, which makes the hash by which a setup cache will be found. It takes values and returns hashes, and reads nothing by itself. The fingerprint of a check is made in the same way, and has [its own note](2026-12-30-check-fingerprint.md).
 
 Every doubt is settled by the first principle, never a false pass. Two setups that could leave different files must not share a fingerprint, because the second would get the dependencies of the first. A fingerprint that changes too often only costs one more setup.
 
@@ -30,7 +30,7 @@ Everything that is hashed starts with the text `womm`, the number 2, which is th
 | Key of a setup cache | `setup cache` | The setup fingerprint and the path of the clean copy, both as texts |
 
 - **Hashes that womm was given as characters stay so:** an object id and the hash of a file's content in the clean copy are each a text of 40 or 64 lowercase hexadecimal characters, and the hash of an output is one of 64. The hashes that this package makes, which are those of the content of a `copy` file, of the parts and of the setup, are texts of the 32 bytes themselves.
-- **The definition has two labels.** It is hashed under `setup definition`, because a check will have a definition of another form, and the setup fingerprint calls it `definition`. The other five have the same label in both places.
+- **The definition has two labels.** It is hashed under `setup definition`, because a check has a definition of another form, and the setup fingerprint calls it `definition`. The other five have the same label in both places.
 - **The order:** files, copied files and the variables of each list are sorted by the bytes of their path or name. All other lists stay as they are given.
 
 ## What counts

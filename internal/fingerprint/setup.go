@@ -30,32 +30,19 @@ func OfSetup(input *SetupInput) (Setup, error) {
 
 	var setup Setup
 
-	whole := newEncoding("setup")
-
-	for _, part := range []struct {
-		label  string
-		result *Fingerprint
-		encode func() (encoding, error)
-	}{
+	whole, err := join("setup", []part{
 		{"definition", &setup.Definition, input.Definition.encode},
 		{"files", &setup.Files, input.Files.encode},
 		{"versions", &setup.Versions, input.Versions.encode},
 		{"machine", &setup.Machine, input.Machine.encode},
 		{"environment", &setup.Environment, input.Environment.encode},
 		{"copied files", &setup.Copied, input.Copied.encode},
-	} {
-		encoded, err := part.encode()
-		if err != nil {
-			return Setup{}, err
-		}
-
-		*part.result = encoded.fingerprint()
-
-		whole.text(part.label)
-		whole.text(string(part.result.sum[:]))
+	})
+	if err != nil {
+		return Setup{}, err
 	}
 
-	setup.Fingerprint = whole.fingerprint()
+	setup.Fingerprint = whole
 
 	return setup, nil
 }
@@ -90,7 +77,7 @@ func (d *SetupDefinition) encode() (encoding, error) {
 	return e, nil
 }
 
-// The parts below serve the fingerprint of a check too, once there is one.
+// The parts below serve the fingerprint of a check too.
 
 // submodule is the mode of one. Its folder is empty in the clean copy.
 const submodule = "160000"
