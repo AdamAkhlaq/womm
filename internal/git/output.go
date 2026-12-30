@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"syscall"
 	"time"
@@ -19,8 +20,10 @@ const maxPipe = 1 << 20
 type output struct {
 	reader, writer *os.File
 	buffer         bytes.Buffer
-	done           chan struct{}
-	err            error
+	// limit is how much goes into the buffer, or zero for everything.
+	limit int
+	done  chan struct{}
+	err   error
 	// read is syscall.Read, for what is left in the pipe.
 	read func(descriptor int, into []byte) (int, error)
 }
@@ -42,7 +45,15 @@ func (o *output) start() {
 	go func() {
 		defer close(o.done)
 
-		_, o.err = o.buffer.ReadFrom(o.reader)
+		var kept io.Reader = o.reader
+		if o.limit > 0 {
+			kept = io.LimitReader(o.reader, int64(o.limit))
+		}
+
+		// The program can only end once everything has been read.
+		if _, o.err = o.buffer.ReadFrom(kept); o.err == nil {
+			_, o.err = io.Copy(io.Discard, o.reader)
+		}
 	}()
 }
 
@@ -93,7 +104,12 @@ func (o *output) drain() error {
 
 				return true
 			default:
-				o.buffer.Write(chunk[:count])
+				rest := chunk[:count]
+				if o.limit > 0 {
+					rest = rest[:min(count, o.limit-o.buffer.Len())]
+				}
+
+				o.buffer.Write(rest)
 				taken += count
 			}
 		}

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -43,6 +44,28 @@ func TestRunReportsFailure(t *testing.T) {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error = %q, want it to contain %q", err, want)
 		}
+	}
+}
+
+// Without the folder the error is misleading: the system names only git, as the
+// file that does not exist.
+func TestRunNamesFolderWhereGitDoesNotStart(t *testing.T) {
+	t.Parallel()
+
+	missing := filepath.Join(t.TempDir(), "missing")
+
+	_, err := find(t, gittest.Environ(t)).Run(t.Context(), &Command{Dir: missing, Args: []string{"version"}})
+	if want := fmt.Sprintf("could not run git version in %q: ", missing); !errors.Is(err, fs.ErrNotExist) || !strings.HasPrefix(err.Error(), want) {
+		t.Errorf("error = %v, want it to start with %s", err, want)
+	}
+
+	// Without a folder git starts in the current one.
+	gone := find(t, gittest.Environ(t))
+	gone.path = missing
+
+	_, err = gone.Run(t.Context(), &Command{Args: []string{"version"}})
+	if want := `could not run git version in ".": `; !errors.Is(err, fs.ErrNotExist) || !strings.HasPrefix(err.Error(), want) {
+		t.Errorf("error = %v, want it to start with %s", err, want)
 	}
 }
 
@@ -329,6 +352,39 @@ func TestOutputIsWholeWhenPipeStaysOpen(t *testing.T) {
 
 	if got, err := captured.finish(); err != nil || !bytes.Equal(got, want) {
 		t.Errorf("got %d bytes and %v, want %d", len(got), err, len(want))
+	}
+}
+
+func TestFinishKeepsNoMoreThanTheLimit(t *testing.T) {
+	t.Parallel()
+
+	captured, err := newOutput()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	held, err := syscall.Dup(int(captured.writer.Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer func() { _ = syscall.Close(held) }()
+
+	reads := 0
+	captured.limit = 5
+	captured.read = func(_ int, into []byte) (int, error) {
+		reads++
+		if reads > 3 {
+			return 0, syscall.EAGAIN
+		}
+
+		return copy(into, "abc"), nil
+	}
+
+	captured.start()
+
+	if got, err := captured.finish(); err != nil || string(got) != "abcab" {
+		t.Errorf("got %q and %v, want the first 5 bytes", got, err)
 	}
 }
 

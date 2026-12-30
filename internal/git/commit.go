@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -48,26 +49,69 @@ func (r *Repository) Tree(ctx context.Context, commit string) ([]TreeEntry, erro
 // submodule, and ErrUncleanPath for a path that git could not have stored, such
 // as "./a" or "a//b".
 func (r *Repository) ReadFile(ctx context.Context, commit, name string) ([]byte, error) {
-	if !isClean(name) {
-		return nil, fmt.Errorf("%q: %w", name, ErrUncleanPath)
-	}
-
-	entries, err := r.listTree(ctx, commit, name)
+	hash, err := r.findFile(ctx, commit, name)
 	if err != nil {
 		return nil, err
 	}
 
+	return r.run(ctx, "cat-file", "blob", hash)
+}
+
+// ReadFileUpTo is ReadFile for a file that should be small. It returns
+// ErrFileTooLarge, and reads nothing, when the file has more bytes than the limit.
+func (r *Repository) ReadFileUpTo(ctx context.Context, commit, name string, limit int) ([]byte, error) {
+	hash, err := r.findFile(ctx, commit, name)
+	if err != nil {
+		return nil, err
+	}
+
+	answer, err := r.run(ctx, "cat-file", "-s", hash)
+	if err != nil {
+		return nil, err
+	}
+
+	size, err := strconv.ParseUint(withoutLineEnd(answer), 10, 64)
+	if err != nil {
+		return nil, unexpectedOutput("cat-file -s", answer)
+	}
+
+	tooLarge := fmt.Errorf("%q in commit %s has more than %d bytes: %w", name, commit, limit, ErrFileTooLarge)
+	if size > uint64(max(limit, 0)) {
+		return nil, tooLarge
+	}
+
+	// The content belongs to the hash and cannot change, but the size can be wrong
+	// in a damaged repository. So womm holds no more than this either way.
+	content, err := r.runAt(ctx, r.GitDir, &Command{Args: []string{"cat-file", "blob", hash}, keep: limit + 1})
+	if err == nil && len(content) > limit {
+		return nil, tooLarge
+	}
+
+	return content, err
+}
+
+// findFile returns the hash of a regular file.
+func (r *Repository) findFile(ctx context.Context, commit, name string) (hash string, err error) {
+	if !isClean(name) {
+		return "", fmt.Errorf("%q: %w", name, ErrUncleanPath)
+	}
+
+	entries, err := r.listTree(ctx, commit, name)
+	if err != nil {
+		return "", err
+	}
+
 	if len(entries) == 0 {
-		return nil, fmt.Errorf("%q in commit %s: %w", name, commit, ErrFileNotInCommit)
+		return "", fmt.Errorf("%q in commit %s: %w", name, commit, ErrFileNotInCommit)
 	}
 
 	// Entries with a longer name are what a folder of this name holds.
 	entry := entries[0]
 	if entry.Path != name || (entry.Mode != modeRegular && entry.Mode != modeExecutable) {
-		return nil, fmt.Errorf("%q in commit %s: %w", name, commit, ErrNotRegularFile)
+		return "", fmt.Errorf("%q in commit %s: %w", name, commit, ErrNotRegularFile)
 	}
 
-	return r.run(ctx, "cat-file", "blob", entry.Hash)
+	return entry.Hash, nil
 }
 
 func (r *Repository) listTree(ctx context.Context, commit string, paths ...string) ([]TreeEntry, error) {

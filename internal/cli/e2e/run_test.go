@@ -174,7 +174,7 @@ func TestRun(t *testing.T) {
 				t.Errorf("the check saw %q", seen)
 			}
 		case "fail":
-			finish(t, womm(t, repo, "logs", "unit")).assert(t, 0, "first\n"+strings.Repeat("y\n", 40), "")
+			finish(t, womm(t, repo, "logs", "unit")).assert(t, 0, "first\n"+strings.Repeat("y\n", 40), "womm: these logs are from run r")
 		}
 	}
 }
@@ -329,7 +329,7 @@ func TestRunOnABranch(t *testing.T) {
 	finish(t, womm(t, project, "--no-mark")).assert(t, 0,
 		"womm  feature @ "+commit+", merged with main @ "+tip+"\n\n"+"  unit started\n  unit ended: 0s\n\n  ✓ unit   0s\n"+
 			"\nLGTM  1 check passed in 0s, for the merge result\n"+notMarked, "")
-	finish(t, womm(t, project, "logs", "unit")).assert(t, 0, "from the base\nfrom the branch\n", "")
+	finish(t, womm(t, project, "logs", "unit")).assert(t, 0, "from the base\nfrom the branch\n", "womm: these logs are from run r")
 
 	origin.Write("b.txt", "from the base\n")
 	conflict := origin.Commit("conflict")
@@ -338,6 +338,9 @@ func TestRunOnABranch(t *testing.T) {
 	if object := got.object(t); got.code != 4 || !strings.HasPrefix(object.Tested.Commit, commit) || object.Tested.Base != conflict || !strings.Contains(got.stderr, "the branch conflicts with its base") {
 		t.Errorf("the object %+v and standard error %q", object, got.stderr)
 	}
+
+	// That run has no logs, so these are still those of the first.
+	finish(t, womm(t, project, "logs", "unit")).assert(t, 0, "from the base\nfrom the branch\n", "If a later run ended before its first command, it left no logs.")
 }
 
 // held is a womm whose check has started and goes on.
@@ -517,4 +520,108 @@ func TestStoppedRun(t *testing.T) {
 
 	h.finish(t).assert(t, 0, "", "")
 	assertGone(t, h.folder)
+}
+
+// The first run saves what setup made, and the second reuses it. The third finds a
+// changed file after the restore, which is not its fault, and begins again.
+func TestSetupCache(t *testing.T) {
+	t.Parallel()
+
+	repo := gittest.New(t)
+	seen := gittest.TempDir(t)
+	repo.Write("lock", "one\n")
+	repo.Write("womm.yml", "version: 1\nbase: none\nenv: {set: {SEEN: '"+seen+"'}}\n"+
+		"versions: ['if test -e \"$SEEN/spoil\"; then rm \"$SEEN/spoil\"; echo >> lock; fi']\n"+
+		"setup: {run: 'echo x >> \"$SEEN/starts\"; mkdir modules; cp lock modules', files: [lock], cache: [modules]}\n"+
+		"checks: [{name: unit, run: cmp lock modules/lock}]\n")
+	repo.Commit("first")
+
+	const (
+		versions = "  versions command 1 started\n  versions command 1 ended: 0s\n"
+		asks     = versions + "  setup is being restored from an earlier run\n"
+		ran      = "  setup started\n  setup is being saved for later runs\n  setup ended: 0s\n"
+		check    = "  unit started\n  unit ended: 0s\n\n  ✓ versions command 1   0s\n"
+		passed   = "\nLGTM  1 check passed in 0s\n" + notMarked
+		saved    = "  ✓ setup                0s\n  ✓ unit                 0s\n"
+	)
+
+	for _, tt := range []struct {
+		name, stdout, stderr string
+		starts               int
+	}{
+		{"saved", asks + ran + check + saved + "\nsetup was not reused: there is no setup cache for this setup yet.\n" + passed, "", 1},
+		{"reused", asks + "  setup reused\n" + check + "  ✓ setup                reused\n  ✓ unit                 0s\n" + passed, "", 1},
+		{
+			"spoiled", asks + "  setup could not be reused, so womm begins again\n" + versions + ran + check + saved +
+				"\nsetup was not reused: what was saved could not be used, as a warning says.\n" + passed,
+			"womm: warning: womm could not use what it had saved of an earlier setup, so it began again in a new clean copy and without it: after the saved setup had been restored, files of the commit were not as they were, so womm ran nothing on them:\n\"lock\" has other content\nIf a `versions` command changes them, correct that command.\n", 2,
+		},
+	} {
+		if tt.name == "spoiled" {
+			if err := os.WriteFile(filepath.Join(seen, "spoil"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		got := finish(t, womm(t, repo, "--no-mark"))
+		_, got.stdout, _ = strings.Cut(got.stdout, "\n\n")
+
+		t.Log(tt.name)
+		got.assert(t, 0, tt.stdout, tt.stderr)
+
+		if starts, err := os.ReadFile(filepath.Join(seen, "starts")); err != nil || len(starts) != 2*tt.starts { //nolint:gosec // The path is in the test's own folder.
+			t.Errorf("setup started %d times, want %d: %v", len(starts)/2, tt.starts, err)
+		}
+	}
+
+	object := finish(t, womm(t, repo, "--no-mark", "--json")).stdout
+	if want := `"setup_cache":{"restored":true,"not_restored_reason":null,"saved":null,"not_saved_reason":null}`; !strings.Contains(object, want) {
+		t.Errorf("%s, want %s", object, want)
+	}
+
+	// Another setup has another cache.
+	repo.Write("lock", "two\n")
+	repo.Commit("second")
+
+	object = finish(t, womm(t, repo, "--no-mark", "--json")).stdout
+	if want := `"setup_cache":{"restored":false,"not_restored_reason":"there is no setup cache for this setup yet","saved":true,"not_saved_reason":null}`; !strings.Contains(object, want) {
+		t.Errorf("%s, want %s", object, want)
+	}
+}
+
+// Between the two attempts a file that the second copy needs goes away.
+func TestSecondCopyCannotBeMade(t *testing.T) {
+	t.Parallel()
+
+	repo := gittest.New(t)
+	secret := filepath.Join(repo.Dir(), "secret")
+	spoil := filepath.Join(gittest.TempDir(t), "spoil")
+
+	repo.Write(".gitignore", "secret\n")
+	repo.Write("secret", "hush\n")
+	repo.Write("lock", "one\n")
+	repo.Write("womm.yml", "version: 1\nbase: none\ncopy: [secret]\n"+
+		"versions: ['if test -e \""+spoil+"\"; then rm \""+secret+"\"; echo >> lock; fi']\n"+
+		"setup: {run: 'mkdir modules; cp lock modules', files: [lock], cache: [modules]}\n"+
+		"checks: [{name: unit, run: 'true'}]\n")
+	repo.Commit("first")
+
+	if got := finish(t, womm(t, repo, "--no-mark")); got.code != 0 {
+		t.Fatalf("%+v", got)
+	}
+
+	if err := os.WriteFile(spoil, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got := finish(t, womm(t, repo, "--no-mark", "--keep"))
+	if got.code != 4 || !strings.HasSuffix(got.stdout, "  setup could not be reused, so womm begins again\n") || strings.Contains(got.stderr, "something is in the place") {
+		t.Errorf("%+v", got)
+	}
+
+	for _, want := range []string{"womm: warning: womm could not use what it had saved", "this `copy` file does not exist", "\nwomm: no clean copy was kept, because the run ended before a command could run in it.\n"} {
+		if !strings.Contains(got.stderr, want) {
+			t.Errorf("standard error %q, want %q", got.stderr, want)
+		}
+	}
 }

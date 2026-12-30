@@ -220,7 +220,7 @@ func TestKeep(t *testing.T) {
 			t.Errorf("%q after the verdict, want %q", end, tt.stdout)
 		}
 
-		const nothing = "womm: no clean copy was kept, because the run ended before its first command.\n"
+		const nothing = "womm: no clean copy was kept, because the run ended before a command could run in it.\n"
 		if strings.Contains(got.stderr, nothing) != (tt.name == "missing copy file") || !tt.there && strings.Contains(got.stderr, "in the place of") {
 			t.Errorf("standard error %q", got.stderr)
 		}
@@ -304,7 +304,7 @@ func TestKeptPath(t *testing.T) {
 		{"/file/x", "womm could not look at the place of the clean copy, " + shown + "/file/x: not a directory\n", nil, &engine.Record{}},
 		{"/gone", "No clean copy was kept: something moved or removed it. womm does not remove one that was moved\n", nil, &engine.Record{}},
 		{"/file/x", "womm: womm could not look at the place of the clean copy, " + shown + "/file/x: not a directory\n", nil, nil},
-		{"/gone", "womm: no clean copy was kept, because the run ended before its first command.\n", nil, nil},
+		{"/gone", "womm: no clean copy was kept, because the run ended before a command could run in it.\n", nil, nil},
 	} {
 		var out strings.Builder
 
@@ -545,29 +545,46 @@ func TestNoLineIsLostWhenNobodyReads(t *testing.T) {
 	t.Parallel()
 
 	p := newProject(t)
+	spoil := filepath.Join(t.TempDir(), "spoil")
 	// Two of each kind, or the room for a setup cache could make up for one.
-	p.repo.Write("womm.yml", `version: 1
+	text := `version: 1
 base: main
-versions: ['true', 'true']
-setup: {run: 'true', files: [womm.yml]}
+versions: ['if test -e "` + spoil + `"; then rm "` + spoil + `"; echo >> womm.yml; fi', 'true']
+setup: {run: mkdir modules && echo made > modules/made, files: [womm.yml]%s}
 before: ['true', 'true']
 after: ['true', 'true']
 checks: [{name: a, run: 'true'}, {name: b, run: 'true'}]
-`)
+`
+
+	start := func(want int) {
+		stdout := &waitingWriter{open: make(chan struct{})}
+		process := p.process(p.repo.Dir())
+		process.Stdout = stdout
+		process.Stops = func(ctx context.Context) (context.Context, <-chan struct{}, func()) {
+			return ctx, nil, func() { close(stdout.open) }
+		}
+
+		execute(t, process, "--no-mark").assertCode(t, exitOK)
+
+		if started, over := strings.Count(stdout.String(), " started\n"), strings.Count(stdout.String(), " ended: "); started != want || over != want {
+			t.Errorf("%d commands started and %d ended, want %d each, in %q", started, over, want, stdout.String())
+		}
+	}
+
+	p.repo.Write("womm.yml", fmt.Sprintf(text, ""))
 	p.repo.Commit("checks")
+	start(9)
 
-	stdout := &waitingWriter{open: make(chan struct{})}
-	process := p.process(p.repo.Dir())
-	process.Stdout = stdout
-	process.Stops = func(ctx context.Context) (context.Context, <-chan struct{}, func()) {
-		return ctx, nil, func() { close(stdout.open) }
+	p.repo.Write("womm.yml", fmt.Sprintf(text, ", cache: [modules]"))
+	p.repo.Commit("cache")
+	start(9)
+
+	// The cache cannot be used, so the versions commands run twice.
+	if err := os.WriteFile(spoil, nil, 0o600); err != nil {
+		t.Fatal(err)
 	}
 
-	execute(t, process, "--no-mark").assertCode(t, exitOK)
-
-	if started, over := strings.Count(stdout.String(), " started\n"), strings.Count(stdout.String(), " ended: "); started != 9 || over != 9 {
-		t.Errorf("%d commands started and %d ended, want 9 each, in %q", started, over, stdout.String())
-	}
+	start(11)
 }
 
 func TestReportEnd(t *testing.T) {
@@ -780,5 +797,36 @@ func TestWarnings(t *testing.T) {
 
 	if !strings.HasPrefix(want, out.String()) || out.Len() == 0 {
 		t.Errorf("%q after an error in womm.yml", out.String())
+	}
+}
+
+// A copy that a versions command moved still holds the `copy` files, also when the run
+// went on without it.
+func TestAdviceAfterARestore(t *testing.T) {
+	t.Parallel()
+
+	const (
+		moved  = lostCopy + "\ncorrect it"
+		advice = "\nIf a command moved the copy, it still holds the `copy` files where it is now, and womm does not remove it. Look for it and delete it."
+	)
+
+	for _, tt := range []struct {
+		err    error
+		copied []string
+		want   string
+	}{
+		{fmt.Errorf("%w:\n%s", engine.ErrRestoreChanged, moved), []string{".env"}, moved + "." + advice},
+		{fmt.Errorf("%w:\n%s", engine.ErrRestoreChanged, moved), nil, moved + "."},
+		{fmt.Errorf("%w:\n\"x\" is missing", engine.ErrRestoreChanged), []string{".env"}, "\"x\" is missing."},
+		{errors.New(moved), []string{".env"}, moved + "."},
+	} {
+		subject := &run.Subject{Config: &config.Config{Copy: tt.copied}, Decision: &base.Decision{}, StaleBase: errors.New("stale")}
+		setup := ended(runlog.Setup(), engine.NotStarted)
+		setup.Err = tt.err
+
+		found := notices(subject, &run.Outcome{Warnings: []error{tt.err}, Record: &engine.Record{Setup: []engine.Result{setup}}})
+		if len(found) != 2 || !strings.HasSuffix(found[0].text, tt.want) || !strings.HasSuffix(found[1].text, tt.want) {
+			t.Errorf("%+v, want %q at the end of both", found, tt.want)
+		}
 	}
 }
