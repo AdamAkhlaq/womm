@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -25,7 +26,9 @@ Usage:
   womm logs [--raw] <name>   show the output of one check, or of setup,
                              versions, before or after
 
-A run that is still going is shown as far as it has got.
+A run that is still going is shown as far as it has got. Standard error says
+which run it is. A run that ended before its first command has no logs, and the
+run before it is shown.
 
 The output may hold secrets: nothing is removed from it. In a file or a pipe it
 is exactly what the commands wrote, also if the pipe leads to a terminal. On a
@@ -82,6 +85,8 @@ func notFound(process *Process, interrupted bool, err error) int {
 }
 
 func showLogs(process *Process, run runlog.Run, names []string, raw bool) int {
+	sayWhich(process.Stderr, run)
+
 	out := &output{to: process.Stdout}
 	err := showRun(out, run, names, process.Terminal && !raw)
 
@@ -95,6 +100,38 @@ func showLogs(process *Process, run runlog.Run, names []string, raw bool) int {
 	}
 
 	return exitOK
+}
+
+// sayWhich names the run whose logs follow. A later run can have ended without any,
+// and nothing records that yet, so it says each time what that would mean. It says nothing if there
+// are no logs or they cannot be read, because an error follows then.
+func sayWhich(stderr io.Writer, run runlog.Run) {
+	commands, err := run.Commands()
+	if err != nil || len(commands) == 0 {
+		return
+	}
+
+	path, err := run.LogPath(commands[0])
+	if err != nil {
+		return
+	}
+
+	// Nothing records when the run began. The folder changes when a log is made in
+	// it, and also when anything else is, so the text says no more than that.
+	folder, err := os.Stat(filepath.Dir(path))
+	if err != nil {
+		return
+	}
+
+	// A reader of standard error that went away must not keep the logs from being
+	// shown. A write to it would end womm if nothing caught this signal.
+	broken := make(chan os.Signal, 1)
+	signal.Notify(broken, syscall.SIGPIPE)
+
+	defer signal.Stop(broken)
+
+	report(stderr, "these logs are from run %s. Its log folder last changed at %s. If a later run ended before its first command, it left no logs.\n",
+		run.ID, folder.ModTime().Format("2006-01-02 15:04:05 -0700"))
 }
 
 // lastRun returns the most recent run of the working folder, and whether womm

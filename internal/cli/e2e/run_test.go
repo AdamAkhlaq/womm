@@ -174,7 +174,7 @@ func TestRun(t *testing.T) {
 				t.Errorf("the check saw %q", seen)
 			}
 		case "fail":
-			finish(t, womm(t, repo, "logs", "unit")).assert(t, 0, "first\n"+strings.Repeat("y\n", 40), "")
+			finish(t, womm(t, repo, "logs", "unit")).assert(t, 0, "first\n"+strings.Repeat("y\n", 40), "womm: these logs are from run r")
 		}
 	}
 }
@@ -329,7 +329,7 @@ func TestRunOnABranch(t *testing.T) {
 	finish(t, womm(t, project, "--no-mark")).assert(t, 0,
 		"womm  feature @ "+commit+", merged with main @ "+tip+"\n\n"+"  unit started\n  unit ended: 0s\n\n  ✓ unit   0s\n"+
 			"\nLGTM  1 check passed in 0s, for the merge result\n"+notMarked, "")
-	finish(t, womm(t, project, "logs", "unit")).assert(t, 0, "from the base\nfrom the branch\n", "")
+	finish(t, womm(t, project, "logs", "unit")).assert(t, 0, "from the base\nfrom the branch\n", "womm: these logs are from run r")
 
 	origin.Write("b.txt", "from the base\n")
 	conflict := origin.Commit("conflict")
@@ -338,6 +338,9 @@ func TestRunOnABranch(t *testing.T) {
 	if object := got.object(t); got.code != 4 || !strings.HasPrefix(object.Tested.Commit, commit) || object.Tested.Base != conflict || !strings.Contains(got.stderr, "the branch conflicts with its base") {
 		t.Errorf("the object %+v and standard error %q", object, got.stderr)
 	}
+
+	// That run has no logs, so these are still those of the first.
+	finish(t, womm(t, project, "logs", "unit")).assert(t, 0, "from the base\nfrom the branch\n", "If a later run ended before its first command, it left no logs.")
 }
 
 // held is a womm whose check has started and goes on.

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -80,6 +81,9 @@ func writeLog(t *testing.T, run runlog.Run, command runlog.Command, content stri
 	}
 }
 
+// which is the line that names the run whose logs are shown.
+var which = regexp.MustCompile(`^womm: these logs are from run r[a-z2-7]{12}\. Its log folder last changed at \d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4}\. If a later run ended before its first command, it left no logs\.\n`)
+
 // result is what a user gets from womm.
 type result struct {
 	code   int
@@ -122,8 +126,8 @@ func capture(process *Process, action func() int) result {
 func (r result) assertShown(t *testing.T, want string) {
 	t.Helper()
 
-	if r.code != exitOK || r.stderr != "" {
-		t.Errorf("exit code %d and standard error %q, want 0 and nothing", r.code, r.stderr)
+	if r.code != exitOK || which.ReplaceAllString(r.stderr, "") != "" || r.stderr == "" {
+		t.Errorf("exit code %d and standard error %q, want 0 and which run it is", r.code, r.stderr)
 	}
 
 	if r.stdout != want {
