@@ -206,9 +206,17 @@ func parts(setup *fingerprint.Setup) map[string]fingerprint.Fingerprint {
 func TestSetupInputOfThisMachine(t *testing.T) {
 	t.Parallel()
 
-	input, err := someSources().input()
+	sources := someSources()
+
+	input, err := sources.input()
 	if want := (fingerprint.Machine{OS: runtime.GOOS, Arch: runtime.GOARCH}); err != nil || input.Machine != want {
 		t.Errorf("setupInput = %+v, %v, want %+v", input, err, want)
+	}
+
+	// Each command has its own output, and none has that of another.
+	want := fingerprint.Versions{{Command: "node --version", Output: sources.versions[0].Output}, {Command: "npm --version", Output: sources.versions[1].Output}}
+	if !slices.Equal(input.Versions, want) {
+		t.Errorf("the versions are %v, want %v", input.Versions, want)
 	}
 
 	missing := someSources()

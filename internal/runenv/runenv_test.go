@@ -324,11 +324,11 @@ func TestConfigGroupsAreKeptApart(t *testing.T) {
 func TestCounted(t *testing.T) {
 	t.Parallel()
 
-	shell := []string{"B=old", "B=new=1", "A=", "UNTRACKED=2", "CI=shell", "PATH=/bin", "LC_ALL=C", "OTHER=3"}
+	shell := []string{"B=old", "B=new=1", "A=", "UNTRACKED=2", "CI=shell", "PATH=/bin", "LC_ALL=C", "OTHER=3", "b=lower"}
 
 	environment, err := New(shell, config.Env{
 		Set:              map[string]string{"NOTHING": "", "CI": "true"},
-		Inherit:          []string{"MISSING", "B", "A"},
+		Inherit:          []string{"MISSING", "b", "B", "A"},
 		InheritUntracked: []string{"UNTRACKED", "UNTRACKED_MISSING"},
 	}, []string{"web"}, Run{ID: testID, Root: testRoot, Ports: map[string]int{"web": 4000}})
 	if err != nil {
@@ -341,7 +341,7 @@ func TestCounted(t *testing.T) {
 		t.Errorf("set is %+v, want %+v", set, want)
 	}
 
-	if want := []Variable{{"A", "", true}, {"B", "new=1", true}, {"MISSING", "", false}}; !slices.Equal(inherited, want) {
+	if want := []Variable{{"A", "", true}, {"B", "new=1", true}, {"MISSING", "", false}, {"b", "lower", true}}; !slices.Equal(inherited, want) {
 		t.Errorf("inherited is %+v, want %+v", inherited, want)
 	}
 
