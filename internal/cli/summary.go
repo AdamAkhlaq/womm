@@ -77,6 +77,8 @@ func (s *summary) verdict(record *engine.Record, code int) {
 		s.print("%s%s passed in %s, for the merge result%s\n", praise, checks, took, left)
 	case code == run.ExitPassed:
 		s.print("%s%s passed in %s%s\n", praise, checks, took, left)
+	case errors.Is(record.Err, engine.ErrTouched):
+		s.print("Nothing ran after the `versions` commands, because files changed or could not be compared\n")
 	case stopper >= 0:
 		s.print("%s did not pass, so no check was started, after %s\n", label(first[stopper].Command), took)
 	case code != run.ExitFailed:
@@ -317,7 +319,7 @@ func notices(subject *run.Subject, outcome *run.Outcome) []notice {
 			each = fmt.Errorf("the base %q could not be fetched, so womm used what the project last fetched of it: %w", subject.Decision.Base, each)
 		}
 
-		add(warning, "%s", afterRestore(each, subject))
+		add(warning, "%s", sentence(each))
 	}
 
 	record := outcome.Record
@@ -328,7 +330,7 @@ func notices(subject *run.Subject, outcome *run.Outcome) []notice {
 	results := all(record)
 	for i := range results {
 		if result := &results[i]; result.Err != nil {
-			add(problem, "%s: %s", label(result.Command), afterRestore(result.Err, subject))
+			add(problem, "%s: %s", label(result.Command), sentence(result.Err))
 		}
 	}
 
@@ -343,7 +345,7 @@ func notices(subject *run.Subject, outcome *run.Outcome) []notice {
 	}
 
 	if record.Err != nil {
-		add(problem, "%s", sentence(record.Err))
+		add(problem, "%s", sentence(afterVersions(record.Err, subject)))
 	}
 
 	if record.Warning != nil {

@@ -62,9 +62,9 @@ type setupCache struct {
 
 	// cache stays nil if womm could not tell what setup depends on.
 	cache *setupcache.Cache
-	// spoiled says, for the user, why the clean copy was not as womm had made it before
-	// setup. The key does not cover that, so nothing is restored or saved.
-	spoiled string
+	// foreign says, for the user, that something was in the clean copy before setup that
+	// womm had not put there. The key does not cover that, so nothing is restored or saved.
+	foreign string
 }
 
 // Restore implements engine.Cache.
@@ -75,14 +75,19 @@ func (c *setupCache) Restore(ctx context.Context, versions []engine.Result) (eng
 		return engine.Restored{Warning: fmt.Errorf("womm can neither reuse nor save setup in this run, so setup runs: %w", err)}, nil
 	}
 
-	spoiled := c.made.spoiled(ctx, c.subject.caching.tracked)
-	if ctx.Err() != nil {
+	found, err := c.made.foreign(ctx, c.subject.caching.tracked)
+
+	switch {
+	case ctx.Err() != nil:
 		return engine.Restored{}, nil //nolint:nilerr // The run says that it was stopped.
+	case err != nil:
+		c.foreign = fmt.Sprintf("womm could not find out whether anything else was in the clean copy (%v)", err)
+	case found != "":
+		c.foreign = fmt.Sprintf("something had made %q in the clean copy", found)
 	}
 
-	c.spoiled = spoiled
-	if spoiled != "" {
-		return engine.Restored{Reason: c.spoiled + ". Let no `versions` command change the clean copy"}, nil
+	if c.foreign != "" {
+		return engine.Restored{Reason: c.foreign + ". Let no `versions` command leave anything there"}, nil
 	}
 
 	if c.afresh {
@@ -145,8 +150,8 @@ func (c *setupCache) Save(ctx context.Context) (saved bool, reason string, err e
 		return false, "womm could not tell what it depends on, as a warning says", nil
 	}
 
-	if c.spoiled != "" {
-		return false, c.spoiled + " before setup ran", nil
+	if c.foreign != "" {
+		return false, c.foreign + " before setup ran", nil
 	}
 
 	changed, err := c.made.changedCopy()
@@ -155,7 +160,7 @@ func (c *setupCache) Save(ctx context.Context) (saved bool, reason string, err e
 	}
 
 	if changed != "" {
-		return false, fmt.Sprintf("the `copy` file %q is no longer as womm copied it, and a later run would not have that change. Let neither setup nor `versions` change it", changed), nil
+		return false, fmt.Sprintf("the `copy` file %q is no longer as womm copied it, and a later run would not have that change. Let setup not change it", changed), nil
 	}
 
 	made, err := c.cache.Save(ctx)
@@ -193,26 +198,24 @@ func some(names []string) string {
 	return fmt.Sprintf("%q and %d more", names[:most], len(names)-most)
 }
 
-// spoiled says how the clean copy differs from what womm made, and nothing if it does
-// not. The engine compares the files of the commit.
-func (p *prepared) spoiled(ctx context.Context, tracked []string) string {
-	changed, err := p.changedCopy()
-	if err == nil && changed != "" {
-		return fmt.Sprintf("the `copy` file %q was no longer as womm copied it", changed)
+// untouched has the lines of Verify, and one for the first copy file that is not as it
+// was copied.
+func (p *prepared) untouched(ctx context.Context) ([]string, error) {
+	changed, err := p.folder.Verify(ctx)
+	if err != nil || len(changed) > 0 {
+		return changed, err
 	}
 
-	if err == nil {
-		changed, err = p.foreign(ctx, tracked)
+	file, err := p.changedCopy()
+	if err != nil {
+		return nil, fmt.Errorf("the `copy` files could not be compared: %w", err)
 	}
 
-	switch {
-	case err != nil:
-		return fmt.Sprintf("womm could not find out whether the clean copy was still as womm made it (%v)", err)
-	case changed != "":
-		return fmt.Sprintf("something had made %q in the clean copy", changed)
-	default:
-		return ""
+	if file != "" {
+		changed = append(changed, fmt.Sprintf("the `copy` file %q is no longer as womm copied it", file))
 	}
+
+	return changed, nil
 }
 
 // foreign returns the first path in the clean copy that is neither of the commit nor a
