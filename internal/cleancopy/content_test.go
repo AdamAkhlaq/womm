@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/AdamAkhlaq/womm/internal/fingerprint"
 	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/gittest"
 	"github.com/AdamAkhlaq/womm/internal/snapshot"
@@ -270,6 +271,147 @@ func TestWhatWasWritten(t *testing.T) {
 		if got := made.written[paths[i]]; got != (state{mode: info.Mode() & 0o100, hash: want, size: info.Size()}) {
 			t.Errorf("%s is recorded as %v, want %s and %v", paths[i], got, want, info.Mode())
 		}
+	}
+}
+
+// Each file is named by the bytes that commands read, and not by those that git stores.
+func TestWritten(t *testing.T) {
+	t.Parallel()
+
+	for _, format := range []string{"sha1", "sha256"} {
+		t.Run(format, func(t *testing.T) {
+			t.Parallel()
+
+			repo, commit := committed(t, map[string]string{
+				".gitattributes": "*.id ident\n*.crlf text eol=crlf\n*.upper filter=upper\n*.latin working-tree-encoding=ISO-8859-1\n",
+				"plain":          "one\n", "a.id": "$Id$\n", "a.crlf": "one\ntwo\n", "a.upper": "one\n", "a.latin": "caf\u00e9\n",
+			}, "--object-format="+format)
+			configure(t, repo, "[filter \"upper\"]\n\tsmudge = tr a-z A-Z\n")
+
+			nameOf := func(content string) string {
+				return repo.GitInput([]byte(content), "hash-object", "-w", "--stdin")
+			}
+
+			repo.Git("read-tree", commit)
+			repo.Git("update-index", "--add", "--cacheinfo", "120000,"+nameOf("a.id")+",link", "--cacheinfo", "160000,"+commit+",module")
+			commit = repo.Git("commit-tree", "-p", commit, "-m", "more", repo.Git("write-tree"))
+
+			made := created(t, sourceOf(t, repo), commit)
+
+			// What commands change does not show.
+			write(t, filepath.Join(made.Path(), "plain"), "changed\n")
+
+			for path, content := range map[string]string{
+				"plain": "one\n", "link": "a.id",
+				"a.id": "$Id: " + nameOf("$Id$\n") + " $\n", "a.crlf": "one\r\ntwo\r\n", "a.upper": "ONE\n", "a.latin": "caf\xe9\n",
+			} {
+				kind := "file"
+				if path == "link" {
+					kind = "link"
+				}
+
+				assertWritten(t, made, path, kind, nameOf(content))
+
+				converted := strings.HasPrefix(path, "a.")
+				if stored := repo.Git("rev-parse", commit+":"+path); (stored != nameOf(content)) != converted {
+					t.Errorf("git stores %s for %q, which is to be converted: %t", stored, path, converted)
+				}
+			}
+
+			assertWritten(t, made, "module", "", "")
+
+			for _, path := range []string{"", "other", "PLAIN", "./plain", "module/a", ".git", headFile} {
+				assertNotWritten(t, made, path)
+			}
+		})
+	}
+
+	assertNotWritten(t, newCopy("/copy"), "plain")
+}
+
+// Git goes by a setting that is in no commit, and the hash alone does not show it.
+func TestWrittenWithoutLinks(t *testing.T) {
+	t.Parallel()
+
+	repo := sample(t)
+	stored := repo.Git("rev-parse", plain.commit+":link")
+
+	assertWritten(t, created(t, sourceOf(t, repo), plain.commit), "link", "link", stored)
+
+	repo.Git("config", "--global", "core.symlinks", "false")
+
+	made := created(t, sourceOf(t, repo), plain.commit)
+	assertWritten(t, made, "link", "file", stored)
+	assertWritten(t, made, "run.sh", "executable", repo.Git("rev-parse", plain.commit+":run.sh"))
+}
+
+// A stand-in for git says that the disk has no bit for programs, and a filter leaves
+// files as such a disk would show them.
+func TestWrittenWithoutModes(t *testing.T) {
+	t.Parallel()
+
+	repo := sample(t)
+	repo.Write(".gitattributes", "src/deep/b filter=changing\n")
+	commit := repo.Commit("filter")
+	repo.Git("config", "--global", "core.symlinks", "false")
+	repo.Git("config", "--global", "filter.changing.smudge", "chmod a-x run.sh; chmod u+x a link; cat")
+
+	program, err := exec.LookPath("git")
+	must(t, err)
+
+	folder := gittest.TempDir(t)
+	writeProgram(t, folder+"/git", "#!/bin/sh\ncase \"$*\" in *--local*core.fileMode*) echo false; exit ;; esac\nexec '"+program+"' \"$@\"\n")
+
+	made := created(t, sourceIn(t, repo, t.TempDir(), "PATH="+folder+":/usr/bin:/bin"), commit)
+
+	for path, kind := range map[string]string{"run.sh": "file", "a": "executable", "link": "executable", "src/deep/b": "file"} {
+		assertWritten(t, made, path, kind, repo.Git("rev-parse", commit+":"+path))
+	}
+}
+
+// The setup fingerprint takes each kind that Create accepts for a mode of the commit,
+// and refuses all others.
+func TestKindsOfTheFingerprint(t *testing.T) {
+	t.Parallel()
+
+	id := strings.Repeat("1", 40)
+
+	for _, mode := range []string{"100644", "100755", "120000", "160000"} {
+		for _, found := range []fs.FileMode{0o600, 0o700, fs.ModeSymlink, fs.ModeDir} {
+			accepted := false
+			for _, disk := range []abilities{{}, {modes: true}, {links: true}, {modes: true, links: true}} {
+				accepted = accepted || disk.match(mode, found)
+			}
+
+			file := fingerprint.File{Path: "a", Mode: mode, Hash: id, Kind: state{mode: found}.kind(), Written: id}
+			if found.IsDir() {
+				file.Written = ""
+			}
+
+			_, err := fingerprint.OfSetup(&fingerprint.SetupInput{
+				Definition: fingerprint.SetupDefinition{Run: "make", Files: []string{"a"}},
+				Files:      fingerprint.Files{file}, Machine: fingerprint.Machine{OS: "linux", Arch: "amd64"},
+			})
+			if (err == nil) != accepted {
+				t.Errorf("%s as %v: Create accepts it: %t, and the fingerprint says %v", mode, found, accepted, err)
+			}
+		}
+	}
+}
+
+func assertWritten(t *testing.T, made *Copy, path, wantKind, wantHash string) {
+	t.Helper()
+
+	if kind, name, known := made.Written(path); kind != wantKind || name != wantHash || !known {
+		t.Errorf("Written(%q) = %q, %q, %t, want %q, %q", path, kind, name, known, wantKind, wantHash)
+	}
+}
+
+func assertNotWritten(t *testing.T, made *Copy, path string) {
+	t.Helper()
+
+	if kind, name, known := made.Written(path); kind != "" || name != "" || known {
+		t.Errorf("Written(%q) = %q, %q, %t, want nothing", path, kind, name, known)
 	}
 }
 

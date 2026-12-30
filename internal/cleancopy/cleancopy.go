@@ -90,6 +90,25 @@ func (c *Copy) Path() string {
 	return c.path
 }
 
+// Written returns what Create found in the copy at a path of the commit. The kind is
+// "file", "executable" or "link", which is not always that of the commit: git can write
+// a file for a link. The hash is git's, of the bytes of a file, which git may have
+// converted, or of the target of a link. Both are empty for a submodule. What commands
+// change later does not show in them. Nothing is known for any path that is not a file,
+// a link or a submodule of the commit.
+func (c *Copy) Written(path string) (kind, hash string, known bool) {
+	if path == headFile {
+		return "", "", false
+	}
+
+	found, known := c.written[path]
+	if !known {
+		return "", "", false
+	}
+
+	return found.kind(), found.hash, true
+}
+
 // Warning is the end of what git and the developer's filters printed as errors
 // while Create wrote the files, although git reported success. It is empty when
 // they printed nothing. A filter that is not required and fails is one reason, and

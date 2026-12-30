@@ -46,6 +46,20 @@ type state struct {
 	pointer bool
 }
 
+// kind is the word for it in the setup fingerprint. A submodule has none.
+func (s state) kind() string {
+	switch {
+	case s.mode.IsDir():
+		return ""
+	case s.mode.Type() == fs.ModeSymlink:
+		return "link"
+	case s.mode&0o100 != 0:
+		return "executable"
+	default:
+		return "file"
+	}
+}
+
 // confirmContent compares the bytes of every file and link with the commit. It
 // returns what is on the disk, by path. Only a file that git converts in a way that
 // womm cannot undo may differ. What git stores has to be right for all of them.

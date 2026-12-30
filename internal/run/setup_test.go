@@ -88,6 +88,10 @@ type sources struct {
 	shell    []string
 	run      runenv.Run
 	copied   []copyfiles.File
+	// written has git's hash of each file in the clean copy, by its path.
+	written map[string]string
+	// kinds says what each file is there.
+	kinds map[string]string
 }
 
 func someSources() *sources {
@@ -103,6 +107,8 @@ func someSources() *sources {
 		shell:    []string{"REGION=eu", "SEEN=1", "PATH=/bin", "OTHER=1"},
 		run:      runenv.Run{ID: "rabcdefgh2345", Root: "/copy"},
 		copied:   []copyfiles.File{{Path: ".env", Content: []byte("A=1")}},
+		written:  map[string]string{"a.lock": strings.Repeat("1", 40), "link.lock": strings.Repeat("4", 40)},
+		kinds:    map[string]string{"a.lock": "file", "b.lock": "executable", "link.lock": "link"},
 	}
 }
 
@@ -110,6 +116,15 @@ func (s *sources) input() (*fingerprint.SetupInput, error) {
 	subject := &Subject{Config: s.config, Decision: &base.Decision{}}
 
 	files, err := subject.setupFiles(s.tree)
+	if err != nil {
+		return nil, err
+	}
+
+	files, err = withContent(files, func(path string) (string, string, bool) {
+		hash, known := s.written[path]
+
+		return s.kinds[path], hash, known
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -152,8 +167,10 @@ func TestSetupInput(t *testing.T) {
 		"setup.files, as text":       {func(s *sources) { s.config.Setup.Files = []string{"*.lock", "a.lock"} }, "definition"},
 		"setup.cache":                {func(s *sources) { s.config.Setup.Cache = append(s.config.Setup.Cache, "dist") }, "definition"},
 		"the content of a file":      {func(s *sources) { s.tree[0].Hash = strings.Repeat("9", 40) }, "files"},
+		"other line endings":         {func(s *sources) { s.written["a.lock"] = strings.Repeat("9", 40) }, "files"},
+		"a file for a link":          {func(s *sources) { s.kinds["link.lock"] = "file" }, "files"},
 		"the mode of a file":         {func(s *sources) { s.tree[0].Mode = "100755" }, "files"},
-		"another file":               {func(s *sources) { s.tree[1].Path = "b.lock" }, "files"},
+		"another file":               {func(s *sources) { s.tree[1].Path, s.written["b.lock"] = "b.lock", strings.Repeat("2", 40) }, "files"},
 		"an output":                  {func(s *sources) { s.versions[1].Output = strings.Repeat("c", 64) }, "versions"},
 		"a versions command":         {func(s *sources) { s.config.Versions[0] = "node -v" }, "versions"},
 		"env.set":                    {func(s *sources) { s.config.Env.Set["CI"] = "" }, "environment"},
@@ -198,9 +215,17 @@ func parts(setup *fingerprint.Setup) map[string]fingerprint.Fingerprint {
 func TestSetupInputOfThisMachine(t *testing.T) {
 	t.Parallel()
 
-	input, err := someSources().input()
+	sources := someSources()
+
+	input, err := sources.input()
 	if want := (fingerprint.Machine{OS: runtime.GOOS, Arch: runtime.GOARCH}); err != nil || input.Machine != want {
 		t.Errorf("setupInput = %+v, %v, want %+v", input, err, want)
+	}
+
+	// Each command has its own output, and none has that of another.
+	want := fingerprint.Versions{{Command: "node --version", Output: sources.versions[0].Output}, {Command: "npm --version", Output: sources.versions[1].Output}}
+	if !slices.Equal(input.Versions, want) {
+		t.Errorf("the versions are %v, want %v", input.Versions, want)
 	}
 
 	missing := someSources()
@@ -214,6 +239,29 @@ func TestSetupInputOfThisMachine(t *testing.T) {
 
 	if _, err := missing.input(); err == nil {
 		t.Error("without any output there is an input")
+	}
+}
+
+func TestWithContent(t *testing.T) {
+	t.Parallel()
+
+	files := fingerprint.Files{{Path: "a", Mode: "100644", Hash: "1"}, {Path: "module", Mode: "160000", Hash: "2"}}
+	before := slices.Clone(files)
+
+	got, err := withContent(files, func(path string) (string, string, bool) {
+		return map[string]string{"a": "link"}[path], map[string]string{"a": "3"}[path], true
+	})
+	if want := (fingerprint.Files{{Path: "a", Mode: "100644", Hash: "1", Kind: "link", Written: "3"}, before[1]}); err != nil || !slices.Equal(got, want) {
+		t.Errorf("withContent = %v, %v, want %v", got, err, want)
+	}
+
+	if !slices.Equal(files, before) {
+		t.Errorf("the files of the caller became %v", files)
+	}
+
+	got, err = withContent(files, func(path string) (string, string, bool) { return "", "", path == "a" })
+	if got != nil || err == nil || ExitCode(err) != ExitCouldNotRun || !strings.Contains(err.Error(), `"module"`) || !strings.Contains(err.Error(), "please report it") {
+		t.Errorf("withContent = %v, %v, want an error that names the module", got, err)
 	}
 }
 

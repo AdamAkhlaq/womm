@@ -8,7 +8,7 @@ import (
 // formatVersion is womm's pass format version. Raise it whenever the same input
 // gives other bytes, or when fingerprints made before must not match any more. No
 // older pass or setup cache is used after that.
-const formatVersion = 1
+const formatVersion = 2
 
 // encoding is the text that is hashed. Each kind of it, named by its label, has a
 // fixed order of fields, and each field says how long it is before it says what it
