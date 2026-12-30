@@ -225,8 +225,15 @@ func TestNoCacheToRestore(t *testing.T) {
 		"record a pipe": {func(_ *Cache, p places) error {
 			return errors.Join(os.Remove(p.to+"/"+key+"/"+recordName), syscall.Mkfifo(p.to+"/"+key+"/"+recordName, 0o600))
 		}, "it is not a file"},
-		"record too large": {func(c *Cache, p places) error { return os.Truncate(p.to+"/"+key+"/"+recordName, c.maxRecord+1) }, "it is too large"},
-		"record empty":     {func(_ *Cache, p places) error { return os.Truncate(p.to+"/"+key+"/"+recordName, 0) }, damaged},
+		"record too large": {func(c *Cache, p places) error {
+			info, err := os.Stat(p.to + "/" + key + "/" + recordName)
+			if err == nil {
+				c.maxRecord = info.Size() - 1
+			}
+
+			return err
+		}, "it is too large"},
+		"record empty": {func(_ *Cache, p places) error { return os.Truncate(p.to+"/"+key+"/"+recordName, 0) }, damaged},
 		"record null": {func(_ *Cache, p places) error {
 			return os.WriteFile(p.to+"/"+key+"/"+recordName, []byte("null"), 0o600)
 		}, "of version 0"},
