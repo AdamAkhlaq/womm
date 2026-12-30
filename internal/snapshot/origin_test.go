@@ -483,6 +483,12 @@ func TestReasonShowsNoSecrets(t *testing.T) {
 
 			return nil
 		},
+		"address with percent signs, which git reads and writes again": func(project *gittest.Repo, address string) []string {
+			set(project, "credential.useHttpPath", "true")
+			set(project, "remote.origin.url", address+"?token=a%2fsecret%2Bb&key=c;secret")
+
+			return nil
+		},
 		"address that another stands for": func(project *gittest.Repo, address string) []string {
 			set(project, "url."+address+"?token=hunter2secret&project=.insteadOf", "test:")
 			set(project, "remote.origin.url", "test:project")
@@ -561,39 +567,47 @@ func TestExplain(t *testing.T) {
 		{name: "remote.origin.url", value: "https://host/project#key=tiger"},
 		{name: "remote.origin.url", value: "https://host/a?lynx=otter&k=o+t/r#x?badger"},
 		{name: "credential.usehttppath", value: "true"},
+		{name: "remote.origin.url", value: "https://host/b?w%2folf%2Bcub;leopard,p%41&%41%42=100%25"},
 		{name: "protocol.version", value: "2"},
 	}
 
 	for printed, want := range map[string]string{ //nolint:gosec // Not real.
 		"cannot run SSHPASS=hunter2\tssh -p swordfish: no": "git printed: cannot run [core.sshcommand]: no",
-		"bad port swordfish":                                 "git printed: bad port [core.sshcommand]",
-		"line 2: echo one two":                               "git printed: line 2: [credential.helper]",
-		"got Authorization: Basic c2VjcmV0":                  "git printed: got [http.extraheader]",
-		"got Basic c2VjcmV0":                                 "git printed: got [http.extraheader]",
-		"got c2VjcmV0":                                       "git printed: got [http.extraheader]",
-		"got abcde":                                          "git printed: got [http.extraheader]",
-		"line 1: pw x y z":                                   "git printed: line 1: [credential.helper]",
-		"proxy me:password@proxy":                            "git printed: proxy [http.proxy]",
-		"...rdfish: not found":                               "git printed: ...[core.sshcommand]: not found",
-		"https://host/?key=zebra/info":                       "git printed: https://host/?[url.insteadof]/info",
-		"KEY=one pack: key=two":                              "git printed: [remote.origin.uploadpack]: [remote.origin.serveroption]",
-		"/opt/tools/helper, osxkeychain, gateway: not found": "git printed: /opt/tools/helper, osxkeychain, gateway: not found",
-		"SSHPASS=pass ssh -p tünnel99: 1":                    "git printed: [GIT_SSH_COMMAND]: 1",
-		"proxy you:word@proxy":                               "git printed: proxy [HTTPS_PROXY]",
-		"...\ufffdnnel99: 1":                                 "git printed: ...[GIT_SSH_COMMAND]: 1",
-		"KEY=abcd;prog: not found":                           "git printed: [core.sshcommand]: not found",
-		"no /run/me:token/helper":                            "git printed: no [credential.helper]",
-		"no x9y8z7;prog":                                     "git printed: no [core.gitproxy]",
-		"no /opt/tools-2/a_b~c.d+e/pack":                     "git printed: no /opt/tools-2/a_b~c.d+e/pack",
-		"no KEY=lion":                                        "git printed: no [credential.helper]",
-		"https://host/project#key=tiger/info":                "git printed: https://host/project#[remote.origin.url]/info",
-		"https://host/a?lynx=otter&k=o+t/r#x?badger/info":    "git printed: https://host/a?[remote.origin.url]/info",
-		"https://host/a%3Flynx%3Dotter%26k%3Do%2Bt/r%23":     "git printed: https://host/a%3F[remote.origin.url]%3D[remote.origin.url]%26k%3D[remote.origin.url]%23",
-		"for x%3Fbadger":                                     "git printed: for x%3F[remote.origin.url]",
-		"one\ttwo\rthree":                                    "git printed: one two three",
-		"true version 2":                                     "git printed: true version 2",
-		"\x1b[31mred\x1b[0m\a\u009b":                         "git printed: red",
-		"":                                                   "git stopped without saying why",
+		"bad port swordfish":                                       "git printed: bad port [core.sshcommand]",
+		"line 2: echo one two":                                     "git printed: line 2: [credential.helper]",
+		"got Authorization: Basic c2VjcmV0":                        "git printed: got [http.extraheader]",
+		"got Basic c2VjcmV0":                                       "git printed: got [http.extraheader]",
+		"got c2VjcmV0":                                             "git printed: got [http.extraheader]",
+		"got abcde":                                                "git printed: got [http.extraheader]",
+		"line 1: pw x y z":                                         "git printed: line 1: [credential.helper]",
+		"proxy me:password@proxy":                                  "git printed: proxy [http.proxy]",
+		"...rdfish: not found":                                     "git printed: ...[core.sshcommand]: not found",
+		"https://host/?key=zebra/info":                             "git printed: https://host/?[url.insteadof]/info",
+		"KEY=one pack: key=two":                                    "git printed: [remote.origin.uploadpack]: [remote.origin.serveroption]",
+		"/opt/tools/helper, osxkeychain, gateway: not found":       "git printed: /opt/tools/helper, osxkeychain, gateway: not found",
+		"SSHPASS=pass ssh -p tünnel99: 1":                          "git printed: [GIT_SSH_COMMAND]: 1",
+		"proxy you:word@proxy":                                     "git printed: proxy [HTTPS_PROXY]",
+		"...\ufffdnnel99: 1":                                       "git printed: ...[GIT_SSH_COMMAND]: 1",
+		"KEY=abcd;prog: not found":                                 "git printed: [core.sshcommand]: not found",
+		"no /run/me:token/helper":                                  "git printed: no [credential.helper]",
+		"no x9y8z7;prog":                                           "git printed: no [core.gitproxy]",
+		"no /opt/tools-2/a_b~c.d+e/pack":                           "git printed: no /opt/tools-2/a_b~c.d+e/pack",
+		"no KEY=lion":                                              "git printed: no [credential.helper]",
+		"https://host/project#key=tiger/info":                      "git printed: https://host/project#[remote.origin.url]/info",
+		"https://host/a?lynx=otter&k=o+t/r#x?badger/info":          "git printed: https://host/a?[remote.origin.url]/info",
+		"https://host/a%3Flynx%3Dotter%26k%3Do%2Bt/r%23":           "git printed: https://host/a%3F[remote.origin.url]%3D[remote.origin.url]%26k%3D[remote.origin.url]%23",
+		"for w/olf+cub, w/olf%2Bcub, w%2Folf%2bcub, w%2folf%2Bcub": "git printed: for [remote.origin.url], [remote.origin.url], [remote.origin.url], [remote.origin.url]",
+		"for w/olf%2Bcub%3Bleopard,pA%26AB=100%25/info":            "git printed: for [remote.origin.url]/info",
+		"for leopard, pA, AB, 5%, %zz, 100%25%":                    "git printed: for [remote.origin.url], pA, AB, 5%, %zz, [remote.origin.url]%",
+		"for p%41, %41%42":                                         "git printed: for [remote.origin.url], [remote.origin.url]",
+		"...olf%2Bcub: no":                                         "git printed: ...[remote.origin.url]: no",
+		"...Folf%2Bcub: no":                                        "git printed: ...[remote.origin.url]: no",
+		"...2Folf%2Bcub: no":                                       "git printed: ...[remote.origin.url]: no",
+		"for x%3Fbadger":                                           "git printed: for x%3F[remote.origin.url]",
+		"one\ttwo\rthree":                                          "git printed: one two three",
+		"true version 2":                                           "git printed: true version 2",
+		"\x1b[31mred\x1b[0m\a\u009b":                               "git printed: red",
+		"":                                                         "git stopped without saying why",
 	} {
 		if got := explain(&git.CommandError{Args: []string{"fetch"}, Stderr: printed}, secretsIn(settings)).Error(); got != want {
 			t.Errorf("explain(%q) = %q, want %q", printed, got, want)
