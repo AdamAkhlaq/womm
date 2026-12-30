@@ -8,8 +8,6 @@ git does not compare an object with its name when it checks it out. An object th
 
 ## What the copy may be used for
 
-One gap is left, and the next pull request closes it: a Git LFS pointer that only the checkout makes visible is not noticed. A check then gets a file that the developer does not see.
-
 What stays as it is, because womm cannot undo what git did to these files:
 
 - **A file with a filter that has a command,** such as git-crypt or Git LFS.
@@ -19,7 +17,7 @@ What stays as it is, because womm cannot undo what git did to these files:
 
 For these four, `Create` compares the object that git stores with its name, as for every file, but it takes what it finds on the disk right after the checkout for what git wrote. So if a filter for another file, another program or a fault changes one of them in the moment between, womm tests the changed file and says nothing. **A check that changes one of them is noticed like any other,** because `Verify` compares every file with what `Create` found. Reading the stored files as well, with one `git cat-file --batch` for just those, would close the last two. It is possible later, and left out for now because only a file that nobody has normalised is in this state, and for nearly all of them `git add --renormalize .` ends it.
 
-**`womm --no-mark` may use the copy now,** because it records and posts nothing. It can still print a pass for files that are not quite the commit's. **Nothing may record or mark a pass before the gap is closed.** The other notes point here.
+**Apart from that, and from the open point below, the copy is the commit as git writes it,** so a run may record and mark a pass for it.
 
 ## What is compared
 
@@ -30,7 +28,7 @@ For these four, `Create` compares the object that git stores with its name, as f
   - **What womm does not notice:** for the four kinds of file above, a wrong file on the disk, neither in `Create` nor in `Verify`. This was seen on all three versions with a filter and with `working-tree-encoding=UTF-16LE`. For any file, `git show` in a check can print the wrong copy. A wrong file without a rule, or with `text=auto` or `text eol=crlf`, was refused each time.
   - **Why it stays for now:** whoever can write such a pack into the project's `.git/objects` can also set a filter in `.git/config`, and womm trusts what a filter writes. To close it, womm would have to read the whole repository with `git fsck --full`, or give each copy objects that womm packed anew, which is another design.
 - **A file's object that the commit lists as a submodule,** with mode 160000, is not compared either. The disk gets an empty folder and `git archive` leaves it out. Only `git show HEAD:sub` in a check prints it.
-- **`git rev-list --verify-objects` does the comparing,** with one start for all objects. If it fails, womm looks for the object by halves, since only git's words would name it. The error is `ErrDamaged` with the path, and git's own words follow. A wrong commit or top folder gives `snapshot.ErrUnreadable` or git's own error, because git refuses it earlier. If no object turns out to be wrong, the error is git's.
+- **`git rev-list --verify-objects` does the comparing,** with one start for all objects. If it fails, womm looks for the object by halves, since only git's words would name it. The error is `ErrDamaged` with the path, and git's own words follow. A wrong commit or top folder gives `snapshot.ErrUnreadable` or git's own error, because git refuses it earlier. If no object turns out to be wrong, the error is git's. A git that fails each time looks as if the commit itself were wrong, so the message then says that git may be what fails.
 - **A wrong size in the header of an object is found in the same way.** All three versions of git check such a file out with the right bytes. But `git archive` packed bytes that are not in the file or cut its end off, `git show` called the file binary or without a last line break, and `git diff` showed the wrong old content. A size that is wrong inside a pack made by hand gives `ErrCheckout`, since git cannot unpack it.
 - **Only this commit is compared.** A check that reads an older commit, as `git show HEAD~1:file` does, gets what the project stores for it.
 
@@ -49,12 +47,20 @@ For these four, `Create` compares the object that git stores with its name, as f
   - **womm asks only when it can matter,** when a file shows one of these words for `text`, `crlf` or `ident`, or there is a filter of such a name. It took about 0.1 s of processor time for 20,000 files.
 - **The attributes are those that the checkout went by.** A relative `core.attributesFile` names a file of the commit, which was not on the disk when the checkout began. So womm asks git from outside the copy's files, or it would take a converted file for an altered one. The search for filters without a command does the same. A relative path that leads out of the project is refused with `ErrSetting`, because it would lead to another place from the copy.
 
+## Git LFS pointers
+
+`internal/unsupported` refuses a commit in which git stores a pointer. Such a text can also appear only on the disk: a filter prints one, `working-tree-encoding=IBM037` turns other bytes into one, or spaces make one longer than the 4,096 bytes that are looked at there. All three were made with a commit that `unsupported.Check` accepts.
+
+- **`Create` looks at the first 1,024 bytes of every file on the disk,** which is what Git LFS reads, whatever its attributes are. It refuses a pointer with the same `unsupported.ContentError`. A mark for UTF-16LE in front does not hide one.
+- **A longer file that only begins like a pointer is refused too,** such as a text about Git LFS whose first line is the address. That is the safe side, as for the shorter ones.
+- **If Git LFS is installed,** it replaces the pointers during the checkout, and the files are then those with a filter.
+
 ## Paths that are not in the commit
 
 - **`Create` refuses them** with `ErrAltered` and the first ten paths. git leaves none behind, so a filter made them, or a process that outlived an earlier run in the same folder. A pipe at `src/.gitattributes` made `git commit` in a check wait for ever.
 - **An empty folder is refused too.** git cannot store one and leaves none, and a tool can act on the mere existence of a folder.
 - **womm looks last,** when no git command of its own is still to come. It follows no link, opens only folders, and looks at the context for each. Beyond the paths of the commit it gives up at 500,000 entries.
-- **A commit with a path inside 1,024 folders or more is refused** before womm makes anything, because womm could not remove such a copy again.
+- **A commit with a path inside 1,024 folders or more is refused** before womm makes anything, because womm could not remove such a copy again. A submodule counts as one folder more, because womm makes one for it.
 - **A disk can list a name in another way** than the commit writes it. So a path with another name is accepted if it is the same file or folder as one of the commit, unless that file has a second name.
 
 ## After each check
@@ -64,7 +70,7 @@ For these four, `Create` compares the object that git stores with its name, as f
 - **What it does not see:** any path that the commit does not have. Checks make build output, setup makes `node_modules`, and the `copy` files are not tracked. A file that a check adds beside the tracked ones can therefore change the result of another check, and nothing notices. Neither does it see a change that is undone before womm looks, or any permission but the one to run a file.
 - **The answer** is a line for each path, such as `"src/a.go" has other content`, in the order of the paths. After ten lines the last one says how many more there are. A folder that is gone or is now a link has one line, and what it held has none. The folders are looked at after the files, because womm would read files through a link that leads to another place in the copy.
 - **A copy that is gone or replaced is a change too,** with one line for the copy itself. So is one whose top folder may no longer be opened. womm has found something out then, so the checks have failed. Whoever deletes womm's cache during a run sees failed checks for the same reason.
-- **womm knows the folder by its number on the disk,** and a disk can give the number of a deleted folder to the next one. Here it did so nearly every time. Then `Verify` compares the files, links and HEAD of the new folder as usual. If they are all the same, the answer is clean, and otherwise it is a change. A new clone of the project with the same commit checked out came back as clean 40 of 40 times. That is accepted: what else differs, such as `.git/config`, `.git/info/exclude`, what setup made and the `copy` files, a check can also change without replacing the folder. With another number the same folder is named as one that replaced the copy. So in this one case the answer still depends on the disk.
+- **womm knows the folder by its number on the disk,** and holds the folder open from the checkout until `Remove`. A disk can give the number of a deleted folder to the next one, and here it did so nearly every time, but not while the old one is open. So a new folder is always named as one that replaced the copy, even with the same files and HEAD. This takes one open file for the length of a run.
 - **A failure of the system is an error.** Anything else that keeps womm from reading a path is a change.
 - **What the caller owes:** to cancel the context before it closes the channel that stops commands at once, since `Verify` hears only the context. To show the lines. And to record no pass after an error.
 

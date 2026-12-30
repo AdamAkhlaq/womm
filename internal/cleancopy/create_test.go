@@ -317,9 +317,10 @@ func TestCreateLeavesNothingOpen(t *testing.T) { //nolint:paralleltest // Other 
 	head := plain.commit
 
 	// Go opens files of its own the first time that it needs them.
-	_ = created(t, source, head)
+	must(t, created(t, source, head).Remove(t.Context()))
+
 	before := openFiles(t)
-	_ = created(t, source, head)
+	must(t, created(t, source, head).Remove(t.Context()))
 
 	if after := openFiles(t); after != before {
 		t.Errorf("%d files are open after a second copy, and %d were before", after, before)

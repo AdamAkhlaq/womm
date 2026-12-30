@@ -151,12 +151,14 @@ func findPointers(ctx context.Context, repository *git.Repository, entries []git
 }
 
 func isPointer(content []byte) bool {
-	return startsPointer(content) ||
-		startsPointer(inUTF16(content, binary.LittleEndian)) ||
-		startsPointer(inUTF16(content, binary.BigEndian))
+	return StartsPointer(content) ||
+		StartsPointer(inUTF16(content, binary.LittleEndian)) ||
+		StartsPointer(inUTF16(content, binary.BigEndian))
 }
 
-func startsPointer(content []byte) bool {
+// StartsPointer says whether content begins as a Git LFS pointer does. It needs no
+// more than the first 1024 bytes, which is what Git LFS reads.
+func StartsPointer(content []byte) bool {
 	// Git LFS ignores white space around a pointer.
 	return pointerPattern.Match(bytes.TrimSpace(content))
 }
