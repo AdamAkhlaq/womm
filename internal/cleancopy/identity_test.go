@@ -106,7 +106,15 @@ func TestIdentityAfterRemove(t *testing.T) {
 	_, err := made.top.Stat(".")
 	must(t, err)
 
-	made.reached = func(string) {}
+	// The top folder may only be closed once nothing can pass for it any more.
+	made.at("removal known", func() {
+		_, err = made.top.Stat(".")
+		must(t, err)
+
+		if !made.removed.Load() {
+			t.Error("the removal is not known yet")
+		}
+	})
 	must(t, made.Remove(t.Context()))
 	assertIdentity(t, made, Gone)
 
@@ -146,12 +154,18 @@ func TestIdentityDuringRemove(t *testing.T) {
 func lookWhileRemoving(t *testing.T, made *Copy) {
 	t.Helper()
 
-	looked := make(chan error)
+	looked, over := make(chan error, 1), make(chan struct{})
 
 	go func() {
 		defer close(looked)
 
 		for {
+			select {
+			case <-over:
+				return
+			default:
+			}
+
 			if found, err := made.Identity(); err != nil || found == Other {
 				looked <- errors.Join(err, errNotMade)
 
@@ -162,7 +176,10 @@ func lookWhileRemoving(t *testing.T, made *Copy) {
 		}
 	}()
 
-	must(t, made.Remove(t.Context()), <-looked)
+	err := made.Remove(t.Context())
+	close(over)
+	must(t, err, <-looked)
+	assertIdentity(t, made, Gone)
 }
 
 func TestIdentityIsUnknown(t *testing.T) {
