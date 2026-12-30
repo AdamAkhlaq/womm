@@ -5,6 +5,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/AdamAkhlaq/womm/internal/cleancopy"
 	"github.com/AdamAkhlaq/womm/internal/config"
 	"github.com/AdamAkhlaq/womm/internal/runlog"
 )
@@ -96,20 +97,23 @@ type Record struct {
 	// Cache is empty if Input has no Cache.
 	Cache CacheRecord
 
-	// Changed has the lines of Verify about the tracked files that had changed
+	// Changed has what Verify said about the tracked files that had changed
 	// before or during the checks, after which no check passed. ChangedBefore is set
 	// if none had started, so that setup or before must have done it. It was setup if
 	// that is Unverified.
-	Changed       []string
+	Changed       []cleancopy.Change
 	ChangedBefore bool
+	// Touched is what the versions commands changed. If it holds anything, Err is an
+	// ErrTouched that says the same.
+	Touched Touched
 	// Err means that womm itself failed during the checks, or while it verified the
 	// files after setup, so that it cannot say that they pass. An ErrTouched means that
 	// nothing ran after the versions commands.
 	Err error
-	// ChangedAtEnd has the lines for files that had changed only after every check
-	// was verified, and Warning says why womm could not find out. Both must be
-	// shown, and neither affects the verdict.
-	ChangedAtEnd []string
+	// ChangedAtEnd has what Verify said about files that had changed only after
+	// every check was verified, and Warning says why womm could not find out. Both
+	// must be shown, and neither affects the verdict.
+	ChangedAtEnd []cleancopy.Change
 	Warning      error
 	// Interrupted is set when the run was stopped at any time before Run returned.
 	Interrupted bool

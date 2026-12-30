@@ -8,6 +8,7 @@ import (
 	"syscall"
 
 	"github.com/AdamAkhlaq/womm/internal/base"
+	"github.com/AdamAkhlaq/womm/internal/cleancopy"
 	"github.com/AdamAkhlaq/womm/internal/config"
 	"github.com/AdamAkhlaq/womm/internal/engine"
 	"github.com/AdamAkhlaq/womm/internal/run"
@@ -17,9 +18,6 @@ import (
 
 // excerptLines is how many lines of a failed command's log are shown.
 const excerptLines = 40
-
-// lostCopy is all that a list of changes has when the whole clean copy is gone.
-const lostCopy = "the clean copy itself was removed or replaced"
 
 func (s *summary) header() {
 	decision, tested := s.subject.Decision, &s.subject.Snapshot
@@ -104,7 +102,7 @@ func (s *summary) commands(outcome *run.Outcome) {
 			when = "before the first check, so none was started"
 		}
 
-		s.print("\nThe clean copy no longer matched %s %s:\n  %s\n", source(s.subject), when, strings.Join(record.Changed, "\n  "))
+		s.print("\nThe clean copy no longer matched %s %s:\n  %s\n", source(s.subject), when, indented(record.Changed))
 
 		s.print("%s", adviceOnLoss(record.Changed, s.subject.Config))
 	}
@@ -140,7 +138,7 @@ func source(subject *run.Subject) string {
 
 // adviceOnLoss returns a line about the `copy` files if the clean copy is gone and
 // held any, and otherwise nothing.
-func adviceOnLoss(changed []string, settings *config.Config) string {
+func adviceOnLoss(changed []cleancopy.Change, settings *config.Config) string {
 	if !isLost(changed) || len(settings.Copy) == 0 {
 		return ""
 	}
@@ -148,23 +146,29 @@ func adviceOnLoss(changed []string, settings *config.Config) string {
 	return "If a command moved the copy, it still holds the `copy` files where it is now, and womm does not remove it. Look for it and delete it.\n"
 }
 
-// afterVersions adds that line to an error from after the versions commands, if it
-// says that the clean copy was gone. A path of the project would be in quotes there.
-func afterVersions(err error, subject *run.Subject) error {
-	if !errors.Is(err, engine.ErrTouched) || !slices.Contains(strings.Split(err.Error(), "\n"), lostCopy) {
-		return err
+// problemOf returns the error of a record, with that line if the clean copy was gone
+// after the versions commands.
+func problemOf(record *engine.Record, subject *run.Subject) error {
+	if !isLost(record.Touched.Changes) {
+		return record.Err
 	}
 
-	advice := adviceOnLoss([]string{lostCopy}, subject.Config)
+	advice := adviceOnLoss(record.Touched.Changes, subject.Config)
 	if advice == "" {
-		return err
+		return record.Err
 	}
 
-	return fmt.Errorf("%w.\n%s", err, strings.TrimSuffix(advice, ".\n"))
+	return fmt.Errorf("%w.\n%s", record.Err, strings.TrimSuffix(advice, ".\n"))
 }
 
-func isLost(changed []string) bool {
-	return len(changed) == 1 && changed[0] == lostCopy
+// isLost reports whether the whole clean copy is gone, which is then the only change.
+func isLost(changed []cleancopy.Change) bool {
+	return len(changed) == 1 && changed[0].Kind == cleancopy.RemovedOrReplaced
+}
+
+// indented returns the lines of the changes as they stand below a heading.
+func indented(changed []cleancopy.Change) string {
+	return strings.Join(cleancopy.Lines(changed), "\n  ")
 }
 
 // excerpt prints the end of a command's log.

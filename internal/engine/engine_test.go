@@ -763,10 +763,10 @@ func TestVerdict(t *testing.T) {
 		"only advisory checks":          {&Record{Setup: one(Passed), Checks: []Result{{State: Passed, Advisory: true}}}, CouldNotRun},
 		"an advisory check that failed": {&Record{Checks: slices.Concat(one(Passed), advisory)}, RunPassed},
 		"after that failed":             {&Record{Checks: one(Passed), After: one(Failed)}, RunPassed},
-		"changed files":                 {&Record{Checks: one(Unverified), Changed: []string{"x"}}, RunFailed},
-		"changed files and an error":    {&Record{Checks: one(Unverified), Changed: []string{"x"}, Err: errors.New("disk")}, RunFailed},
-		"changed by an advisory check":  {&Record{Checks: slices.Concat(one(Passed), advisory), Changed: []string{"x"}}, RunPassed},
-		"warnings":                      {&Record{Checks: one(Passed), ChangedAtEnd: []string{"x"}, Warning: errors.New("disk")}, RunPassed},
+		"changed files":                 {&Record{Checks: one(Unverified), Changed: missing("x")}, RunFailed},
+		"changed files and an error":    {&Record{Checks: one(Unverified), Changed: missing("x"), Err: errors.New("disk")}, RunFailed},
+		"changed by an advisory check":  {&Record{Checks: slices.Concat(one(Passed), advisory), Changed: missing("x")}, RunPassed},
+		"warnings":                      {&Record{Checks: one(Passed), ChangedAtEnd: missing("x"), Warning: errors.New("disk")}, RunPassed},
 		"a failure and an unknown":      {&Record{Checks: slices.Concat(one(Failed), one(NotStarted))}, RunFailed},
 	} {
 		if got := test.record.Verdict(); got != test.want {

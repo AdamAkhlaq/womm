@@ -107,7 +107,7 @@ After a restore that ended half-way, that changed files of the commit, or after 
 
 ## For the pull requests that follow
 
-- **`cleancopy.Create`** still has to return what an optional filter printed when it failed. `Test` then adds it to the warnings.
+- **What an optional filter printed when it failed** is in `Copy.Warning`, but `Test` does not add it to the warnings yet.
 - **Commands of a killed run** can still be alive when the next run makes its copy at the same path, as the note on the [folder of the clean copy](2026-12-28-clean-copy-folder.md) says. Nothing settles that yet, and it has to be settled before a pass or a tick can rest on a run.
 - **The command line** fills `Options`, and prints `Decision.Reason`, `Snapshot.Base`, `StaleBase` and `Snapshot.OwnFiles` in the summary. It quotes `Decision.Base`, says when `requires` was not checked, prints a failed `Release` as a warning, shows `Outcome.Err`, every warning and every `Err` in the record, ends with `Outcome.ExitCode`, and passes all text through `report` in `internal/cli`.
 - **Signals:** the first cancels the context, and the second closes `StopNow`. That channel must not come from the run's own context. A third does nothing more, as the note on the [run command](2026-12-29-run-command.md) decides, although a file system that hangs can hold up even the second.

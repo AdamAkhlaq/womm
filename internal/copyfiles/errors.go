@@ -42,7 +42,7 @@ var (
 	// ErrTracked means that git tracks the file.
 	ErrTracked = errors.New("git tracks this `copy` file, or one whose name the file system takes for the same, so the clean copy has it as it was committed. Remove it from `copy` in womm.yml. If it was committed by mistake, run `git rm --cached` on it, add it to .gitignore and commit. Then try again")
 	// ErrNotIgnored means that git neither tracks nor ignores the file.
-	ErrNotIgnored = errors.New("git does not ignore this `copy` file. Commit it and remove it from `copy` in womm.yml, or add it to .gitignore if it must stay out of the repository, and try again")
+	ErrNotIgnored = errors.New("git does not ignore this `copy` file. Remove it from `copy` in womm.yml and commit both, unless you use --wip. Or add it to .gitignore if it must stay out of the repository, and try again")
 	// ErrChanged means that the working folder or git's index changed while a link
 	// was judged.
 	ErrChanged = errors.New("this `copy` file is a symbolic link, and it or git's index changed while womm looked at it. Wait until nothing else works in the folder and try again")
