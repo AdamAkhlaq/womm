@@ -73,39 +73,53 @@ func TestVariables(t *testing.T) {
 func TestCopyFiles(t *testing.T) {
 	t.Parallel()
 
+	const key = `-----BEGIN KEY-----\nabcdefghijkl\n-----END KEY-----\n`
+
 	for name, test := range map[string]struct {
 		content string
 		want    []string
 	}{
-		"plain":                            {"KEY=" + value, []string{value}},
-		"between others":                   {"\n# note\n  \nA=1\r\nKEY=" + value + "\r\nB=2\r\n", []string{value}},
-		"export":                           {"export KEY=" + value, []string{value}},
-		"spaces":                           {"  KEY \t=  " + value + "  \n", []string{value}},
-		"byte order mark":                  {"\ufeffKEY=" + value, []string{value}},
-		"double quotes":                    {`KEY = "` + value + `"`, []string{value}},
-		"single quotes":                    {`KEY='` + value + `' # note`, []string{value}},
-		"other quote inside":               {`KEY="it's ` + value + `"`, []string{"it's " + value}},
-		"equals sign":                      {"KEY=a=b==" + value, []string{"a=b==" + value}},
-		"hash in quotes":                   {`KEY="abc#def ghi"`, []string{"abc#def ghi"}},
-		"blanks in quotes":                 {`KEY=" ` + value + ` "`, []string{" " + value + " ", value}},
-		"comment after":                    {"KEY=two words # note", []string{"two words"}},
-		"hash inside":                      {"KEY=" + value + "#" + other, []string{value + "#" + other, value}},
-		"words":                            {"KEY=" + value + " x", []string{value + " x", value}},
-		"words with a tab":                 {"KEY=" + value + "\tx", []string{value + "\tx", value}},
-		"hash inside, then a comment":      {"KEY=two words#x # note", []string{"two words#x"}},
-		"equals sign in quotes":            {`KEY="abc=defgh"`, []string{"abc=defgh"}},
-		"backslash before the other quote": {`KEY="ab\'cdefgh"`, []string{"ab'cdefgh"}},
-		"commented out":                    {`#export KEY="` + value + ` x" # note`, []string{value + " x"}},
-		"escapes":                          {`KEY="ab\"cd\\ef\$9h\ti\nj"`, []string{`ab\"cd\\ef\$9h\ti\nj`, "ab\"cd\\ef$9h\ti\nj"}},
-		"quotes a shell removes":           {`KEY=ab"cd"'ef'\gh`, []string{`ab"cd"'ef'\gh`, "abcdefgh"}},
-		"several lines in quotes":          {"KEY=\"-----BEGIN\nabcdefghijkl\nMNO==\n-----END\"\nB=2", []string{"-----BEGIN\nabcdefghijkl\nMNO==\n-----END", "abcdefghijkl"}},
-		"after several lines":              {"A='1\n2' # note\nKEY=" + value, []string{value}},
-		"dollar in single quotes":          {`KEY='$2b$10$abcdefgh'`, []string{"$2b$10$abcdefgh"}},
-		"dollar before digits":             {"KEY=pa$$1234word", []string{"pa$$1234word"}},
-		"empty value":                      {"EMPTY=\nempty=\nKEY=" + value, []string{value}},
-		"mixed case with a value":          {"someKey=1\nKEY=" + value, []string{value}},
-		"password of an address":           {`KEY="db://me:` + value + `@host"`, []string{value}},
-		"names with other letters":         {"my.long-name_2=1\nKEY=" + value, []string{value}},
+		"plain":                             {"KEY=" + value, []string{value}},
+		"between others":                    {"\n# note\n  \nA=1\r\nKEY=" + value + "\r\nB=2\r\n", []string{value}},
+		"export":                            {"export KEY=" + value, []string{value}},
+		"spaces":                            {"  KEY \t=  " + value + "  \n", []string{value}},
+		"byte order mark":                   {"\ufeffKEY=" + value + "\n# note", []string{value}},
+		"double quotes":                     {`KEY = "` + value + `"`, []string{value}},
+		"single quotes":                     {`KEY='` + value + "'\t# note", []string{value}},
+		"other quote inside":                {`KEY="it's ` + value + `"`, []string{"it's " + value}},
+		"double quotes inside":              {`KEY='{"a":"` + value + `"}'`, []string{`{"a":"` + value + `"}`}},
+		"quotes in a comment":               {"KEY=" + value + "\t# it's \"x\" #1", []string{value}},
+		"anything after the quote":          {`KEY="` + value + `" # it's $5`, []string{value}},
+		"equals sign":                       {"KEY=a=b==" + value, []string{"a=b==" + value}},
+		"equals sign in quotes":             {`KEY="abc=defgh"`, []string{"abc=defgh"}},
+		"hash in quotes":                    {`KEY="abc#def ghi"`, []string{"abc#def ghi"}},
+		"blanks in quotes":                  {`KEY=" ` + value + ` "`, []string{" " + value + " ", value}},
+		"no-break space":                    {"KEY=abcdefg\u00a0", []string{"abcdefg\u00a0"}},
+		"several lines in quotes":           {"KEY=\"-----BEGIN\nabcdefghijkl\nMNO==\n-----END\"\nB=2", []string{"-----BEGIN\nabcdefghijkl\nMNO==\n-----END", "abcdefghijkl"}},
+		"after several lines":               {"A='1\n2' # note\nKEY=" + value, []string{value}},
+		"empty value":                       {"EMPTY=\nempty=\nlast_1==\nKEY=" + value, []string{value}},
+		"mixed case with a value":           {"someKey=1\nKEY=" + value, []string{value}},
+		"password of an address":            {`KEY="db://me:` + value + `@host"`, []string{value}},
+		"names with other letters":          {"my.long-name_2=1\nKEY=" + value, []string{value}},
+		"connection string":                 {`KEY="Server=x; Password = ` + value + ` ;Mode=production;"`, []string{value, "production"}},
+		"as many hashes as may be":          {"KEY=" + value + strings.Repeat("#a", mostHashes), []string{value}},
+		"a ruler":                           {"KEY=" + value + " " + strings.Repeat("#", 99), []string{value}},
+		"commented out":                     {`#export KEY="` + value + ` x" # note`, []string{value + " x"}},
+		"commented out, unclear":            {"#\t# KEY=" + value + `\x`, []string{value + `\x`}},
+		"dotenv keeps backslash n":          {`KEY='` + key + `'`, []string{key}},
+		"dotenv decodes backslash n":        {`KEY="` + key + `"`, []string{"-----BEGIN KEY-----\nabcdefghijkl\n-----END KEY-----\n", "abcdefghijkl"}},
+		"phpdotenv drops backslash":         {`KEY="abcd1\nefgh2"`, []string{"abcd1nefgh2"}},
+		"Node ends at any hash":             {"KEY=" + value + "#" + other, []string{value + "#" + other, value}},
+		"Ruby ends at blank and hash":       {"KEY=two words#x # note", []string{"two words#x"}},
+		"godotenv ends at last hash":        {"KEY=pass #1word # note # x", []string{"pass #1word", "pass #1word # note"}},
+		"Docker keeps the comment":          {"KEY=pass #1word", []string{"pass #1word"}},
+		"shell ends at a blank":             {"KEY=" + value + "#a x", []string{value + "#a x", value + "#a"}},
+		"shell ends at a tab":               {"KEY=" + value + "\tx", []string{value}},
+		"shell ends at a semicolon":         {"KEY=" + value + "; export KEY", []string{value}},
+		"shell reads what is after a blank": {"export KEY= 'B=" + value + "'", []string{value}},
+		"no-break space, then hash":         {"KEY=\u00a0hunter2\t#x", []string{"\u00a0hunter2"}},
+		"shell reads the next word":         {"export KEY=me PASSWORD=" + value, []string{value}},
+		"shell reads after semicolon":       {"KEY=1;B=" + value, []string{value}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -123,7 +137,7 @@ func TestCopyFiles(t *testing.T) {
 func TestUnreadableCopyFiles(t *testing.T) {
 	t.Parallel()
 
-	for name, content := range map[string]string{
+	contents := map[string]string{
 		"a bare token":            value + "\n",
 		"a name alone":            "KEY\nA=" + value,
 		"a name with a blank":     "MY KEY=" + value,
@@ -131,6 +145,8 @@ func TestUnreadableCopyFiles(t *testing.T) {
 		"YAML":                    "key: " + value,
 		"base64":                  "aHVudGVyMi1acTl4eHh4eA==",
 		"base64 with one":         "aHVudGVyMi1acTl4eHh4eHg=\n",
+		"base64, capital last":    "abcdefghijklmnO=",
+		"base64, capital first":   "Abcdefghijklmno=",
 		"npm":                     "//registry.npmjs.org/:_authToken=" + value,
 		"section":                 "[default]\nkey = " + value,
 		"quote not closed":        "KEY=\"" + value + "\nB=2",
@@ -139,19 +155,40 @@ func TestUnreadableCopyFiles(t *testing.T) {
 		"text after the quote":    `KEY="a"` + value,
 		"word after the quote":    `KEY="a" ` + value,
 		"hash after the quote":    `KEY="a"#` + value,
-		"escaped single quote":    `KEY='a\' ` + value + `'`,
-		"backslash at the end":    "KEY=" + value + "\\\nB=2",
-		"variable":                "KEY=" + value + "$OTHER",
-		"variable in braces":      "KEY='" + value + "${OTHER}'",
-		"variable in quotes":      `KEY="` + value + `$OTHER"`,
-		"command":                 "KEY=" + value + "$(id)",
+		"quote inside":            `KEY=it's-` + value,
+		"quotes inside":           `KEY=ab"` + value + `"`,
+		"quote over two lines":    "KEY=ab'cd\nef=gh'",
 		"command in back quotes":  "KEY=" + value + "`id`",
+		"back quote in quotes":    "KEY='" + value + "`'",
+		"accent, then a comment":  "KEY=" + value + "é # x",
+		"accent, quote, comment":  `KEY="` + value + `é"	# x`,
+		"many hashes":             "KEY=" + strings.Repeat("a#", mostHashes+1),
 		"control character":       "KEY=" + value + "\x00",
 		"direction character":     "KEY=" + value + "\u202e",
+		"line separator":          "KEY=" + value + "\u2028",
+		"paragraph separator":     "KEY=" + value + "\u2029",
 		"lone carriage return":    "A=1\rKEY=" + value,
 		"not valid UTF-8":         "KEY=" + value + "\xff",
 		"two bytes per character": "\xff\xfeK\x00E\x00Y\x00=\x001\x00",
+		"comment after the mark":  "\ufeff\n # KEY=" + value,
+	}
+	// What a dollar sign or a backslash does depends on the loader, on the quotes
+	// and on what follows.
+	for _, unclear := range []string{
+		`$NAME`, `${NAME}`, `$(id)`, `$1`, `$$`, `$!`, `$?`, `$#`, `$`,
+		`\\`, `\"`, `\'`, `\t`, `\r`, `\b`, `\u0041`, `\x41`, `\101`, `\$`, `\ `, `\\n`, `\`, "\\\n",
 	} {
+		contents["without quotes "+unclear] = "KEY=" + value + unclear + "x"
+		contents["in double quotes "+unclear] = `KEY="` + value + unclear + `x"`
+		contents["in single quotes "+unclear] = `KEY='` + value + unclear + `x'`
+	}
+
+	contents["without quotes, line break"] = `KEY=` + value + `\nx`
+	contents["bash, single quotes"] = `KEY=$'` + value + `'`
+	contents["bash, double quotes"] = `KEY=$"` + value + `"`
+	contents["in a comment"] = `KEY=` + value + ` # $5`
+
+	for name, content := range contents {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
@@ -174,7 +211,12 @@ func TestLinesOfUnreadableFiles(t *testing.T) {
 		requireWants(t, cleaner, "token.txt", value)
 	}
 
-	large := strings.Repeat("no value\n", longestUnreadable/9+1)
+	large := strings.Repeat(" ", 1<<20-len(value)) + value
+
+	cleaner, _ := New(Private{CopyFiles: map[string][]byte{"a": []byte(large)}})
+	requireWants(t, cleaner, "a", value)
+
+	large += "\n"
 	if cleaner, unreadable := New(Private{CopyFiles: map[string][]byte{"a": []byte(large)}}); len(cleaner.secrets) > 0 || len(unreadable) != 1 {
 		t.Errorf("the secrets of a large file are %q, want none", wants(cleaner))
 	}
@@ -203,12 +245,30 @@ func TestNameOfASharedValue(t *testing.T) {
 	}
 }
 
+// A comment may be a very long ruler.
+func TestLongComment(t *testing.T) {
+	t.Parallel()
+
+	cleaner, unreadable := New(Private{CopyFiles: map[string][]byte{"a": []byte("#A=" + strings.Repeat("value-#", 1000))}})
+	if len(cleaner.secrets) > 2*mostHashes || len(unreadable) > 0 {
+		t.Errorf("there are %d secrets and the unreadable files %q, want few and none", len(cleaner.secrets), unreadable)
+	}
+}
+
 // One long line may hold an address and many more of the sign that ends a user.
 func TestLongAddress(t *testing.T) {
 	t.Parallel()
 
+	short := strings.Repeat("y", longestAddress-2)
+	cleaner, _ := New(Private{Variables: map[string]string{"A": "db://@" + short + "@@@"}})
+	requireWants(t, cleaner, "A", "@"+short)
+
+	if len(cleaner.secrets) != 3 {
+		t.Errorf("there are %d secrets, want 3", len(cleaner.secrets))
+	}
+
 	long := strings.Repeat("x", 2*longestAddress)
-	cleaner, _ := New(Private{Variables: map[string]string{"A": "db://" + long + "@" + strings.Repeat("host@", longestAddress)}})
+	cleaner, _ = New(Private{Variables: map[string]string{"A": "db://" + long + "@" + strings.Repeat("host@", longestAddress)}})
 	requireWants(t, cleaner, "A", long)
 
 	if len(cleaner.secrets) != 2 {

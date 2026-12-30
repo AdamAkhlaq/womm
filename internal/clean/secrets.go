@@ -18,19 +18,18 @@ const (
 	// longestAddress is how many bytes of an address are searched for more than
 	// one end of its password.
 	longestAddress = 1000
-	byteOrderMark  = "\ufeff"
+	// mostHashes is how many places a value without quotes may have at which a
+	// comment can start.
+	mostHashes    = 10
+	byteOrderMark = "\ufeff"
 )
 
 var (
 	pair = regexp.MustCompile(`^(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_.-]*)[ \t]*=[ \t]*(.*)$`)
-	// expansion is what a shell or a loader of such files may replace by something
-	// that womm does not know.
-	expansion       = regexp.MustCompile("\\$[A-Za-z_{(]|`")
-	quotedExpansion = regexp.MustCompile(`\$\{`)
-	mixedCase       = regexp.MustCompile(`[a-z].*[A-Z]|[A-Z].*[a-z]`)
-
-	escapes = strings.NewReplacer(`\n`, "\n", `\r`, "\r", `\t`, "\t", `\\`, `\`, `\"`, `"`, `\'`, `'`, `\$`, `$`)
-	quoting = strings.NewReplacer(`"`, "", `'`, "", `\`, "")
+	// brokenEnd is a comment after a character of several bytes: go-envparse then
+	// drops the last of these bytes.
+	brokenEnd = regexp.MustCompile(`[^\x00-\x7f]["']?[ \t]*#`)
+	mixedCase = regexp.MustCompile(`[a-z].*[A-Z]|[A-Z].*[a-z]`)
 )
 
 // secret is one text to look for, and the name to show in its place.
@@ -62,10 +61,15 @@ func (s *secrets) unique() []secret {
 }
 
 // addFile adds the values of a file. It returns false if the file is not KEY=value
-// lines beyond doubt.
+// lines that every loader reads in one of the ways that are looked for.
 func (s *secrets) addFile(content string) bool {
 	rest := strings.ReplaceAll(strings.TrimPrefix(content, byteOrderMark), "\r\n", "\n")
 	if !utf8.ValidString(rest) || strings.ContainsFunc(rest, invisible) {
+		return false
+	}
+
+	// Node takes a comment after the mark for a name.
+	if strings.HasPrefix(content, byteOrderMark) && strings.HasPrefix(strings.TrimLeft(rest, " \t\n"), "#") {
 		return false
 	}
 
@@ -74,37 +78,47 @@ func (s *secrets) addFile(content string) bool {
 
 		all := rest
 		line, rest, _ = strings.Cut(rest, "\n")
-		line = strings.TrimLeft(line, " \t")
-		old := strings.HasPrefix(line, "#")
-		found := pair.FindStringSubmatch(strings.TrimLeft(line, "# \t"))
+		line = strings.Trim(line, " \t")
 
-		switch {
-		case found == nil && (old || line == ""):
+		if line == "" {
 			continue
-		case found == nil:
+		}
+
+		// A value that was commented out may still be in use.
+		if old := strings.TrimLeft(line, "# \t"); old != line {
+			if found := pair.FindStringSubmatch(old); found != nil {
+				s.addFile(old)
+				s.addUnquoted(found[1], found[2])
+			}
+
+			continue
+		}
+
+		found := pair.FindStringSubmatch(line)
+		if found == nil || brokenEnd.MatchString(line) {
 			return false
 		}
 
-		name, value := found[1], strings.TrimSpace(found[2])
+		name, value := found[1], found[2]
+
+		var ok bool
 
 		switch {
-		// A value that was commented out may still be in use.
-		case old:
-			s.addUnquoted(name, value)
 		// This may be the last line of a base64 text.
-		case (value == "" || value == "=") && mixedCase.MatchString(name):
-			return false
-		case strings.HasPrefix(value, `"`), strings.HasPrefix(value, `'`):
-			var ok bool
-			if value, rest, ok = unquote(all[strings.IndexAny(all, `"'`):]); !ok {
-				return false
+		case value == "", value == "=":
+			ok = !mixedCase.MatchString(name)
+		case value[0] == '"', value[0] == '\'':
+			if value, rest, ok = unquote(all[strings.IndexAny(all, `"'`):]); ok {
+				s.add(name, value)
 			}
-
-			s.addForms(name, value)
-		case expansion.MatchString(value), strings.HasSuffix(value, `\`):
-			return false
 		default:
-			s.addUnquoted(name, value)
+			if ok = isPlain(value); ok {
+				s.addUnquoted(name, value)
+			}
+		}
+
+		if !ok {
+			return false
 		}
 	}
 
@@ -112,34 +126,20 @@ func (s *secrets) addFile(content string) bool {
 }
 
 // unquote returns the value in the quotes at the start of a text, and the lines
-// after it.
+// after it. It refuses what loaders do not agree on.
 func unquote(text string) (value, rest string, ok bool) {
-	quote, unsafe := text[0], expansion
-	if quote == '\'' {
-		unsafe = quotedExpansion
-	}
-
-	end := 1
-	for ; end < len(text) && text[end] != quote; end++ {
-		if text[end] != '\\' {
-			continue
-		}
-
-		// A shell ends the value here, and some loaders do not.
-		if quote == '\'' && strings.HasPrefix(text[end+1:], "'") {
-			return "", "", false
-		}
-
-		end++
-	}
-
-	if end >= len(text) {
+	value, after, ok := strings.Cut(text[1:], text[:1])
+	if !ok {
 		return "", "", false
 	}
 
-	value = text[1:end]
-	after, rest, _ := strings.Cut(text[end+1:], "\n")
+	// Loaders keep \n, or make it a line break or an n. Of every other escape, each
+	// knows some and not others, and one of them can move the end of the value.
+	if strings.ContainsAny(strings.ReplaceAll(value, `\n`, ""), "\\$`") {
+		return "", "", false
+	}
 
+	after, rest, _ = strings.Cut(after, "\n")
 	if comment := strings.TrimLeft(after, " \t"); comment != "" && (comment[0] != '#' || comment == after) {
 		return "", "", false
 	}
@@ -152,7 +152,30 @@ func unquote(text string) (value, rest string, ok bool) {
 		}
 	}
 
-	return value, rest, !unsafe.MatchString(value)
+	return value, rest, true
+}
+
+// isPlain reports whether a value without quotes has nothing in it that a loader
+// may replace or take out, so that they can only differ on where it ends.
+func isPlain(value string) bool {
+	beforeComment, _, _ := strings.Cut(strings.ReplaceAll(value, "\t#", " #"), " #")
+
+	return !strings.ContainsAny(value, "\\$`") && !strings.ContainsAny(beforeComment, `"'`) &&
+		len(hashes(value)) <= mostHashes
+}
+
+// hashes returns where a comment can start in a value, but no more places than
+// show that there are too many.
+func hashes(value string) []int {
+	var starts []int
+
+	for i, char := range value {
+		if char == '#' && (i == 0 || value[i-1] != '#') && len(starts) <= mostHashes {
+			starts = append(starts, i)
+		}
+	}
+
+	return starts
 }
 
 // addLines adds what looks like a value in a file that is not KEY=value lines.
@@ -162,43 +185,49 @@ func (s *secrets) addLines(name, content string) {
 	}
 
 	for line := range strings.Lines(content) {
-		s.addForms(name, strings.TrimSpace(line))
+		s.add(name, strings.TrimSpace(line))
 
 		if i := strings.IndexAny(line, ":="); i >= 0 {
-			s.addForms(name, strings.Trim(line[i+1:], " \t\r\n,;\"'"))
+			s.add(name, strings.Trim(line[i+1:], " \t\r\n,;\"'"))
 		}
 	}
 }
 
-// addUnquoted adds a value without quotes up to each place where it may end, since
-// loaders do not agree on that.
+// addUnquoted adds a value without quotes up to each place where it may end, and
+// each word of it: a shell reads what follows the first as more values or commands.
 func (s *secrets) addUnquoted(name, value string) {
-	s.addForms(name, value)
-
-	for _, end := range []string{" #", "#", " ", "\t"} {
-		if short, _, ok := strings.Cut(value, end); ok {
-			s.addForms(name, short)
-		}
-	}
-}
-
-// addForms adds a value of a file as written and as a loader may understand it.
-func (s *secrets) addForms(name, value string) {
 	s.add(name, value)
 
-	if strings.ContainsAny(value, `\"'`) {
-		s.add(name, escapes.Replace(value))
-		s.add(name, quoting.Replace(value))
+	for _, end := range hashes(value) {
+		s.add(name, strings.TrimRight(value[:end], " \t"))
+	}
+
+	for word := range strings.FieldsSeq(value) {
+		s.add(name, word)
 	}
 }
 
-// add adds a value, and the parts of it that are printed on their own: its lines
-// and the user and password in an address.
+// add adds a value as each loader may read its line breaks, and the parts of it
+// that are printed on their own: its lines, the values in a connection string, and
+// the user and password in an address.
 func (s *secrets) add(name, value string) {
 	s.addText(name, value)
 
+	if strings.Contains(value, `\n`) {
+		s.add(name, strings.ReplaceAll(value, `\n`, "\n"))
+		s.addText(name, strings.ReplaceAll(value, `\n`, "n"))
+	}
+
 	for line := range strings.Lines(value) {
 		s.addText(name, strings.TrimSpace(line))
+	}
+
+	for part := range strings.SplitSeq(value, ";") {
+		s.addText(name, strings.TrimSpace(part))
+
+		if _, assigned, ok := strings.Cut(part, "="); ok {
+			s.addText(name, strings.TrimSpace(assigned))
+		}
 	}
 
 	_, address, _ := strings.Cut(value, "://")
