@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/AdamAkhlaq/womm/internal/cleancopy"
 	"github.com/AdamAkhlaq/womm/internal/command"
 	"github.com/AdamAkhlaq/womm/internal/config"
 	"github.com/AdamAkhlaq/womm/internal/runenv"
@@ -116,7 +117,7 @@ func setUp(t *testing.T, c *config.Config) *fixture {
 
 	f := &fixture{
 		Config: c, Root: root, Env: env, Logs: log, StopNow: stopNow.Done(),
-		Commit: commit, Verify: func(context.Context) ([]string, error) { return nil, nil },
+		Commit: commit, Verify: func(context.Context) ([]cleancopy.Change, error) { return nil, nil },
 		tb:    t,
 		stop:  stop,
 		ready: bufio.NewReader(pipe),
@@ -142,7 +143,7 @@ func (f *fixture) run(ctx context.Context) *Record {
 	var busy atomic.Bool
 
 	if f.Verify != nil {
-		in.Verify = func(ctx context.Context) ([]string, error) {
+		in.Verify = func(ctx context.Context) ([]cleancopy.Change, error) {
 			if !busy.CompareAndSwap(false, true) {
 				f.tb.Error("two verifications overlap")
 			}
@@ -157,11 +158,21 @@ func (f *fixture) run(ctx context.Context) *Record {
 	return newRun(&in, f.execute).run(ctx)
 }
 
+// missing has a change for each path.
+func missing(paths ...string) []cleancopy.Change {
+	changes := make([]cleancopy.Change, len(paths))
+	for i, path := range paths {
+		changes[i] = cleancopy.Change{Path: path, Kind: cleancopy.Missing}
+	}
+
+	return changes
+}
+
 // changedOnce makes Verify report a change once the file x is there.
 func (f *fixture) changedOnce() {
-	f.Verify = func(context.Context) ([]string, error) {
+	f.Verify = func(context.Context) ([]cleancopy.Change, error) {
 		if _, err := os.Stat(filepath.Join(f.Root, "x")); err == nil {
-			return []string{"x"}, nil
+			return missing("x"), nil
 		}
 
 		return nil, nil

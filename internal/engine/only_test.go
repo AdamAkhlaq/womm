@@ -188,8 +188,8 @@ func TestVerdictOfAPartialRun(t *testing.T) {
 		"an advisory one passed":          {&Record{Checks: []Result{of(Passed, true), left}}, SelectedPassed},
 		"an advisory one failed":          {&Record{Checks: []Result{of(Failed, true), left}}, SelectedPassed},
 		"an advisory one did not start":   {&Record{Checks: []Result{of(NotStarted, true), left}}, CouldNotRun},
-		"an advisory one changed files":   {&Record{Checks: []Result{of(Unverified, true), left}, Changed: []string{"x"}}, RunFailed},
-		"changed after the blocking ones": {&Record{Checks: []Result{of(Passed, false), of(Unverified, true), left}, Changed: []string{"x"}}, SelectedPassed},
+		"an advisory one changed files":   {&Record{Checks: []Result{of(Unverified, true), left}, Changed: missing("x")}, RunFailed},
+		"changed after the blocking ones": {&Record{Checks: []Result{of(Passed, false), of(Unverified, true), left}, Changed: missing("x")}, SelectedPassed},
 	} {
 		test.record.Only = []string{"a"}
 		if got := test.record.Verdict(); got != test.want {

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/AdamAkhlaq/womm/internal/base"
+	"github.com/AdamAkhlaq/womm/internal/cleancopy"
 	"github.com/AdamAkhlaq/womm/internal/config"
 	"github.com/AdamAkhlaq/womm/internal/engine"
 	"github.com/AdamAkhlaq/womm/internal/git"
@@ -310,7 +311,7 @@ func TestKeptPath(t *testing.T) {
 		{"", "Kept the clean copy: " + shown + later, nil, &engine.Record{}},
 		{"", "Kept the clean copy, with the `copy` files and any secrets in them: " + shown + later, []string{".env"}, &engine.Record{}},
 		{"/file", "Kept what is now in the place of the clean copy, a file: " + shown + "/file" + later + "If something moved the clean copy, womm does not remove it where it is now\n", nil, &engine.Record{}},
-		{"/pipe", "Kept what is now in the place of the clean copy, a special file: " + shown + "/pipe" + later, nil, &engine.Record{Changed: []string{lostCopy}}},
+		{"/pipe", "Kept what is now in the place of the clean copy, a special file: " + shown + "/pipe" + later, nil, &engine.Record{Changed: lostCopy}},
 		{"/file/x", "womm could not look at the place of the clean copy, " + shown + "/file/x: not a directory\n", nil, &engine.Record{}},
 		{"/gone", "No clean copy was kept: something moved or removed it. womm does not remove one that was moved\n", nil, &engine.Record{}},
 		{"/file/x", "womm: womm could not look at the place of the clean copy, " + shown + "/file/x: not a directory\n", nil, nil},
@@ -849,7 +850,7 @@ func TestWarnings(t *testing.T) {
 		Warnings: []error{stale, errors.New("other")},
 		Record: &engine.Record{
 			Setup: []engine.Result{setup}, Checks: []engine.Result{lost}, After: []engine.Result{ended(runlog.After(2), engine.Failed)},
-			Cache: engine.CacheRecord{Warnings: []error{errors.New("old cache")}}, Err: errors.New("broken"), Warning: errors.New("odd"), ChangedAtEnd: []string{"x", "y"},
+			Cache: engine.CacheRecord{Warnings: []error{errors.New("old cache")}}, Err: errors.New("broken"), Warning: errors.New("odd"), ChangedAtEnd: []cleancopy.Change{{Path: "x", Kind: cleancopy.Missing}, {Path: "y", Kind: cleancopy.Missing}},
 		},
 	})
 
@@ -858,7 +859,7 @@ func TestWarnings(t *testing.T) {
 		"womm: warning: other.\nwomm: setup: so does this.\nwomm: gone: something still runs.\n" +
 		"womm: warning: after command 2 failed, so something may be left to clear up by hand. It changes no result.\n" +
 		"womm: warning: old cache.\nwomm: broken.\nwomm: warning: odd.\nwomm: warning: the clean copy no longer matched the commit after the last check had passed. " +
-		"It changes no result, but look at what the `after` commands and anything left running do:\n  x\n  y\n"
+		"It changes no result, but look at what the `after` commands and anything left running do:\n  \"x\" is missing\n  \"y\" is missing\n"
 	if out.String() != want {
 		t.Errorf("%q, want %q", out.String(), want)
 	}
@@ -903,7 +904,7 @@ func TestVerdictOnWorkInProgress(t *testing.T) {
 
 	subject := &run.Subject{Config: &config.Config{}, Snapshot: snapshot.Snapshot{Kind: snapshot.WorkInProgress}}
 
-	found := notices(subject, &run.Outcome{Record: &engine.Record{ChangedAtEnd: []string{"x"}}})
+	found := notices(subject, &run.Outcome{Record: &engine.Record{ChangedAtEnd: []cleancopy.Change{{Path: "x", Kind: cleancopy.Missing}}}})
 	if len(found) != 1 || !strings.HasPrefix(found[0].text, "the clean copy no longer matched the files that womm took in after the last check") {
 		t.Errorf("the notices %+v", found)
 	}
@@ -914,22 +915,23 @@ func TestAdviceAfterVersions(t *testing.T) {
 	t.Parallel()
 
 	const (
-		moved  = lostCopy + "\ncorrect it"
+		moved  = "the clean copy itself was removed or replaced\ncorrect it"
 		advice = "\nIf a command moved the copy, it still holds the `copy` files where it is now, and womm does not remove it. Look for it and delete it."
 	)
 
 	for _, tt := range []struct {
-		err    error
-		copied []string
-		want   string
+		changed []cleancopy.Change
+		copied  []string
+		want    string
 	}{
-		{fmt.Errorf("%w:\n%s", engine.ErrTouched, moved), []string{".env"}, moved + "." + advice},
-		{fmt.Errorf("%w:\n%s", engine.ErrTouched, moved), nil, moved + "."},
-		{fmt.Errorf("%w:\n\"x\" is missing", engine.ErrTouched), []string{".env"}, "\"x\" is missing."},
-		{errors.New(moved), []string{".env"}, moved + "."},
+		{lostCopy, []string{".env"}, moved + "." + advice},
+		{lostCopy, nil, moved + "."},
+		// The text is not looked at.
+		{[]cleancopy.Change{{Path: "x", Kind: cleancopy.Missing}}, []string{".env"}, moved + "."},
+		{nil, []string{".env"}, moved + "."},
 	} {
 		subject := &run.Subject{Config: &config.Config{Copy: tt.copied}, Decision: &base.Decision{}}
-		outcome := &run.Outcome{Record: &engine.Record{Err: tt.err}}
+		outcome := &run.Outcome{Record: &engine.Record{Err: fmt.Errorf("%w:\n%s", engine.ErrTouched, moved), Touched: engine.Touched{Changes: tt.changed}}}
 
 		found, object := notices(subject, outcome), (&finished{subject: subject, outcome: outcome, left: &left{}}).object()
 		if len(found) != 1 || !strings.HasSuffix(found[0].text, tt.want) || !strings.HasSuffix(*object.Error, tt.want) {

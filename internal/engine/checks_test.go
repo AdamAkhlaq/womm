@@ -13,6 +13,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/AdamAkhlaq/womm/internal/cleancopy"
 	"github.com/AdamAkhlaq/womm/internal/command"
 	"github.com/AdamAkhlaq/womm/internal/config"
 	"github.com/AdamAkhlaq/womm/internal/runlog"
@@ -253,7 +254,7 @@ func TestDirThatCannotBeLookedAt(t *testing.T) {
 	t.Parallel()
 
 	f := setUp(t, parallel(1, check("a", "true")))
-	f.Verify = func(context.Context) ([]string, error) { return nil, os.RemoveAll(f.Root) }
+	f.Verify = func(context.Context) ([]cleancopy.Change, error) { return nil, os.RemoveAll(f.Root) }
 	record := f.run(t.Context())
 	expect(t, record, CouldNotRun, "check a not started")
 
@@ -290,13 +291,13 @@ func TestVerificationThatIsNotClean(t *testing.T) {
 
 	for _, test := range []struct {
 		name    string
-		changed []string
+		changed []cleancopy.Change
 		err     error
 		verdict Verdict
 	}{
-		{"changed", []string{"x"}, nil, RunFailed},
+		{"changed", missing("x"), nil, RunFailed},
 		{"error", nil, broken, CouldNotRun},
-		{"both", []string{"x"}, broken, RunFailed},
+		{"both", missing("x"), broken, RunFailed},
 		{"panic", nil, nil, CouldNotRun},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -314,7 +315,7 @@ func TestVerificationThatIsNotClean(t *testing.T) {
 
 				return result
 			}
-			f.Verify = func(context.Context) ([]string, error) {
+			f.Verify = func(context.Context) ([]cleancopy.Change, error) {
 				if f.looks == 1 {
 					return nil, nil
 				}
@@ -359,7 +360,7 @@ func TestVerificationsTakeTurns(t *testing.T) {
 
 		return result
 	}
-	f.Verify = func(context.Context) ([]string, error) {
+	f.Verify = func(context.Context) ([]cleancopy.Change, error) {
 		if f.looks == 2 {
 			receive(t, ended)
 			receive(t, ended)
@@ -391,7 +392,7 @@ func TestVerificationThatEndsItsGoroutine(t *testing.T) {
 
 		return result
 	}
-	f.Verify = func(context.Context) ([]string, error) {
+	f.Verify = func(context.Context) ([]cleancopy.Change, error) {
 		if f.looks == 2 {
 			receive(t, ended)
 			receive(t, ended)
@@ -450,14 +451,14 @@ func TestCheckThatStartsBeforeAChangeIsFound(t *testing.T) {
 
 		return command.Run(context.WithoutCancel(ctx), c)
 	}
-	f.Verify = func(context.Context) ([]string, error) {
+	f.Verify = func(context.Context) ([]cleancopy.Change, error) {
 		switch f.looks {
 		case 2:
 			close(verified)
 		case 3:
 			receive(t, started)
 
-			return []string{"x"}, nil
+			return missing("x"), nil
 		}
 
 		return nil, nil
@@ -470,14 +471,14 @@ func TestRunningCheckIsStoppedWhenFilesChange(t *testing.T) {
 
 	f := setUp(t, parallel(2, check("a", waits), check("b", "exit 3")))
 	pids := make(chan int, 1)
-	f.Verify = func(context.Context) ([]string, error) {
+	f.Verify = func(context.Context) ([]cleancopy.Change, error) {
 		if f.looks == 1 {
 			return nil, nil
 		}
 
 		pids <- f.waiting(t)
 
-		return []string{"x"}, nil
+		return missing("x"), nil
 	}
 
 	record := f.run(t.Context())
@@ -494,7 +495,7 @@ func TestVerificationAfterAFailure(t *testing.T) {
 	t.Parallel()
 
 	f := setUp(t, parallel(1, check("a", "exit 3"), check("b", "true")))
-	f.Verify = func(context.Context) ([]string, error) {
+	f.Verify = func(context.Context) ([]cleancopy.Change, error) {
 		if f.looks == 1 {
 			return nil, nil
 		}
@@ -525,7 +526,7 @@ func TestFirstVerification(t *testing.T) {
 		t.Error("a check started although the files had changed")
 	}
 
-	if !slices.Equal(record.Changed, []string{"x"}) || !record.ChangedBefore || record.ChangedAtEnd != nil || f.looks != 1 {
+	if !slices.Equal(record.Changed, missing("x")) || !record.ChangedBefore || record.ChangedAtEnd != nil || f.looks != 1 {
 		t.Errorf("%d looks, changed %q, before the checks %t, at the end %q", f.looks, record.Changed, record.ChangedBefore, record.ChangedAtEnd)
 	}
 
@@ -534,8 +535,8 @@ func TestFirstVerification(t *testing.T) {
 	f.changedOnce()
 	expect(t, f.run(t.Context()), CouldNotRun, "before 1 passed, check a unverified")
 
-	for name, verify := range map[string]func(context.Context) ([]string, error){
-		"error": func(context.Context) ([]string, error) { return nil, errors.New("disk") },
+	for name, verify := range map[string]func(context.Context) ([]cleancopy.Change, error){
+		"error": func(context.Context) ([]cleancopy.Change, error) { return nil, errors.New("disk") },
 		"none":  nil,
 	} {
 		f = setUp(t, whole("true", "true", "true", "true"))
@@ -552,17 +553,17 @@ func TestFirstVerification(t *testing.T) {
 func TestLastVerification(t *testing.T) {
 	t.Parallel()
 
-	for name, answer := range map[string]func() ([]string, error){
-		"clean":   func() ([]string, error) { return nil, nil },
-		"changed": func() ([]string, error) { return []string{"x"}, nil },
-		"error":   func() ([]string, error) { return nil, errors.New("disk") },
-		"panic":   func() ([]string, error) { panic("fault") },
+	for name, answer := range map[string]func() ([]cleancopy.Change, error){
+		"clean":   func() ([]cleancopy.Change, error) { return nil, nil },
+		"changed": func() ([]cleancopy.Change, error) { return missing("x"), nil },
+		"error":   func() ([]cleancopy.Change, error) { return nil, errors.New("disk") },
+		"panic":   func() ([]cleancopy.Change, error) { panic("fault") },
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
 			f := setUp(t, &config.Config{Checks: []config.Check{check("a", "true")}, After: []string{"echo > x"}})
-			f.Verify = func(context.Context) ([]string, error) {
+			f.Verify = func(context.Context) ([]cleancopy.Change, error) {
 				if _, err := os.Stat(filepath.Join(f.Root, "x")); err == nil {
 					return answer()
 				}
@@ -600,7 +601,7 @@ func TestInterruptionDuringVerification(t *testing.T) {
 			c.After = []string{"true"}
 			f := setUp(t, c)
 			ctx, cancel := context.WithCancelCause(t.Context())
-			f.Verify = func(ctx context.Context) ([]string, error) {
+			f.Verify = func(ctx context.Context) ([]cleancopy.Change, error) {
 				if f.looks != look {
 					return nil, nil
 				}
@@ -617,7 +618,7 @@ func TestInterruptionDuringVerification(t *testing.T) {
 				case "told":
 					return nil, context.Cause(ctx)
 				case "changed":
-					return []string{"x"}, nil
+					return missing("x"), nil
 				case "broken":
 					return nil, errors.New("disk")
 				default:
@@ -645,7 +646,7 @@ func TestAFailureBeforeAnInterruptedVerificationStays(t *testing.T) {
 
 	f := setUp(t, parallel(1, check("a", "exit 3"), check("b", "true"), check("c", "true", "a")))
 	ctx, cancel := context.WithCancel(t.Context())
-	f.Verify = func(ctx context.Context) ([]string, error) {
+	f.Verify = func(ctx context.Context) ([]cleancopy.Change, error) {
 		if f.looks == 2 {
 			cancel()
 		}
@@ -661,7 +662,7 @@ func TestAnInterruptionReachesVerify(t *testing.T) {
 	for look := 1; look <= 3; look++ {
 		f := setUp(t, parallel(1, check("a", "true")))
 		ctx, cancel := context.WithCancel(t.Context())
-		f.Verify = func(ctx context.Context) ([]string, error) {
+		f.Verify = func(ctx context.Context) ([]cleancopy.Change, error) {
 			if f.looks == look {
 				cancel()
 
@@ -750,7 +751,7 @@ func TestPanicWhileSomebodyIsTold(t *testing.T) {
 	f := setUp(t, c)
 	progress := make(chan Result, 10)
 	f.Progress = progress
-	f.Verify = func(context.Context) ([]string, error) {
+	f.Verify = func(context.Context) ([]cleancopy.Change, error) {
 		if f.looks == 2 {
 			close(progress)
 		}
@@ -769,7 +770,7 @@ func TestPanicWhileSomebodyIsTold(t *testing.T) {
 	f = setUp(t, parallel(1, check("a", "true")))
 	broken, told := errors.New("disk"), make(chan Result, 10)
 	f.Progress = told
-	f.Verify = func(context.Context) ([]string, error) {
+	f.Verify = func(context.Context) ([]cleancopy.Change, error) {
 		if f.looks == 1 {
 			return nil, nil
 		}

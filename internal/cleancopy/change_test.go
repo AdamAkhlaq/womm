@@ -37,6 +37,10 @@ func TestChanges(t *testing.T) {
 		{func(made *Copy) error { return os.Remove(made.path + "/a") }, Change{"a", Missing, ""}, `"a" is missing`},
 		{func(made *Copy) error { return os.WriteFile(made.path+"/a", []byte("other\n"), 0o600) }, Change{"a", OtherContent, ""}, `"a" has other content`},
 		{func(made *Copy) error { return chmod(made.path+"/a", 0o700) }, Change{"a", NowExecutable, ""}, `"a" is now a program`},
+		// The kind says what matters more.
+		{func(made *Copy) error {
+			return errors.Join(os.WriteFile(made.path+"/a", []byte("other\n"), 0o600), chmod(made.path+"/a", 0o700))
+		}, Change{"a", NowExecutable, ""}, `"a" is now a program`},
 		{func(made *Copy) error { return chmod(made.path+"/run.sh", 0o600) }, Change{"run.sh", NotExecutable, ""}, `"run.sh" is no longer a program`},
 		{func(made *Copy) error {
 			return errors.Join(os.Remove(made.path+"/a"), syscall.Mkfifo(made.path+"/a", 0o600))

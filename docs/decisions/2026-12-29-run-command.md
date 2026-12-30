@@ -89,12 +89,13 @@ A command has the `name` that `womm logs` takes, if `has_log` is true. Its `stat
 
 A change has these fields:
 
-- **`path`** is that of the file in the commit, or `null` for the clean copy as a whole. One of more than 200 bytes is shortened in the middle, with `...` there, as in the text, and is then not a path: do not open it. Nothing in the object shows this for certain. The length does not, because a name with characters of several bytes becomes 200 or 201 bytes long, and one that is not UTF-8 can become shorter. The shortened name can also be that of another file of the project. This is to be settled before the first release: the field will say when a name was shortened, together with typed entries from the clean copy.
-- **`change`** is `missing`, `other_content`, `executable`, `not_executable`, `other_kind` (such as a folder in place of a file), `other_target` (of a link), `changing` (while womm read it), `unreadable`, `other_commit` (of `.git/HEAD`, which a git command moved), `removed_or_replaced` (the clean copy itself) or `other`.
+- **`path`** is that of the file in the commit, whole and unchanged, however long it is. It is `null` for the clean copy as a whole, and for a path that is not UTF-8.
+- **`path_base64`** has the exact bytes of a path that is not UTF-8, in standard Base64 with padding, and is `null` otherwise. JSON holds only Unicode text, and Go's encoder puts U+FFFD in place of every other byte without a word. Two files could then have the same `path`, or a script could open a file that womm did not mean. If both fields are `null`, the change is one of the clean copy as a whole.
+- **`change`** is `missing`, `other_content`, `executable`, `not_executable`, `other_kind` (such as a folder in place of a file), `other_target` (of a link), `changing` (while womm read it), `unreadable`, `other_commit` (of `.git/HEAD`, which a git command moved) or `removed_or_replaced` (the clean copy itself).
 - **`when`** is `before_checks`, `during_checks` or `after_checks`. Only the last changes no result.
-- **`text`** is the line of the summary.
+- **`text`** is the line of the summary. It quotes the path, and shortens one of more than 200 bytes in the middle, so it is for reading only.
 
-The path and the word are taken from that line, since `internal/cleancopy` gives nothing else, and a test compares the words with what a real comparison says. The commit of a merge conflict comes from the text of the error in the same way. Fields of their own in `internal/cleancopy` and `internal/snapshot` can replace both without changing the object.
+All of these come from the [entries of the clean copy](2026-12-29-clean-copy-content.md) as data, and nothing is read out of a line. Only the commit of a merge conflict still comes from the text of the error. A field of its own in `internal/snapshot` can replace that without changing the object.
 
 An example, with line breaks added:
 

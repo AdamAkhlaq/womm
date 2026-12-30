@@ -506,8 +506,8 @@ func TestLookAtACopyCanBeStopped(t *testing.T) {
 		t.Errorf("foreign = %q, %v, want that it was stopped", found, err)
 	}
 
-	if changed, err := c.made.untouched(ctx); changed != nil || !errors.Is(err, context.Canceled) {
-		t.Errorf("untouched = %q, %v, want that it was stopped", changed, err)
+	if changed, err := c.made.untouched(ctx); changed.Changes != nil || changed.CopyFile != "" || !errors.Is(err, context.Canceled) {
+		t.Errorf("untouched = %+v, %v, want that it was stopped", changed, err)
 	}
 }
 

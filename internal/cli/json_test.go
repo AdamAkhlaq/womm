@@ -4,15 +4,19 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/AdamAkhlaq/womm/internal/base"
+	"github.com/AdamAkhlaq/womm/internal/cleancopy"
 	"github.com/AdamAkhlaq/womm/internal/config"
 	"github.com/AdamAkhlaq/womm/internal/engine"
 	"github.com/AdamAkhlaq/womm/internal/git"
@@ -93,7 +97,7 @@ func TestObject(t *testing.T) {
 				RunID: "r1", KeptCopy: folder, Warnings: []error{merged.StaleBase}, Record: &engine.Record{
 					Versions: []engine.Result{result(runlog.Versions(1), engine.Passed, 0)}, Before: []engine.Result{result(runlog.Before(2), engine.TimedOut, -1)},
 					Checks: []engine.Result{killed, {Command: runlog.Check("lint"), State: engine.Blocked, By: runlog.Before(2)}}, After: []engine.Result{result(runlog.After(1), engine.Passed, 0)},
-					Changed: []string{`"x\n" is missing`, "and 3 more"}, ChangedAtEnd: []string{"z", "and 1 more"}, Cache: engine.CacheRecord{AskedToRestore: true, NotRestored: "none fits", AskedToSave: true, NotSaved: "it is empty"}, Started: at, Duration: 61500 * time.Millisecond,
+					Changed: []cleancopy.Change{{Path: "x\n", Kind: cleancopy.Missing}}, ChangedAtEnd: []cleancopy.Change{{Path: "z", Kind: cleancopy.OtherContent}}, Cache: engine.CacheRecord{AskedToRestore: true, NotRestored: "none fits", AskedToSave: true, NotSaved: "it is empty"}, Started: at, Duration: 61500 * time.Millisecond,
 				},
 			}},
 			`{"version":1,"womm_version":"` + currentVersion() + `","result":"failed","exit_code":1,` + noError + `"run_id":"r1",` + times +
@@ -103,25 +107,25 @@ func TestObject(t *testing.T) {
 				`{"name":"e2e","kind":"check","advisory":false,"state":"failed","exit_code":null,"signal":9,"signal_name":"SIGKILL","blocked_by":null,"error":"something still runs.",` + ran + `,` +
 				`{"name":"lint","kind":"check","advisory":false,"state":"blocked","exit_code":null,"signal":null,"signal_name":null,"blocked_by":"before command 2","error":null,"started":null,"duration_ms":null,"has_log":false},` +
 				`{"name":"after command 1","kind":"after","advisory":false,"state":"passed","exit_code":0,"signal":null,"signal_name":null,"blocked_by":null,"error":null,` + ran + `],` +
-				`"changes":[{"path":"x\n","change":"missing","when":"during_checks","text":"\"x\\n\" is missing"},{"path":null,"change":"other","when":"after_checks","text":"z"}],"changes_omitted":4,` +
+				`"changes":[{"path":"x\n","path_base64":null,"change":"missing","when":"during_checks","text":"\"x\\n\" is missing"},{"path":"z","path_base64":null,"change":"other_content","when":"after_checks","text":"\"z\" has other content"}],"changes_omitted":0,` +
 				`"setup_cache":{"restored":false,"not_restored_reason":"none fits","saved":false,"not_saved_reason":"it is empty"},"warnings":[` +
 				`"womm.yml asks for a version of womm with ` + "`requires`" + `, which this development build cannot check. Use a released womm if something in the file is not understood.",` +
 				`"the base \"main\" could not be fetched, so womm used what the project last fetched of it: no network.",` +
-				`"the clean copy no longer matched the commit after the last check had passed. It changes no result, but look at what the ` + "`after`" + ` commands and anything left running do:\n  z\n  and 1 more"],` +
+				`"the clean copy no longer matched the commit after the last check had passed. It changes no result, but look at what the ` + "`after`" + ` commands and anything left running do:\n  \"z\" has other content"],` +
 				`"kept_copy":"` + folder + `"}`,
 		},
 		"changed before": {
 			// A file is no clean copy.
 			finished{subject: onBase, code: 1, outcome: &run.Outcome{RunID: "r1", KeptCopy: file, Record: &engine.Record{
-				Checks: []engine.Result{{Command: runlog.Check("unit"), State: engine.Unverified}}, Changed: []string{"x"}, ChangedBefore: true, Started: at, Duration: 61500 * time.Millisecond,
+				Checks: []engine.Result{{Command: runlog.Check("unit"), State: engine.Unverified}}, Changed: []cleancopy.Change{{Path: "x", Kind: cleancopy.OtherTarget}}, ChangedBefore: true, Started: at, Duration: 61500 * time.Millisecond,
 			}}},
 			`{"version":1,"womm_version":"` + currentVersion() + `","result":"failed","exit_code":1,` + noError + `"run_id":"r1",` + times + exact +
 				`"commands":[{"name":"unit","kind":"check","advisory":false,"state":"unverified","exit_code":null,"signal":null,"signal_name":null,"blocked_by":null,"error":null,"started":null,"duration_ms":null,"has_log":false}],` +
-				strings.NewReplacer(`"changes":[]`, `"changes":[{"path":null,"change":"other","when":"before_checks","text":"x"}]`, `"warnings":[]`, `"warnings":["Kept what is now in the place of the clean copy, a file: `+file+later+`\nIf something moved the clean copy, womm does not remove it where it is now"]`).Replace(nothing),
+				strings.NewReplacer(`"changes":[]`, `"changes":[{"path":"x","path_base64":null,"change":"other_target","when":"before_checks","text":"\"x\" leads somewhere else"}]`, `"warnings":[]`, `"warnings":["Kept what is now in the place of the clean copy, a file: `+file+later+`\nIf something moved the clean copy, womm does not remove it where it is now"]`).Replace(nothing),
 		},
 		"copy replaced": {
-			finished{subject: onBase, code: 1, outcome: &run.Outcome{RunID: "r1", KeptCopy: folder, Record: &engine.Record{Changed: []string{lostCopy}, Started: at, Duration: 61500 * time.Millisecond}}},
-			`{"version":1,"womm_version":"` + currentVersion() + `","result":"failed","exit_code":1,` + noError + `"run_id":"r1",` + times + exact + `"commands":[],` + strings.NewReplacer(`"changes":[]`, `"changes":[{"path":null,"change":"removed_or_replaced","when":"during_checks","text":"`+lostCopy+`"}]`, `"warnings":[]`, `"warnings":["Kept what is now in the place of the clean copy, a folder: `+folder+later+`"]`).Replace(nothing),
+			finished{subject: onBase, code: 1, outcome: &run.Outcome{RunID: "r1", KeptCopy: folder, Record: &engine.Record{Changed: lostCopy, Started: at, Duration: 61500 * time.Millisecond}}},
+			`{"version":1,"womm_version":"` + currentVersion() + `","result":"failed","exit_code":1,` + noError + `"run_id":"r1",` + times + exact + `"commands":[],` + strings.NewReplacer(`"changes":[]`, `"changes":[{"path":null,"path_base64":null,"change":"removed_or_replaced","when":"during_checks","text":"`+lostCopy[0].String()+`"}]`, `"warnings":[]`, `"warnings":["Kept what is now in the place of the clean copy, a folder: `+folder+later+`"]`).Replace(nothing),
 		},
 		"copy moved": {
 			finished{subject: onBase, code: 1, outcome: &run.Outcome{RunID: "r1", KeptCopy: folder + "/gone", Record: &engine.Record{Started: at, Duration: 61500 * time.Millisecond}}},
@@ -348,7 +352,7 @@ func TestScriptIsStopped(t *testing.T) {
 	}
 }
 
-// The words depend on the text of internal/cleancopy, so this asks for the real one.
+// This asks for the answers of a real comparison.
 func TestChanges(t *testing.T) {
 	t.Parallel()
 
@@ -396,22 +400,79 @@ ln -sfn elsewhere link; echo x > .git/HEAD; for i in 1 2 3 4 5; do rm "z$i"; don
 	}
 }
 
-func TestChangeWords(t *testing.T) {
+// The summary and the object have to say the same, and both are read by people or
+// scripts that know these words.
+func TestChangesOfEachKind(t *testing.T) {
 	t.Parallel()
 
-	for line, want := range map[string]string{
-		`"x" changed while womm read it`:                                   "changing",
-		`"x" can no longer be read: permission denied`:                     "unreadable",
-		"the clean copy itself can no longer be opened: permission denied": "unreadable",
-		`"x" is odd`: "other",
+	long := strings.Repeat("d/", 2499) + "ab"
+
+	for _, tt := range []struct {
+		change cleancopy.Change
+		// path and bytes are what the object has, and empty for null.
+		path, bytes, text string
+	}{
+		{cleancopy.Change{Path: "x", Kind: cleancopy.Missing}, "x", "", `"x" is missing`},
+		{cleancopy.Change{Path: "x", Kind: cleancopy.OtherContent}, "x", "", `"x" has other content`},
+		{cleancopy.Change{Path: "x", Kind: cleancopy.NowExecutable}, "x", "", `"x" is now a program`},
+		{cleancopy.Change{Path: "x", Kind: cleancopy.NotExecutable}, "x", "", `"x" is no longer a program`},
+		{cleancopy.Change{Path: "x", Kind: cleancopy.OtherKind, Detail: "a program"}, "x", "", `"x" is now a program`},
+		{cleancopy.Change{Path: "x", Kind: cleancopy.OtherTarget}, "x", "", `"x" leads somewhere else`},
+		{cleancopy.Change{Path: "x", Kind: cleancopy.Changing}, "x", "", `"x" changed while womm read it`},
+		{cleancopy.Change{Path: "x", Kind: cleancopy.Unreadable, Detail: "permission denied"}, "x", "", `"x" can no longer be read: permission denied`},
+		{cleancopy.Change{Path: ".git/HEAD", Kind: cleancopy.OtherCommit}, ".git/HEAD", "", `".git/HEAD" no longer names the commit that womm tests, so a git command has moved it`},
+		{cleancopy.Change{Kind: cleancopy.RemovedOrReplaced}, "", "", "the clean copy itself was removed or replaced"},
+		{cleancopy.Change{Kind: cleancopy.Unreadable, Detail: "permission denied"}, "", "", "the clean copy itself can no longer be opened: permission denied"},
+		{cleancopy.Change{Path: "a \"b\"\n\u2028\x1b", Kind: cleancopy.Missing}, "a \"b\"\n\u2028\x1b", "", `"a \"b\"\n\u2028\x1b" is missing`},
+		{cleancopy.Change{Path: "and 3 more", Kind: cleancopy.Missing}, "and 3 more", "", `"and 3 more" is missing`},
+		{cleancopy.Change{Path: long, Kind: cleancopy.Missing}, long, "", `"` + long[:100] + "..." + long[len(long)-100:] + `" is missing`},
+		{cleancopy.Change{Path: "\xff>\xfe", Kind: cleancopy.Missing}, "", "/z7+", `"\xff>\xfe" is missing`},
+		// Somebody can name a file with the very character that JSON would put there.
+		{cleancopy.Change{Path: "\ufffd", Kind: cleancopy.Missing}, "\ufffd", "", "\"\ufffd\" is missing"},
 	} {
+		var (
+			made, read object
+			out        strings.Builder
+		)
+
+		made.addChanges("w", []cleancopy.Change{tt.change})
+
+		if err := errors.Join(made.print(&out), json.Unmarshal([]byte(out.String()), &read)); err != nil {
+			t.Fatal(err)
+		}
+
+		want := change{Path: orNull(tt.path), PathBase64: orNull(tt.bytes), Change: string(tt.change.Kind), When: "w", Text: tt.text}
+		if !reflect.DeepEqual(read.Changes, []change{want}) || read.ChangesOmitted != 0 {
+			t.Errorf("%+v: %s", tt.change, out.String())
+		}
+
+		if got := indented([]cleancopy.Change{tt.change}); got != tt.text {
+			t.Errorf("the summary has %q, want %q", got, tt.text)
+		}
+	}
+}
+
+func TestManyChanges(t *testing.T) {
+	t.Parallel()
+
+	var changes []cleancopy.Change
+
+	for count := range 13 {
 		var made object
 
-		made.addChanges("", []string{line})
+		// Both comparisons of a run are counted together.
+		made.addChanges("during_checks", changes)
+		made.addChanges("after_checks", changes)
 
-		if made.Changes[0].Change != want || (made.Changes[0].Path == nil) != (line[0] != '"') {
-			t.Errorf("%s: %+v, want %q", line, made.Changes[0], want)
+		if omitted := 2 * max(0, count-10); made.ChangesOmitted != omitted || len(made.Changes) != 2*count-omitted {
+			t.Errorf("%d changes: %d in the object and %d omitted", count, len(made.Changes), made.ChangesOmitted)
 		}
+
+		if got := indented(changes); strings.HasSuffix(got, fmt.Sprintf("\n  and %d more", count-10)) != (count > 10) {
+			t.Errorf("%d changes: %q", count, got)
+		}
+
+		changes = append(changes, cleancopy.Change{Path: strconv.Itoa(count), Kind: cleancopy.Missing})
 	}
 }
 
