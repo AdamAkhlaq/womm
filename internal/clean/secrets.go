@@ -29,6 +29,11 @@ var (
 	// brokenEnd is a comment after a character of several bytes: go-envparse then
 	// drops the last of these bytes.
 	brokenEnd = regexp.MustCompile(`[^\x00-\x7f]["']?[ \t]*#`)
+	// noValue is a name with only blanks after its =, for which Node takes the start
+	// of the next line that is not empty.
+	noValue = regexp.MustCompile(`=[ \t]+$`)
+	// braces are what bash replaces by several words.
+	braces    = regexp.MustCompile(`\{.*(,|\.\.)`)
 	mixedCase = regexp.MustCompile(`[a-z].*[A-Z]|[A-Z].*[a-z]`)
 )
 
@@ -78,6 +83,7 @@ func (s *secrets) addFile(content string) bool {
 
 		all := rest
 		line, rest, _ = strings.Cut(rest, "\n")
+		blanks := noValue.MatchString(line)
 		line = strings.Trim(line, " \t")
 
 		if line == "" {
@@ -95,7 +101,7 @@ func (s *secrets) addFile(content string) bool {
 		}
 
 		found := pair.FindStringSubmatch(line)
-		if found == nil || brokenEnd.MatchString(line) {
+		if found == nil || blanks || brokenEnd.MatchString(line) {
 			return false
 		}
 
@@ -110,6 +116,13 @@ func (s *secrets) addFile(content string) bool {
 		case value[0] == '"', value[0] == '\'':
 			if value, rest, ok = unquote(all[strings.IndexAny(all, `"'`):]); ok {
 				s.add(name, value)
+				// Some loaders also take off quotes inside the quotes.
+				s.add(name, strings.Trim(value, `"'`))
+
+				// Java takes every line for a name and a value.
+				if strings.Contains(value, "\n") {
+					s.addLines(name, value)
+				}
 			}
 		default:
 			if ok = isPlain(value); ok {
@@ -144,10 +157,11 @@ func unquote(text string) (value, rest string, ok bool) {
 		return "", "", false
 	}
 
-	// A quote that nobody closed must not hide the next KEY=value line.
+	// A quote that nobody closed must not hide the next KEY=value line, and some
+	// loaders take every line for one.
 	for i, line := range strings.Split(value, "\n") {
-		found := pair.FindStringSubmatch(strings.TrimLeft(line, " \t"))
-		if i > 0 && found != nil && strings.Trim(found[2], "= \t") != "" {
+		_, assigned, _ := strings.Cut(line, "=")
+		if i > 0 && strings.Trim(assigned, "= \t") != "" {
 			return "", "", false
 		}
 	}
@@ -160,7 +174,7 @@ func unquote(text string) (value, rest string, ok bool) {
 func isPlain(value string) bool {
 	beforeComment, _, _ := strings.Cut(strings.ReplaceAll(value, "\t#", " #"), " #")
 
-	return !strings.ContainsAny(value, "\\$`") && !strings.ContainsAny(beforeComment, `"'`) &&
+	return !strings.ContainsAny(value, "\\$`") && !braces.MatchString(beforeComment) && !strings.ContainsAny(beforeComment, `"'`) &&
 		len(hashes(value)) <= mostHashes
 }
 
@@ -178,7 +192,7 @@ func hashes(value string) []int {
 	return starts
 }
 
-// addLines adds what looks like a value in a file that is not KEY=value lines.
+// addLines adds what looks like a value in text that is not KEY=value lines.
 func (s *secrets) addLines(name, content string) {
 	if len(content) > longestUnreadable {
 		return
@@ -222,7 +236,7 @@ func (s *secrets) add(name, value string) {
 		s.addText(name, strings.TrimSpace(line))
 	}
 
-	for part := range strings.SplitSeq(value, ";") {
+	for part := range strings.FieldsFuncSeq(value, isSeparator) {
 		s.addText(name, strings.TrimSpace(part))
 
 		if _, assigned, ok := strings.Cut(part, "="); ok {
@@ -250,6 +264,12 @@ func (s *secrets) add(name, value string) {
 			}
 		}
 	}
+}
+
+// isSeparator reports whether a character can end a part of a value: in a connection
+// string, in the query of an address, or for a shell.
+func isSeparator(char rune) bool {
+	return strings.ContainsRune(";&|<>()\n", char)
 }
 
 func (s *secrets) addText(name, value string) {

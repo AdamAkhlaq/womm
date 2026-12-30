@@ -50,6 +50,7 @@ func TestVariables(t *testing.T) {
 		"characters that are not shown": {"hun\u200bter2-\x01Zq9x\r", []string{value}},
 		"blanks around it":              {"  " + value + " ", []string{"  " + value + " ", value}},
 		"several lines":                 {"first line\r\n  second line\nthird", []string{"first line\n  second line\nthird", "first line", "second line"}},
+		"line with a semicolon":         {"x\n  ab;cdefgh\ny", []string{"ab;cdefgh"}},
 		"token in an address":           {"https://" + value + "@example.com", []string{value}},
 		"user and password": {address, []string{
 			address, "admin%40home", "admin@home", "p%40ss@word1", "p@ss@word1",
@@ -115,6 +116,19 @@ func TestCopyFiles(t *testing.T) {
 		"Docker keeps the comment":          {"KEY=pass #1word", []string{"pass #1word"}},
 		"shell ends at a blank":             {"KEY=" + value + "#a x", []string{value + "#a x", value + "#a"}},
 		"shell ends at a tab":               {"KEY=" + value + "\tx", []string{value}},
+		"shell writes to a file":            {"KEY=" + value + ">ab", []string{value}},
+		"shell adds to a file":              {"KEY=" + value + ">>ab", []string{value}},
+		"shell writes to a stream":          {"KEY=" + value + ">&2", []string{value}},
+		"shell reads a file":                {"KEY=" + value + "<ab", []string{value}},
+		"shell starts a pipe":               {"KEY=" + value + "|ab", []string{value}},
+		"shell reads after an and":          {"KEY=https://h.example/?v=1&token=" + value, []string{value}},
+		"shell reads the query":             {"KEY=postgres://u:p@h/d?sslmode=require&password=" + value, []string{value}},
+		"shell reads brackets":              {"KEY=(" + value + ")", []string{value}},
+		"part with line breaks":             {`KEY="a;b=1\nPassword=` + value + `"`, []string{value}},
+		"django-environ, double quotes":     {`KEY='"` + value + `"'`, []string{value}},
+		"Java takes lines apart":            {"KEY=\"a\nb: " + value + "\"", []string{value}},
+		"braces that bash leaves":           {"KEY=" + value + "{ab}c # {d,e}", []string{value + "{ab}c"}},
+		"no value and no blank":             {"A=\r\nB= # x\nKEY=\"" + value + "#x\"", []string{value + "#x"}},
 		"shell ends at a semicolon":         {"KEY=" + value + "; export KEY", []string{value}},
 		"shell reads what is after a blank": {"export KEY= 'B=" + value + "'", []string{value}},
 		"no-break space, then hash":         {"KEY=\u00a0hunter2\t#x", []string{"\u00a0hunter2"}},
@@ -138,39 +152,48 @@ func TestUnreadableCopyFiles(t *testing.T) {
 	t.Parallel()
 
 	contents := map[string]string{
-		"a bare token":            value + "\n",
-		"a name alone":            "KEY\nA=" + value,
-		"a name with a blank":     "MY KEY=" + value,
-		"JSON":                    "{\n  \"key\": \"" + value + "\",\n}",
-		"YAML":                    "key: " + value,
-		"base64":                  "aHVudGVyMi1acTl4eHh4eA==",
-		"base64 with one":         "aHVudGVyMi1acTl4eHh4eHg=\n",
-		"base64, capital last":    "abcdefghijklmnO=",
-		"base64, capital first":   "Abcdefghijklmno=",
-		"npm":                     "//registry.npmjs.org/:_authToken=" + value,
-		"section":                 "[default]\nkey = " + value,
-		"quote not closed":        "KEY=\"" + value + "\nB=2",
-		"quote never closed":      "KEY='" + value + `\`,
-		"quote closed too late":   "KEY=\"a\nB=" + value + "\"",
-		"text after the quote":    `KEY="a"` + value,
-		"word after the quote":    `KEY="a" ` + value,
-		"hash after the quote":    `KEY="a"#` + value,
-		"quote inside":            `KEY=it's-` + value,
-		"quotes inside":           `KEY=ab"` + value + `"`,
-		"quote over two lines":    "KEY=ab'cd\nef=gh'",
-		"command in back quotes":  "KEY=" + value + "`id`",
-		"back quote in quotes":    "KEY='" + value + "`'",
-		"accent, then a comment":  "KEY=" + value + "é # x",
-		"accent, quote, comment":  `KEY="` + value + `é"	# x`,
-		"many hashes":             "KEY=" + strings.Repeat("a#", mostHashes+1),
-		"control character":       "KEY=" + value + "\x00",
-		"direction character":     "KEY=" + value + "\u202e",
-		"line separator":          "KEY=" + value + "\u2028",
-		"paragraph separator":     "KEY=" + value + "\u2029",
-		"lone carriage return":    "A=1\rKEY=" + value,
-		"not valid UTF-8":         "KEY=" + value + "\xff",
-		"two bytes per character": "\xff\xfeK\x00E\x00Y\x00=\x001\x00",
-		"comment after the mark":  "\ufeff\n # KEY=" + value,
+		"a bare token":                  value + "\n",
+		"a name alone":                  "KEY\nA=" + value,
+		"a name with a blank":           "MY KEY=" + value,
+		"JSON":                          "{\n  \"key\": \"" + value + "\",\n}",
+		"YAML":                          "key: " + value,
+		"base64":                        "aHVudGVyMi1acTl4eHh4eA==",
+		"base64 with one":               "aHVudGVyMi1acTl4eHh4eHg=\n",
+		"base64, capital last":          "abcdefghijklmnO=",
+		"base64, capital first":         "Abcdefghijklmno=",
+		"npm":                           "//registry.npmjs.org/:_authToken=" + value,
+		"section":                       "[default]\nkey = " + value,
+		"Docker, two lines in quotes":   "KEY=\"a\n1x=long12345\n2x=longsecret2\"",
+		"bash, words in braces":         "export KEY=hunter2{Zq9x,abcd}ef",
+		"bash, range in braces":         "export KEY=hunter2{1..3}ef",
+		"Node, blank for a value":       "KEY= \nB=\"hunter2-long#Zq9x\"",
+		"Node, single quotes":           "KEY= \nB='hunter2-long#Zq9x'",
+		"Node, tab for a value":         "KEY=\t\nB=\"hunter2-long#Zq9x\"",
+		"Node, blank and Windows lines": "KEY= \r\nB=\"hunter2-long#Zq9x\"\r\n",
+		"Node, blank and empty lines":   "KEY= \n\n\nB=\"hunter2-long#Zq9x\"",
+		"Node, blank before export":     "KEY= \nexport B=\"hunter2-long#Zq9x\"",
+		"quote not closed":              "KEY=\"" + value + "\nB=2",
+		"quote never closed":            "KEY='" + value + `\`,
+		"quote closed too late":         "KEY=\"a\nB=" + value + "\"",
+		"text after the quote":          `KEY="a"` + value,
+		"word after the quote":          `KEY="a" ` + value,
+		"hash after the quote":          `KEY="a"#` + value,
+		"quote inside":                  `KEY=it's-` + value,
+		"quotes inside":                 `KEY=ab"` + value + `"`,
+		"quote over two lines":          "KEY=ab'cd\nef=gh'",
+		"command in back quotes":        "KEY=" + value + "`id`",
+		"back quote in quotes":          "KEY='" + value + "`'",
+		"accent, then a comment":        "KEY=" + value + "é # x",
+		"accent, quote, comment":        `KEY="` + value + `é"	# x`,
+		"many hashes":                   "KEY=" + strings.Repeat("a#", mostHashes+1),
+		"control character":             "KEY=" + value + "\x00",
+		"direction character":           "KEY=" + value + "\u202e",
+		"line separator":                "KEY=" + value + "\u2028",
+		"paragraph separator":           "KEY=" + value + "\u2029",
+		"lone carriage return":          "A=1\rKEY=" + value,
+		"not valid UTF-8":               "KEY=" + value + "\xff",
+		"two bytes per character":       "\xff\xfeK\x00E\x00Y\x00=\x001\x00",
+		"comment after the mark":        "\ufeff\n # KEY=" + value,
 	}
 	// What a dollar sign or a backslash does depends on the loader, on the quotes
 	// and on what follows.
@@ -242,6 +265,16 @@ func TestNameOfASharedValue(t *testing.T) {
 				t.Fatalf("there are %d secrets, want 1", len(cleaner.secrets))
 			}
 		}
+	}
+}
+
+// What follows a colon is not a value of its own if there is only one line.
+func TestTextWithAColon(t *testing.T) {
+	t.Parallel()
+
+	cleaner, _ := New(Private{CopyFiles: map[string][]byte{"a": []byte(`KEY="note: ordinary"`)}})
+	if len(cleaner.secrets) != 1 {
+		t.Errorf("the secrets are %q, want only the whole value", wants(cleaner))
 	}
 }
 
