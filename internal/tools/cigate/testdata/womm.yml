@@ -1,0 +1,33 @@
+# What womm.yml has to hold. The tests in this folder compare the two, so that no check is
+# weakened without a reviewer seeing it. Whoever changes or adds a command there does it
+# here too. Left out is what may change alone: time limits, needs, uses_git, and the files
+# and cache of setup.
+version: 1
+
+env:
+  set:
+    GOENV: "off"
+
+versions:
+  - go version
+  - golangci-lint version
+  - git --version
+
+setup:
+  run: go mod download
+
+checks:
+  - name: tidy
+    run: go mod tidy -diff
+    files: [go.mod, go.sum, "**/*.go"]
+
+  - name: build
+    run: go build ./...
+    files: [go.mod, go.sum, "**/*.go"]
+
+  - name: lint
+    run: golangci-lint run
+    files: [go.mod, go.sum, "**/*.go", .golangci.yml]
+
+  - name: test
+    run: go test -race -shuffle=on -timeout 7m ./...
