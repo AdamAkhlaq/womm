@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"runtime"
+	"slices"
 
 	"github.com/AdamAkhlaq/womm/internal/config"
 	"github.com/AdamAkhlaq/womm/internal/copyfiles"
@@ -65,8 +66,26 @@ func (s *Subject) setupFiles(all []git.TreeEntry) (fingerprint.Files, error) {
 	return files, nil
 }
 
-// setupInput puts together what the setup fingerprint covers. The versions are the
-// results of the versions commands, which have all passed.
+// withContent returns the files with the kind of each in the clean copy and the hash of
+// what it holds there, as Copy.Written tells them. Each copy needs its own, because git
+// can convert a file in another way in the next one.
+func withContent(files fingerprint.Files, written func(path string) (kind, hash string, known bool)) (fingerprint.Files, error) {
+	files = slices.Clone(files)
+
+	for i := range files {
+		var known bool
+
+		if files[i].Kind, files[i].Written, known = written(files[i].Path); !known {
+			return nil, fmt.Errorf("womm does not know what its clean copy holds at %q, which `setup.files` selects. This is a fault in womm, so please report it at https://github.com/AdamAkhlaq/womm/issues", files[i].Path)
+		}
+	}
+
+	return files, nil
+}
+
+// setupInput puts together what the setup fingerprint covers. The files are those of
+// withContent, and the versions are the results of the versions commands, which have all
+// passed.
 func setupInput(settings *config.Config, files fingerprint.Files, versions []engine.Result, env *runenv.Environment, copied []copiedFile) (*fingerprint.SetupInput, error) {
 	if len(versions) != len(settings.Versions) {
 		return nil, fmt.Errorf("womm has the output of %d `versions` commands, and womm.yml has %d. This is a fault in womm, so please report it at https://github.com/AdamAkhlaq/womm/issues", len(versions), len(settings.Versions))
