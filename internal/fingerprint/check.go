@@ -59,7 +59,7 @@ type CheckSetup struct {
 	none bool
 }
 
-// WithSetup is for a project with a setup, which comes from OfSetup.
+// WithSetup is for a project with a setup, which comes from OfSetup and is never nil.
 func WithSetup(setup *Setup) CheckSetup { return CheckSetup{made: setup.Fingerprint} }
 
 // NoSetup is for a project whose womm.yml has no setup.
