@@ -3,9 +3,11 @@ package cleancopy
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"hash"
+	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -26,12 +28,13 @@ const (
 // there. Changes looks at the files of the commit, and the two together say whether a
 // later command that asks git gets the same answers. No entry means that the index
 // has the files of the commit and no others, without a mark on any, that HEAD names
-// the commit, that there is no branch, tag, stash or other reference, and that
-// nothing else in .git by which git answers was added, changed or removed.
+// the commit, that there is no branch, tag, stash or other reference, whatever its
+// name, and that nothing else in .git by which git answers was added, changed or
+// removed.
 //
 // It takes no notice of what git may write without another answer: the index and its
 // times when the entries are the same, objects, packed references when there are none,
-// and the files of Git LFS.
+// and the files of Git LFS. The decision note has the whole list and its limits.
 //
 // An entry has a path in .git, or for OtherIndexEntry and IndexMark that of the
 // commit. A reference is at the path that it has as a file of its own, also if git
@@ -42,7 +45,8 @@ const (
 // What womm itself writes into .git after Create is a change too, except for what
 // KeepExclude knows of.
 //
-// It takes no lock, writes nothing, and runs no hook or filter. An error means that
+// It takes no lock, writes nothing, and runs no hook or filter. Only git renews the
+// time of a shared index if core.splitIndex is on. An error means that
 // womm could not find out. If the context has ended, it wraps the cause, and
 // git.ErrStopped or git.ErrStillRunning if git returned that.
 func (c *Copy) GitChanges(ctx context.Context) ([]Change, error) {
@@ -193,7 +197,7 @@ func (c *Copy) addedToGit(ctx context.Context, top *os.Root, differences map[str
 			for _, reference := range packedRefs(content) {
 				differences[reference] = Change{Kind: Added}
 			}
-		case mayDiffer(name, mode):
+		case mayDiffer(name, mode) && !mode.IsRegular():
 			differences[name] = Change{Kind: OtherKind, Detail: kindOf(mode)}
 		default:
 			differences[name] = Change{Kind: Added}
@@ -216,7 +220,8 @@ func sameLog(content []byte, commit string) bool {
 	return len(content) == 0 || bytes.HasPrefix(content, []byte(start)) && bytes.Count(content, []byte("\n")) == 1
 }
 
-// lookInGit lists what is in .git, but for the files and folders that may differ.
+// lookInGit lists what is in .git, but for the files and folders that may differ. Such
+// a file is listed too if it is a reference.
 func lookInGit(ctx context.Context, top *os.Root) (map[string]fs.FileMode, error) {
 	info, err := look(top, gitFolder)
 	if err != nil {
@@ -227,7 +232,20 @@ func lookInGit(ctx context.Context, top *os.Root) (map[string]fs.FileMode, error
 
 	err = walk(ctx, top, gitFolder, info, maxEntries, maxDepth, func(name string, info fs.FileInfo) (enter bool, err error) {
 		mode := info.Mode().Type()
-		if !mayDiffer(name, mode) || !mode.IsDir() && !mode.IsRegular() {
+		counts := !mayDiffer(name, mode) || !mode.IsDir() && !mode.IsRegular()
+
+		if !counts && mode.IsRegular() {
+			// A folder can have very many of them.
+			if ctx.Err() != nil {
+				return false, context.Cause(ctx)
+			}
+
+			if counts, err = isReference(top, name, info); err != nil {
+				return false, err
+			}
+		}
+
+		if counts {
 			found[name] = mode
 		}
 
@@ -237,10 +255,74 @@ func lookInGit(ctx context.Context, top *os.Root) (map[string]fs.FileMode, error
 	return found, err
 }
 
-// mayDiffer says whether git gives the same answers whatever is in this file, or
-// whether this folder is there. The index is one of them because git itself is asked
-// about it. Everything that womm does not know is not: git takes nearly any file in
-// .git for a reference if somebody names it.
+// isReference says whether git can take a file for a reference, wherever in .git it is:
+// `git update-ref lfs/x HEAD` makes one. Git reads one that begins with "ref:" or with
+// the name of an object and then ends or has a space. This accepts more.
+func isReference(top *os.Root, name string, seen fs.FileInfo) (bool, error) {
+	const shortest = 40
+
+	file, _, err := openNow(top.OpenFile, name, seen)
+	if err == nil {
+		defer func() { _ = file.Close() }()
+
+		start := make([]byte, shortest)
+
+		var read int
+		if read, err = io.ReadFull(file, start); errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			err = nil
+		}
+
+		if err == nil {
+			_, notHex := hex.DecodeString(string(start))
+
+			return bytes.HasPrefix(start[:read], []byte("ref:")) || notHex == nil && !isChain(top, name), nil
+		}
+	}
+
+	// Whoever may not read a file gets no answer from it, and neither does git.
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) {
+		return false, nil
+	}
+
+	if errors.Is(err, errReplaced) {
+		return false, fmt.Errorf("%q: %w", shorten(name), ErrAltered)
+	}
+
+	return false, fmt.Errorf("womm could not read %q in its clean copy: %w. Try again", shorten(name), reason(err))
+}
+
+// isChain says whether this is one of the two files in which git lists others of its
+// own by their hashes, and the last of them is there.
+func isChain(top *os.Root, name string) bool {
+	var before, after string
+
+	switch folder, _ := path.Split(name); name {
+	case ".git/objects/info/commit-graphs/commit-graph-chain":
+		before, after = folder+"graph-", ".graph"
+	case ".git/objects/pack/multi-pack-index.d/multi-pack-index-chain":
+		before, after = folder+"multi-pack-index-", ".midx"
+	default:
+		return false
+	}
+
+	content, err := readRegular(top.OpenFile, name, nil, maxFile)
+	if err != nil {
+		return false
+	}
+
+	lines := strings.Fields(string(content))
+	if len(lines) == 0 {
+		return false
+	}
+
+	info, err := top.Lstat(before + lines[len(lines)-1] + after)
+
+	return err == nil && info.Mode().IsRegular()
+}
+
+// mayDiffer says whether git gives the same answers whatever is in this file, unless
+// it is a reference, or whether this folder is there. The index is one of them because
+// git itself is asked about it. Everything that womm does not know is not.
 func mayDiffer(name string, mode fs.FileMode) bool {
 	name = strings.TrimPrefix(name, gitFolder+"/")
 
@@ -279,46 +361,74 @@ func packedRefs(content []byte) []string {
 	return names
 }
 
+// differencesInIndex makes sure of three things: the index has the paths of the commit
+// and no others, each has the mode and the object of the commit and is in no conflict,
+// and no entry has a mark.
 func (c *Copy) differencesInIndex(ctx context.Context, differences map[string]Change) error {
-	// Without the first option the project's .gitmodules can hide a submodule. The
-	// second is for `git add --intent-to-add`, which git leaves out of a commit.
-	other, err := c.repository.Run(ctx, &git.Command{Args: []string{"diff-index", "--cached", "--ignore-submodules=none", "--ita-invisible-in-index", "--name-only", "-z", c.commit, "--"}})
+	entries, err := c.repository.Run(ctx, &git.Command{Args: []string{"ls-files", "--stage", "-v", "-z"}})
 	if err != nil {
 		return cannotReadIndex(err)
 	}
 
-	for name := range strings.SplitSeq(strings.TrimSuffix(string(other), "\x00"), "\x00") {
+	left := make(map[string]string, len(c.entries))
+	for _, entry := range c.entries {
+		left[entry.Path] = entry.Mode + " " + entry.Hash + " 0"
+	}
+
+	var marked, assumed []string
+
+	for entry := range strings.SplitSeq(strings.TrimSuffix(string(entries), "\x00"), "\x00") {
+		if entry == "" {
+			continue // The index is empty.
+		}
+
+		facts, name, _ := strings.Cut(entry, "\t")
+		mark, facts, _ := strings.Cut(facts, " ")
+
+		switch {
+		case left[name] != facts:
+			differences[name] = Change{Kind: OtherIndexEntry}
+		case mark == "h":
+			assumed = append(assumed, name)
+		case mark != "H":
+			marked = append(marked, name)
+		}
+
+		delete(left, name)
+	}
+
+	for name := range left {
+		differences[name] = Change{Kind: OtherIndexEntry}
+	}
+
+	// That does not show the mark of `git add --intent-to-add`, with which git leaves
+	// the path out of a commit. This takes such a path for a missing one. It is for that
+	// alone, because the project's .gitmodules can hide a submodule from it.
+	missing, err := c.repository.Run(ctx, &git.Command{Args: []string{"diff-index", "--cached", "--ita-invisible-in-index", "--name-only", "-z", c.commit, "--"}})
+	if err != nil {
+		return cannotReadIndex(err)
+	}
+
+	for name := range strings.SplitSeq(string(missing), "\x00") {
 		if name != "" {
 			differences[name] = Change{Kind: OtherIndexEntry}
 		}
 	}
 
-	entries, err := c.repository.Run(ctx, &git.Command{Args: []string{"ls-files", "-v", "-z"}})
-	if err != nil {
-		return cannotReadIndex(err)
-	}
+	if len(assumed) > 0 {
+		// With this setting git itself assumes every file that it writes to be unchanged.
+		usual, err := isOn(ctx, c.repository, "--default=false", "core.ignoreStat")
+		if err != nil {
+			return cannotReadIndex(err)
+		}
 
-	marked := make(map[string]string)
-
-	for entry := range strings.SplitSeq(strings.TrimSuffix(string(entries), "\x00"), "\x00") {
-		mark, name, _ := strings.Cut(entry, " ")
-		if _, known := differences[name]; !known && name != "" && mark != "H" {
-			marked[name] = mark
+		if !usual {
+			marked = append(marked, assumed...)
 		}
 	}
 
-	if len(marked) == 0 {
-		return nil
-	}
-
-	// With this setting git itself assumes every file that it writes to be unchanged.
-	usual, err := isOn(ctx, c.repository, "--default=false", "core.ignoreStat")
-	if err != nil {
-		return cannotReadIndex(err)
-	}
-
-	for name, mark := range marked {
-		if mark != "h" || !usual {
+	for _, name := range marked {
+		if _, known := differences[name]; !known {
 			differences[name] = Change{Kind: IndexMark}
 		}
 	}

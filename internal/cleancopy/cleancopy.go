@@ -39,6 +39,7 @@ type Copy struct {
 	// ownGit holds what is in .git, as GitChanges needs it.
 	ownGit     map[string]state
 	commit     string
+	entries    []git.TreeEntry
 	repository *git.Repository
 	// top is that folder too. It stays open until Remove succeeds, so that the disk
 	// cannot give its number to another one.

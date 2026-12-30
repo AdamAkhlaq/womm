@@ -259,7 +259,9 @@ func (s *Source) fill(ctx context.Context, commit string, entries []git.TreeEntr
 		return err
 	}
 
-	folder.commit, folder.repository = commit, repository
+	folder.reached("content compared")
+
+	folder.commit, folder.entries, folder.repository = commit, entries, repository
 
 	if err := folder.keepGit(ctx, top); err != nil {
 		return folder.cannotMake(err)
