@@ -149,8 +149,13 @@ func (s *Source) read(ctx context.Context, tested snapshot.Snapshot) ([]git.Tree
 	}
 
 	for _, entry := range entries {
+		depth := strings.Count(entry.Path, "/")
+		if entry.Type == git.TypeCommit {
+			depth++
+		}
+
 		// womm could not remove such a copy again.
-		if strings.Count(entry.Path, "/") >= maxDepth {
+		if depth >= maxDepth {
 			return nil, fmt.Errorf("%q is in the commit, inside %d folders or more, and womm's clean copy can hold no path that deep. Move it to a folder further up, commit that and try again", shorten(entry.Path), maxDepth)
 		}
 	}
@@ -176,7 +181,8 @@ func (s *Source) fill(ctx context.Context, commit string, entries []git.TreeEntr
 	if err != nil {
 		return folder.cannotMake(err)
 	}
-	defer func() { _ = top.Close() }()
+
+	folder.top = top
 
 	if folder.made, err = top.Stat("."); err != nil {
 		return folder.cannotMake(err)
@@ -207,7 +213,7 @@ func (s *Source) fill(ctx context.Context, commit string, entries []git.TreeEntr
 
 	// Not `git checkout`, which can leave out a file whose object is missing and
 	// still succeed.
-	_, err = repository.Run(ctx, &git.Command{Args: []string{"read-tree", "-m", "-u", commit}})
+	_, err = repository.Run(ctx, &git.Command{Args: []string{"read-tree", "-m", "-u", commit}, Stderr: &folder.said})
 	if err != nil {
 		return s.explain(ctx, commit, err)
 	}

@@ -77,9 +77,7 @@ func (c *Copy) compare(ctx context.Context) (changed []string, err error) {
 	return bounded(changed), nil
 }
 
-// reopen opens the top folder, or says how it was lost. A disk can give the number
-// of a deleted folder to the next one. Then nothing is lost for reopen, and the
-// comparison of the files finds what the new one lacks.
+// reopen opens the top folder once more by its path, or says how it was lost.
 func (c *Copy) reopen() (top *os.Root, lost string, err error) {
 	if c.made == nil {
 		return nil, "", errors.New("womm does not know what its clean copy should hold. This is a mistake in womm. Please report it")
