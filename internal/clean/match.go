@@ -2,8 +2,12 @@ package clean
 
 import (
 	"cmp"
+	"html"
 	"slices"
+	"strconv"
+	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // text is output. A negative character is the mark of a secret that was replaced.
@@ -14,8 +18,13 @@ type region struct {
 	start, end, secret int
 }
 
-// place is a character of a text, and the one of a secret that has to be there.
+// place is a character of a secret.
 type place struct {
+	secret, want int
+}
+
+// step is a character of a text, and the one of a secret that has to be there.
+type step struct {
 	text, want int
 }
 
@@ -24,20 +33,33 @@ type place struct {
 type search struct {
 	text        text
 	steps, most int
-	// next holds where a secret may go on after the blanks from first to last, which
-	// are the last that were looked at. The line break counts as one.
+	// end is where only blanks and line breaks are left.
+	end int
+	// lines are the last ends of lines that were looked at, the newest first. A secret
+	// that is compared again and again can go from one to the next.
+	lines [4]lineEnd
+}
+
+// lineEnd says where a secret may go on after the blanks from first to last. The
+// line break counts as one.
+type lineEnd struct {
 	first, last int
-	next        []int
+	next        []reading
 }
 
 // Limits on the steps of a search. An ordinary log takes a few for a character.
 const (
 	leastSteps       = 100_000
-	stepsByCharacter = 50
+	stepsByCharacter = 100
 )
 
 func newSearch(output text) *search {
-	return &search{text: output, most: leastSteps + stepsByCharacter*len(output)}
+	end := len(output)
+	for end > 0 && unicode.IsSpace(output[end-1]) {
+		end--
+	}
+
+	return &search{text: output, most: leastSteps + stepsByCharacter*len(output), end: end}
 }
 
 // gaveUp reports whether the search took too long, so that secrets may be left.
@@ -49,20 +71,62 @@ func (s *search) gaveUp() bool {
 func (s *search) regions(cleaner *Cleaner) []region {
 	var found []region
 
+	// Up to there the text may go on with the rest of a secret.
+	afterCut := s.text.cutEnd(0)
+
+	// What a secret can start with at i.
+	var first []rune
+
 	for i, char := range s.text {
 		s.steps++
 		if s.gaveUp() {
 			return nil
 		}
 
-		for _, secret := range cleaner.starting[char] {
-			if end, ok := s.match(i, cleaner.secrets[secret].want); ok {
-				found = append(found, region{i, end, secret})
+		first = append(first[:0], char)
+		for _, reading := range s.text.decoded(i) {
+			first = append(first, reading.char)
+		}
+
+		found = append(found, s.regionsAt(i, first, cleaner.secrets, cleaner.starting)...)
+
+		if i >= afterCut && s.isCut(i) {
+			afterCut = s.text.cutEnd(i)
+		}
+
+		if i > afterCut {
+			continue
+		}
+
+		if invisible(char) {
+			afterCut = max(afterCut, s.text.sequenceEnd(i))
+		}
+
+		found = append(found, s.regionsAt(i, first, cleaner.secrets, cleaner.inside)...)
+	}
+
+	return merge(s.text.wholeCodes(found, cleaner.secrets))
+}
+
+// regionsAt returns the regions at i of secrets from those of their characters on
+// that are listed under one of the first ones.
+func (s *search) regionsAt(i int, first []rune, secrets []secret, places map[rune][]place) []region {
+	var found []region
+
+	for _, char := range first {
+		for _, place := range places[char] {
+			if s.gaveUp() {
+				return nil
+			}
+
+			want := secrets[place.secret].want
+			if end, ok := s.match(i, want, place.want, enough(want)); ok {
+				found = append(found, region{i, end, place.secret})
 			}
 		}
 	}
 
-	return merge(found)
+	return found
 }
 
 // merge puts regions that overlap together, so that no end of either is left. The
@@ -96,19 +160,63 @@ func merge(found []region) []region {
 	return merged
 }
 
-// match looks for want at i, and returns where it ends. It tries every way to skip
-// what may be skipped, because it cannot know which one is right: a sequence that
-// is broken off takes the first characters of what follows with it.
-func (s *search) match(i int, want []rune) (end int, ok bool) {
-	var seen map[place]bool
+// wholeCodes extends the regions in base64 to the whole text in it around them.
+func (t text) wholeCodes(found []region, secrets []secret) []region {
+	isBase64 := func(char rune) bool {
+		return char != '#' && isCode(char) || strings.ContainsRune("+/-_=", char)
+	}
 
-	for left := []place{{i, 0}}; len(left) > 0 && !s.gaveUp(); {
+	var last region
+
+	for i := range found {
+		if !secrets[found[i].secret].encoded {
+			continue
+		}
+
+		// Many regions may be in one such text.
+		if start := found[i].start; start >= last.end {
+			last = found[i]
+			for last.start > 0 && isBase64(t[last.start-1]) {
+				last.start--
+			}
+		}
+
+		last.end = max(last.end, found[i].end)
+		for last.end < len(t) && isBase64(t[last.end]) {
+			last.end++
+		}
+
+		found[i].start, found[i].end = last.start, last.end
+	}
+
+	return found
+}
+
+// enough returns how many characters of a secret are too many to show.
+func enough(want []rune) int {
+	return min(shortestSecret, (len(want)+1)/2)
+}
+
+// match looks for want from its character first on at i, and returns where it ends.
+// It also finds it without its end, if the text is cut after enough of it. It tries
+// every reading of the text, because it cannot know which one is right: a sequence
+// that is broken off takes the first characters of what follows with it.
+func (s *search) match(i int, want []rune, first, enough int) (end int, ok bool) {
+	var seen map[step]bool
+
+	cut := 0
+
+	for left := []step{{i, first}}; len(left) > 0 && !s.gaveUp(); {
 		at := left[len(left)-1]
 		left = left[:len(left)-1]
 
-		for ; ; at = (place{at.text + 1, at.want + 1}) {
+		for ; ; at = (step{at.text + 1, at.want + 1}) {
 			if at.want == len(want) {
 				return at.text, true
+			}
+
+			if at.want >= first+enough && s.isCut(at.text) {
+				cut = max(cut, at.text)
 			}
 
 			s.steps++
@@ -116,13 +224,15 @@ func (s *search) match(i int, want []rune) (end int, ok bool) {
 				break
 			}
 
-			if next := s.skip(at, want); len(next) > 0 {
+			if next := s.read(at, want); len(next) > 0 {
 				if seen == nil {
-					seen = map[place]bool{}
+					seen = map[step]bool{}
 				}
 
 				seen[at] = true
 				left = append(left, next...)
+
+				break
 			}
 
 			if s.text[at.text] != want[at.want] {
@@ -131,55 +241,133 @@ func (s *search) match(i int, want []rune) (end int, ok bool) {
 		}
 	}
 
-	return 0, false
+	return cut, cut > 0
 }
 
-// skip returns from where to go on if the text at a place is no part of the secret.
-func (s *search) skip(at place, want []rune) []place {
-	ends := s.skips(at.text)
-	next := make([]place, 0, len(ends))
+// read returns from where to go on after what the text at a place can stand for,
+// and nothing if that is only the character itself. The last is to be tried first.
+func (s *search) read(at step, want []rune) []step {
+	readings := append(s.skips(at.text), s.text.decoded(at.text)...)
+	if len(readings) == 0 {
+		return nil
+	}
 
-	for ; len(ends) > 0; at.want++ {
-		// This takes about as long as ten comparisons.
-		s.steps += 10 + len(ends)
+	next := make([]step, 0, len(readings)+1)
+	if s.text[at.text] == want[at.want] {
+		next = append(next, step{at.text + 1, at.want + 1})
+	}
 
-		for _, end := range ends {
-			next = append(next, place{end, at.want})
+	// A line is wrapped at a blank, which is then gone, a secret of several lines may
+	// be indented, and a sequence can move over a blank instead of printing it.
+	last := at.want
+	for last+1 < len(want) && unicode.IsSpace(want[last]) {
+		last++
+	}
+
+	// This takes about as long as ten comparisons.
+	s.steps += (10 + len(readings)) * (last - at.want + 1)
+
+	for _, reading := range readings {
+		if !invisible(reading.char) {
+			if reading.char == want[at.want] {
+				next = append(next, step{reading.end, at.want + 1})
+			}
+
+			continue
 		}
 
-		// A line is wrapped at a blank, which is then gone, a secret of several lines
-		// may be indented, and a sequence can move over a blank instead of printing it.
-		if !unicode.IsSpace(want[at.want]) || at.want+1 == len(want) {
-			break
+		for i := at.want; i <= last; i++ {
+			next = append(next, step{reading.end, i})
 		}
 	}
 
 	return next
 }
 
+// longestCode is how many characters an entity or an escaped character may have.
+const longestCode = len(`\U0010ffff`)
+
+// isCut reports whether the text ends at i or says that something is left out,
+// perhaps in the middle of an encoded character.
+func (s *search) isCut(i int) bool {
+	if i < s.end && strings.ContainsRune(`\%&`, s.text[i]) {
+		i++
+		for most := i + longestCode; i < min(s.end, most) && isCode(s.text[i]); {
+			i++
+		}
+	}
+
+	return i >= s.end || s.text[i] == '…' || s.text.has(i, "...")
+}
+
+// cutEnd returns up to where the text may go on with a secret after it said that
+// something is left out. The rest of an encoded character may come first.
+func (t text) cutEnd(i int) int {
+	for i < len(t) && (t[i] == '.' || t[i] == '…') {
+		i++
+	}
+
+	end := i
+	for end < min(len(t), i+longestCode) && isCode(t[end]) {
+		end++
+	}
+
+	if end < len(t) && t[end] == ';' {
+		return end + 1
+	}
+
+	end = i
+	for end < min(len(t), i+longestCode) && (end == i && !unicode.IsSpace(t[i]) || strings.ContainsRune(`0123456789abcdefABCDEF'"\`, t[end])) {
+		end++
+	}
+
+	return end
+}
+
+// isCode reports whether a character can be in the middle of an encoded one.
+func isCode(char rune) bool {
+	return char == '#' || char < utf8.RuneSelf && (unicode.IsLetter(char) || unicode.IsDigit(char))
+}
+
+func (t text) has(i int, part string) bool {
+	return i+len(part) <= len(t) && string(t[i:i+len(part)]) == part
+}
+
+// reading is what the characters up to end can stand for. An invisible character
+// stands for nothing.
+type reading struct {
+	char rune
+	end  int
+}
+
 // skips returns where a secret may go on after the text at i.
-func (s *search) skips(i int) []int {
+func (s *search) skips(i int) []reading {
 	switch char := s.text[i]; {
 	case invisible(char):
 		end := s.text.sequenceEnd(i)
-		ends := make([]int, 0, end-i)
+		ends := make([]reading, 0, end-i)
 
 		for i++; i <= end; i++ {
-			ends = append(ends, i)
+			ends = append(ends, reading{0, i})
 		}
 
 		return ends
 	// A terminal writes over this character, or over the one before it with this
 	// blank. A spinner does so again and again, and is not skipped as a whole.
 	case char != '\n' && i+1 < len(s.text) && s.text[i+1] == '\b' && (i == 0 || s.text[i-1] != '\b' || isBlank(char)):
-		return []int{i + 2}
+		return []reading{{0, i + 2}}
 	// A line may have blanks at its end. The first of them stands for all.
 	case char == '\n', isBlank(char) && i > 0 && s.text[i-1] != '\n' && !isBlank(s.text[i-1]):
-		if i < s.first || i >= s.last {
-			s.next = s.afterLine(i)
+		for _, line := range s.lines {
+			if i >= line.first && i < line.last {
+				return line.next
+			}
 		}
 
-		return s.next
+		copy(s.lines[1:], s.lines[:])
+		s.lines[0] = s.afterLine(i)
+
+		return s.lines[0].next
 	default:
 		return nil
 	}
@@ -190,22 +378,25 @@ func (s *search) skips(i int) []int {
 // the indent of the next line, and also after each carriage return on it, since
 // what is before that is written over. If nothing is on the next line, this was the
 // end of a paragraph.
-func (s *search) afterLine(i int) []int {
-	s.first = i
+func (s *search) afterLine(i int) lineEnd {
+	line := lineEnd{first: i}
 	for i < len(s.text) && (isBlank(s.text[i]) || invisible(s.text[i])) {
 		i = s.text.sequenceEnd(i)
 	}
 
-	s.last = i
-	s.steps += s.last - s.first
+	line.last = i
+	s.steps += line.last - line.first
 
-	if i == len(s.text) || s.text[i] != '\n' {
-		return nil
+	if i == len(s.text) {
+		// The secret may be cut here.
+		line.next = []reading{{0, i}}
 	}
 
-	s.last++
+	if i == len(s.text) || s.text[i] != '\n' {
+		return line
+	}
 
-	var ends []int
+	line.last++
 
 	for i++; i < len(s.text) && s.text[i] != '\n'; {
 		blank := i
@@ -216,16 +407,16 @@ func (s *search) afterLine(i int) []int {
 				if isBlank(s.text[i]) {
 					blank = i
 				} else if !invisible(s.text[i]) {
-					ends = append(ends, i)
+					line.next = append(line.next, reading{0, i})
 				}
 			}
 		}
 
-		if i < len(s.text) && s.text[i] != '\n' {
-			ends = append(ends, i)
+		if i == len(s.text) || s.text[i] != '\n' {
+			line.next = append(line.next, reading{0, i})
 		} else if isBlank(s.text[blank]) {
 			// The secret may have a blank here.
-			ends = append(ends, blank)
+			line.next = append(line.next, reading{0, blank})
 		}
 
 		for i < len(s.text) && s.text[i] != '\n' && s.text[i] != '\r' {
@@ -233,13 +424,89 @@ func (s *search) afterLine(i int) []int {
 		}
 	}
 
-	s.steps += i - s.last
+	s.steps += i - line.last
 
-	return ends
+	return line
 }
 
 func isBlank(char rune) bool {
 	return char == ' ' || char == '\t'
+}
+
+// decoded returns what the text at i can stand for in one of the usual encodings.
+func (t text) decoded(i int) []reading {
+	switch char := t[i]; {
+	case char == '\\', char == '%':
+		return t.codes(i)
+	case char == '+':
+		return []reading{{' ', i + 1}}
+	case char == '&':
+		return t.entity(i)
+	case char == '\'' && t.has(i, `'\''`):
+		return []reading{{char, i + 4}}
+	case char == '\'' && t.has(i, `'"'"'`):
+		return []reading{{char, i + 5}}
+	case (char == '\'' || char == '"') && i+1 < len(t) && t[i+1] == char:
+		return []reading{{char, i + 2}}
+	default:
+		return nil
+	}
+}
+
+// codes returns what a backslash or a percent sign and the characters after it can
+// stand for in JSON, in an address and in the usual languages: the first code as a
+// character of its own, or several as the bytes of one character in UTF-8.
+func (t text) codes(i int) []reading {
+	var (
+		found []reading
+		bytes []byte
+	)
+
+	if t[i] == '\\' {
+		found = append(found, reading{0, i + 1})
+	}
+
+	for len(bytes) < utf8.UTFMax {
+		code := string(t[i:min(i+longestCode, len(t))])
+		if hex, ok := strings.CutPrefix(code, "%"); ok {
+			code = `\x` + hex
+			i--
+		}
+
+		char, _, rest, err := strconv.UnquoteChar(code, 0)
+		if err != nil || code[0] != '\\' {
+			break
+		}
+
+		i += len(code) - len(rest)
+
+		if char > unicode.MaxLatin1 {
+			return append(found, reading{char, i})
+		}
+
+		bytes = append(bytes, byte(char&0xff))
+		if several, size := utf8.DecodeRune(bytes); size > 1 && size == len(bytes) {
+			char = several
+		} else if len(bytes) > 1 {
+			continue
+		}
+
+		found = append(found, reading{char, i})
+	}
+
+	return found
+}
+
+// entity returns the character that an HTML entity stands for.
+func (t text) entity(i int) []reading {
+	size := slices.Index(t[i:min(i+longestCode, len(t))], ';') + 1
+
+	plain := []rune(html.UnescapeString(string(t[i : i+size])))
+	if len(plain) != 1 {
+		return nil
+	}
+
+	return []reading{{plain[0], i + size}}
 }
 
 // sequenceEnd returns where the escape sequence at i ends, as ECMA-48 defines

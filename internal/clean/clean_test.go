@@ -1,11 +1,16 @@
 package clean
 
 import (
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"maps"
 	"math/rand/v2"
+	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -75,21 +80,113 @@ func TestCleanRemovesSecrets(t *testing.T) {
 		"padded on both sides":                 {"hunter2-Zq9xAbCdEf0123456789xyz", "  hunter2-Zq9xAbCdEf01  \n  23456789xyz           \n", "  [KEY]           \n"},
 		"blanks before a Windows line break":   {value, "hunter2 \t\r\n  -Zq9x", "[KEY]"},
 		"coloured blanks at the end":           {value, "hunter2\x1b[0m \x1b[44m \x1b[K\n-Zq9x", "[KEY]"},
-		"blanks at the end of the output":      {value, "hunter2  ", "hunter2  "},
+		"blanks at the end of the output":      {value, "hunter2  ", "[KEY]"},
 		"wrapped at a blank, then padded":      {"correct horse", "correct   \n horse", "[KEY]"},
 		"blank, then an empty line":            {value, "hunter2 \n\n-Zq9x", "hunter2 \n\n-Zq9x"},
 		"blank on its own line":                {"correct horse", "correct\nxx\r \x1b[0m\n  horse", "[KEY]"},
 		"several blanks on their own line":     {"correct horse", "correct\n  \nhorse", "[KEY]"},
 		"empty line in a value of two lines":   {"abcdefg\nhijk", "abcdefg\n\n hijk", "[KEY]"},
-		"backspaces after a line break":        {value, "\x1b[hunter2\n\b\b  -Zq9x", "[KEY]"},
+		"backspaces after a line break":        {value, "is \x1b[hunter2\n\b\b  -Zq9x", "is [KEY]"},
 		"line of coloured blanks":              {value, "hunter2\n\x1b[44m  \x1b[0m\n-Zq9x", "hunter2\n  \n-Zq9x"},
+		"spinner of one character":             {"----------", "a " + strings.Repeat("-\b \b", 50), "a [KEY]"},
 		"spinner":                              {"----------", "a " + strings.Repeat(spinner, 40), "a " + strings.Repeat(`- \ | / `, 40)},
-		"bold by typing twice":                 {value, "h\bhu\bun\bnt\bte\ber\br2\b2-\b-Z\bZq\bq9\b9x\bx!", "[KEY]x!"},
+		"bold by typing twice":                 {value, "h\bhu\bun\bnt\bte\ber\br2\b2-\b-Z\bZq\bq9\b9x\bx!", "[KEY]!"},
 		"empty line inside":                    {value, "hunter2\n \n-Zq9x", "hunter2\n \n-Zq9x"},
 		"lines":                                {lines, "a " + lines + " b", "a [KEY] b"},
 		"lines with other endings":             {strings.ReplaceAll(lines, "\n", "\r\n"), lines, "[KEY]"},
 		"one line of several":                  {lines, "> second line\n> x", "> [KEY]\n> x"},
 		"not valid UTF-8":                      {"hunter2\xff-Zq9", "hunter2\xff-Zq9 \xff", "[KEY] \ufffd"},
+		"empty Windows line inside":            {value, "hunter2\r\n\r\n-Zq9x", "hunter2\n\n-Zq9x"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := cleaned(t, map[string]string{"KEY": test.value}, test.output); got != test.want {
+				t.Errorf("cleaned output is %q, want %q", got, test.want)
+			}
+		})
+	}
+}
+
+func TestCleanRemovesEncodedSecrets(t *testing.T) {
+	t.Parallel()
+
+	const (
+		slashes = `C:\new\\folder`
+		quotes  = `it's "9<tea>&'`
+		lines   = "first line 1\nsecond line\nthird"
+	)
+
+	quoted := func(text string) string {
+		data, err := json.Marshal(text)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return string(data)
+	}
+
+	for name, test := range map[string]struct{ value, output, want string }{
+		"killed while printing":           {value, "it is hunter2\n\n", "it is [KEY]\n\n"},
+		"half before dots":                {value, "hunter...", "[KEY]..."},
+		"less than half before dots":      {value, "hunte...", "hunte..."},
+		"base64 in two lines":             {value, base64.StdEncoding.EncodeToString([]byte(value + value))[:24] + "\n" + base64.StdEncoding.EncodeToString([]byte(value + value))[24:] + ".", "[KEY]."},
+		"character by its number":         {"pass\U0001f600word1", strconv.QuoteToASCII("pass\U0001f600word1"), `"[KEY]"`},
+		"ends inside a percent code":      {"hunter22éZq9x4567", "is hunter22%C", "is [KEY]%C"},
+		"ends inside a JSON code":         {"hunter22éZq9x4567", `is hunter22\u00`, `is [KEY]\u00`},
+		"dots inside an entity":           {"hunter22éZq9x4567", "is hunter22&eac...", "is [KEY]&eac..."},
+		"half, then a percent sign":       {"hunter22éZq9x4567", "is hunter22%abcdefghijk", "is hunter22%abcdefghijk"},
+		"dots in a title too":             {"abcdefgh-klm", "abcdefgh\x1b]0;...x\x07… is", "[KEY]… is"},
+		"doubled double quotes":           {`say "hi" now`, `"say ""hi"" now"`, `"[KEY]"`},
+		"another character in codes":      {"hunter2BZq9x", "hunter2%41%42Zq9x", "hunter2%41%42Zq9x"},
+		"entity of two characters":        {"hunter2fZq9x", "hunter2&fjlig;Zq9x", "hunter2&fjlig;Zq9x"},
+		"all of base64 for addresses":     {"???>>>???>>>", base64.URLEncoding.EncodeToString([]byte("???>>>???>>>")), "[KEY]"},
+		"dots inside a number":            {"hunter22éZq9x4567", "is hunter22&#23...", "is [KEY]&#23..."},
+		"starts inside a percent code":    {"hunter22éZq9x4567", "A9Zq9x4567 is", "A9[KEY] is"},
+		"starts inside a JSON code":       {"hunter22éZq9x4567", "u00e9Zq9x4567 is", "u00e9[KEY] is"},
+		"dots, then the end of an entity": {"hunter22éZq9x4567", "is ...cute;Zq9x4567", "is ...cute;[KEY]"},
+		"half, then a colour ends":        {value, "is hunter2\n\x1b[0m", "is [KEY]"},
+		"no base64 before it":             {value, "x#aHVudGVyMi1acTl4#", "x#[KEY]#"},
+		"a word after a cut word":         {"webserver", "...the server", "...the server"},
+		"colour inside a code":            {"hunter2/Zq9x4567", "hunter2%2\x1b[0mFZq9x4567 is", "[KEY] is"},
+		"shell goes on in the next line":  {value, "hunter2\\\n  -Zq9x", "[KEY]"},
+		"base64, wrapped and coloured":    {value, "aHVu\x1b[1mdGVy \n   Mi1acTl4", "[KEY]"},
+		"base64, typed wrong":             {value, "aHVudGVyx\bMi1acTl4", "[KEY]"},
+		"left out by dots":                {value, "got 'hunter2...'", "got '[KEY]...'"},
+		"left out by an ellipsis":         {value, "got 'hunter2…er2-Zq9x'", "got '[KEY]…[KEY]'"},
+		"only the end after dots":         {value, "...er2-Zq9x is", "...[KEY] is"},
+		"broken off after dots":           {value, "...\x1b[1;2-Zq9x is", "...[KEY] is"},
+		"colour after dots":               {value, "...\x1b[1mer2-Zq9x is", "...[KEY] is"},
+		"many backslashes":                {value, `\\\\` + strings.Join(strings.Split(value, ""), `\\\\\`), `\\\\[KEY]`},
+		"code after dots":                 {"ab\"cdefgh", `"...\"cdefgh"`, `"...\[KEY]"`},
+		"text starts inside":              {value, "er2-Zq9x is", "[KEY] is"},
+		"a word after dots":               {"webserver", "starting...\nserver up", "starting...\nserver up"},
+		"dots in the value":               {"abcdefghi...jklmnop", "abcdefghi...jklmnop", "[KEY]"},
+		"JSON":                            {quotes, quoted(quotes), `"[KEY]"`},
+		"JSON in JSON":                    {quotes, quoted(quoted(quotes)), `"\"[KEY]\""`},
+		"Go":                              {quotes, strconv.Quote(quotes), `"[KEY]"`},
+		"ASCII only":                      {"pässwörd €", strconv.QuoteToASCII("pässwörd €"), `"[KEY]"`},
+		"bytes":                           {"pässwörd €", `b'p\xc3\xa4ssw\303\266rd \xe2\x82\xac'`, "b'[KEY]'"},
+		"backslashes in JSON":             {slashes, quoted(slashes), `"[KEY]"`},
+		"backslashes as they are":         {slashes, slashes, "[KEY]"},
+		"only backslashes":                {`\\\\\\\\\`, `a\b \\\\\\\\\`, `a\b [KEY]`},
+		"shell":                           {quotes, `'it'\''s "9<tea>&'\'''`, "'[KEY]'"},
+		"Python's shell":                  {quotes, `'it'"'"'s "9<tea>&'"'"''`, "'[KEY]'"},
+		"shell with backslashes":          {quotes, `it\'s\ \"9\<tea\>\&\'`, "[KEY]"},
+		"doubled quotes":                  {quotes, `'it''s "9<tea>&'''`, "'[KEY]'"},
+		"HTML":                            {quotes, html.EscapeString(quotes), "[KEY]"},
+		"HTML by name":                    {quotes, "it&apos;s &quot;9&lt;tea&gt;&amp;&#x27;", "[KEY]"},
+		"query":                           {quotes, "?q=" + url.QueryEscape(quotes) + "&b", "?q=[KEY]&b"},
+		"lower case codes":                {"a/b/c/d/e", "a%2fb%2fc%2fd%2fe", "[KEY]"},
+		"first character as a code":       {"/a/b/c/d/e", "%2Fa/b/c/d/e", "[KEY]"},
+		"base64":                          {value, "Basic " + base64.StdEncoding.EncodeToString([]byte(value)), "Basic [KEY]"},
+		"base64, one before":              {value, base64.StdEncoding.EncodeToString([]byte("a" + value + "bc")), "[KEY]"},
+		"base64, two before":              {value, base64.StdEncoding.EncodeToString([]byte("ab" + value)), "[KEY]"},
+		"base64 for addresses":            {"??>>??>>", base64.URLEncoding.EncodeToString([]byte("??>>??>>")), "[KEY]"},
+		"lines in JSON":                   {lines, quoted(lines), `"[KEY]"`},
+		"lines with \\r\\n in JSON":       {lines, `"first line 1\r\nsecond line\r\nthird"`, `"[KEY]"`},
+		"bytes as characters":             {"pässwörd", `p\xe4ssw\u00f6rd`, "[KEY]"},
+		"base64 in base64 text":           {value, "x/y=" + base64.StdEncoding.EncodeToString([]byte(value+value)) + ".", "[KEY]."},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -159,6 +256,28 @@ func TestCleanLeavesOnlyText(t *testing.T) {
 	}
 }
 
+// Half a secret at the end or the start of the output is half too much.
+func TestNoHalfSecretIsLeft(t *testing.T) {
+	t.Parallel()
+
+	const long = "Xy7-Qw3_Er5.Ty9!Ui1"
+
+	requireNoPart := func(output string) {
+		for i := range len(long) - 5 {
+			if part := long[i : i+6]; strings.Contains(output, part) {
+				t.Fatalf("%q of the secret is in %q", part, output)
+			}
+		}
+	}
+
+	variables := map[string]string{"KEY": long}
+
+	for size := 10; size <= len(long); size++ {
+		requireNoPart(cleaned(t, variables, "a "+long[:size]))
+		requireNoPart(cleaned(t, variables, long[len(long)-size:]+" a"))
+	}
+}
+
 func TestNameOfAFileIsCleaned(t *testing.T) {
 	t.Parallel()
 
@@ -206,6 +325,8 @@ func TestStepsOfAnOrdinaryLog(t *testing.T) {
 		"coloured bar":            "a map " + strings.Repeat("\x1b[42m \x1b[43m ", 100) + "\x1b[0m\n",
 		"coloured bar, then text": "a map " + strings.Repeat("\x1b[42m \x1b[43m ", 100) + "\x1b[0m 100%\n",
 		"spinner":                 "\r\x1b[K\x1b[36m|\x1b[39m pulling",
+		"YAML":                    "production:\n        password: production\n                - pod: p\n",
+		"JSON":                    "        {\n            \"p\": \"password\",\n            \"path\": [\n                \"p\"\n",
 	} {
 		search := newSearch(text(strings.Repeat(line, 200)))
 		search.regions(cleaner)
@@ -219,7 +340,17 @@ func TestStepsOfAnOrdinaryLog(t *testing.T) {
 func TestStepsAreCounted(t *testing.T) {
 	t.Parallel()
 
-	cleaner, _ := New(Private{Variables: map[string]string{"KEY": value}})
+	// The forms in base64 would add a few steps.
+	plainly := func(values map[string]string) *Cleaner {
+		cleaner, _ := New(Private{Variables: values})
+		for char, places := range cleaner.starting {
+			cleaner.starting[char] = slices.DeleteFunc(places, func(at place) bool { return cleaner.secrets[at.secret].encoded })
+		}
+
+		return cleaner
+	}
+
+	cleaner := plainly(map[string]string{"KEY": value})
 	blanks := strings.Repeat(" ", 100)
 
 	// Each character is read once. From the h on, each comparison is a step, and to
@@ -235,25 +366,34 @@ func TestStepsAreCounted(t *testing.T) {
 		"blanks at the end":  {"h" + blanks + "\nxy", 104 + 1 + 100 + 2 + (1 + 10 + 1) + 1},
 		"a line without end": {"h\n" + strings.Repeat("a", 100), 102 + 1 + 100 + (1 + 10 + 1) + 1},
 	} {
-		search := newSearch(text(test.output))
+		// At its start the output could go on with the rest of a secret.
+		search := newSearch(text("\n" + test.output))
 		search.regions(cleaner)
 
-		if search.steps != test.steps {
-			t.Errorf("%s: the search took %d steps, want %d", name, search.steps, test.steps)
+		if want := 1 + test.steps; search.steps != want {
+			t.Errorf("%s: the search took %d steps, want %d", name, search.steps, want)
 		}
 	}
 
 	// Two secrets come to the same line break. The indent after it is read once.
-	two, _ := New(Private{Variables: map[string]string{"A": "hello-Zq9x", "B": value}})
-	search := newSearch(text("h\n" + blanks + "x"))
+	two := plainly(map[string]string{"A": "hello-Zq9x", "B": value})
+	search := newSearch(text("\nh\n" + blanks + "x"))
 	search.regions(two)
 
-	if want := 103 + 101 + 2*(1+(1+10+1)+1); search.steps != want {
+	if want := 104 + 101 + 2*(1+(1+10+1)+1); search.steps != want {
 		t.Errorf("two secrets took %d steps, want %d", search.steps, want)
 	}
 
-	if most := newSearch(make(text, 1000)).most; most != 150_000 {
-		t.Errorf("a text of 1,000 characters may take %d steps, want 150,000", most)
+	// The two blanks may be gone where something is skipped.
+	search = newSearch(text("\nh\x00~"))
+	search.regions(plainly(map[string]string{"KEY": "h  unter2-Zq9x"}))
+
+	if want := 4 + 1 + (1 + 3*(10+1)) + 3; search.steps != want {
+		t.Errorf("a secret with blanks took %d steps, want %d", search.steps, want)
+	}
+
+	if most := newSearch(make(text, 1000)).most; most != 200_000 {
+		t.Errorf("a text of 1,000 characters may take %d steps, want 200,000", most)
 	}
 }
 
@@ -290,10 +430,10 @@ func TestStepsAreNotRepeated(t *testing.T) {
 	t.Parallel()
 
 	cleaner, _ := New(Private{Variables: map[string]string{"KEY": "ppppppppq"}})
-	search := newSearch(text(strings.Repeat("p\x1b]p", 15)))
+	search := newSearch(text("\n" + strings.Repeat("p\x1b]p", 15)))
 	search.regions(cleaner)
 
-	if most := 30_000; search.steps > most {
+	if most := 50_000; search.steps > most {
 		t.Errorf("the search took %d steps, want at most %d", search.steps, most)
 	}
 }
@@ -308,13 +448,13 @@ func TestStepsHaveALimit(t *testing.T) {
 		output  string
 		tooHard bool
 	}{
-		"titles that never end": {strings.Repeat("p\x1b]", 1_000), true},
-		"colours between":       {strings.Repeat("p\x1b[1m", 1_000), true},
+		"titles that never end": {strings.Repeat("p\x1b]", 500), true},
+		"colours between":       {strings.Repeat("p\x1b[1m", 500), true},
 		"the same letter":       {strings.Repeat("p", 5_000), false},
-		"characters not shown":  {strings.Repeat("p"+strings.Repeat("\x00", 1000), 20), true},
-		"one long title":        {"p\x1b]" + strings.Repeat("p", 5_000), false},
-		"many not shown":        {"p" + strings.Repeat("\x00", 10_000), false},
-		"indents":               {strings.Repeat("p\n"+strings.Repeat(" ", 500), 10), false},
+		"characters not shown":  {strings.Repeat("p"+strings.Repeat("\x00", 500), 5), true},
+		"one long title":        {"p\x1b]" + strings.Repeat("p", 2_000), true},
+		"many not shown":        {"p" + strings.Repeat("\x00", 2_000), true},
+		"indents":               {strings.Repeat("p\n"+strings.Repeat(" ", 20), 200), false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -327,84 +467,154 @@ func TestStepsHaveALimit(t *testing.T) {
 				t.Errorf("%d characters took %d steps, want at most %d", len(search.text), search.steps, most)
 			}
 
-			got, err := cleaner.Clean(test.output)
-			if errors.Is(err, ErrTooHard) != test.tooHard || err != nil && got != "" {
-				t.Errorf("the error is %v and the output has %d bytes, want an error: %t", err, len(got), test.tooHard)
+			if search.gaveUp() != test.tooHard {
+				t.Errorf("the search gave up after %d steps: %t, want %t", search.steps, search.gaveUp(), test.tooHard)
 			}
 		})
 	}
 }
 
-// Secrets are printed with colours inside, after broken sequences, wrapped and
-// written over. Not even a part of one may be left.
-func TestNoSecretIsEverLeft(t *testing.T) {
+func TestCleanGivesUp(t *testing.T) {
 	t.Parallel()
 
-	const part = 8
+	cleaner, _ := New(Private{Variables: map[string]string{"KEY": strings.Repeat("-", 300) + "x"}})
+	if got, err := cleaner.Clean(strings.Repeat("-", 2_000)); !errors.Is(err, ErrTooHard) || got != "" {
+		t.Errorf("the error is %v and the output has %d bytes, want ErrTooHard and none", err, len(got))
+	}
+}
 
+// forms encode a character at a time, apart from base64.
+var forms = map[string]func(string) string{
+	"plain": unchanged,
+	"JSON": func(s string) string {
+		data, _ := json.Marshal(s) //nolint:errchkjson // A string has no error.
+
+		return strings.TrimSuffix(strings.TrimPrefix(string(data), `"`), `"`)
+	},
+	"Go": func(s string) string {
+		return strings.TrimSuffix(strings.TrimPrefix(strconv.QuoteToASCII(s), `"`), `"`)
+	},
+	"query":  url.QueryEscape,
+	"path":   url.PathEscape,
+	"HTML":   html.EscapeString,
+	"shell":  func(s string) string { return strings.ReplaceAll(s, "'", `'\''`) },
+	"base64": func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) },
+}
+
+func unchanged(s string) string { return s }
+
+// printer writes made-up output.
+type printer struct {
+	text   strings.Builder
+	random *rand.Rand
+	// ends holds where the program may have been killed.
+	ends []int
+}
+
+func (p *printer) pick(all []string) string { return all[p.random.IntN(len(all))] }
+
+func (p *printer) word(least, most int) string {
 	characters := strings.Split(`abcdefXYZ0123456789-_=+/\"'<>&%$#@!~.:;,mK[] é€`, "")
+
+	var word strings.Builder
+	for range least + p.random.IntN(most-least+1) {
+		word.WriteString(p.pick(characters))
+	}
+
+	return word.String()
+}
+
+// secret prints a secret in some form, with colours and other things in it that a
+// terminal does not show, and wrapped.
+func (p *printer) secret(secret string) {
 	noise := []string{
 		"\x1b[31m", "\x1b[0m", "\x1b(B", "\x00", "\u202e", "\x1b]0;t\x07", "\r", "x\b",
 		"\n  ", "\r\n\t", "\n\x1b[2m    ", "\x1b[K\r\n\x1b[2K", "\nxxx\r", "\n 10%\r 20%\r", "  \n", " \x1b[0m \t\r\n ", "x\b \b", "\n  \x1b[1;2\x1b[m  ",
 	}
-	broken := []string{"", "", "\x1b", "\x1b[", "\x1b[1;2", "\x1b]0;", "\x1b(", "\u009b3", "\u202e", "\r"}
 
-	random := rand.New(rand.NewPCG(20261230, 2)) //nolint:gosec // The test has to repeat itself.
-	pick := func(all []string) string { return all[random.IntN(len(all))] }
-	word := func(least, most int) string {
-		var word strings.Builder
-		for range least + random.IntN(most-least+1) {
-			word.WriteString(pick(characters))
+	name := p.pick([]string{"plain", "plain", "JSON", "Go", "query", "path", "HTML", "shell", "base64"})
+
+	form := forms[name]
+	if name == "base64" {
+		secret, form = form(secret), unchanged
+	}
+
+	// Two line breaks in a row would end the paragraph.
+	wrapped := false
+
+	for _, char := range secret {
+		if char == ' ' && !wrapped && p.random.IntN(2) == 0 {
+			p.text.WriteRune('\n')
+
+			wrapped = true
+
+			continue
 		}
 
-		return word.String()
-	}
-	// What is left may be wrapped.
-	joined := func(text string) []rune { return []rune(strings.Join(strings.Fields(text), "")) }
+		p.text.WriteString(form(string(char)))
+		p.ends = append(p.ends, p.text.Len())
 
-	for round := range 1000 {
+		wrapped = wrapped && char == ' '
+		if !wrapped && p.random.IntN(6) == 0 {
+			sequence := p.pick(noise)
+			p.text.WriteString(sequence)
+
+			wrapped = strings.Contains(sequence, "\n")
+		}
+	}
+}
+
+// requireNothingLeft fails if a part of a secret is in the text in any form. What
+// is left may be wrapped.
+func requireNothingLeft(t *testing.T, secret, got, output string) {
+	t.Helper()
+
+	const part = 8
+
+	joined := func(text string) string { return strings.Join(strings.Fields(text), "") }
+
+	for name, form := range forms {
+		secret := []rune(joined(secret))
+		if name == "base64" {
+			secret, form = []rune(form(string(secret))), unchanged
+		}
+
+		for i := range len(secret) - part + 1 {
+			if left := form(string(secret[i : i+part])); strings.Contains(joined(got), left) {
+				t.Fatalf("%s form %q of %q is in %q, from %q", name, left, string(secret), got, output)
+			}
+		}
+	}
+}
+
+// Secrets are printed in every form, after broken sequences, and the output is cut.
+func TestNoSecretIsEverLeft(t *testing.T) {
+	t.Parallel()
+
+	random := rand.New(rand.NewPCG(20261230, 4)) //nolint:gosec // The test has to repeat itself.
+
+	for range 1000 {
+		output := printer{random: random}
+
 		secrets := map[string]string{}
 		for i := range 1 + random.IntN(4) {
-			secrets[fmt.Sprintf("K%d", i)] = "s" + word(7, 30) + "e"
+			secrets[fmt.Sprintf("K%d", i)] = "s" + output.word(7, 30) + "e"
 		}
-
-		var output strings.Builder
 
 		for range 1 + random.IntN(8) {
-			output.WriteString(word(0, 12) + pick(broken))
-
-			// Two line breaks in a row would end the paragraph.
-			wrapped := false
-
-			for _, char := range secrets[fmt.Sprintf("K%d", random.IntN(len(secrets)))] {
-				if char == ' ' && !wrapped && random.IntN(2) == 0 {
-					output.WriteRune('\n')
-
-					wrapped = true
-
-					continue
-				}
-
-				output.WriteRune(char)
-
-				wrapped = wrapped && char == ' '
-				if !wrapped && random.IntN(6) == 0 {
-					sequence := pick(noise)
-					output.WriteString(sequence)
-
-					wrapped = strings.Contains(sequence, "\n")
-				}
-			}
+			output.text.WriteString(output.word(0, 12))
+			output.text.WriteString(output.pick([]string{"", "", "\x1b", "\x1b[", "\x1b[1;2", "\x1b]0;", "\x1b(", "\u009b3", "\u202e", "\r"}))
+			output.secret(secrets[fmt.Sprintf("K%d", random.IntN(len(secrets)))])
 		}
 
-		got := cleaned(t, secrets, output.String())
+		text := output.text.String()
+		if random.IntN(2) == 0 {
+			text = text[:output.ends[len(output.ends)-1-random.IntN(8)]]
+		}
+
+		got := cleaned(t, secrets, text)
 		for _, secret := range secrets {
-			secret := joined(secret)
-			for i := range len(secret) - part + 1 {
-				if left := string(secret[i : i+part]); strings.Contains(string(joined(got)), left) {
-					t.Fatalf("round %d: %q of %q is in %q, from %q", round, left, string(secret), got, output.String())
-				}
-			}
+			requireNothingLeft(t, secret, got, text)
 		}
 	}
 }
