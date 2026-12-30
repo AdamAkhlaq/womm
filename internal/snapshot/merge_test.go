@@ -8,7 +8,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/AdamAkhlaq/womm/internal/git"
@@ -17,106 +19,106 @@ import (
 
 const lines = "1\n2\n3\n4\n5\n6\n7\n8\n9\n"
 
-type change func(repo *gittest.Repo)
-
-func writes(name, content string) change {
-	return func(repo *gittest.Repo) { repo.Write(name, content) }
+// emptyProjects are repositories without a commit, by the format of their objects.
+var emptyProjects = map[string]*template{
+	"sha1":   {},
+	"sha256": {initArgs: []string{"--object-format=sha256"}},
 }
-
-func runs(args ...string) change {
-	return func(repo *gittest.Repo) { repo.Git(args...) }
-}
-
-func links(target, name string) change {
-	return func(repo *gittest.Repo) { must(os.Symlink(target, filepath.Join(repo.Dir(), name))) }
-}
-
-func executable(name string) change {
-	return func(repo *gittest.Repo) {
-		must(os.Chmod(filepath.Join(repo.Dir(), name), 0o700)) //nolint:gosec // It has to be executable.
-	}
-}
-
-func must(err error) {
-	if err != nil {
-		panic(err)
-	}
-}
-
-func all(changes ...change) change {
-	return func(repo *gittest.Repo) {
-		for _, one := range changes {
-			one(repo)
-		}
-	}
-}
-
-func writeLines(repo *gittest.Repo) {
-	repo.Write("lines", lines)
-	repo.Commit("start")
-}
-
-var commonStart = &template{make: writeLines}
 
 // diverged returns a repository whose base, main, and whose commit, on the
 // branch work, each have a change of their own on top of a common start. Without
 // a start of its own, that is the file lines alone.
-func diverged(t *testing.T, start, onBase, onWork change, initArgs ...string) (repo *gittest.Repo, commit, base string) {
+func diverged(t *testing.T, start, onBase, onWork change) (repo *gittest.Repo, commit, base string) {
 	t.Helper()
 
-	if len(initArgs) == 0 {
-		repo, _ = commonStart.copy(t)
-	} else {
-		repo = gittest.New(t, initArgs...)
-		writeLines(repo)
-	}
+	repo, _ = emptyProjects["sha1"].copy(t)
+	diverge(repo, start, onBase, onWork)
 
+	return repo, tip(repo, "HEAD"), tip(repo, "refs/heads/"+gittest.Branch)
+}
+
+func diverge(repo *gittest.Repo, start, onBase, onWork change) {
+	var made history
+
+	first := made.commit(writes("lines", lines))
 	if start != nil {
-		start(repo)
-		repo.Commit("start of this test")
+		first = made.commit(start, first)
 	}
 
-	repo.Checkout("work")
-	onWork(repo)
-	commit = repo.Commit("on work")
-
-	repo.Git("checkout", "--quiet", gittest.Branch)
-	onBase(repo)
-	base = repo.Commit("on main")
-	repo.Git("checkout", "--quiet", "work")
-
-	return repo, commit, base
+	commit, base := made.diverge(first, onBase, onWork)
+	made.makeIn(repo, map[string]int{"work": commit, gittest.Branch: base})
+	checkOut(repo, "work")
 }
 
-// simple returns two branches that git can merge.
-func simple(t *testing.T, initArgs ...string) (repo *gittest.Repo, commit, base string) {
-	t.Helper()
-
-	return diverged(t, writes("src/deep/a.txt", "one\n"), writes("base.txt", "base\n"), writes("work.txt", "work\n"), initArgs...)
+// checkOut writes the working files of a branch in a repository without any.
+func checkOut(repo *gittest.Repo, branch string) {
+	must(os.WriteFile(filepath.Join(repo.Dir(), ".git", "HEAD"), []byte("ref: refs/heads/"+branch+"\n"), 0o600))
+	repo.Git("reset", "--quiet", "--hard")
 }
 
-// plainMerge merges in a new clone with git's own defaults, and returns the top
-// folder, or nothing if there is a conflict.
-func plainMerge(t *testing.T, repo *gittest.Repo, commit, base string) string {
+func makeSimple(repo *gittest.Repo) {
+	diverge(repo, writes("src/deep/a.txt", "one\n"), writes("base.txt", "base\n"), writes("work.txt", "work\n"))
+}
+
+var simples = map[string]*template{
+	"sha1":   {make: makeSimple},
+	"sha256": {make: makeSimple, initArgs: []string{"--object-format=sha256"}},
+}
+
+// simple returns two branches that git can merge, with objects of the format.
+func simpleOf(t *testing.T, format string) (repo *gittest.Repo, commit, base string) {
 	t.Helper()
 
-	clone := gittest.Open(t, repo.Clone().Dir())
-	clone.Git("checkout", "--quiet", "--detach", base)
+	repo, commit = simples[format].copy(t)
+
+	return repo, commit, tip(repo, "refs/heads/"+gittest.Branch)
+}
+
+func simple(t *testing.T) (repo *gittest.Repo, commit, base string) {
+	t.Helper()
+
+	return simpleOf(t, "sha1")
+}
+
+// plainMerge merges in a new repository that borrows the objects, with git's own
+// defaults, and returns the top folder and the commit's own top folder. If there is
+// a conflict it returns nothing and the paths that have one, with a NUL after each.
+func plainMerge(t *testing.T, repo *gittest.Repo, commit, base string) (merged, own string) {
+	t.Helper()
+
+	format := "sha1"
+	if len(base) == sha256Length {
+		format = "sha256"
+	}
+
+	other, _ := emptyProjects[format].copy(t)
+	write(t, filepath.Join(other.Dir(), ".git", "objects", "info", "alternates"), filepath.Join(repo.Dir(), ".git", "objects")+"\n")
+	write(t, filepath.Join(other.Dir(), ".git", "HEAD"), base+"\n")
+	other.Git("reset", "--quiet", "--hard")
 
 	cmd := exec.CommandContext(t.Context(), "git", "merge", "--quiet", "--no-ff", "--no-edit", commit) //nolint:gosec // The test chose the commit.
-	cmd.Dir = clone.Dir()
-	cmd.Env = clone.Environ()
+	cmd.Dir = other.Dir()
+	cmd.Env = other.Environ()
 
 	if output, err := cmd.CombinedOutput(); err != nil {
 		if exit, ok := errors.AsType[*exec.ExitError](err); !ok || exit.ExitCode() != 1 {
 			t.Fatalf("git merge: %v\n%s", err, output)
 		}
 
-		return ""
+		return "", other.Git("diff", "--name-only", "--diff-filter=U", "-z")
 	}
 
-	return clone.Git("rev-parse", "HEAD^{tree}")
+	merged, own, _ = strings.Cut(other.Git("rev-parse", "HEAD^{tree}", commit+"^{tree}"), "\n")
+
+	return merged, own
 }
+
+// plainMerges holds the trees that plainMerge gave, by the hashes of the commits.
+var plainMerges = struct {
+	sync.Mutex
+
+	made map[string][2]string
+}{made: map[string][2]string{}}
 
 // assertMerged checks a merge commit against the merge that git makes.
 func assertMerged(t *testing.T, store *Store, repo *gittest.Repo, commit, base string) Snapshot {
@@ -129,40 +131,43 @@ func assertMerged(t *testing.T, store *Store, repo *gittest.Repo, commit, base s
 		return got
 	}
 
-	want := plainMerge(t, repo, commit, base)
-	own := repo.Git("rev-parse", commit+"^{tree}")
+	// Several tests merge the same two commits.
+	pair := commit + base
+
+	plainMerges.Lock()
+	trees, known := plainMerges.made[pair]
+	plainMerges.Unlock()
+
+	if !known {
+		trees[0], trees[1] = plainMerge(t, repo, commit, base)
+
+		plainMerges.Lock()
+		plainMerges.made[pair] = trees
+		plainMerges.Unlock()
+	}
+
+	want, own := trees[0], trees[1]
 
 	if got.Kind != Merged || got.Tree != want || got.Base != base || got.OwnFiles != (want == own) {
 		t.Errorf("Merge = %+v, want the tree %q and the base %s", got, want, base)
 	}
 
-	facts := gitOutput(t, store, &git.Command{Args: []string{"rev-list", "--no-walk", "--parents", got.Commit}})
+	// As in assertUsable, this fails if a folder or a file is missing.
+	facts, _, _ := strings.Cut(gitOutput(t, store, &git.Command{Args: []string{"rev-list", "--objects", "--no-walk", "--parents", got.Commit}}), "\n")
 	if facts != got.Commit+" "+base+" "+commit {
 		t.Errorf("the merge commit and its parents are %s, want the parents %s and %s", facts, base, commit)
 	}
 
-	assertUsable(t, store, got.Commit)
-
 	return got
 }
 
-func addSubmodule(digit string) change {
-	return func(repo *gittest.Repo) {
-		repo.Git("update-index", "--add", "--cacheinfo", "160000,"+strings.Repeat(digit, 40)+",sub")
-		// Without the folder, adding everything would remove the entry again.
-		must(os.MkdirAll(filepath.Join(repo.Dir(), "sub"), 0o700))
-	}
-}
-
 func manyFiles(folder string) change {
-	return func(repo *gittest.Repo) {
+	return func(files files) {
 		for i := range 4 {
-			repo.Write(fmt.Sprintf("%s/file%d", folder, i), fmt.Sprintf("%d\n%s", i, lines))
+			writes(fmt.Sprintf("%s/file%d", folder, i), fmt.Sprintf("%d\n%s", i, lines))(files)
 		}
 	}
 }
-
-func nothing(*gittest.Repo) {}
 
 func TestMergeIsWhatGitMerges(t *testing.T) {
 	t.Parallel()
@@ -170,34 +175,69 @@ func TestMergeIsWhatGitMerges(t *testing.T) {
 	top, bottom := writes("lines", "top\n"+lines), writes("lines", lines+"bottom\n")
 	theirs, ours := writes("lines", "base\n"), writes("lines", "work\n")
 
+	var made history
+
+	common := made.commit(writes("lines", lines))
+	sides := map[string][2]int{}
+
+	add := func(name string, start, onBase, onWork change) {
+		first := common
+		if start != nil {
+			first = made.commit(start, common)
+		}
+
+		commit, base := made.diverge(first, onBase, onWork)
+		sides[name] = [2]int{commit, base}
+	}
+
 	for name, test := range map[string]struct{ start, onBase, onWork change }{
-		"different files":          {nil, writes("a", "a\n"), writes("b", "b\n")},
-		"one file":                 {nil, top, bottom},
-		"the same change":          {nil, top, all(top, writes("b", "b\n"))},
-		"nothing new on the base":  {nil, nothing, top},
-		"the same files":           {nil, top, top},
-		"renamed and changed":      {nil, runs("mv", "lines", "moved"), top},
-		"a folder that was moved":  {manyFiles("old"), runs("mv", "old", "new"), writes("old/file1", "changed\n1\n"+lines)},
-		"a mode and a change":      {nil, executable("lines"), top},
-		"a file that was removed":  {writes("a", "a\n"), runs("rm", "--quiet", "a"), top},
-		"a file becomes a folder":  {writes("a", "a\n"), all(runs("rm", "--quiet", "a"), writes("a/b", "b\n")), top},
-		"a binary file":            {writes("a", "a\x00a"), writes("a", "a\x00b"), top},
-		"a submodule":              {nil, addSubmodule("1"), top},
-		"a union":                  {writes(".gitattributes", "lines merge=union\n"), theirs, ours},
-		"a union in a folder":      {all(writes("in/.gitattributes", "a merge=union\n"), writes("in/a", "")), writes("in/a", "base\n"), writes("in/a", "work\n")},
-		"a union new on the base":  {nil, all(writes(".gitattributes", "lines merge=union\n"), theirs), ours},
-		"a driver nobody has":      {writes(".gitattributes", "lines merge=custom\n"), top, bottom},
-		"an attributes folder":     {writes(".gitattributes/file", "lines merge=union\n"), top, bottom},
-		"unusual names":            {writes("é \"\\\t\nx", lines), writes("é \"\\\t\nx", "top\n"+lines), writes("é \"\\\t\nx", lines+"bottom\n")},
-		"attributes for renames":   {writes(".gitattributes", "* -text\n"), runs("mv", "lines", "moved"), top},
-		"line endings differ":      {writes("a", "1\r\n2\r\n3\r\n4\r\n5\r\n"), writes("a", "0\r\n1\r\n2\r\n3\r\n4\r\n5\r\n"), writes("a", "1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n")},
-		"attributes with a filter": {writes(".gitattributes", "* filter=none text eol=crlf\n"), top, bottom},
+		"the same change":         {nil, top, all(top, writes("b", "b\n"))},
+		"nothing new on the base": {nil, nothing, top},
+		"the same files":          {nil, top, top},
+		"renamed and changed":     {nil, moves("lines", "moved"), top},
+		"a folder that was moved": {manyFiles("old"), moves("old", "new"), writes("old/file1", "changed\n1\n"+lines)},
+		"a union":                 {writes(".gitattributes", "lines merge=union\n"), theirs, ours},
+		"attributes for renames":  {writes(".gitattributes", "* -text\n"), moves("lines", "moved"), top},
 	} {
+		add(name, test.start, test.onBase, test.onWork)
+	}
+
+	// None of these has to do with whole commits or with renames. So each gets a
+	// folder of its own, and one merge does them all.
+	var start, onBase, onWork []change
+
+	for folder, test := range map[string]struct{ start, onBase, onWork change }{
+		"different files":          {nothing, writes("a", "different a\n"), writes("b", "different b\n")},
+		"one file":                 {writes("lines", lines), top, bottom},
+		"a mode and a change":      {writes("lines", lines), executable("lines"), top},
+		"a file that was removed":  {writes("a", "removed\n"), removes("a"), nothing},
+		"a file becomes a folder":  {writes("a", "becomes\n"), all(removes("a"), writes("a/b", "a folder\n")), nothing},
+		"a binary file":            {writes("a", "a\x00a"), writes("a", "a\x00b"), nothing},
+		"a submodule":              {nothing, addSubmodule("1"), nothing},
+		"a union in a folder":      {all(writes("in/.gitattributes", "a merge=union\n"), writes("in/a", "")), writes("in/a", "base\n"), writes("in/a", "work\n")},
+		"a union new on the base":  {writes("lines", lines), all(writes(".gitattributes", "lines merge=union\n"), theirs), ours},
+		"a driver nobody has":      {all(writes("lines", lines), writes(".gitattributes", "lines merge=custom\n")), top, bottom},
+		"an attributes folder":     {all(writes("lines", lines), writes(".gitattributes/file", "lines merge=union\n")), top, bottom},
+		"unusual names":            {writes("é \"\\\t\nx", lines), writes("é \"\\\t\nx", "top\n"+lines), writes("é \"\\\t\nx", lines+"bottom\n")},
+		"line endings differ":      {writes("a", "1\r\n2\r\n3\r\n4\r\n5\r\n"), writes("a", "0\r\n1\r\n2\r\n3\r\n4\r\n5\r\n"), writes("a", "1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n")},
+		"attributes with a filter": {all(writes("lines", lines), writes(".gitattributes", "* filter=none text eol=crlf\n")), top, bottom},
+	} {
+		start = append(start, within(folder, test.start))
+		onBase = append(onBase, within(folder, test.onBase))
+		onWork = append(onWork, within(folder, test.onWork))
+	}
+
+	add("changes that have nothing to do with each other", all(start...), all(onBase...), all(onWork...))
+
+	repo, _ := emptyProjects["sha1"].copy(t)
+	hashes := made.makeIn(repo, nil)
+	store := opened(t, repo)
+
+	for name, side := range sides {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			repo, commit, base := diverged(t, test.start, test.onBase, test.onWork)
-			assertMerged(t, opened(t, repo), repo, commit, base)
+			assertMerged(t, store, repo, hashes[side[0]], hashes[side[1]])
 		})
 	}
 }
@@ -207,26 +247,19 @@ func TestMergeRefusesConflicts(t *testing.T) {
 
 	theirs, ours := writes("lines", "base\n"), writes("lines", "work\n")
 
-	for name, test := range map[string]struct {
+	type conflict struct {
 		start, onBase, onWork change
 		paths                 []string
-	}{
-		"content":          {nil, theirs, ours, []string{"lines"}},
-		"modify, delete":   {nil, theirs, runs("rm", "--quiet", "lines"), []string{"lines"}},
-		"delete, modify":   {nil, runs("rm", "--quiet", "lines"), ours, []string{"lines"}},
-		"rename, rename":   {nil, runs("mv", "lines", "a"), runs("mv", "lines", "b"), []string{"lines", "a", "b"}},
-		"rename, delete":   {nil, runs("mv", "lines", "a"), runs("rm", "--quiet", "lines"), []string{"a"}},
-		"add, add":         {nil, writes("a", "base\n"), writes("a", "work\n"), []string{"a"}},
-		"file and folder":  {nil, writes("a", "base\n"), writes("a/b", "work\n"), []string{"a~BASE"}},
-		"file and link":    {nil, writes("a", "base\n"), links("elsewhere", "a"), []string{"a"}},
-		"added with modes": {nil, writes("a", "a\n"), all(writes("a", "a\n"), executable("a")), []string{"a"}},
-		"binary":           {writes("a", "a\x00a"), writes("a", "a\x00b"), writes("a", "a\x00c"), []string{"a"}},
-		"submodule":        {addSubmodule("1"), addSubmodule("2"), addSubmodule("3"), []string{"sub"}},
+	}
+
+	tests := map[string]conflict{
+		"rename, rename": {nil, moves("lines", "a"), moves("lines", "b"), []string{"lines", "a", "b"}},
+		"rename, delete": {nil, moves("lines", "a"), removes("lines"), []string{"a"}},
 		"new in a folder that was moved": {
-			manyFiles("old"), runs("mv", "old", "new"), writes("old/another", "another\n"), []string{"new/another"},
+			manyFiles("old"), moves("old", "new"), writes("old/another", "another\n"), []string{"new/another"},
 		},
 		"a folder that was split": {
-			manyFiles("old"), all(manyFiles("a"), manyFiles("b"), runs("mv", "old/file0", "a/x"), runs("mv", "old/file1", "b/x"), runs("rm", "--quiet", "-r", "old")),
+			manyFiles("old"), all(manyFiles("a"), manyFiles("b"), moves("old/file0", "a/x"), moves("old/file1", "b/x"), removes("old")),
 			writes("old/another", "another\n"), nil,
 		},
 		"attributes that forbid it":     {writes(".gitattributes", "lines -merge\n"), writes("lines", "top\n"+lines), writes("lines", lines+"bottom\n"), []string{"lines"}},
@@ -234,27 +267,74 @@ func TestMergeRefusesConflicts(t *testing.T) {
 		// Git stores the target of a link as if it were its content.
 		"attributes as a link's target": {links("lines merge=union", ".gitattributes"), theirs, ours, []string{"lines"}},
 		"attributes in a link":          {all(writes("target", "lines merge=union\n"), links("target", ".gitattributes")), theirs, ours, []string{"lines"}},
+	}
+
+	// None of these has to do with whole commits or with renames. So each gets a
+	// folder of its own, and one merge does them all. There are fewer than an error
+	// names.
+	var (
+		start, onBase, onWork []change
+		paths                 []string
+	)
+
+	for folder, test := range map[string]conflict{
+		"content":          {nothing, theirs, ours, []string{"lines"}},
+		"modify, delete":   {nothing, theirs, removes("lines"), []string{"lines"}},
+		"delete, modify":   {nothing, removes("lines"), ours, []string{"lines"}},
+		"add, add":         {nothing, writes("a", "base\n"), writes("a", "work\n"), []string{"a"}},
+		"file and folder":  {nothing, writes("a", "base\n"), writes("a/b", "work\n"), []string{"a~BASE"}},
+		"file and link":    {nothing, writes("a", "base\n"), links("elsewhere", "a"), []string{"a"}},
+		"added with modes": {nothing, writes("a", "a\n"), all(writes("a", "a\n"), executable("a")), []string{"a"}},
+		"binary":           {writes("a", "a\x00a"), writes("a", "a\x00b"), writes("a", "a\x00c"), []string{"a"}},
+		"submodule":        {addSubmodule("1"), addSubmodule("2"), addSubmodule("3"), []string{"sub"}},
 	} {
+		start = append(start, within(folder, all(writes("lines", folder+"\n"+lines), test.start)))
+		onBase = append(onBase, within(folder, test.onBase))
+		onWork = append(onWork, within(folder, test.onWork))
+
+		for _, path := range test.paths {
+			paths = append(paths, folder+"/"+path)
+		}
+	}
+
+	tests["conflicts that have nothing to do with each other"] = conflict{all(start...), all(onBase...), all(onWork...), paths}
+
+	var made history
+
+	common := made.commit(writes("lines", lines))
+	sides := map[string][2]int{}
+
+	for name, test := range tests {
+		start := common
+		if test.start != nil {
+			start = made.commit(test.start, common)
+		}
+
+		commit, base := made.diverge(start, test.onBase, test.onWork)
+		sides[name] = [2]int{commit, base}
+	}
+
+	repo, _ := emptyProjects["sha1"].copy(t)
+	hashes := made.makeIn(repo, nil)
+	store := opened(t, repo)
+
+	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			repo, commit, base := diverged(t, test.start, test.onBase, test.onWork)
+			commit, base := hashes[sides[name][0]], hashes[sides[name][1]]
 
-			if plain := plainMerge(t, repo, commit, base); plain != "" {
+			plain, conflicts := plainMerge(t, repo, commit, base)
+			if plain != "" {
 				t.Errorf("git merges this without a conflict, so this test proves nothing")
 			}
 
-			got, err := opened(t, repo).Merge(t.Context(), commit, base)
+			got, err := store.Merge(t.Context(), commit, base)
 			if !errors.Is(err, ErrConflict) || got != (Snapshot{}) {
 				t.Fatalf("Merge = %+v, %v, want ErrConflict", got, err)
 			}
 
-			for _, name := range test.paths {
-				name = strings.ReplaceAll(name, "BASE", base)
-				if !strings.Contains(err.Error(), fmt.Sprintf("\n  %q", name)) {
-					t.Errorf("error = %v, want it to name %q", err, name)
-				}
-			}
+			assertNamed(t, err, strings.Split(conflicts, "\x00"), test.paths, base)
 
 			for _, part := range []string{commit, base, "`git merge origin/`"} {
 				if !strings.Contains(err.Error(), part) {
@@ -265,24 +345,51 @@ func TestMergeRefusesConflicts(t *testing.T) {
 	}
 }
 
+// assertNamed checks that an error names the paths, and that git merge finds the
+// conflicts there. Git calls the base HEAD there, where BASE stands in a path.
+func assertNamed(t *testing.T, err error, conflicts, paths []string, base string) {
+	t.Helper()
+
+	for _, path := range paths {
+		if !slices.Contains(conflicts, strings.ReplaceAll(path, "BASE", "HEAD")) {
+			t.Errorf("git merge finds conflicts in %q, not in %q, so this test proves nothing", conflicts, path)
+		}
+
+		if name := strings.ReplaceAll(path, "BASE", base); !strings.Contains(err.Error(), fmt.Sprintf("\n  %q", name)) {
+			t.Errorf("error = %v, want it to name %q", err, name)
+		}
+	}
+}
+
 func TestMergeNamesOnlySomeConflicts(t *testing.T) {
 	t.Parallel()
 
-	for more, want := range []string{"x\"", "\n  and 1 more", "\n  and 2 more"} {
+	many := func(count int, content string) change {
+		return func(files files) {
+			for i := range count {
+				writes(fmt.Sprintf("%02d%s", i, strings.Repeat("x", 2*maxPathLength)), content)(files)
+			}
+		}
+	}
+
+	var made history
+
+	endings := []string{"x\"", "\n  and 1 more", "\n  and 2 more"}
+	start := made.commit(nothing)
+
+	for more := range endings {
+		made.diverge(start, many(maxConflicts+more, "base\n"), many(maxConflicts+more, "work\n"))
+	}
+
+	repo, _ := emptyProjects["sha1"].copy(t)
+	hashes := made.makeIn(repo, nil)[1:]
+	store := opened(t, repo)
+
+	for more, want := range endings {
 		t.Run(fmt.Sprintf("%d more", more), func(t *testing.T) {
 			t.Parallel()
 
-			many := func(content string) change {
-				return func(repo *gittest.Repo) {
-					for i := range maxConflicts + more {
-						repo.Write(fmt.Sprintf("%02d%s", i, strings.Repeat("x", 2*maxPathLength)), content)
-					}
-				}
-			}
-
-			repo, commit, base := diverged(t, nil, many("base\n"), many("work\n"))
-			_, err := opened(t, repo).Merge(t.Context(), commit, base)
-
+			_, err := store.Merge(t.Context(), hashes[2*more], hashes[2*more+1])
 			if !errors.Is(err, ErrConflict) || !strings.HasSuffix(err.Error(), want) || strings.Count(err.Error(), "\n  \"") != maxConflicts {
 				t.Errorf("error = %v, want %d conflicts and %q at the end", err, maxConflicts, want)
 			}
@@ -307,9 +414,16 @@ func TestMergeWithoutMergeCommit(t *testing.T) {
 		t.Run(format, func(t *testing.T) {
 			t.Parallel()
 
-			repo, commit, base := simple(t, "--object-format="+format)
+			repo, commit, base := simpleOf(t, format)
 			start := repo.Git("merge-base", commit, base)
-			tree := func(name string) string { return repo.Git("rev-parse", name+"^{tree}") }
+			trees := map[string]string{}
+			tree := func(name string) string {
+				if trees[name] == "" {
+					trees[name] = repo.Git("rev-parse", name+"^{tree}")
+				}
+
+				return trees[name]
+			}
 
 			repo.Git("checkout", "--quiet", "--detach", start)
 			sameFiles := repo.Commit("nothing new")
@@ -348,10 +462,10 @@ func TestMergeCommit(t *testing.T) {
 		t.Run(format, func(t *testing.T) {
 			t.Parallel()
 
-			repo, commit, base := simple(t, "--object-format="+format)
+			repo, commit, base := simpleOf(t, format)
 
 			run := prepared(t, repo, t.TempDir())
-			store := run.opened(t)
+			store := run.ready(t)
 			got := assertMerged(t, store, repo, commit, base)
 
 			want := strings.Join([]string{
@@ -387,11 +501,11 @@ func TestMergeCommitIsNotOlderThanItsParents(t *testing.T) {
 	repo, commit, base := simple(t)
 	store := opened(t, repo)
 
+	raw := map[string]string{commit: repo.Git("cat-file", "commit", commit), base: repo.Git("cat-file", "commit", base)}
+
 	// The same commits with dates of the test's choice.
 	dated := func(original, date string) string {
-		raw := repo.Git("cat-file", "commit", original)
-
-		return repo.GitInput([]byte(strings.ReplaceAll(raw, "1767323045 +0000", date)+"\n"), "hash-object", "-t", "commit", "-w", "--stdin", "--literally")
+		return repo.GitInput([]byte(strings.ReplaceAll(raw[original], "1767323045 +0000", date)+"\n"), "hash-object", "-t", "commit", "-w", "--stdin", "--literally")
 	}
 
 	for name, test := range map[string]struct{ commit, base, want string }{
@@ -446,8 +560,8 @@ func TestMergeWithFetchedBase(t *testing.T) {
 
 	origin, _, _ := simple(t)
 	project := origin.Clone()
-	last := project.Git("rev-parse", "origin/main")
-	commit := project.Git("rev-parse", "HEAD")
+	last := tip(project, "refs/remotes/origin/main")
+	commit := tip(project, "HEAD")
 
 	origin.Git("checkout", "--quiet", gittest.Branch)
 	next := addFile(origin, "next")
@@ -488,11 +602,14 @@ func TestMergeWithoutSharedHistory(t *testing.T) {
 func TestMergeInShallowClone(t *testing.T) {
 	t.Parallel()
 
-	before := func(repo *gittest.Repo) {
-		repo.Commit("first")
-		repo.Commit("second")
-	}
-	origin, commit, base := diverged(t, before, writes("base.txt", ""), writes("work.txt", ""))
+	var made history
+
+	start := made.commit(nothing, made.commit(nothing, made.commit(writes("lines", lines))))
+	onWork, onBase := made.diverge(start, writes("base.txt", ""), writes("work.txt", ""))
+	origin, _ := emptyProjects["sha1"].copy(t)
+	hashes := made.makeIn(origin, map[string]int{"work": onWork, gittest.Branch: onBase})
+	commit, base := hashes[onWork], hashes[onBase]
+	checkOut(origin, "work")
 
 	// This lacks the first commit, and the merge does not need it.
 	enough := origin.Clone("--depth=3", "--no-single-branch")
@@ -505,7 +622,7 @@ func TestMergeInShallowClone(t *testing.T) {
 	for _, options := range [][]string{{"--depth=2", "--no-single-branch"}, {"--depth=1", "--no-single-branch"}} {
 		clone := origin.Clone(options...)
 		run := prepared(t, clone, t.TempDir())
-		store := run.opened(t)
+		store := run.ready(t)
 
 		gittest.AssertUnchanged(t, clone.Dir(), func() {
 			_, err := store.Merge(t.Context(), commit, base)
@@ -549,30 +666,44 @@ func TestMergeWithDamagedHistory(t *testing.T) {
 	}
 }
 
+var deepChange = &template{make: func(repo *gittest.Repo) {
+	diverge(repo, writes("src/deep/a.txt", lines), writes("src/deep/a.txt", "top\n"+lines), writes("src/deep/a.txt", lines+"bottom\n"))
+}}
+
 // Git 2.38 and 2.43 take the first of these for an empty folder and merge.
 func TestMergeWithIncompleteAncestor(t *testing.T) {
 	t.Parallel()
 
+	repo, commit := deepChange.copy(t)
+	base := tip(repo, "refs/heads/"+gittest.Branch)
+	store := opened(t, repo)
+
 	for _, lost := range []string{"^{tree}", ":src", ":src/deep", ":src/deep/a.txt"} {
-		for content, want := range map[string]error{"": ErrIncompleteCommit, "garbage": ErrUnreadable} {
-			t.Run(lost+" "+content, func(t *testing.T) {
-				t.Parallel()
+		path := objectPath(t, repo, "HEAD^"+lost)
 
-				repo, commit, base := diverged(t, writes("src/deep/a.txt", lines), writes("src/deep/a.txt", "top\n"+lines), writes("src/deep/a.txt", lines+"bottom\n"))
-				path := objectPath(t, repo, "HEAD^"+lost)
-				remove(t, path)
-
-				if content != "" {
-					write(t, path, content)
-				}
-
-				got, err := opened(t, repo).Merge(t.Context(), commit, base)
-				if !errors.Is(err, want) || got != (Snapshot{}) {
-					t.Errorf("Merge = %+v, %v, want %v", got, err, want)
-				}
-			})
+		whole, err := os.ReadFile(path) //nolint:gosec // The path is in the test's own folder.
+		if err != nil {
+			t.Fatal(err)
 		}
+
+		for content, want := range map[string]error{"": ErrIncompleteCommit, "garbage": ErrUnreadable} {
+			remove(t, path)
+
+			if content != "" {
+				write(t, path, content)
+			}
+
+			got, err := store.Merge(t.Context(), commit, base)
+			if !errors.Is(err, want) || got != (Snapshot{}) {
+				t.Errorf("%s holds %q: Merge = %+v, %v, want %v", lost, content, got, err, want)
+			}
+		}
+
+		write(t, path, string(whole))
 	}
+
+	// Nothing else was wrong.
+	assertMerged(t, store, repo, commit, base)
 }
 
 func TestMergeInPartialClone(t *testing.T) {
@@ -592,7 +723,7 @@ func TestMergeInPartialClone(t *testing.T) {
 
 			clone := origin.Clone("--filter=" + filter)
 			run := prepared(t, clone, t.TempDir())
-			store := run.opened(t)
+			store := run.ready(t)
 
 			incomplete := func(what string) {
 				gittest.AssertUnchanged(t, clone.Dir(), func() {
@@ -631,37 +762,43 @@ func TestMergeInPartialClone(t *testing.T) {
 func TestMergeWithSeveralCommonAncestors(t *testing.T) {
 	t.Parallel()
 
+	var made history
+
+	// Each side adds lines at a place of its own, and a merge has those of both.
+	var onWork, onBase string
+
+	holds := func(before, after *string) change {
+		return func(files files) {
+			writes("lines", "1\n"+*before+"2\n3\n4\n5\n6\n7\n8\n9\n"+*after)(files)
+		}
+	}
+	none := ""
+	work := made.commit(holds(&none, &none))
+	main := work
+
 	// Each round merges the two branches into each other, so that both of the last
 	// commits are common ancestors.
-	cross := func(repo *gittest.Repo, rounds int) (commit, base string) {
-		for round := range rounds {
-			for _, side := range [][2]string{{"work", "9"}, {gittest.Branch, "1"}} {
-				repo.Git("checkout", "--quiet", side[0])
-				repo.Write("lines", strings.Replace(repo.Git("show", "HEAD:lines")+"\n", side[1], fmt.Sprintf("%s\n%s%d", side[1], side[0], round), 1))
-				repo.Commit(side[0])
-			}
+	for round := range 3 {
+		workBefore, baseBefore := onWork, onBase
+		onWork = fmt.Sprintf("work%d\n", round) + onWork
+		onBase = fmt.Sprintf("main%d\n", round) + onBase
 
-			commit, base = repo.Git("rev-parse", "work"), repo.Git("rev-parse", gittest.Branch)
-			repo.Git("merge", "--quiet", "--no-edit", commit)
-			repo.Git("checkout", "--quiet", "work")
-			repo.Git("merge", "--quiet", "--no-edit", base)
-		}
-
-		repo.Write("work.txt", "work\n")
-		commit = repo.Commit("work")
-		repo.Git("checkout", "--quiet", gittest.Branch)
-
-		return commit, addFile(repo, "base.txt")
+		work, main = made.commit(holds(&baseBefore, &onWork), work), made.commit(holds(&onBase, &workBefore), main)
+		work, main = made.commit(holds(&onBase, &onWork), work, main), made.commit(holds(&onBase, &onWork), main, work)
 	}
 
-	repo, _, _ := simple(t)
-	commit, base := cross(repo, 3)
+	work, main = made.commit(writes("work.txt", "work\n"), work), made.commit(writes("base.txt", "base\n"), main)
+
+	repo, _ := emptyProjects["sha1"].copy(t)
+	hashes := made.makeIn(repo, map[string]int{"work": work, gittest.Branch: main})
+	commit, base := hashes[work], hashes[main]
 
 	if ancestors := strings.Fields(repo.Git("merge-base", "--all", commit, base)); len(ancestors) != 2 {
 		t.Fatalf("there are %d common ancestors, so this test proves nothing", len(ancestors))
 	}
 
-	assertMerged(t, opened(t, repo), repo, commit, base)
+	store := opened(t, repo)
+	assertMerged(t, store, repo, commit, base)
 
 	// This has the common ancestors and not all of theirs.
 	clone := repo.Clone("--depth=5", "--no-single-branch")
@@ -673,7 +810,7 @@ func TestMergeWithSeveralCommonAncestors(t *testing.T) {
 	// not every version notices that one is missing.
 	remove(t, objectPath(t, repo, base+"~4^{tree}"))
 
-	if got, err := opened(t, repo).Merge(t.Context(), commit, base); !errors.Is(err, ErrIncompleteCommit) || got != (Snapshot{}) {
+	if got, err := store.Merge(t.Context(), commit, base); !errors.Is(err, ErrIncompleteCommit) || got != (Snapshot{}) {
 		t.Errorf("Merge = %+v, %v, want ErrIncompleteCommit", got, err)
 	}
 }
@@ -683,49 +820,39 @@ func TestMergeWithSeveralCommonAncestors(t *testing.T) {
 func TestMergeWithIncompleteAncestorOfDistantPair(t *testing.T) {
 	t.Parallel()
 
-	repo, _ := committed(t)
-	blob := repo.Git("rev-parse", "HEAD:womm.yml")
+	var made history
 
-	treeOf := func(names string) string {
-		var entries strings.Builder
-		for _, name := range names {
-			fmt.Fprintf(&entries, "100644 blob %s\t%c\n", blob, name)
+	holds := func(names string) change {
+		return func(files files) {
+			clear(files)
+
+			for _, name := range names {
+				writes(string(name), "version: 1\n")(files)
+			}
 		}
-
-		return repo.GitInput([]byte(entries.String()), "mktree")
 	}
 
 	// The dates decide in which order git gives the common ancestors.
-	commitOf := func(date int, names string, parents ...string) string {
-		var raw strings.Builder
+	made.commitAt(1, holds("o"))
+	made.commitAt(2, holds("no"), 0)
+	made.commitAt(5, holds("ano"), 1)
+	made.commitAt(4, holds("bo"), 0)
+	made.commitAt(3, holds("cno"), 1)
+	left, right := made.commitAt(6, holds("abcnow"), 2, 3, 4), made.commitAt(6, holds("abcmno"), 4, 3, 2)
 
-		fmt.Fprintf(&raw, "tree %s\n", treeOf(names))
-
-		for _, parent := range parents {
-			fmt.Fprintf(&raw, "parent %s\n", parent)
-		}
-
-		fmt.Fprintf(&raw, "author x <x@example.com> %d +0000\ncommitter x <x@example.com> %d +0000\n\n%s\n", date, date, names)
-
-		return repo.GitInput([]byte(raw.String()), "hash-object", "-t", "commit", "-w", "--stdin")
-	}
-
-	oldest := commitOf(1, "o")
-	newer := commitOf(2, "no", oldest)
-	first, middle, last := commitOf(5, "ano", newer), commitOf(4, "bo", oldest), commitOf(3, "cno", newer)
-	commit, base := commitOf(6, "abcnow", first, middle, last), commitOf(6, "abcmno", last, middle, first)
-
-	repo.Git("branch", "left", commit)
-	repo.Git("branch", "right", base)
+	repo, _ := emptyProjects["sha1"].copy(t)
+	hashes := made.makeIn(repo, map[string]int{"left": left, "right": right})
+	newer, first, middle, last, commit, base := hashes[1], hashes[2], hashes[3], hashes[4], hashes[left], hashes[right]
 
 	if got, want := repo.Git("merge-base", "--all", base, commit), first+"\n"+middle+"\n"+last; got != want {
 		t.Fatalf("the common ancestors are %s, want %s, so this test proves nothing", got, want)
 	}
 
-	assertMerged(t, opened(t, repo), repo, commit, base)
+	store := opened(t, repo)
+	assertMerged(t, store, repo, commit, base)
 	remove(t, objectPath(t, repo, newer+"^{tree}"))
 
-	if got, err := opened(t, repo).Merge(t.Context(), commit, base); !errors.Is(err, ErrIncompleteCommit) || got != (Snapshot{}) {
+	if got, err := store.Merge(t.Context(), commit, base); !errors.Is(err, ErrIncompleteCommit) || got != (Snapshot{}) {
 		t.Errorf("Merge = %+v, %v, want ErrIncompleteCommit", got, err)
 	}
 }
@@ -733,37 +860,33 @@ func TestMergeWithIncompleteAncestorOfDistantPair(t *testing.T) {
 func TestMergeAfterMergeOfManyBranches(t *testing.T) {
 	t.Parallel()
 
-	start := func(repo *gittest.Repo) {
-		repo.Commit("first")
+	var made history
 
-		for _, name := range []string{"one", "two", "three"} {
-			repo.Checkout(name)
-			addFile(repo, name)
-			repo.Git("checkout", "--quiet", gittest.Branch)
-		}
+	first := made.commit(writes("lines", lines))
+	one, two, three := made.commit(writes("one", "one\n"), first), made.commit(writes("two", "two\n"), first), made.commit(writes("three", "three\n"), first)
+	branches := all(writes("one", "one\n"), writes("two", "two\n"), writes("three", "three\n"))
 
-		repo.Git("merge", "--quiet", "--no-edit", "one", "two", "three")
-	}
-
-	repo, commit, base := diverged(t, start, writes("lines", "top\n"+lines), writes("lines", lines+"bottom\n"))
-	assertMerged(t, opened(t, repo), repo, commit, base)
+	together := made.commit(branches, first, one, two, three)
+	onWork, onBase := made.diverge(together, writes("lines", "top\n"+lines), writes("lines", lines+"bottom\n"))
 
 	// Both merged the same three branches, in another order. Each of the branches is
 	// a common ancestor.
-	repo.Git("checkout", "--quiet", "--detach", "one")
-	repo.Git("merge", "--quiet", "--no-edit", "two", "three")
-	commit = addFile(repo, "work.txt")
-	repo.Git("branch", "left")
-	repo.Git("checkout", "--quiet", "--detach", "three")
-	repo.Git("merge", "--quiet", "--no-edit", "two", "one")
-	base = addFile(repo, "base.txt")
-	repo.Git("branch", "right")
+	left := made.commit(writes("work.txt", "work\n"), made.commit(branches, one, two, three))
+	right := made.commit(writes("base.txt", "base\n"), made.commit(branches, three, two, one))
+
+	repo, _ := emptyProjects["sha1"].copy(t)
+	hashes := made.makeIn(repo, nil)
+	store := opened(t, repo)
+
+	assertMerged(t, store, repo, hashes[onWork], hashes[onBase])
+
+	commit, base := hashes[left], hashes[right]
 
 	if ancestors := strings.Fields(repo.Git("merge-base", "--all", commit, base)); len(ancestors) != 3 {
 		t.Fatalf("there are %d common ancestors, so this test proves nothing", len(ancestors))
 	}
 
-	assertMerged(t, opened(t, repo), repo, commit, base)
+	assertMerged(t, store, repo, commit, base)
 }
 
 // Whatever a git prints and however it exits, a conflict is never a snapshot.
@@ -777,6 +900,14 @@ func TestMergeWhenGitMisbehaves(t *testing.T) {
 
 	repo, commit, base := simple(t)
 	tree := repo.Git("rev-parse", base+"^{tree}")
+
+	// Every case puts its own misbehaviour here, and all of them use one store.
+	misbehaviour := filepath.Join(t.TempDir(), "misbehaviour")
+	write(t, misbehaviour, "")
+
+	fake := script(t, "git", ". '"+misbehaviour+"'\nexec '"+installed+"' \"$@\"\n")
+	run := prepared(t, repo, t.TempDir(), "PATH="+filepath.Dir(fake))
+	store := run.ready(t)
 
 	for name, test := range map[string]struct {
 		command, answer, want string
@@ -797,22 +928,20 @@ func TestMergeWhenGitMisbehaves(t *testing.T) {
 		"no common ancestor was found":    {" merge-base ", "echo reason >&2; exit 3", "reason", false},
 		"the date is not known":           {"--format=%ct", "echo reason >&2; exit 3", "reason", false},
 	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
+		write(t, misbehaviour, "case \" $* \" in *'"+test.command+"'*) "+strings.NewReplacer("TREE", tree, "BASE", base).Replace(test.answer)+" ;; esac\n")
 
-			answer := strings.NewReplacer("TREE", tree, "BASE", base).Replace(test.answer)
-			fake := script(t, "git", "case \" $* \" in *'"+test.command+"'*) "+answer+" ;; esac\nexec '"+installed+"' \"$@\"\n")
-			run := prepared(t, repo, t.TempDir(), "PATH="+filepath.Dir(fake))
+		got, err := store.Merge(t.Context(), commit, base)
+		if err == nil || !strings.Contains(err.Error(), test.want) || errors.Is(err, ErrConflict) != test.conflict || got != (Snapshot{}) {
+			t.Errorf("%s: Merge = %+v, %v, want an error with %q in it, a conflict: %t", name, got, err, test.want, test.conflict)
+		}
 
-			got, err := run.opened(t).Merge(t.Context(), commit, base)
-			if err == nil || !strings.Contains(err.Error(), test.want) || errors.Is(err, ErrConflict) != test.conflict || got != (Snapshot{}) {
-				t.Errorf("Merge = %+v, %v, want an error with %q in it, a conflict: %t", got, err, test.want, test.conflict)
-			}
-
-			assertOnlyStore(t, run.snapshots)
-		})
+		assertOnlyStore(t, run.snapshots)
 	}
 }
+
+var twoChanges = &template{make: func(repo *gittest.Repo) {
+	diverge(repo, writes("a", "a\n"+lines), writes("a", "top\na\n"+lines), writes("a", "a\n"+lines+"bottom\n"))
+}}
 
 func TestMergeIsStopped(t *testing.T) {
 	t.Parallel()
@@ -825,24 +954,22 @@ func TestMergeIsStopped(t *testing.T) {
 	errStopped := errors.New("stopped by the test")
 
 	for name, test := range map[string]struct {
-		command             string
+		// Merge is stopped at each of these commands, one after the other.
+		commands            []string
 		shallow, incomplete bool
 		// without is what the merge gives when nobody stops it.
 		without error
 	}{
-		"looking for common ancestors":   {command: "merge-base"},
-		"walking a shallow history":      {command: "rev-list --quiet", shallow: true, without: ErrNoSharedHistory},
-		"reading an ancestor's folder":   {command: "ls-tree ANCESTOR", incomplete: true, without: ErrIncompleteCommit},
-		"merging":                        {command: "merge-tree"},
-		"finding out why a merge failed": {command: "--missing=print ANCESTOR", incomplete: true, without: ErrIncompleteCommit},
-		"making the merge commit":        {command: "commit-tree"},
+		"an ordinary merge":     {commands: []string{"merge-base", "merge-tree", "commit-tree"}},
+		"a shallow history":     {commands: []string{"rev-list --quiet"}, shallow: true, without: ErrNoSharedHistory},
+		"an incomplete history": {commands: []string{"ls-tree ANCESTOR", "--missing=print ANCESTOR"}, incomplete: true, without: ErrIncompleteCommit},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			repo, commit, base := diverged(t, writes("a", "a\n"+lines), writes("a", "top\na\n"+lines), writes("a", "a\n"+lines+"bottom\n"))
+			repo, commit := twoChanges.copy(t)
+			base := tip(repo, "refs/heads/"+gittest.Branch)
 			ancestor := repo.Git("merge-base", commit, base)
-			command := strings.ReplaceAll(test.command, "ANCESTOR", ancestor)
 
 			if test.shallow {
 				repo = repo.Clone("--depth=1", "--no-single-branch")
@@ -852,31 +979,39 @@ func TestMergeIsStopped(t *testing.T) {
 				remove(t, objectPath(t, repo, ancestor+":a"))
 			}
 
-			cacheDir := t.TempDir()
-
-			ctx, cancel := context.WithCancelCause(t.Context())
-			defer cancel(nil)
-
-			// If git never comes there, the merge ends by itself and the test fails.
-			started, over := whenStarted(t, func() { cancel(errStopped) })
-
 			// This tells the test and then waits to be stopped. It ends by itself in
 			// case the test does not live to do that.
-			fake := script(t, "git", "case \" $* \" in *' "+command+" '*) echo started 1<>'"+started+"'; exec /bin/sleep 30 ;; esac\nexec '"+installed+"' \"$@\"\n")
-			run := prepared(t, repo, cacheDir, "PATH="+filepath.Dir(fake))
-			store := run.opened(t)
+			at := filepath.Join(t.TempDir(), "at")
+			fake := script(t, "git", "read -r command <'"+at+"'\nread -r started <'"+at+".pipe'\n"+
+				"case \" $* \" in *\" $command \"*) echo started 1<>\"$started\"; exec /bin/sleep 30 ;; esac\nexec '"+installed+"' \"$@\"\n")
 
-			got, err := store.Merge(ctx, commit, base)
+			write(t, at, "nothing\n")
+			write(t, at+".pipe", "\n")
 
-			over()
+			run := prepared(t, repo, t.TempDir(), "PATH="+filepath.Dir(fake))
+			store := run.ready(t)
 
-			if !errors.Is(err, errStopped) || !errors.Is(err, git.ErrStopped) || errors.Is(err, ErrConflict) || errors.Is(err, ErrNoSharedHistory) || errors.Is(err, ErrUnreadable) || errors.Is(err, ErrIncompleteCommit) || got != (Snapshot{}) {
-				t.Errorf("Merge = %+v, %v, want the reason for stopping", got, err)
+			for _, command := range test.commands {
+				ctx, cancel := context.WithCancelCause(t.Context())
+				// If git never comes there, the merge ends by itself and the test fails.
+				started, over := whenStarted(t, func() { cancel(errStopped) })
+
+				write(t, at, strings.ReplaceAll(command, "ANCESTOR", ancestor)+"\n")
+				write(t, at+".pipe", started+"\n")
+
+				got, err := store.Merge(ctx, commit, base)
+
+				over()
+				cancel(nil)
+
+				if !errors.Is(err, errStopped) || !errors.Is(err, git.ErrStopped) || errors.Is(err, ErrConflict) || errors.Is(err, ErrNoSharedHistory) || errors.Is(err, ErrUnreadable) || errors.Is(err, ErrIncompleteCommit) || got != (Snapshot{}) {
+					t.Errorf("at %s: Merge = %+v, %v, want the reason for stopping", command, got, err)
+				}
+
+				assertOnlyStore(t, run.snapshots)
 			}
 
-			assertOnlyStore(t, run.snapshots)
-
-			again := prepared(t, repo, cacheDir).opened(t)
+			again := prepared(t, repo, run.cacheDir).opened(t)
 
 			if test.without == nil {
 				assertMerged(t, again, repo, commit, base)
@@ -979,18 +1114,20 @@ func TestMergeIgnoresSettings(t *testing.T) {
 	write(t, attributes, "* merge=union\nlines -merge\n")
 
 	start := all(manyFiles("old"), writes(".gitattributes", "lines merge=custom diff=custom filter=custom\n"), writes("conflict", "start\n"))
-	onBase := all(writes("lines", "top\n"+lines), runs("mv", "old", "new"))
+	onBase := all(writes("lines", "top\n"+lines), moves("old", "new"))
 	onWork := all(writes("lines", lines+"bottom\n"), writes("old/file0", "changed\n0\n"+lines), writes("old/file1", "changed\n1\n"+lines))
-	repo, commit, base := diverged(t, start, onBase, onWork)
-	want := assertMerged(t, opened(t, repo), repo, commit, base)
 
-	repo.Git("checkout", "--quiet", "--detach", commit)
-	repo.Write("conflict", "work\n")
-	conflicting := repo.Commit("work")
-	repo.Git("branch", "conflicting")
-	repo.Git("checkout", "--quiet", "--detach", base)
-	repo.Write("conflict", "base\n")
-	conflictingBase := repo.Commit("base")
+	var made history
+
+	work, main := made.diverge(made.commit(all(writes("lines", lines), start)), onBase, onWork)
+	workAgain, mainAgain := made.commit(writes("conflict", "work\n"), work), made.commit(writes("conflict", "base\n"), main)
+
+	repo, _ := emptyProjects["sha1"].copy(t)
+	hashes := made.makeIn(repo, map[string]int{gittest.Branch: main})
+	checkOut(repo, gittest.Branch)
+
+	commit, base, conflicting, conflictingBase := hashes[work], hashes[main], hashes[workAgain], hashes[mainAgain]
+	want := assertMerged(t, opened(t, repo), repo, commit, base)
 
 	settings := append(changeOutcome(program), [2]string{"core.attributesFile", attributes})
 	environ := []string{fmt.Sprintf("GIT_CONFIG_COUNT=%d", len(settings))}
@@ -1003,7 +1140,7 @@ func TestMergeIgnoresSettings(t *testing.T) {
 	parameters := "GIT_CONFIG_PARAMETERS='merge.default=custom' 'merge.custom.driver=" + program + " %O %A %B'"
 
 	check := func(place string, repo *gittest.Repo, environ ...string) {
-		store := prepared(t, repo, t.TempDir(), environ...).opened(t)
+		store := prepared(t, repo, t.TempDir(), environ...).ready(t)
 
 		if got, err := store.Merge(t.Context(), commit, base); err != nil || got != want {
 			t.Errorf("settings in %s: Merge = %+v, %v, want %+v", place, got, err, want)
@@ -1029,15 +1166,17 @@ func TestMergeIgnoresSettings(t *testing.T) {
 
 	file := filepath.Join(t.TempDir(), "file")
 
+	write(t, file, "")
+
 	for _, setting := range settings {
-		repo.Git("config", "--file", file, setting[0], setting[1])
+		setIn(file, setting[0], setting[1])
 	}
 
 	check("the global file", repo, "GIT_CONFIG_GLOBAL="+file)
 	check("the system file", repo, "GIT_CONFIG_SYSTEM="+file, "GIT_CONFIG_NOSYSTEM=0")
 
 	for _, setting := range settings {
-		repo.Git("config", setting[0], setting[1])
+		set(repo, setting[0], setting[1])
 	}
 
 	cmd := exec.CommandContext(t.Context(), "git", "merge-tree", "--write-tree", base, commit) //nolint:gosec // The test chose the commits.
@@ -1061,7 +1200,7 @@ func TestMergeWritesNothingToProjectButTimes(t *testing.T) {
 	t.Parallel()
 
 	repo, commit, base := simple(t)
-	repo.Git("config", "core.logAllRefUpdates", "always")
+	set(repo, "core.logAllRefUpdates", "always")
 	worktree := repo.AddWorktree("other")
 	worktree.MakeIndexStale("lines")
 
@@ -1071,7 +1210,7 @@ func TestMergeWritesNothingToProjectButTimes(t *testing.T) {
 		// Files, folders and the merge commit are new, so nothing is renewed.
 		gittest.AssertUnchanged(t, worktree.Dir(), func() {
 			gittest.AssertUnchanged(t, repo.Dir(), func() {
-				assertMergeCommit(t, run.opened(t), commit, base)
+				assertMergeCommit(t, run.ready(t), commit, base)
 			})
 		})
 	}
@@ -1104,21 +1243,18 @@ func assertMergeCommit(t *testing.T, store *Store, commit, base string) Snapshot
 func TestMergeOfHistoriesJoinedTwice(t *testing.T) {
 	t.Parallel()
 
-	repo, first := committed(t)
-	repo.Git("checkout", "--quiet", "--orphan", "other")
-	repo.Git("rm", "--quiet", "-r", "--force", ".")
-	other := addFile(repo, "other")
+	var made history
 
 	// Each branch joins the two, which have no history in common themselves.
-	join := func(branch, from, with string) string {
-		repo.Git("checkout", "--quiet", "-b", branch, from)
-		repo.Git("merge", "--quiet", "--no-edit", "--allow-unrelated-histories", with)
+	one, other := made.commit(writes("one", "one\n")), made.commit(writes("other", "other\n"))
+	both := all(writes("one", "one\n"), writes("other", "other\n"))
+	left := made.commit(writes("left.txt", "left\n"), made.commit(both, one, other))
+	right := made.commit(writes("right.txt", "right\n"), made.commit(both, other, one))
 
-		return addFile(repo, branch+".txt")
-	}
+	repo, _ := emptyProjects["sha1"].copy(t)
+	hashes := made.makeIn(repo, nil)
 
-	commit, base := join("left", first, other), join("right", other, first)
-	assertMerged(t, opened(t, repo), repo, commit, base)
+	assertMerged(t, opened(t, repo), repo, hashes[left], hashes[right])
 }
 
 func TestMergeWithUnusableAttributes(t *testing.T) {
@@ -1139,14 +1275,16 @@ func TestMergeWithUnusableAttributes(t *testing.T) {
 	outside := repo.Git("commit-tree", "-p", commit+"^", "-m", "outside", tree)
 	run := prepared(t, repo, t.TempDir())
 
-	if got, err := run.opened(t).Merge(t.Context(), commit, outside); err == nil || !strings.Contains(err.Error(), "escapes") || got != (Snapshot{}) {
+	store := run.ready(t)
+
+	if got, err := store.Merge(t.Context(), commit, outside); err == nil || !strings.Contains(err.Error(), "escapes") || got != (Snapshot{}) {
 		t.Errorf("Merge = %+v, %v, want the refusal to write outside", got, err)
 	}
 
 	assertOnlyStore(t, run.snapshots)
 	write(t, objectPath(t, repo, "HEAD:.gitattributes"), "garbage")
 
-	if got, err := run.opened(t).Merge(t.Context(), commit, base); !errors.Is(err, ErrUnreadable) || got != (Snapshot{}) {
+	if got, err := store.Merge(t.Context(), commit, base); !errors.Is(err, ErrUnreadable) || got != (Snapshot{}) {
 		t.Errorf("Merge = %+v, %v, want ErrUnreadable", got, err)
 	}
 }
