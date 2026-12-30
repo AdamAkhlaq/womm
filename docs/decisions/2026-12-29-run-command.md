@@ -6,11 +6,10 @@ These choices add to sections 5 and 7 of the [build plan](../plan.md) and to the
 
 ## The command line
 
-- **Until marking exists, `womm` without `--no-mark` does nothing** and exits with 2. The message says so. A run that looked like the finished `womm` and marked nothing would mislead.
+- **Until marking exists, `womm` with neither `--no-mark` nor `--only` does nothing** and exits with 2. The message says so. A run that looked like the finished `womm` and marked nothing would mislead.
 - **A flag is given once,** and `--no-mark` takes no value. A base cannot be empty or start with a dash, which no branch does, so `womm --base --no-mark` is a mistake and not a base called `--no-mark`.
 - **`parse` reads the arguments itself** and takes from the `flag` package only the list of flags. It knows which ones take a value, so a `--` that is one does not end the flags, and its messages write a flag as the user does, with two dashes. An on/off flag takes no value, also `--version` and `--raw`.
 - **One dash works like two,** as it did from the start and does in other Go programs, so `-no-mark` runs the checks too. Nothing else does: `---no-mark`, `--no-mark=` and `--no-mark=true` are mistakes. Once `womm` marks, a spelling that is only nearly right must not decide whether it does.
-
 - **`womm --only <check>` runs without `--no-mark`,** because the plan has it mark nothing. It can be given together with it, and "Not marked" then names `--only`, which alone is reason enough.
 - **`--only` takes one name each time** and may be given again. The same name twice is accepted without a word, since it asks for nothing else. There are no lists with commas: a name has only lowercase letters, digits and dashes, so `--only a,b` is refused like any name that no check has, with exit code 2 and the names there are. An empty name, or one that starts with a dash, is a mistake too.
 
