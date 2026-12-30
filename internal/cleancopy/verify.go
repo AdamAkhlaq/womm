@@ -11,15 +11,12 @@ import (
 	"os"
 	"path"
 	"slices"
-	"syscall"
 
 	"github.com/AdamAkhlaq/womm/internal/git"
 )
 
 // headFile says at which commit the copy is.
 const headFile = ".git/HEAD"
-
-var errNotMade = errors.New("it is not the folder that womm made")
 
 // headOf is what the file has to be. It names no branch.
 func headOf(commit string) state {
@@ -80,13 +77,10 @@ func (c *Copy) compare(ctx context.Context) (changed []string, err error) {
 // reopen opens the top folder once more by its path, or says how it was lost.
 func (c *Copy) reopen() (top *os.Root, lost string, err error) {
 	if c.made == nil {
-		return nil, "", errors.New("womm does not know what its clean copy should hold. This is a mistake in womm. Please report it")
+		return nil, "", errNoCopy
 	}
 
-	info, err := os.Lstat(c.path)
-	if err == nil && !os.SameFile(info, c.made) {
-		err = errNotMade
-	}
+	err = c.confirmFolder()
 
 	c.reached("copy looked at")
 
@@ -95,6 +89,7 @@ func (c *Copy) reopen() (top *os.Root, lost string, err error) {
 	}
 
 	if err == nil {
+		var info fs.FileInfo
 		if info, err = top.Stat("."); err == nil && !os.SameFile(info, c.made) {
 			err = errNotMade
 		}
@@ -109,7 +104,7 @@ func (c *Copy) reopen() (top *os.Root, lost string, err error) {
 		return top, "", nil
 	case failure != nil:
 		return nil, "", failure
-	case errors.Is(err, errNotMade) || errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR):
+	case errors.Is(err, errNotMade) || isGone(err):
 		return nil, "was removed or replaced", nil
 	default:
 		return nil, fmt.Sprintf("can no longer be opened: %v", reason(err)), nil
