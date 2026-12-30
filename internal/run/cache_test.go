@@ -282,6 +282,20 @@ func TestOnlySomeChecks(t *testing.T) {
 	if got := c.mustRun(t, "a full run", false); got.Record.Verdict() != engine.RunPassed || len(got.Record.Only) != 0 {
 		t.Errorf("the full run gives %s, with Only = %q", got.Record.Verdict(), got.Record.Only)
 	}
+
+	if err := os.Remove(filepath.Join(c.seen, "other")); err != nil {
+		t.Fatal(err)
+	}
+
+	// The other way round.
+	c.put(t, "version", "2")
+	c.mustRun(t, "a full run that saves", true)
+
+	if err := os.Remove(filepath.Join(c.seen, "other")); err != nil {
+		t.Fatal(err)
+	}
+
+	partial("what a full run saved", false)
 }
 
 // This is what must never happen: a setup that changes a file of the commit fails, and

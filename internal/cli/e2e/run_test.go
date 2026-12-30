@@ -346,7 +346,7 @@ checks:
 				"\n2 selected checks passed in 0s, 2 not selected\n"+reason, "")
 	}
 
-	finish(t, womm(t, repo, "logs")).assert(t, 0, "==> check \"e2e\" <==\n==> check \"unit\" <==\ntested\n", "")
+	finish(t, womm(t, repo, "logs")).assert(t, 0, "==> check \"e2e\" <==\n==> check \"unit\" <==\ntested\n", "womm: these logs are from run r")
 	finish(t, womm(t, repo, "logs", "lint")).assert(t, 4, "", "`--only` left it out")
 
 	finish(t, womm(t, repo, "--only", "lint")).assert(t, 1,

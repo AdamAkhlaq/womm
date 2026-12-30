@@ -74,7 +74,7 @@ Added on 30 December 2026. `Input.Only` names the checks that `womm --only` was 
 - **A partial run never comes to `RunPassed`.** Its verdict is `SelectedPassed`, with exit code 0. So code that marks on `RunPassed` cannot mark a partial run by forgetting to ask. A record with a check that is "not selected" and without `Only` contradicts itself, and its verdict is `CouldNotRun`.
 - **Every other verdict** is reached as in a full run, from the selected checks alone.
 - **If only advisory checks are selected,** none can fail the run, as always. But no blocking check is there to show that files changed, so any change fails the run, also one that the advisory check made. And if such a check could not be started, the exit code is 4 and not 0.
-- **The setup cache** is used as in a full run, and either may restore what the other saved. A partial run saves nothing that is less certain, because setup, the verification after it and the save all come before the first check.
+- **The setup cache** is used as in a full run, and either may restore what the other saved. Setup is the same whatever is selected, so the names are not in the key. A partial run saves nothing that is less certain, because setup, the verification after it and the save all come before the first check. A cache that cannot be used goes, and the partial run begins again with the same checks.
 - **The passes of the selected checks** will be saved in milestone 3, as the plan says. Nothing saves one yet.
 - **A name that no check has** is refused by `internal/run`. Should one reach the engine all the same, nothing runs, and `Record.Err` says so.
 
