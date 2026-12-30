@@ -222,8 +222,8 @@ func chooseError(t *testing.T) {
 		"a link":              {branch: "link", base: "none", want: is(git.ErrNotRegularFile), wantCode: 2},
 		"a large file":        {branch: "large", base: "none", want: isA[*config.ParseError], wantCode: 2},
 		"a huge file":         {branch: "huge", base: "none", want: isA[*run.ConfigError], wantCode: 2, wantText: []string{"far too large"}},
-		"a submodule":         {branch: "modules", base: "none", want: isA[*unsupported.ContentError], wantCode: 4, wantText: []string{"library"}},
-		"a submodule of base": {branch: "feature", base: "modules", want: isA[*unsupported.ContentError], wantCode: 4, wantUnchecked: true, wantText: []string{"library"}},
+		"a submodule":         {branch: "modules", base: "none", want: isA[*unsupported.ContentError], wantCode: 4, wantText: []string{"womm cannot test commit ", "library"}},
+		"a submodule of base": {branch: "feature", base: "modules", want: isA[*unsupported.ContentError], wantCode: 4, wantUnchecked: true, wantText: []string{"womm cannot test commit ", "library"}},
 		"a lost file":         {branch: "feature", base: "none", change: (*project).loseFile, want: is(snapshot.ErrIncompleteCommit), wantCode: 4},
 		"a damaged file":      {branch: "feature", base: "none", change: (*project).damageFile, want: isA[*git.CommandError], wantCode: 4},
 	} {

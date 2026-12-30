@@ -6,11 +6,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -252,6 +254,12 @@ type printed struct {
 		OwnFiles bool   `json:"own_files"`
 	}
 	Commands []struct{ Kind, Name, State string }
+	Changes  []struct {
+		Path         *string
+		Bytes        *string `json:"path_base64"`
+		Change, Text string
+	}
+	Omitted int `json:"changes_omitted"`
 }
 
 // object returns what --json printed, which has to be all of the output.
@@ -546,6 +554,12 @@ func TestWorkInProgressIsRefused(t *testing.T) {
 			func(_ *testing.T, repo *gittest.Repo) { repo.Write(".gitattributes", "new filter=lfs\n") },
 			[]string{"a working file belongs to Git LFS", "Take `filter=lfs` off its line"},
 		},
+		"a pointer of Git LFS": {
+			func(_ *testing.T, repo *gittest.Repo) {
+				repo.Write("new", "version https://git-lfs.github.com/spec/v1\noid sha256:"+strings.Repeat("1", 64)+"\nsize 5\n")
+			},
+			[]string{"womm cannot test your files as they are now, because git does not seem to hold", "Run `git add --renormalize .` and commit, unless you use --wip."},
+		},
 		lost: {loseIndex, []string{"has lost its larger part", "git read-tree HEAD"}},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -579,6 +593,28 @@ func TestWorkInProgressIsRefused(t *testing.T) {
 
 			finish(t, womm(t, repo, "logs")).assert(t, 4, "", "no run")
 		})
+	}
+}
+
+// The advice has to work: the same run passes when it is followed, without a commit.
+func TestCopyFileThatIsNotIgnored(t *testing.T) {
+	t.Parallel()
+
+	const checks = "checks: [{name: unit, run: 'test -e new'}]\n"
+
+	repo := gittest.New(t)
+	repo.Commit("first")
+	repo.Write("womm.yml", "version: 1\ncopy: [new]\n"+checks)
+	repo.Write("new", "new\n")
+
+	if got := finish(t, womm(t, repo, "--wip")); got.code != 4 || !strings.Contains(got.stderr, "Remove it from `copy` in womm.yml and commit both, unless you use --wip.") {
+		t.Errorf("%+v, want advice", got)
+	}
+
+	repo.Write("womm.yml", "version: 1\n"+checks)
+
+	if got := finish(t, womm(t, repo, "--wip")); got.code != 0 {
+		t.Errorf("%+v after what womm advised", got)
 	}
 }
 
@@ -992,7 +1028,7 @@ func TestVersionsCommandThatChangesFiles(t *testing.T) {
 
 		const (
 			never = "not started, because files changed or could not be compared\n"
-			text  = "after the `versions` commands, the clean copy was no longer as womm had made it, so womm ran nothing else in it:\n\"src/a\" has other content\nCorrect the `versions` command that does this. It may change neither files of the commit nor `copy` files."
+			text  = "after the `versions` commands, the clean copy was no longer as womm had made it, so womm ran nothing else in it:\n\"src/a\" has other content\nCorrect the `versions` command that does this. It may change neither the files that are tested nor `copy` files."
 		)
 
 		finish(t, womm(t, repo, "--no-mark")).assert(t, 4, "womm  main @ "+hash+"  (the base is none)\n\n"+
@@ -1029,6 +1065,116 @@ func TestVersionsCommandWithoutSetup(t *testing.T) {
 			t.Errorf("%s: %+v, want exit code %d", command, got, code)
 		}
 	}
+}
+
+// The commands are real, so this shows that what they changed comes through.
+func TestChangesInTheCopy(t *testing.T) {
+	t.Parallel()
+
+	long := strings.Repeat("n", 150) + "/" + strings.Repeat("m", 150)
+
+	repo := gittest.New(t)
+	odd := []string{`"\xff" is missing`, "missing", "null", "/w=="}
+
+	for _, name := range []string{"0 missing", "1 content", "2 program", "3 plain", "4 kind", "5 \"quoted\"\n", "and 3 more", long, "\xff"} {
+		path := filepath.Join(repo.Dir(), name)
+
+		err := errors.Join(os.MkdirAll(filepath.Dir(path), 0o700), os.WriteFile(path, []byte("x"), 0o600))
+		if name == "\xff" && errors.Is(err, syscall.EILSEQ) {
+			// The disks of macOS take no such name.
+			odd = nil
+
+			continue
+		} else if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := errors.Join(os.Chmod(filepath.Join(repo.Dir(), "3 plain"), 0o700), os.Symlink("x", filepath.Join(repo.Dir(), "6 link"))); err != nil { //nolint:gosec // It has to be a program.
+		t.Fatal(err)
+	}
+
+	repo.Write("script", `rm "0 missing" 5* and* nnn*/*
+echo >> "1 content"
+chmod +x "2 program"
+chmod -x "3 plain"
+rm "4 kind"; mkdir "4 kind"
+ln -sfn elsewhere "6 link"
+echo x > .git/HEAD
+rm "$(printf '\377')"
+`)
+	repo.Write("script-odd", `rm "$(printf '\377')"
+`)
+
+	shown := strings.Repeat("n", 100) + "..." + strings.Repeat("m", 100)
+	want := [][]string{
+		{`".git/HEAD" no longer names the commit that womm tests, so a git command has moved it`, "other_commit", ".git/HEAD"},
+		{`"0 missing" is missing`, "missing", "0 missing"},
+		{`"1 content" has other content`, "other_content", "1 content"},
+		{`"2 program" is now a program`, "executable", "2 program"},
+		{`"3 plain" is no longer a program`, "not_executable", "3 plain"},
+		{`"4 kind" is now a folder`, "other_kind", "4 kind"},
+		{`"5 \"quoted\"\n" is missing`, "missing", "5 \"quoted\"\n"},
+		{`"6 link" leads somewhere else`, "other_target", "6 link"},
+		{`"and 3 more" is missing`, "missing", "and 3 more"},
+		{`"` + shown + `" is missing`, "missing", long},
+	}
+
+	compare := func(config string, want [][]string, more int) {
+		t.Helper()
+
+		repo.Write("womm.yml", "version: 1\nbase: none\n"+config+"\n")
+		repo.Commit("checks")
+
+		var lines, words []string
+
+		for _, each := range want {
+			lines = append(lines, "\n  "+each[0])
+			words = append(words, strings.Join(append(slices.Clip(each), "null")[:4], "|"))
+		}
+
+		if more > 0 {
+			lines = append(lines, fmt.Sprintf("\n  and %d more", more))
+		}
+
+		if got := finish(t, womm(t, repo, "--no-mark")); got.code != 1 || !strings.Contains(got.stdout, "counts:"+strings.Join(lines, "")+"\n\n") {
+			t.Errorf("%+v, want the lines %q", got, lines)
+		}
+
+		object := finish(t, womm(t, repo, "--no-mark", "--json")).object(t)
+
+		var got []string
+
+		for _, each := range object.Changes {
+			path, bytes := "null", "null"
+			if each.Path != nil {
+				path = *each.Path
+			}
+
+			if each.Bytes != nil {
+				bytes = *each.Bytes
+			}
+
+			got = append(got, strings.Join([]string{each.Text, each.Change, path, bytes}, "|"))
+		}
+
+		if !slices.Equal(got, words) || object.Omitted != more {
+			t.Errorf("%q and %d more, want %q and %d", got, object.Omitted, words, more)
+		}
+	}
+
+	more := 0
+	if odd != nil {
+		more = 1
+	}
+
+	compare("checks: [{name: unit, run: sh script}]", want, more)
+
+	if odd != nil {
+		compare(`checks: [{name: unit, run: sh script-odd}]`, [][]string{odd}, 0)
+	}
+
+	compare(`checks: [{name: unit, run: 'mv "$WOMM_ROOT" "$WOMM_ROOT.moved"'}]`, [][]string{{"the clean copy itself was removed or replaced", "removed_or_replaced", "null"}}, 0)
 }
 
 // The pointer is too long for the look at the commit, and Git LFS would replace it,

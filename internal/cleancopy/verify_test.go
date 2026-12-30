@@ -15,14 +15,10 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/AdamAkhlaq/womm/internal/engine"
 	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/gittest"
 	"github.com/AdamAkhlaq/womm/internal/snapshot"
 )
-
-// The engine takes the method as it is.
-var _ = engine.Input{Verify: new(Copy).Verify}
 
 func assertVerifies(t *testing.T, made *Copy, want ...string) {
 	t.Helper()
@@ -436,6 +432,10 @@ func TestDifference(t *testing.T) {
 
 		if got.String() != `"a" `+want {
 			t.Errorf("difference = %q, want %q", got, want)
+		}
+
+		if (got.Kind == Changing) != (now.problem == errReplaced) || got.Kind == Changing && got.Detail != "" { //nolint:errorlint // It is the one above.
+			t.Errorf("%s: %+v, want no detail for a file that was replaced", want, got)
 		}
 	}
 }

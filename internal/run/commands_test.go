@@ -485,7 +485,7 @@ func checkEdits(t *testing.T, c *commands) {
 
 	assertCopy(t, subject.Storage, false)
 
-	if changed := outcome.Record.Changed; len(changed) != 1 || !strings.Contains(changed[0], "src/a.txt") {
+	if changed := outcome.Record.Changed; len(changed) != 1 || changed[0] != (cleancopy.Change{Path: "src/a.txt", Kind: cleancopy.OtherContent}) {
 		t.Errorf("Changed = %q, want src/a.txt", changed)
 	}
 
@@ -499,7 +499,7 @@ func checkEdits(t *testing.T, c *commands) {
 		t.Errorf("KeptCopy = %q, want none, because it was moved away", outcome.KeptCopy)
 	}
 
-	if changed := outcome.Record.Changed; len(changed) != 1 || !strings.Contains(changed[0], "the clean copy itself was removed or replaced") {
+	if changed := outcome.Record.Changed; len(changed) != 1 || changed[0] != (cleancopy.Change{Kind: cleancopy.RemovedOrReplaced}) {
 		t.Errorf("Changed = %q, want the copy itself", changed)
 	}
 }
