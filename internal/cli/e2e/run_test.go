@@ -1031,23 +1031,50 @@ func TestKeptIsWhatWommMade(t *testing.T) {
 	}
 }
 
-// Without its rights an ordinary user can delete nothing from the folder of all copies.
+// Not even root removes a copy when the folder of all copies is a link.
 func TestCopyThatCannotBeRemoved(t *testing.T) {
 	t.Parallel()
 
+	const (
+		link    = `copies="$(dirname "$WOMM_ROOT")"; mv "$copies" "$copies.moved"; ln -s "$copies.moved" "$copies"` + "\n"
+		secrets = "What is left can include the `copy` files and any secrets in them"
+	)
+
 	repo := gittest.New(t)
 	path := filepath.Join(gittest.TempDir(t), "path")
+	filter := filepath.Join(gittest.TempDir(t), "filter")
+
+	if err := os.WriteFile(filter, []byte("WOMM_ROOT=\"$(pwd -P)\"; echo \"$WOMM_ROOT\" > \""+path+"\"\n"+link+"exit 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	repo.Write(".gitignore", "secret\n")
 	repo.Write("secret", "hush\n")
+	repo.Write("file", "committed\n")
+	repo.Write("womm.yml", "version: 1\nbase: none\ncopy: [secret]\nbefore: ['echo \"$WOMM_ROOT\" > \""+path+"\"']\nchecks: [{name: unit, run: 'true'}]\nafter: [sh after]\n")
 
-	for replaced, tt := range map[string]struct{ want, not string }{
-		"": {"What is left can include the `copy` files and any secrets in them", "did not make"},
-		`mv "$WOMM_ROOT" "$WOMM_ROOT.moved"; mkdir "$WOMM_ROOT";`: {"there is now something that womm did not make, so something moved or removed the copy. womm does not remove one that was moved, which still holds the `copy` files", "What is left"},
+	for _, tt := range []struct {
+		name, after string
+		code        int
+		want, not   string
+	}{
+		{"as it was made", link, 0, secrets, "did not make"},
+		{
+			"another folder", `mv "$WOMM_ROOT" "$WOMM_ROOT.moved"; mkdir "$WOMM_ROOT"; ` + link, 0,
+			"there is now something that womm did not make, so something moved or removed the copy. womm does not remove one that was moved, which still holds the `copy` files", secrets,
+		},
+		// The copy was never finished, and nobody can say more of it.
+		{"a filter that fails", "true\n", 4, secrets, "mistake in womm"},
 	} {
-		repo.Write("after", replaced+`chmod 500 "$(dirname "$WOMM_ROOT")"`+"\n")
-		repo.Write("womm.yml", "version: 1\nbase: none\ncopy: [secret]\nbefore: ['echo \"$WOMM_ROOT\" > \""+path+"\"']\nchecks: [{name: unit, run: 'true'}]\nafter: [sh after]\n")
-		repo.Commit("checks")
+		if tt.code != 0 {
+			repo.Write(".gitattributes", "file filter=odd\n")
+			repo.Git("config", "filter.odd.required", "true")
+			repo.Git("config", "filter.odd.clean", "cat")
+			repo.Git("config", "filter.odd.smudge", "sh '"+filter+"'")
+		}
+
+		repo.Write("after", tt.after)
+		repo.Commit(tt.name)
 
 		got := finish(t, womm(t, repo, "--no-mark", "--json"))
 
@@ -1057,19 +1084,14 @@ func TestCopyThatCannotBeRemoved(t *testing.T) {
 		}
 
 		copies := filepath.Dir(string(content))
-
-		probe := os.Mkdir(filepath.Join(copies, "probe"), 0o700)                           //nolint:gosec // As above.
-		if err := errors.Join(os.Chmod(copies, 0o700), os.RemoveAll(copies)); err != nil { //nolint:gosec // It is a folder.
+		if err := errors.Join(os.Remove(copies), os.RemoveAll(copies+".moved")); err != nil { //nolint:gosec // As above.
 			t.Fatal(err)
 		}
 
-		if probe == nil {
-			t.Skip("permissions do not hold for root")
-		}
-
 		object := got.object(t)
-		if warnings := strings.Join(object.Warnings, "\n"); got.code != 0 || object.KeptCopy != "" || !strings.Contains(warnings, tt.want) || strings.Contains(warnings, tt.not) || !strings.Contains(got.stderr, tt.want) {
-			t.Errorf("%+v, want %q", got, tt.want)
+		if warnings := strings.Join(object.Warnings, "\n"); got.code != tt.code || object.KeptCopy != "" || !strings.Contains(warnings, tt.want) || strings.Contains(warnings, tt.not) ||
+			!strings.Contains(got.stderr, tt.want) || strings.Contains(got.stderr, "something is in the place") {
+			t.Errorf("%s: %+v, want %q", tt.name, got, tt.want)
 		}
 	}
 }

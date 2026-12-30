@@ -744,6 +744,10 @@ func stopAtFirst(t *testing.T, c *commands) {
 			t.Fatalf("warnings = %v, want one that says %q, or none for none", outcome.Warnings, want)
 		}
 
+		if outcome.ToldOfLeft != (want != "") {
+			t.Errorf("ToldOfLeft = %t with the warnings %v", outcome.ToldOfLeft, outcome.Warnings)
+		}
+
 		if text := fmt.Sprint(outcome.Warnings); want != "" && (!strings.Contains(text, want) || !strings.Contains(text, "secrets")) {
 			t.Errorf("warnings = %s, want %q and the secrets", text, want)
 		}
