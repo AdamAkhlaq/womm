@@ -209,7 +209,8 @@ func leaves(kind reflect.Type, path string) []string {
 		kind = kind.Elem()
 	}
 
-	if kind.Kind() != reflect.Struct || kind == reflect.TypeFor[Value]() || kind == reflect.TypeFor[Content]() {
+	whole := []reflect.Type{reflect.TypeFor[Value](), reflect.TypeFor[Content](), reflect.TypeFor[Fingerprint](), reflect.TypeFor[CheckSetup]()}
+	if kind.Kind() != reflect.Struct || slices.Contains(whole, kind) {
 		return []string{path}
 	}
 

@@ -1,0 +1,77 @@
+# Check fingerprint
+
+30 December 2026
+
+These choices add to section 8 of the [build plan](../plan.md) and follow the note on the [setup fingerprint](2026-12-29-setup-fingerprint.md). None of them changes a decision in the plan. They describe `OfCheck` in `internal/fingerprint`, which makes the hash by which the pass of a check will be found. Nothing calls it yet.
+
+Every doubt is settled by the first principle, never a false pass. Two checks that could end differently must not share a fingerprint. One that changes too often only costs one more run.
+
+The setup note says how values become a hash, what a number, a text, a list, a yes and a no are, how files, versions, machine type, environment and copied files are written, and how secrets are kept out of messages. All of that holds here and is not repeated.
+
+## The format
+
+These come in addition to the table in the setup note. Each starts with the text `womm`, the format version and its label in the same way. The format version stays 2, as said below.
+
+| What | Label | Fields |
+| --- | --- | --- |
+| Definition of a check | `check definition` | `run` as a text, `dir` as a text, which is empty if there is none, the timeout in nanoseconds as a number, whether the check uses git as a yes or a no, and after a yes the text `sha1` or `sha256` and the commit as a text. Then the list of needs: for each its name and its fingerprint, both as texts. Then the lists of `before`, `after` and `ports`, each of texts |
+| Setup of a check | `check setup` | A yes and the setup fingerprint as a text, or a no and nothing after it if the project has no setup |
+| Check fingerprint | `check` | For each of seven parts its name and its hash, both as texts. The names, in this order, are `definition`, `files`, `setup`, `versions`, `machine`, `environment` and `copied files` |
+
+- **The commit** is a text of 40 or 64 lowercase hexadecimal characters. The fingerprints of the setup and of the needs are texts of the 32 bytes themselves.
+- **The order:** needs and ports are sorted by the bytes of their names. `before` and `after` stay as they are given.
+- **No part of a check can be taken for a part of a setup** where the two differ in form, because `check definition` and `setup definition` are different labels. The five parts that both have are made in the same way, so they are equal when their values are.
+
+## Which part holds what
+
+The plan gives a record seven hashes: files, definition, setup, environment, copied files, versions and machine type. It does not say where the rest goes. **`before`, `after`, the names of the ports, the needs and the commit belong to the definition.** All but the commit are written in `womm.yml`, and the commit goes with `uses_git`. So a changed definition has several possible causes, also one that is not in `womm.yml`: a new commit, or a needed check whose files changed. What `womm --dry-run` prints must not say more than that.
+
+## What counts
+
+- **Every file that the check depends on counts as for a setup:** path, mode and object id from the commit, and kind and content in the clean copy. A check reads the clean copy and not the objects, so the reasons are the same. When line endings, `ident`, an encoding or a filter give a file other bytes than before, the check runs again although the commit is the same. It does not matter where the setting is, in the project, in the user's git config or in a filter's own program. A setting that changes no listed file on the disk changes nothing here.
+- **The patterns in `files` do not count, only what they select.** The plan lists the files and not the patterns. No command is told the patterns, so another list that selects the same files gives the same result. The patterns of a setup count, which only costs a cache now and then. Here it would cost every pass of the check.
+- **No files at all is something to be said.** A project with nothing but `womm.yml` has none. The list must then be empty and not nil, because nil is what a list is that nobody gathered.
+- **`timeout` counts, unlike that of a setup,** because the plan names it. A check that passed within 30 minutes may not pass within one. A longer one costs a run that was not needed.
+- **`uses_git` counts, and with it the commit** that the clean copy is at. Such a check can ask for the commit's name, its message and its history. For a merge result that is the commit of the merge that womm made, not that of the branch.
+- **A commit for a check without `uses_git` is refused,** and not ignored. Hashing it would run every check again after each commit, and leaving it out in silence would hide that the caller has mixed something up. The other way round, `uses_git` without a full commit is refused too. That is why both are fields: with the commit alone, a forgotten one would look like a check that does not use git.
+- **Each needed check counts with its name and its fingerprint.** So a change in the files of a check reaches all that need it, directly or through others. The order in `needs` does not count, because all of them have ended before the check starts.
+- **`before` and `after` count in their order,** because a command can rely on the one before it. `after` runs when the check has ended, but the plan names it.
+- **The names of the ports count, and not their order or their numbers.** Each name becomes a variable of its own, so the order cannot be seen. The numbers differ in every run.
+- **The setup counts with its fingerprint. A project without one says so,** with `NoSetup`. A no is hashed for it, which is shorter than a yes with a fingerprint, so no setup can give the same. The zero value of `CheckSetup` is neither and is refused, as is a setup without a fingerprint. The hash of this part is never the setup fingerprint itself.
+
+## What does not count
+
+None of these has a place in the input. A test holds the whole list of what has one.
+
+- **The name of the check.** The plan does not list it. No command is told it, so two checks that are equal in everything above do the same thing, and a check that is only renamed can keep its result. Two checks of a project therefore share a fingerprint only when all of that is equal. A record has the name beside the fingerprint, and the store must use both, as said below.
+- **`advisory`,** as the plan says. The result of a check is the same either way.
+- **`env.inherit_untracked`, the repository's name and location, and the bytes of `womm.yml`,** as the plan says. `womm.yml` counts as a file only for a check that lists it by name.
+- **`max_age` and `parallel`.** The age of a pass is looked at when it is used. How many checks run at once can matter to a check that disturbs another one, but the plan does not list it.
+
+A setting that is added to a check or to the top of the config makes a test fail until somebody decides whether it counts.
+
+## What is refused
+
+As in the setup note, each of these is a mistake of the caller and gives an `*InputError` and no fingerprint: no command, a timeout that is not above zero, an empty `before` or `after` command, a need or a port without a name or given twice, a need without a fingerprint, files that were never gathered, and nothing said about the setup. What the shared parts refuse for a setup they refuse for a check.
+
+## The format version
+
+It stays 2. The rule is to raise it when the same input gives other bytes, or when something that did not count has to count. Neither is so: every setup has the fingerprint that it had, and no fingerprint of a check was ever made before. Raising it would only throw away setup caches. Tests hold the fingerprints of three fixed checks, as for setups.
+
+## What the pull requests that follow owe
+
+- **The store finds a pass by the name of the check and its fingerprint together.** With the fingerprint alone, a check that is about to run would delete the pass of another one that is equal to it.
+- **A record must say whether the check passed.** The plan records the result of an advisory check whatever its exit code, and `advisory` is not in the fingerprint. So once a check is no longer advisory, or when a blocking check has the same definition and name as an advisory one had, the store finds the failed result under the right fingerprint. It must never count as a pass.
+- **A reader refuses a record in which any of the eight fingerprints is zero,** and reads each record into a new variable. The setup note says why.
+- **The caller makes the checks in the order of their needs,** since each needs the fingerprints of the others.
+- **The files of a check** are gathered like those of a setup. For a check without `files` they are all those of the snapshot but `womm.yml`, and `Select` is not called.
+- **The commit** is the one that the commands get as `WOMM_COMMIT`.
+
+## Still open
+
+These change what a tick means and are for the maintainer to decide.
+
+- **Filters and settings outside the repository.** What they do to a listed file counts, as said above. The settings themselves do not. So a check that calls git gets another answer after a change in `~/.gitconfig`, and its old pass is still used.
+- **Settings of tools below `HOME`,** such as `~/.npmrc`. The commands get the real `HOME`, and nothing below it counts.
+
+One question is left to the pull request that gathers the input. A project can have `setup.files: ['!a']` without a `setup.cache`. It selects nothing, so there is no setup fingerprint, and then no check has one either. `NoSetup` would be wrong for it. Without a fingerprint no pass can be saved or used, which is safe, but it has to be said to the user.

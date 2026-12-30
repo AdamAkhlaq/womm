@@ -1,7 +1,8 @@
 // Package fingerprint turns what a result depends on into hashes, so that womm
 // can tell whether an earlier result still holds. It only takes values and returns
 // hashes, and reads nothing by itself. What counts, and why, is in
-// docs/decisions/2026-12-29-setup-fingerprint.md.
+// docs/decisions/2026-12-29-setup-fingerprint.md and, for a check, in
+// docs/decisions/2026-12-30-check-fingerprint.md.
 package fingerprint
 
 import (
