@@ -21,8 +21,10 @@ import (
 var (
 	id1   = strings.Repeat("1a", 20)
 	id2   = strings.Repeat("2b", 20)
+	id3   = strings.Repeat("3c", 20)
 	long1 = strings.Repeat("1a", 32)
 	long2 = strings.Repeat("2b", 32)
+	long3 = strings.Repeat("3c", 32)
 )
 
 // example has two of everything whose order may or may not count, and no list in
@@ -30,7 +32,7 @@ var (
 func example() *SetupInput {
 	return &SetupInput{
 		Definition: SetupDefinition{Run: "npm ci", Files: []string{"*.lock", "!old.lock"}, Cache: []string{"node_modules", "!node_modules/.cache"}},
-		Files:      Files{{"yarn.lock", "100644", id1}, {"a.lock", "100755", id2}},
+		Files:      Files{{"yarn.lock", "100644", id1, "file", id1}, {"a.lock", "100755", id2, "executable", id3}},
 		Versions:   Versions{{"node --version", long1}, {"npm --version", long2}},
 		Machine:    Machine{OS: "linux", Arch: "amd64"},
 		Environment: Environment{
@@ -56,14 +58,14 @@ func setupOf(t *testing.T, input *SetupInput) Setup {
 	return setup
 }
 
-// These values are those of formatVersion 1. If this test fails, the same input has
+// These values are those of formatVersion 2. If this test fails, the same input has
 // other bytes than before, and passes and setup caches are found by fingerprint. So
 // raise formatVersion together with these values, and never change them alone.
 func TestGoldenValues(t *testing.T) {
 	t.Parallel()
 
 	long := example()
-	long.Files = Files{{"yarn.lock", "120000", long1}, {"lib", "160000", long2}}
+	long.Files = Files{{"yarn.lock", "120000", long1, "link", long3}, {"lib", "160000", long2, "", ""}}
 
 	edges := example()
 	edges.Definition.Run = manyBytes("x")
@@ -76,10 +78,10 @@ func TestGoldenValues(t *testing.T) {
 		input *SetupInput
 		want  string
 	}{
-		"smallest":       {smallest(), "e58e935a487e87949471ff9c21db152d7141cf918c5e869d442c003a02cb630b"},
-		"example":        {example(), "b8344e5319fbe39e0d5650027493eb0c4a547593163dacbf9e1934b16cba1bad"},
-		"SHA-256 object": {long, "18b02fcb64e5c3bb92287f65e0c38559475b654650b333f35965cc2603f5003f"},
-		"long and empty": {edges, "4ec1fc375a9dfd37e96c4b4379303e88a61efa783756b6e80a381a2d90a6ed2f"},
+		"smallest":       {smallest(), "553581a31e6875967c0195b0cfeb7625082e294b5de53c7dab4ed2a67a35c939"},
+		"example":        {example(), "1203183c211144527ff40d30df3a4ebb0dd21ae70363ad90e71e422391c78d92"},
+		"SHA-256 object": {long, "f54df5c97828c39ca7a86644c001d92cddc8e18d67d36a2e1e986f1003c0f9d8"},
+		"long and empty": {edges, "944f30e5628746506ccfa445fd4704f737f65b0f3701ee70a990ce84410249e8"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -110,11 +112,18 @@ func changes() []change {
 
 		{"file renamed", "Files.Path", "Files", func(i *SetupInput) { i.Files[0].Path = "Yarn.lock" }},
 		{"file executable", "Files.Mode", "Files", func(i *SetupInput) { i.Files[0].Mode = "100755" }},
-		{"file now a link", "Files.Mode", "Files", func(i *SetupInput) { i.Files[0].Mode = "120000" }},
-		{"file now a submodule", "Files.Mode", "Files", func(i *SetupInput) { i.Files[0].Mode = "160000" }},
+		{"file now a link", "Files.Mode", "Files", func(i *SetupInput) { i.Files[0].Mode, i.Files[0].Kind = "120000", "link" }},
+		{"link written as a file", "Files.Kind", "Files", func(i *SetupInput) { i.Files[0].Mode = "120000" }},
+		{"file that looks like a program", "Files.Kind", "Files", func(i *SetupInput) { i.Files[0].Kind = "executable" }},
+		{"program that looks like a file", "Files.Kind", "Files", func(i *SetupInput) { i.Files[1].Kind = "file" }},
+		{"file now a submodule", "Files.Mode", "Files", func(i *SetupInput) { i.Files[0].Mode, i.Files[0].Kind, i.Files[0].Written = "160000", "", "" }},
 		{"content of a file", "Files.Hash", "Files", func(i *SetupInput) { i.Files[0].Hash = id2 }},
-		{"object format", "Files.Hash", "Files", func(i *SetupInput) { i.Files[0].Hash, i.Files[1].Hash = long1, long2 }},
+		{"object format", "Files.Hash", "Files", func(i *SetupInput) {
+			i.Files = Files{{"yarn.lock", "100644", long1, "file", long1}, {"a.lock", "100755", long2, "executable", long3}}
+		}},
 		{"two files swapped", "Files.Hash", "Files", func(i *SetupInput) { i.Files[0].Hash, i.Files[1].Hash = id2, id1 }},
+		{"content in the clean copy", "Files.Written", "Files", func(i *SetupInput) { i.Files[0].Written = id2 }},
+		{"two contents swapped", "Files.Written", "Files", func(i *SetupInput) { i.Files[0].Written, i.Files[1].Written = id3, id1 }},
 		{"one file less", "Files.Path", "Files", func(i *SetupInput) { i.Files = i.Files[:1] }},
 
 		{"versions command", "Versions.Command", "Versions", func(i *SetupInput) { i.Versions[0].Command = "node -v" }},
@@ -279,9 +288,11 @@ func TestInputsThatLookAlike(t *testing.T) {
 		"text moved from name to value": {environment([]Variable{{"AB", SetTo("C")}}, nil), environment([]Variable{{"A", SetTo("BC")}}, nil)},
 		"no files or no copied files":   {encoded(t, Files{}.encode), encoded(t, CopiedFiles{}.encode)},
 		"no files or no versions":       {encoded(t, Files{}.encode), encoded(t, Versions{}.encode)},
-		"capitals":                      {encoded(t, Files{{"A", "100644", id1}}.encode), encoded(t, Files{{"a", "100644", id1}}.encode)},
-		"Unicode form":                  {encoded(t, Files{{"\u00e9", "100644", id1}}.encode), encoded(t, Files{{"e\u0301", "100644", id1}}.encode)},
-		"bytes that are not UTF-8":      {encoded(t, Files{{"\xff", "100644", id1}}.encode), encoded(t, Files{{"\xfe", "100644", id1}}.encode)},
+		"capitals":                      {encoded(t, Files{{"A", "100644", id1, "file", id1}}.encode), encoded(t, Files{{"a", "100644", id1, "file", id1}}.encode)},
+		"Unicode form":                  {encoded(t, Files{{"\u00e9", "100644", id1, "file", id1}}.encode), encoded(t, Files{{"e\u0301", "100644", id1, "file", id1}}.encode)},
+		"link or a file with its text":  {encoded(t, Files{{"a", "120000", id1, "link", id1}}.encode), encoded(t, Files{{"a", "120000", id1, "file", id1}}.encode)},
+		"content stored or written":     {encoded(t, Files{{"a", "100644", id1, "file", id2}}.encode), encoded(t, Files{{"a", "100644", id2, "file", id1}}.encode)},
+		"bytes that are not UTF-8":      {encoded(t, Files{{"\xff", "100644", id1, "file", id1}}.encode), encoded(t, Files{{"\xfe", "100644", id1, "file", id1}}.encode)},
 	} {
 		if bytes.Equal(pair[0], pair[1]) {
 			t.Errorf("%s: both give %q", name, pair[0])
@@ -349,7 +360,7 @@ func TestCacheKey(t *testing.T) {
 	}
 
 	// It changes with formatVersion, as those of TestGoldenValues do.
-	if got, _ := one.CacheKey("/copies/a"); got != "27a85d8f694bd08d7fea1512fe94751cfa0f33c9f0a11ea1554dac28f346b054" {
+	if got, _ := one.CacheKey("/copies/a"); got != "91c2d37e079325e628c53115d04f46864e54cafb9755364ce8fc086446d5226f" {
 		t.Errorf("got %s", got)
 	}
 }
@@ -445,7 +456,16 @@ func randomParts(random *rand.Rand) []randomPart {
 
 	ids := pick(random, []string{id1, id2}, []string{long1, long2})
 	files := Files(named(random, func(name string) File {
-		return File{name, pick(random, "100644", "100755", "120000", "160000"), pick(random, ids...)}
+		if random.IntN(4) == 0 {
+			return File{name, "160000", pick(random, ids...), "", ""}
+		}
+
+		mode, kinds := pick(random, "100644", "100755", "120000"), []string{"file", "executable"}
+		if mode == "120000" {
+			kinds = append(kinds, "link")
+		}
+
+		return File{name, mode, pick(random, ids...), pick(random, kinds...), pick(random, ids...)}
 	}))
 	copied := CopiedFiles(named(random, func(name string) CopiedFile {
 		return CopiedFile{name, ContentOf([]byte(text(random))), random.IntN(2) == 0}
@@ -519,6 +539,22 @@ func TestRefusedInputs(t *testing.T) {
 		"short id":                {func(i *SetupInput) { i.Files[0].Hash = id1[:39] }, "no full object id"},
 		"ids of two kinds":        {func(i *SetupInput) { i.Files[0].Hash = long1 }, `the files "a.lock" and "yarn.lock" have object ids of two kinds`},
 		"id in capitals":          {func(i *SetupInput) { i.Files[0].Hash = strings.ToUpper(id1) }, "no full object id"},
+		"content forgotten":       {func(i *SetupInput) { i.Files[0].Written = "" }, `the file "yarn.lock" has no full hash of its content in the clean copy`},
+		"content of a program":    {func(i *SetupInput) { i.Files[1].Written = "" }, `the file "a.lock" has no full hash of its content`},
+		"content in other digits": {func(i *SetupInput) { i.Files[0].Written = strings.Repeat("g", 40) }, "no full hash of its content"},
+		"content of a link":       {func(i *SetupInput) { i.Files[0].Mode, i.Files[0].Written = "120000", "" }, "no full hash of its content"},
+		"content of zeros":        {func(i *SetupInput) { i.Files[0].Written = strings.Repeat("0", 40) }, "no full hash of its content"},
+		"content cut short":       {func(i *SetupInput) { i.Files[0].Written = id1[:39] }, "no full hash of its content"},
+		"content of another kind": {func(i *SetupInput) { i.Files[0].Written = long1 }, "no full hash of its content"},
+		"content of a submodule":  {func(i *SetupInput) { i.Files[0].Mode, i.Files[0].Kind = "160000", "" }, `the submodule "yarn.lock" has a hash of its content`},
+		"kind forgotten":          {func(i *SetupInput) { i.Files[0].Kind = "" }, `the file "yarn.lock" with the mode 100644 is of the kind ""`},
+		"unknown kind":            {func(i *SetupInput) { i.Files[0].Kind = "folder" }, `of the kind "folder"`},
+		"unknown for a submodule": {func(i *SetupInput) { i.Files[0].Mode, i.Files[0].Kind, i.Files[0].Written = "160000", "folder", "" }, `of the kind "folder"`},
+		"link for a file":         {func(i *SetupInput) { i.Files[0].Kind = "link" }, `of the kind "link"`},
+		"link for a program":      {func(i *SetupInput) { i.Files[1].Kind = "link" }, `mode 100755 is of the kind "link"`},
+		"kind of a link lost":     {func(i *SetupInput) { i.Files[0].Mode, i.Files[0].Kind = "120000", "" }, `mode 120000 is of the kind ""`},
+		"file for a submodule":    {func(i *SetupInput) { i.Files[0].Mode, i.Files[0].Written = "160000", "" }, `mode 160000 is of the kind "file"`},
+		"program for a submodule": {func(i *SetupInput) { i.Files[1].Mode, i.Files[1].Written = "160000", "" }, `mode 160000 is of the kind "executable"`},
 		"folder":                  {func(i *SetupInput) { i.Files[0].Mode = "040000" }, `has the mode "040000"`},
 		"file without a mode":     {func(i *SetupInput) { i.Files[0].Mode = "" }, `has the mode ""`},
 		"version without a text":  {func(i *SetupInput) { i.Versions[1].Command = "" }, "versions command 2 has no text"},
