@@ -111,6 +111,12 @@ func TestVerify(t *testing.T) {
 
 		must(t, test.act())
 		assertVerifies(t, made, test.want)
+
+		changes, err := made.Changes(t.Context())
+		if err != nil || len(changes) != 1 || changes[0].Path != test.name || changes[0].String() != test.want {
+			t.Errorf("Changes = %#v, %v, want %q", changes, err, test.want)
+		}
+
 		must(t, os.RemoveAll(in(test.name)), os.Rename(aside, in(test.name)))
 		assertVerifies(t, made)
 	}
@@ -425,7 +431,10 @@ func TestDifference(t *testing.T) {
 		"changed while womm read it":               {0, errReplaced},
 		"can no longer be read: permission denied": {0, &fs.PathError{Op: "open", Path: "a", Err: syscall.EACCES}},
 	} {
-		if got := (state{}).difference(state{mode: now.mode}, now.problem); got != want {
+		got := (state{}).difference(state{mode: now.mode}, now.problem)
+		got.Path = "a"
+
+		if got.String() != `"a" `+want {
 			t.Errorf("difference = %q, want %q", got, want)
 		}
 	}
