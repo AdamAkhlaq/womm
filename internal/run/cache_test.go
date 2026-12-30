@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/AdamAkhlaq/womm/internal/cleancopy"
 	"github.com/AdamAkhlaq/womm/internal/engine"
 	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/gittest"
@@ -530,7 +531,7 @@ func TestVersionsCommandThatChangesTheCopy(t *testing.T) {
 			assertWarnings(t, outcome)
 
 			record := outcome.Record
-			if text := fmt.Sprint(record.Err); started || !errors.Is(record.Err, engine.ErrTouched) || !strings.Contains(text, ":\n"+tt.want+"\nCorrect") || record.Changed != nil || fmt.Sprint(record.Cache) != fmt.Sprint(engine.CacheRecord{}) {
+			if text := fmt.Sprint(record.Err); started || !errors.Is(record.Err, engine.ErrTouched) || !strings.Contains(text, ":\n"+tt.want+"\nCorrect") || record.Changed != nil || (record.Touched.CopyFile != "") != strings.Contains(tt.want, "`copy` file") || fmt.Sprint(record.Cache) != fmt.Sprint(engine.CacheRecord{}) {
 				t.Errorf("%s: setup started: %t, record = %+v", tt.change, started, record)
 			}
 		}
@@ -557,7 +558,7 @@ func TestUntouched(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	const copyChanged = "the `copy` file \"config/secret.env\" is no longer as womm copied it"
+	const copyChanged = "a copy file: config/secret.env"
 
 	for _, tt := range []struct{ change, want string }{
 		{"echo more >> lock", `"lock" has other content`},
@@ -585,7 +586,13 @@ func TestUntouched(t *testing.T) {
 			}
 
 			changed, err := untouched(t.Context())
-			if got := strings.Join(changed, "\n"); got != step.want || err != nil {
+
+			got := strings.Join(cleancopy.Lines(changed.Changes), "\n")
+			if changed.CopyFile != "" {
+				got += "a copy file: " + changed.CopyFile
+			}
+
+			if got != step.want || err != nil {
 				t.Errorf("%s, then %s: %q, %v, want %q", tt.change, step.command, got, err, step.want)
 			}
 		}
@@ -594,7 +601,7 @@ func TestUntouched(t *testing.T) {
 	spoil()
 
 	if changed, err := untouched(t.Context()); err == nil || !strings.Contains(err.Error(), "`copy` files could not be compared") {
-		t.Errorf("a file that cannot be compared: %q, %v, want an error", changed, err)
+		t.Errorf("a file that cannot be compared: %+v, %v, want an error", changed, err)
 	}
 }
 

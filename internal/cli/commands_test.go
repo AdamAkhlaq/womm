@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/AdamAkhlaq/womm/internal/base"
+	"github.com/AdamAkhlaq/womm/internal/cleancopy"
 	"github.com/AdamAkhlaq/womm/internal/config"
 	"github.com/AdamAkhlaq/womm/internal/engine"
 	"github.com/AdamAkhlaq/womm/internal/git"
@@ -20,6 +21,9 @@ const (
 	headHash = "3f9c2ab000000000000000000000000000000000"
 	baseHash = "77aa01e000000000000000000000000000000000"
 )
+
+// lostCopy is what a comparison finds when the whole clean copy is gone.
+var lostCopy = []cleancopy.Change{{Kind: cleancopy.RemovedOrReplaced}}
 
 func TestHeader(t *testing.T) {
 	t.Parallel()
@@ -153,10 +157,10 @@ func TestCommands(t *testing.T) {
 			firstID,
 			engine.Record{
 				Checks: []engine.Result{unit, ended(runlog.Check("quiet"), engine.TimedOut)}, After: []engine.Result{ended(runlog.After(1), engine.Failed)},
-				Changed: []string{`"a" is gone`, "and more"},
+				Changed: []cleancopy.Change{{Path: "a", Kind: cleancopy.Missing}, {Path: "b", Kind: cleancopy.OtherKind, Detail: "a link"}},
 			},
 			"\n  ✗ unit              0s, exit 1\n  ✗ quiet             0s, timed out\n  ~ after command 1   0s, exit 1\n" +
-				"\nThe clean copy no longer matched the commit during the checks, so no check that was running counts:\n  \"a\" is gone\n  and more\n" +
+				"\nThe clean copy no longer matched the commit during the checks, so no check that was running counts:\n  \"a\" is missing\n  \"b\" is now a link\n" +
 				"\nunit, last 40 of 45 lines:\n" + strings.Repeat("  late\n", 40) + "  full log: womm logs unit\n" +
 				"\nquiet printed nothing.\n\nafter command 1: its output could not be shown: ",
 		},
@@ -170,13 +174,13 @@ func TestCommands(t *testing.T) {
 		},
 		"before changed files": {
 			firstID,
-			engine.Record{Checks: []engine.Result{{Command: runlog.Check("lint"), State: engine.Unverified}}, Changed: []string{"x"}, ChangedBefore: true},
+			engine.Record{Checks: []engine.Result{{Command: runlog.Check("lint"), State: engine.Unverified}}, Changed: []cleancopy.Change{{Path: "x", Kind: cleancopy.Missing}}, ChangedBefore: true},
 			"\n  - lint   not started, because files changed or could not be compared\n" +
-				"\nThe clean copy no longer matched the commit before the first check, so none was started:\n  x\n\n",
+				"\nThe clean copy no longer matched the commit before the first check, so none was started:\n  \"x\" is missing\n\n",
 		},
 		"copy moved": {
 			firstID,
-			engine.Record{Checks: []engine.Result{{Command: runlog.Check("lint"), State: engine.Unverified}}, Changed: []string{lostCopy}, ChangedBefore: true},
+			engine.Record{Checks: []engine.Result{{Command: runlog.Check("lint"), State: engine.Unverified}}, Changed: lostCopy, ChangedBefore: true},
 			"\n  - lint   not started, because files changed or could not be compared\n" +
 				"\nThe clean copy no longer matched the commit before the first check, so none was started:\n  the clean copy itself was removed or replaced\n" +
 				"If a command moved the copy, it still holds the `copy` files where it is now, and womm does not remove it. Look for it and delete it.\n\n",
@@ -208,19 +212,19 @@ func TestAdviceOnLoss(t *testing.T) {
 	t.Parallel()
 
 	for _, tt := range []struct {
-		changed string
+		changed []cleancopy.Change
 		copied  []string
 		want    bool
 	}{
 		{lostCopy, []string{".env"}, true},
 		{lostCopy, nil, false},
 		// The copy is where it was, and womm removes it.
-		{"the clean copy itself can no longer be opened: permission denied", []string{".env"}, false},
+		{[]cleancopy.Change{{Kind: cleancopy.Unreadable, Detail: "permission denied"}}, []string{".env"}, false},
 		// A file can have any name.
-		{`"` + lostCopy + `" is gone`, []string{".env"}, false},
+		{[]cleancopy.Change{{Path: lostCopy[0].String(), Kind: cleancopy.Missing}}, []string{".env"}, false},
 	} {
-		if got := adviceOnLoss([]string{tt.changed}, &config.Config{Copy: tt.copied}); (got != "") != tt.want {
-			t.Errorf("%s, with the `copy` files %q: the advice %q", tt.changed, tt.copied, got)
+		if got := adviceOnLoss(tt.changed, &config.Config{Copy: tt.copied}); (got != "") != tt.want {
+			t.Errorf("%+v, with the `copy` files %q: the advice %q", tt.changed, tt.copied, got)
 		}
 	}
 }

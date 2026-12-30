@@ -78,11 +78,13 @@ type command struct {
 }
 
 type change struct {
-	// Path is nil for the clean copy as a whole.
-	Path   *string `json:"path"`
-	Change string  `json:"change"`
-	When   string  `json:"when"`
-	Text   string  `json:"text"`
+	// Path is nil for the clean copy as a whole, and for a path that is not UTF-8,
+	// which JSON cannot hold. PathBase64 then has its bytes.
+	Path       *string `json:"path"`
+	PathBase64 *string `json:"path_base64"`
+	Change     string  `json:"change"`
+	When       string  `json:"when"`
+	Text       string  `json:"text"`
 }
 
 // setupCache has nil for what was not tried.
@@ -132,7 +134,7 @@ func (f *finished) object() *object {
 func (f *finished) reason() error {
 	errs := []error{f.outcome.Err}
 	if f.outcome.Record != nil {
-		errs = append(errs, afterVersions(f.outcome.Record.Err, f.subject))
+		errs = append(errs, problemOf(f.outcome.Record, f.subject))
 	}
 
 	if f.cause == nil {

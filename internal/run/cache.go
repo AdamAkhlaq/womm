@@ -198,24 +198,20 @@ func some(names []string) string {
 	return fmt.Sprintf("%q and %d more", names[:most], len(names)-most)
 }
 
-// untouched has the lines of Verify, and one for the first copy file that is not as it
-// was copied.
-func (p *prepared) untouched(ctx context.Context) ([]string, error) {
-	changed, err := p.folder.Verify(ctx)
-	if err != nil || len(changed) > 0 {
-		return changed, err
+// untouched has the changes of the tracked files or, if there are none, the first copy
+// file that is not as it was copied.
+func (p *prepared) untouched(ctx context.Context) (engine.Touched, error) {
+	changes, err := p.folder.Changes(ctx)
+	if err != nil || len(changes) > 0 {
+		return engine.Touched{Changes: changes}, err
 	}
 
 	file, err := p.changedCopy()
 	if err != nil {
-		return nil, fmt.Errorf("the `copy` files could not be compared: %w", err)
+		return engine.Touched{}, fmt.Errorf("the `copy` files could not be compared: %w", err)
 	}
 
-	if file != "" {
-		changed = append(changed, fmt.Sprintf("the `copy` file %q is no longer as womm copied it", file))
-	}
-
-	return changed, nil
+	return engine.Touched{CopyFile: file}, nil
 }
 
 // foreign returns the first path in the clean copy that is neither of the commit nor a

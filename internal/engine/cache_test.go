@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/AdamAkhlaq/womm/internal/cleancopy"
 	"github.com/AdamAkhlaq/womm/internal/command"
 	"github.com/AdamAkhlaq/womm/internal/config"
 	"github.com/AdamAkhlaq/womm/internal/git"
@@ -65,7 +66,7 @@ func withCache(t *testing.T, setup string) (f *fixture, cache *standIn, calls *[
 
 // answers makes Verify give each answer once, and then none that is not clean.
 func (f *fixture) answers(calls *[]string, answers ...answer) {
-	f.Verify = func(context.Context) ([]string, error) {
+	f.Verify = func(context.Context) ([]cleancopy.Change, error) {
 		*calls = append(*calls, "verify")
 
 		if f.looks > len(answers) {
@@ -82,7 +83,7 @@ func (f *fixture) answers(calls *[]string, answers ...answer) {
 }
 
 type answer struct {
-	changed []string
+	changed []cleancopy.Change
 	err     error
 	panics  bool
 }
@@ -142,7 +143,7 @@ func TestCache(t *testing.T) {
 			verdict: CouldNotRun, states: "versions 1 passed, setup not started" + blocked, calls: "versions-1 restore", want: CacheRecord{Unusable: true},
 		},
 		{
-			name: "restored files of the commit", restored: Restored{Done: true}, answers: []answer{{changed: []string{"x.txt is gone"}}},
+			name: "restored files of the commit", restored: Restored{Done: true}, answers: []answer{{changed: missing("x.txt")}},
 			verdict: CouldNotRun, states: "versions 1 passed, setup not started" + blocked, calls: untilSetup + "verify", want: CacheRecord{Unusable: true},
 		},
 		{
@@ -154,11 +155,11 @@ func TestCache(t *testing.T) {
 			verdict: CouldNotRun, states: "versions 1 passed, setup not started" + blocked, calls: untilSetup + "verify", want: CacheRecord{Unusable: true},
 		},
 		{
-			name: "restored files of the commit and not verified", restored: Restored{Done: true}, answers: []answer{{changed: []string{"x.txt is gone", "y.txt is gone"}, err: errCache}},
+			name: "restored files of the commit and not verified", restored: Restored{Done: true}, answers: []answer{{changed: missing("x.txt", "y.txt"), err: errCache}},
 			verdict: CouldNotRun, states: "versions 1 passed, setup not started" + blocked, calls: untilSetup + "verify", want: CacheRecord{Unusable: true},
 		},
 		{
-			name: "before changes files after a restore", restored: Restored{Done: true}, answers: []answer{{}, {changed: []string{"x"}}},
+			name: "before changes files after a restore", restored: Restored{Done: true}, answers: []answer{{}, {changed: missing("x")}},
 			verdict: RunFailed, states: "versions 1 passed, setup restored, before 1 passed, check a unverified, after 1 passed", calls: untilSetup + "verify before-1 verify after-1",
 		},
 		{
@@ -170,7 +171,7 @@ func TestCache(t *testing.T) {
 			verdict: RunFailed, states: "versions 1 passed, setup passed, before 1 failed, check a blocked by before 1, after 1 passed", calls: untilSave + "before-1 after-1",
 		},
 		{
-			name: "setup changes files", answers: []answer{{changed: []string{"x"}}},
+			name: "setup changes files", answers: []answer{{changed: missing("x")}},
 			verdict: RunFailed, states: "versions 1 passed, setup unverified" + blocked, calls: untilSetup + "setup verify",
 		},
 		{
@@ -178,7 +179,7 @@ func TestCache(t *testing.T) {
 			verdict: CouldNotRun, states: "versions 1 passed, setup unverified" + blocked, calls: untilSetup + "setup verify",
 		},
 		{
-			name: "before changes files", answers: []answer{{}, {changed: []string{"x"}}},
+			name: "before changes files", answers: []answer{{}, {changed: missing("x")}},
 			verdict: RunFailed, states: "versions 1 passed, setup passed, before 1 passed, check a unverified, after 1 passed", calls: untilSave + "before-1 verify after-1",
 		},
 	} {
@@ -234,7 +235,7 @@ func expectBlame(t *testing.T, record *Record, last answer, restoring error) {
 		}
 
 		changed, said := len(last.changed) > 0, setup.Err.Error()
-		if errors.Is(setup.Err, ErrRestoreChanged) != changed || !strings.Contains(said, strings.Join(last.changed, "\n")) {
+		if errors.Is(setup.Err, ErrRestoreChanged) != changed || !strings.Contains(said, strings.Join(cleancopy.Lines(last.changed), "\n")) {
 			t.Errorf("Err of setup = %v, want what changed", setup.Err)
 		}
 
@@ -385,7 +386,7 @@ func (f *fixture) stopIn(t *testing.T, step string, cache *standIn, stop func())
 
 		return result
 	}
-	f.Verify = func(ctx context.Context) ([]string, error) {
+	f.Verify = func(ctx context.Context) ([]cleancopy.Change, error) {
 		changed, err := verify(ctx)
 
 		reached(ctx, "verify")
@@ -406,13 +407,13 @@ func (f *fixture) stopIn(t *testing.T, step string, cache *standIn, stop func())
 }
 
 // thenAnswer replaces the answer of Verify, unless there is nothing to replace it.
-func (f *fixture) thenAnswer(answer func(context.Context) ([]string, error)) {
+func (f *fixture) thenAnswer(answer func(context.Context) ([]cleancopy.Change, error)) {
 	verify := f.Verify
 	if answer == nil {
 		return
 	}
 
-	f.Verify = func(ctx context.Context) ([]string, error) {
+	f.Verify = func(ctx context.Context) ([]cleancopy.Change, error) {
 		_, _ = verify(ctx)
 
 		return answer(ctx)
@@ -430,7 +431,7 @@ func TestInterruptionWithACache(t *testing.T) {
 		err      error
 		unusable bool
 		// verify is what Verify answers once it was stopped, if not that all is well.
-		verify func(context.Context) ([]string, error)
+		verify func(context.Context) ([]cleancopy.Change, error)
 		// want is the Err of setup.
 		want error
 	}{
@@ -439,14 +440,14 @@ func TestInterruptionWithACache(t *testing.T) {
 		{step: "restore", calls: "versions-1 restore", restored: Restored{Done: true}},
 		{step: "restore", calls: "versions-1 restore", err: errCache, unusable: true, want: errCache},
 		{step: "verify", calls: untilSetup + "verify", restored: Restored{Done: true}},
-		{step: "verify", calls: untilSetup + "verify", restored: Restored{Done: true}, verify: func(ctx context.Context) ([]string, error) { return nil, context.Cause(ctx) }},
+		{step: "verify", calls: untilSetup + "verify", restored: Restored{Done: true}, verify: func(ctx context.Context) ([]cleancopy.Change, error) { return nil, context.Cause(ctx) }},
 		{
 			step: "verify", calls: untilSetup + "verify", restored: Restored{Done: true}, unusable: true, want: ErrRestoreChanged,
-			verify: func(context.Context) ([]string, error) { return []string{"x"}, nil },
+			verify: func(context.Context) ([]cleancopy.Change, error) { return missing("x"), nil },
 		},
 		{
 			step: "verify", calls: untilSetup + "verify", restored: Restored{Done: true}, unusable: true, want: errEnd,
-			verify: func(context.Context) ([]string, error) { return nil, errEnd },
+			verify: func(context.Context) ([]cleancopy.Change, error) { return nil, errEnd },
 		},
 		{step: "setup", calls: untilSetup + "setup"},
 		{step: "verify", calls: untilSetup + "setup verify"},
@@ -553,7 +554,7 @@ func TestStillRunningAfterAStop(t *testing.T) {
 	for _, still := range []bool{false, true} {
 		ctx, cancel := context.WithCancel(t.Context())
 		f := setUp(t, parallel(1, check("a", "true")))
-		f.Verify = func(ctx context.Context) ([]string, error) {
+		f.Verify = func(ctx context.Context) ([]cleancopy.Change, error) {
 			cancel()
 
 			if still {

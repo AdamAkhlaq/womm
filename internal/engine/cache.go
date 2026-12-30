@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/AdamAkhlaq/womm/internal/cleancopy"
 	"github.com/AdamAkhlaq/womm/internal/schedule"
 )
 
@@ -118,7 +119,7 @@ func (r *run) verifyRestored(ctx context.Context) (verified bool, err error) {
 
 	switch {
 	case len(changed) > 0:
-		problem := fmt.Errorf("%w, so womm ran nothing on them:\n%s", ErrRestoreChanged, strings.Join(changed, "\n"))
+		problem := fmt.Errorf("%w, so womm ran nothing on them:\n%s", ErrRestoreChanged, strings.Join(cleancopy.Lines(changed), "\n"))
 		if err != nil {
 			problem = fmt.Errorf("%w\nBesides that, not everything could be compared: %w", problem, err)
 		}
