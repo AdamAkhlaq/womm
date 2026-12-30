@@ -38,10 +38,7 @@ func TestLogs(t *testing.T) {
 		{[]string{"logs"}, "==> check \"unit\" <==\n" + logged},
 		{[]string{"logs", "unit"}, logged},
 	} {
-		output, err := womm(t, repo, tt.args...).CombinedOutput()
-		if err != nil || string(output) != tt.want {
-			t.Errorf("%v: %v, with the output %q, want %q", tt.args, err, output, tt.want)
-		}
+		finish(t, womm(t, repo, tt.args...)).assert(t, 0, tt.want, "womm: these logs are from run raaaaaaaaaaaa, ")
 	}
 }
 
@@ -154,7 +151,7 @@ func TestReaderGoesAway(t *testing.T) {
 
 	assertSignalled(t, cmd.Wait(), syscall.SIGPIPE)
 
-	if stderr.Len() > 0 {
+	if !strings.HasPrefix(stderr.String(), "womm: these logs are from run ") || strings.Count(stderr.String(), "\n") != 1 {
 		t.Errorf("unexpected standard error: %q", stderr.String())
 	}
 }

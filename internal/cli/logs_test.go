@@ -13,10 +13,12 @@ import (
 	"syscall"
 	"testing"
 	"testing/iotest"
+	"time"
 	"unicode"
 
 	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/gittest"
+	"github.com/AdamAkhlaq/womm/internal/lock"
 	"github.com/AdamAkhlaq/womm/internal/runlog"
 	"github.com/AdamAkhlaq/womm/internal/storage"
 )
@@ -187,6 +189,70 @@ func TestLogsCannotBeFound(t *testing.T) {
 	}
 }
 
+func TestLogsSayWhichRun(t *testing.T) {
+	t.Parallel()
+
+	p := newProject(t)
+	run := p.startRun(t, p.repo.Dir(), firstID)
+	writeLog(t, run, runlog.Check("lint"), "")
+	writeLog(t, run, runlog.Check("unit"), "ok\n")
+
+	at := time.Date(2026, 12, 30, 7, 41, 12, 0, time.Local) //nolint:gosmopolitan // The user reads it.
+	if err := os.Chtimes(filepath.Dir(logPath(t, run, runlog.Setup())), at, at); err != nil {
+		t.Fatal(err)
+	}
+
+	want := "womm: these logs are from run " + firstID + ", which started its last command at " + at.Format("2006-01-02 15:04:05 -0700") + ". A later run that ended before its first command left no logs.\n"
+
+	p.repo.Write("file", "")
+	p.repo.Commit("no womm.yml")
+
+	place, err := openStorage(t.Context(), p.process(p.repo.Dir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	lockFile, err := place.LockPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	attempt := func(name, config string, stops Stops, code int) {
+		if config != "" {
+			p.repo.Write("womm.yml", "version: 1\n"+config+"\n")
+			p.repo.Commit(name)
+		}
+
+		process := p.process(p.repo.Dir())
+		process.Stops = stops
+		execute(t, process, "--no-mark", "--base", "none").assertCode(t, code)
+
+		for _, args := range [][]string{{"logs"}, {"logs", "unit"}, {"logs", "nope"}} {
+			got := execute(t, p.process(p.repo.Dir()), args...)
+			if !strings.HasPrefix(got.stderr, want) || strings.Contains(got.stdout, "womm:") {
+				t.Errorf("%s, %q: standard error %q and standard output %q", name, args, got.stderr, got.stdout)
+			}
+		}
+	}
+
+	// None of these runs gets as far as its first command.
+	attempt("no womm.yml", "", stops(false, false, false), exitUsage)
+	attempt("invalid", "checks: []", stops(false, false, false), exitUsage)
+	attempt("missing copy file", "copy: [.missing]\nchecks: [{name: unit, run: 'true'}]", stops(false, false, false), exitCouldNotRun)
+	attempt("stopped", "", stops(true, false, false), exitInterrupted)
+
+	held, err := lock.Acquire(lockFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	attempt("held", "", stops(false, false, false), exitCouldNotRun)
+
+	if err = held.Release(); err != nil {
+		t.Error(err)
+	}
+}
+
 func TestNewestRunHasNoLogs(t *testing.T) {
 	t.Parallel()
 
@@ -197,8 +263,8 @@ func TestNewestRunHasNoLogs(t *testing.T) {
 	got := execute(t, project.process(project.repo.Dir()), "logs", "unit")
 	got.assertFailed(t, "wait", "run womm again")
 
-	if got.stdout != "" {
-		t.Errorf("womm showed %q", got.stdout)
+	if got.stdout != "" || strings.Contains(got.stderr, "these logs") {
+		t.Errorf("womm showed %q and %q", got.stdout, got.stderr)
 	}
 }
 
@@ -283,7 +349,7 @@ func TestLogGrowsWhileItIsShown(t *testing.T) {
 
 	stdout := &hook{before: func() { writeLog(t, run, runlog.Check("unit"), "so far\nand more\n") }}
 
-	if got := show(&Process{Stdout: stdout}, run); got.code != exitOK || got.stderr != "" {
+	if got := show(&Process{Stdout: stdout}, run); got.code != exitOK || which.ReplaceAllString(got.stderr, "") != "" {
 		t.Errorf("exit code %d and standard error %q", got.code, got.stderr)
 	}
 
@@ -317,7 +383,7 @@ func TestLogsCannotBeWritten(t *testing.T) {
 			"one on a terminal": show(process(true), run, "unit"),
 			"help":              execute(t, process(false), "logs", "--help"),
 		} {
-			if got.code != tt.code || got.stderr != tt.stderr {
+			if got.code != tt.code || which.ReplaceAllString(got.stderr, "") != tt.stderr {
 				t.Errorf("%s, %s: exit code %d and standard error %q, want %d and %q", tt.name, name, got.code, got.stderr, tt.code, tt.stderr)
 			}
 		}
