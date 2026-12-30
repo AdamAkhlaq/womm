@@ -871,61 +871,100 @@ func TestLongPathsMakeShortErrors(t *testing.T) {
 	}
 }
 
+// Only the last levels are really there. A copy of all of them has 2,000 files open at
+// once, so this counts instead what each level takes.
+//
+//nolint:paralleltest // Other tests would open files too, and this counts the open ones.
 func TestDeepestCopy(t *testing.T) {
-	t.Parallel()
-
 	// The numbers are written out to notice a change of the limit.
-	const levels, openFiles = 1000, 2*1000 + 256
+	const most, levels, filesPerLevel, openFiles = 1000, 20, 2, 2*1000 + 256
 
 	var limit syscall.Rlimit
 	must(t, syscall.Getrlimit(syscall.RLIMIT_NOFILE, &limit))
 
-	if limit.Cur < openFiles {
-		if os.Getenv("CI") != "" {
-			t.Fatalf("this needs %d open files, and CI allows %d, so nothing would show that the deepest copy works", openFiles, limit.Cur)
-		}
-
-		t.Skipf("this needs %d open files, and the limit here is %d", openFiles, limit.Cur)
+	if limit.Cur < openFiles && os.Getenv("CI") != "" {
+		t.Errorf("the deepest copy needs %d open files, and CI allows %d, so it would not work there", openFiles, limit.Cur)
 	}
 
 	p := prepared(t)
 	top, err := os.OpenRoot(p.from)
 	must(t, err)
 
-	// Too long for one path, so each folder is made from the one above.
+	// Together the names are too long for one path, on both systems.
+	name := strings.Repeat("d", 250)
+	last := top
+
 	for range levels {
-		must(t, top.Mkdir("d", 0o700))
+		must(t, last.Mkdir(name, 0o700))
 
-		next, openErr := top.OpenRoot("d")
-		must(t, openErr, top.Close())
+		next, openErr := last.OpenRoot(name)
+		must(t, openErr)
 
-		top = next
+		if last != top {
+			must(t, last.Close())
+		}
+
+		last = next
 	}
-
-	copying := newTransfer(nil)
-	must(t, copying.run(t.Context(), p.from, p.to))
-
-	if copying.total.Folders != levels {
-		t.Errorf("%d folders were copied, want %d", copying.total.Folders, levels)
-	}
-
-	must(t, top.Mkdir("d", 0o700))
 
 	info, err := top.Stat(".")
 	must(t, err)
 
-	target, err := os.OpenRoot(p.outside)
+	above := strings.Repeat("d/", most-levels-1) + "d"
+	copyInto := func(folder string) (*transfer, []int, error) {
+		target, openErr := os.OpenRoot(folder)
+		must(t, openErr)
+
+		var open []int
+
+		copying := newTransfer(nil)
+		copying.onDevice = copying.device(info)
+		list := copying.readNames
+		copying.readNames = func(folder *os.File) ([]string, error) {
+			open = append(open, countOpenFiles(t))
+
+			return list(folder)
+		}
+
+		_, copyErr := copying.folder(t.Context(), top, target, above, info)
+		must(t, target.Close())
+
+		return copying, open, copyErr
+	}
+
+	copying, open, err := copyInto(p.to)
 	must(t, err)
 
-	// The way down to the last folder is not gone twice.
-	copying = newTransfer(nil)
-	copying.onDevice = copying.device(info)
+	if copying.total.Folders != levels || len(open) != levels+1 {
+		t.Fatalf("%d folders were copied and %d were listed, want %d and %d", copying.total.Folders, len(open), levels, levels+1)
+	}
 
-	if _, err := copying.folder(t.Context(), top, target, strings.Repeat("d/", levels-1)+"d", info); !errors.Is(err, errTooDeep) {
+	for level, files := range open {
+		if files > open[0]+level*filesPerLevel {
+			t.Fatalf("%d files are open %d levels down and %d at the top, want at most %d more for each level", files, level, open[0], filesPerLevel)
+		}
+	}
+
+	must(t, last.Mkdir("d", 0o700))
+
+	if _, _, err := copyInto(p.outside); !errors.Is(err, errTooDeep) {
 		t.Errorf("error = %v for one folder more, want errTooDeep", err)
 	}
 
-	must(t, top.Close(), target.Close())
+	must(t, last.Close(), top.Close())
+}
+
+// countOpenFiles counts one more, which is the list itself.
+func countOpenFiles(t *testing.T) int {
+	t.Helper()
+
+	list, err := os.Open("/dev/fd")
+	must(t, err)
+
+	names, err := list.Readdirnames(-1)
+	must(t, err, list.Close())
+
+	return len(names)
 }
 
 // ignoresPermissions says whether the tests run as a user whom permission bits do

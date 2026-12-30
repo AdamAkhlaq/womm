@@ -300,6 +300,10 @@ jobs:
 		{"settings file for go", "  test:\n", "  test:\n    env:\n      GOENV: other\n", "the test job sets GOENV"},
 		{"workspace for go", "  test:\n", "  test:\n    env:\n      GOWORK: other\n", "the test job sets GOWORK"},
 		{"settings for the race detector", "  test:\n", "  test:\n    env:\n      GORACE: exitcode=0\n", "the test job sets GORACE"},
+		{"home with a settings file for go", "defaults:\n", "env:\n  HOME: other\ndefaults:\n", "the workflow sets HOME"},
+		{"folder with a settings file for go", "  test:\n", "  test:\n    env:\n      XDG_CONFIG_HOME: other\n", "the test job sets XDG_CONFIG_HOME"},
+		{"go's own folder with a settings file", "  test:\n", "  test:\n    env:\n      GOROOT: other\n", "the test job sets GOROOT"},
+		{"function in place of go", "  test:\n", "  test:\n    env:\n      BASH_FUNC_go%%: '() { :; }'\n", "the test job sets BASH_FUNC_go%%"},
 		{"another go", "  test:\n", "  test:\n    env:\n      PATH: other\n", "the test job sets PATH"},
 		{"second document", "        run: check-needs\n", "        run: check-needs\n---\njobs: {}\n", "more than one YAML document"},
 		{"title from the event by index", "check-title", "PR_TITLE=\"${{ github.event.pull_request['title'] }}\" check-title", "read the title from the GitHub API"},
@@ -532,13 +536,14 @@ func checkSettings(where string, continueOnError *yaml.Node, shell string, env m
 		problems = append(problems, fmt.Sprintf("%s: %s sets shell %q, which may not stop at a failed command: remove it, so that the default bash is used", gateFile, where, shell))
 	}
 
-	for _, variable := range []string{"BASH_ENV", "SHELLOPTS"} {
-		if _, set := env[variable]; set {
+	for _, variable := range slices.Sorted(maps.Keys(env)) {
+		if variable == "BASH_ENV" || variable == "SHELLOPTS" || strings.HasPrefix(variable, "BASH_FUNC_") {
 			problems = append(problems, fmt.Sprintf("%s: %s sets %s, which changes how bash runs every script and can hide a failure: remove it", gateFile, where, variable))
 		}
 	}
 
-	for _, variable := range []string{"GOFLAGS", "GOENV", "GOWORK", "GORACE", "PATH"} {
+	// Go reads settings from files below HOME, XDG_CONFIG_HOME and GOROOT too.
+	for _, variable := range []string{"GOFLAGS", "GOENV", "GOWORK", "GORACE", "GOROOT", "HOME", "XDG_CONFIG_HOME", "PATH"} {
 		if _, set := env[variable]; set {
 			problems = append(problems, fmt.Sprintf("%s: %s sets %s, which can change what every go command does, such as which tests it runs or whether a race fails them: remove it", gateFile, where, variable))
 		}
