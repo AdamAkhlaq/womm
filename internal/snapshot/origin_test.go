@@ -599,6 +599,7 @@ func TestExplain(t *testing.T) {
 		"for w/olf+cub, w/olf%2Bcub, w%2Folf%2bcub, w%2folf%2Bcub": "git printed: for [remote.origin.url], [remote.origin.url], [remote.origin.url], [remote.origin.url]",
 		"for w/olf%2Bcub%3Bleopard,pA%26AB=100%25/info":            "git printed: for [remote.origin.url]/info",
 		"for leopard, pA, AB, 5%, %zz, 100%25%":                    "git printed: for [remote.origin.url], pA, AB, 5%, %zz, [remote.origin.url]%",
+		"for p%41, %41%42":                                         "git printed: for [remote.origin.url], [remote.origin.url]",
 		"...olf%2Bcub: no":                                         "git printed: ...[remote.origin.url]: no",
 		"...Folf%2Bcub: no":                                        "git printed: ...[remote.origin.url]: no",
 		"...2Folf%2Bcub: no":                                       "git printed: ...[remote.origin.url]: no",
