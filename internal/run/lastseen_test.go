@@ -97,6 +97,44 @@ func TestChecksAreNoted(t *testing.T) {
 	}
 }
 
+// The list of files that a check had before goes, whichever of the checks it is.
+func TestListsOfAnEarlierRunGo(t *testing.T) {
+	t.Parallel()
+
+	p := newPrinted(t, printedRepo(t))
+	p.options.Environ = append(p.repo.Environ(), "SEEN="+p.seen)
+
+	for i, name := range []string{"", "src/a", "docs/a"} {
+		if name != "" {
+			p.repo.Write(name, "two\n")
+			p.repo.Commit("two")
+		}
+
+		subject := p.choose(t)
+		parts := partsOf(p.test(t, t.Context(), subject, &run.TestOptions{}, 0))
+
+		want := map[string]bool{}
+		for check := range parts {
+			want[parts[check].Files.String()] = true
+		}
+
+		lists, err := os.ReadDir(ask(t, subject.Storage.LastSeenDir) + "-files")
+		if err != nil || len(lists) != len(want) || len(want) < 3 {
+			t.Errorf("run %d: there are %d lists, %v, want the %d that the checks name now", i, len(lists), err, len(want))
+		}
+
+		for _, list := range lists {
+			if !want[list.Name()] {
+				t.Errorf("run %d: there is the list %s, which no check names", i, list.Name())
+			}
+		}
+
+		if err := subject.Release(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // Whatever becomes of the checks, and also if no pass of them could count.
 func TestChecksThatDoNotPassAreNoted(t *testing.T) {
 	t.Parallel()

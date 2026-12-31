@@ -825,6 +825,11 @@ func TestSlowToken(t *testing.T) {
 
 			return err
 		}},
+		"PullRequests": {"/repos/octo/app/pulls", "[]", func(ctx context.Context, client *Client) error {
+			_, _, err := client.PullRequests(ctx, testRepository, testCommit)
+
+			return err
+		}},
 	} {
 		for _, faults := range []int{0, 5} {
 			t.Run(fmt.Sprintf("%s after %d faults", name, faults), func(t *testing.T) {
