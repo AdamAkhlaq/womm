@@ -36,6 +36,10 @@ var keptPrefixes = []string{
 // ownToken is for womm's calls to GitHub. Git uses the developer's own credentials.
 const ownToken = "WOMM_GITHUB_TOKEN" //nolint:gosec // The name of a variable, not a token.
 
+// loginTokens are for a credential helper, such as that of the GitHub CLI. Git asks one
+// only to contact a remote. Filters and whatever else git starts get no token.
+var loginTokens = []string{"GH_TOKEN", "GITHUB_TOKEN"}
+
 // fixedVariables are given to every command. The decision note on git plumbing
 // explains each one.
 var fixedVariables = []string{
@@ -79,6 +83,14 @@ func baseEnvironment(inherited []string) []string {
 	}
 
 	return append(kept, fixedVariables...)
+}
+
+func withoutLoginTokens(environment []string) []string {
+	return slices.DeleteFunc(environment, func(variable string) bool {
+		name, _, _ := strings.Cut(variable, "=")
+
+		return slices.Contains(loginTokens, name)
+	})
 }
 
 func isKept(name string) bool {
