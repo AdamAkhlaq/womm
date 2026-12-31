@@ -117,6 +117,9 @@ func TestRemoveExpired(t *testing.T) {
 // both are the two ways to tidy up, when everything is old.
 var both = map[string]func(ctx context.Context, store *Store) (int, error){
 	"RemoveExpired": func(ctx context.Context, store *Store) (int, error) {
+		// Time stands still, or a slow machine would leave some for the next run.
+		store.clock = func() time.Time { return now }
+
 		return 0, store.RemoveExpired(ctx, now.AddDate(50, 0, 0), day)
 	},
 	"RemoveUnused": func(ctx context.Context, store *Store) (int, error) { return store.RemoveUnused(ctx) },
@@ -779,6 +782,36 @@ func TestRemoveExpiredTakesNotTooLong(t *testing.T) {
 
 	if _, err := store.RemoveUnused(t.Context()); err != nil || left() > 0 {
 		t.Errorf("%d folders are left (%v), want none", left(), err)
+	}
+}
+
+// The user waits no longer than two seconds, also where nothing is old enough to go.
+func TestRemoveExpiredLooksAtTheClock(t *testing.T) {
+	t.Parallel()
+
+	for name, age := range map[string]time.Duration{"old": day, "young": 0} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			store := New(t.TempDir())
+			for _, char := range "1234" {
+				ago(t, filepath.Dir(saveAs(t, store.folder, hash(t, string(char)), now.Add(-age), true)), age)
+			}
+
+			at, asked := ran, 0
+			store.clock = func() time.Time {
+				at = at.Add(2 * time.Second)
+				asked++
+
+				return at
+			}
+
+			must(t, store.RemoveExpired(t.Context(), now, day))
+
+			if asked != 2 {
+				t.Errorf("womm asked for the time %d times, want 2: at the first folder and at the second, where it stops", asked)
+			}
+		})
 	}
 }
 
