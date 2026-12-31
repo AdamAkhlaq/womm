@@ -57,13 +57,15 @@ type Store struct {
 	reached func(point string)
 	// pause is called between two tries to lock a folder.
 	pause func()
+	// clock tells how long something has taken.
+	clock func() time.Time
 }
 
 // New takes the folder that storage.PassesDir returned.
 func New(folder string) *Store {
 	return &Store{
 		folder: folder, held: map[string]*os.File{}, sync: (*os.File).Sync, reached: func(string) {},
-		pause: func() { <-time.After(time.Millisecond) },
+		pause: func() { <-time.After(time.Millisecond) }, clock: time.Now,
 	}
 }
 
