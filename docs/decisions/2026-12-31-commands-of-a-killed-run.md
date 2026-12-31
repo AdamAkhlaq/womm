@@ -4,7 +4,7 @@
 
 These choices add to section 7 of the [build plan](../plan.md). They describe `internal/survivors`, which finds what a killed run left running before the next run makes its clean copy. The problem is in the note on [the folder of the clean copy](2026-12-28-clean-copy-folder.md#commands-that-survive-a-hard-kill): an old command can write into the new copy, because both have the same path, and a check can pass on what it wrote. One sentence of the plan is affected, and [has its own section](#what-the-plan-says-about-before).
 
-Nothing calls the package yet. Until the engine does, and gives the file to every command and to git, nothing is found.
+`internal/run` calls it in every run, and [a section below](#in-a-run) says when.
 
 ## The design
 
@@ -24,7 +24,7 @@ The other options in that note are worse. A process group and a start time on th
 - **A name is never used twice.** It has 130 random bits. So removing a file is safe here, and nobody can hold a lock on another file with the same path.
 - **The place and the names never change.** They are outside `v1`, because all versions of womm share the clean copy. A version that used others would not see what this one left.
 - **Only files with exactly such a name are looked at or removed.** Anything else in the folder is left alone and does not matter.
-- **Links are not followed.** `runs` and the folder in it must be real folders. If a link has the name of a run, womm stops and says to remove it.
+- **Links are not followed.** `runs` and the folder in it must be real folders. If a link or anything else that is not a file has the name of a run, womm stops and says to remove it.
 - **A storage that is full or can only be read** ends the run with an error, since womm could not note that the run goes on.
 
 ## Who has the lock
@@ -48,11 +48,21 @@ The last row matters less than it seems, because the program itself keeps the fi
 - **What was started by a program that closes its files, once that program has ended.** A Python script that starts a server and ends is one. The lock was free while the server ran.
 - **Containers.** They are started by Docker's own service and never have the file.
 - **Daemons that close their files,** as many do on purpose. Gradle's probably does, which was not tried.
+- **What is running when the user empties womm's cache folder** during a run that is killed later. The run's file is gone, and the next run has nothing to look for.
+- **What was started by a program that ends the lock itself,** as `flock -u 83` does. All that have the file share one lock, so it ends for them all.
 - **Anything that a finished run left** outside its process group. The plan leaves that to the project's `after`.
+
+## Looking only
+
+`Look` is for `womm doctor`. It finds what `Begin` would and gives the same error, but makes, changes and removes nothing.
+
+- **It takes a shared lock** on each file for a moment, and gives it back at once. A run's own lock refuses that, and two that look at the same time do not find each other.
+- **The caller holds the lock of the working folder,** as for `Begin`. Without it, a run that goes on would look like one that was killed, and a new run could be refused because of the look. If that lock is held already, a run is going on and nothing is wrong.
+- **A missing folder** means that there is nothing to find. Anything that keeps womm from looking is an error, never "nothing found".
 
 ## The message
 
-It says that nothing was run, to stop what is left or wait for it, and how to see it.
+It says that womm runs nothing until what is left has ended, to stop it or wait for it, and how to see it. `Begin` and `Look` give the same one.
 
 - **On Linux** womm names up to ten processes with their numbers. It looks in `/proc` for those that have the lock itself, so a backup that only reads the file is not among them. The open files of another user's processes are hidden there, and `/proc` can be missing. So the message always gives the command too: `lsof`, and `fuser -v` for systems without it.
 - **On macOS** there is no such list, so the message names no process. It gives the `lsof` command alone. `lsof` was seen to work there, as the note on the lock says. The option `-v` of `fuser` is from Linux, and whether macOS has it could not be confirmed.
@@ -69,7 +79,7 @@ It says that nothing was run, to stop what is left or wait for it, and how to se
 
 ## What the plan says about `before`
 
-Section 7 of the plan says that the next run after a hard kill removes the leftover copy, and that a project's `before` should be written to clear leftovers. If `before` started a server that left its process group and has the file, the next run now stops before its own `before` could clear that server, and the user has to stop it. Containers are not affected. Whether that is wanted has been asked, and the plan's sentence stays as it is until then. This package does not depend on the answer: a caller that does not want the commands of `before` to count does not give them the file.
+Section 7 of the plan says that the next run after a hard kill removes the leftover copy, and that a project's `before` should be written to clear leftovers. If `before` started a server that left its process group and has the file, the next run now stops before its own `before` could clear that server, and the user has to stop it. Containers are not affected. Whether that is wanted has been asked, and the plan's sentence stays as it is until then. For now the commands of `before` have the file, like all others. This package does not depend on the answer: a caller that does not want the commands of `before` to count does not give them the file.
 
 ## What only CI shows
 
@@ -84,11 +94,17 @@ Nothing was tried by hand on macOS. The tests run there, with real kills of a st
 - **A womm that was started by such a command** has inherited the file, and so has a shell in between. If the first womm is killed, the second one and that shell are among what is still running, and they may be the user's own terminal session. womm does not close the file at its start, because it really was started by that run, and closing it could hide something else that is left.
 - **`ErrStillRunning`** says that something of the command may still run: womm refused to signal the group because its number could not be right, the group was not seen empty after womm had killed it, or the main process did not end when it was killed. The run then does not call `End`. In a container whose first process does not clear away orphans it can also come from processes that have ended. Those hold no file, so the next run is not stopped by them.
 
+## In a run
+
+- **`Begin` comes right after the lock on the working folder,** before anything is made or removed at the path of the clean copy. After an error the run ends with exit code 4, and the old copy stays as it was.
+- **Git gets the file from then on,** through the one `Git` that the run has. What git did before that only read.
+- **The engine gives it to every command** in the one place that starts them, those of `versions`, `before` and `after` included.
+- **`End` comes in `Subject.Release`,** when every command and every git has returned and the clean copy is gone, or stays because of `--keep`. It comes just before the lock is given up. An error is a warning.
+- **`End` is left out** if a `git.ErrStillRunning` or a `command.ErrStillRunning` is anywhere in what the run says: its error, a warning, or the result of any command. One is enough, also in a run that was stopped, and `Choose` goes by the same rule when it fails. It is also left out after a panic, since nobody knows then what is left. If nothing was, the next run finds a free file and removes it.
+- **If womm is started by a check of another run** and both are killed, what the inner womm had started does not count for the outer run. It has the file of the inner run only.
+
 ## For the pull requests that follow
 
-- **Commands** get the file through `Command.Alive`, as [the next section](#handing-it-to-commands) says.
-- **Git** needs a way to hand it on as descriptor 83. A git command that uses the network does not get it: it may leave a credential cache or an ssh connection behind on purpose, and writes only into womm's own repository. The limit on open files is the same as for commands.
-- **The engine** calls `Begin` right after it has locked the working folder, gives `File` to git and to every command, and calls `End` once the copy has been dealt with and before it gives up the lock. It does not call `End` if any error is a `command.ErrStillRunning` or a `git.ErrStillRunning`. An error from `Begin` maps to exit code 4, and one from `End` is a warning.
-- **Passes** must not be reused before that is done.
+- **Whatever starts git or a command in a run** does so before `Subject.Release`, and leaves an error that says that something is still running where `Outcome` has it. After `Release` the file is closed, and git from the run's `Git` does not start.
 - **`womm clean`** takes the lock of the working folder and calls `Begin`. After a `StillRunningError` it leaves that folder's copy and caches alone and says so. Otherwise it calls `End` when it is done. It never removes a file in `runs` itself.
-- **`womm doctor`** needs a way to look without making or removing anything, which this package does not have yet. If the lock of the working folder is held, a run is going on and nothing is wrong.
+- **`womm doctor`** takes the lock of the working folder and calls `Look`. `storage.RunsPath` and that lock can still make folders and a lock file in womm's own storage, as for every command.

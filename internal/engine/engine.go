@@ -80,6 +80,9 @@ type Input struct {
 	// waits until a verification has ended. See command.Command for how to make the
 	// channel.
 	StopNow <-chan struct{}
+	// Alive is handed to every command, as command.Command.Alive says. Nil means that
+	// the next run does not find what a killed womm left running.
+	Alive *os.File
 	// Progress, if set, receives a copy of a command's Result when the command is
 	// about to start, as Running, and when it is over. It may turn out not to have
 	// started after all, for want of its folder for example. Run never waits for
@@ -98,8 +101,8 @@ type Input struct {
 //
 // When ctx ends, the running commands are stopped, and after still runs if before
 // had begun. The caller must look at ctx again before it acts on the record. Every
-// field of in but Untouched, Fingerprints, Begin, Cache, Progress and StopNow must be
-// set, or Run can panic.
+// field of in but Untouched, Fingerprints, Begin, Cache, Progress, Alive and StopNow must
+// be set, or Run can panic.
 // A Verify that panics or is nil is an error in the Record, and so is an Untouched or
 // a Cache that panics.
 func Run(ctx context.Context, in Input) *Record { //nolint:gocritic // a copy cannot change during the run
@@ -324,11 +327,11 @@ func (r *run) short(text string) command.Command {
 }
 
 func (r *run) passed(result *Result) bool {
-	if !result.State.good() && result.State != Interrupted {
+	if !result.good() && result.State != Interrupted {
 		r.cause = result.Command
 	}
 
-	return result.State.good()
+	return result.good()
 }
 
 // finisher ends the work on a command that has ended, and can change its result.
@@ -345,7 +348,7 @@ func (r *run) one(ctx, limit context.Context, result *Result, c command.Command,
 		return
 	}
 
-	c.LogPath, c.StopNow = path, r.StopNow
+	c.LogPath, c.StopNow, c.Alive = path, r.StopNow, r.Alive
 	started := time.Now()
 
 	if !r.interrupted(limit) {

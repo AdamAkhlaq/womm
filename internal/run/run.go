@@ -5,15 +5,19 @@ package run
 import (
 	"context"
 	"errors"
+	"os"
 	"slices"
+	"time"
 
 	"github.com/AdamAkhlaq/womm/internal/base"
 	"github.com/AdamAkhlaq/womm/internal/config"
 	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/lock"
 	"github.com/AdamAkhlaq/womm/internal/passes"
+	"github.com/AdamAkhlaq/womm/internal/runlog"
 	"github.com/AdamAkhlaq/womm/internal/snapshot"
 	"github.com/AdamAkhlaq/womm/internal/storage"
+	"github.com/AdamAkhlaq/womm/internal/survivors"
 	"github.com/AdamAkhlaq/womm/internal/unsupported"
 )
 
@@ -77,6 +81,13 @@ type Subject struct {
 	entries  []git.TreeEntry
 	lock     *lock.Lock
 	released bool
+	attempt  runlog.Attempt
+	// going is what the next run finds if this one is killed. It is set before anything
+	// runs at the same time as something else.
+	going *survivors.Run
+	// settled means that nothing which this run started is still running, as far as womm
+	// knows, but for what a finished command left on purpose.
+	settled bool
 
 	// These are those of the Options.
 	only    []string
@@ -105,9 +116,15 @@ func chooseFetching(ctx context.Context, options *Options, fetch fetcher) (*Subj
 	// Asked last of all, because some steps do not run git, and because a step can
 	// fail for its own reason in the moment when womm is told to stop.
 	err := interrupted(ctx, options.StopNow, subject.choose(ctx, options, fetch))
+	subject.settled = !stillRuns(err)
+
 	if err == nil {
 		return subject, nil
 	}
+
+	// If this cannot be written down, nothing is left that womm logs could take for the
+	// last run, and there is an error already.
+	_ = subject.end(ExitCode(err))
 
 	return nil, errors.Join(err, subject.Release())
 }
@@ -115,6 +132,9 @@ func chooseFetching(ctx context.Context, options *Options, fetch fetcher) (*Subj
 // Release ends the lock on the working folder. Call it when the clean copy is
 // gone, and nothing needs the passes of the run any more. Further calls do nothing and return the same result. Without a lock, as
 // for a nil Subject, it does nothing.
+//
+// If something that the run started may still be running, or if Test panicked, the next
+// run looks for that, as after a kill.
 //
 // An error is no more than a warning: it says nothing about the checks. The lock
 // then counts as held until the process ends.
@@ -129,7 +149,14 @@ func (s *Subject) Release() error {
 		s.passes.Close()
 	}
 
-	return s.lock.Release()
+	var err error
+
+	// Under the lock, so that no other run looks at the file meanwhile.
+	if s.going != nil && s.settled {
+		err = s.going.End()
+	}
+
+	return errors.Join(err, s.lock.Release())
 }
 
 func (s *Subject) choose(ctx context.Context, options *Options, fetch fetcher) error {
@@ -177,12 +204,13 @@ func (s *Subject) confirmOnly() error {
 	return nil
 }
 
-// open finds the project and locks the working folder. Before the lock it only
-// reads, and makes womm's own folders.
+// open finds the project, locks the working folder and makes sure that nothing of a
+// killed run is still running there. Before the lock it only reads, and makes womm's own
+// folders.
 func (s *Subject) open(ctx context.Context, options *Options) error {
 	var err error
 
-	if s.Git, err = git.Find(ctx, options.Environ, git.StopNow(options.StopNow)); err != nil {
+	if s.Git, err = git.Find(ctx, options.Environ, git.StopNow(options.StopNow), git.Alive(s.alive)); err != nil {
 		return err
 	}
 
@@ -199,9 +227,55 @@ func (s *Subject) open(ctx context.Context, options *Options) error {
 		return err
 	}
 
-	s.lock, err = lock.Acquire(path)
+	if s.lock, err = lock.Acquire(path); err != nil {
+		return err
+	}
+
+	s.attempt.Began = time.Now()
+
+	err = s.writeAttempt()
+	if err != nil {
+		return err
+	}
+
+	runs, err := s.Storage.RunsPath()
+	if err != nil {
+		return err
+	}
+
+	s.going, err = survivors.Begin(runs)
 
 	return err
+}
+
+// writeAttempt writes down how far this run has come, for whoever asks for its logs.
+func (s *Subject) writeAttempt() error {
+	folder, err := s.Storage.LogsDir()
+	if err != nil {
+		return err
+	}
+
+	return s.attempt.Write(folder)
+}
+
+// end writes down that the run is over. Without the lock there is no run.
+func (s *Subject) end(code int) error {
+	if s.lock == nil || s.released {
+		return nil
+	}
+
+	s.attempt.Ended, s.attempt.ExitCode = time.Now(), code
+
+	return s.writeAttempt()
+}
+
+// alive is the file for everything that the run starts, or nil before there is one.
+func (s *Subject) alive() *os.File {
+	if s.going == nil {
+		return nil
+	}
+
+	return s.going.File()
 }
 
 // take reads HEAD, decides between the commit there and its merge result, unless

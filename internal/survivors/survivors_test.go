@@ -29,9 +29,16 @@ func TestWhatAKilledRunLeftIsFound(t *testing.T) {
 				t.Fatalf("the killed run left %q, want one file", files)
 			}
 
-			// Refused each time, not only the first.
+			// Found each time, not only the first.
 			for range 2 {
-				assertStillRunning(t, folder, files, womm.started)
+				assertStillRunning(t, Look(folder), files, womm.started)
+
+				run, err := Begin(folder)
+				if run != nil {
+					t.Fatal("a run began while something of a killed one was running")
+				}
+
+				assertStillRunning(t, err, files, womm.started)
 			}
 
 			if left := runs(t, folder); !slices.Equal(left, files) {
@@ -39,6 +46,14 @@ func TestWhatAKilledRunLeftIsFound(t *testing.T) {
 			}
 
 			womm.letGo(t, files[0])
+
+			if err := Look(folder); err != nil {
+				t.Errorf("Look() = %v once nothing is left, want nil", err)
+			}
+
+			if left := runs(t, folder); !slices.Equal(left, files) {
+				t.Errorf("after a look there is %q, want %q as before", left, files)
+			}
 
 			next := begun(t, folder)
 			if got := runs(t, folder); len(got) != 1 || got[0] == files[0] {
@@ -50,13 +65,8 @@ func TestWhatAKilledRunLeftIsFound(t *testing.T) {
 	}
 }
 
-func assertStillRunning(t *testing.T, folder string, files []string, process int) {
+func assertStillRunning(t *testing.T, err error, files []string, process int) {
 	t.Helper()
-
-	run, err := Begin(folder)
-	if run != nil {
-		t.Fatal("a run began while something of a killed one was running")
-	}
 
 	running, ok := errors.AsType[*StillRunningError](err)
 	if !ok {
@@ -207,12 +217,6 @@ func TestLinksAreNotFollowed(t *testing.T) {
 func TestFolderThatCannotBeUsed(t *testing.T) {
 	t.Parallel()
 
-	_ = assertRefused(t, "runs", "Give its full path")
-
-	if _, err := os.Lstat("runs"); !errors.Is(err, fs.ErrNotExist) {
-		t.Errorf("looking for the folder of a relative path gives the error %v, want fs.ErrNotExist", err)
-	}
-
 	missing := filepath.Join(newFolder(t), "runs")
 	if err := assertRefused(t, missing, "try again"); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("got the error %v, want one caused by fs.ErrNotExist", err)
@@ -223,6 +227,21 @@ func TestFolderThatCannotBeUsed(t *testing.T) {
 
 	if err := assertRefused(t, file, "Remove it"); !errors.Is(err, ErrLinkedFolder) {
 		t.Errorf("a file in its place gives the error %v, want ErrLinkedFolder", err)
+	}
+}
+
+func TestFolderWithARelativePath(t *testing.T) {
+	// What a broken check makes must not land among the sources.
+	t.Chdir(t.TempDir())
+
+	_ = assertRefused(t, "runs", "Give its full path")
+
+	if err := Look("runs"); err == nil || !strings.Contains(err.Error(), "Give its full path") {
+		t.Errorf("Look() = %v, want an error with advice", err)
+	}
+
+	if _, err := os.Lstat("runs"); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("looking for the folder of a relative path gives the error %v, want fs.ErrNotExist", err)
 	}
 }
 
@@ -308,12 +327,44 @@ func TestOnlyHoldersAreNamed(t *testing.T) {
 	}
 }
 
+// A made-up /proc, so that macOS runs this too.
+func TestHoldersOfSeveralFiles(t *testing.T) {
+	t.Parallel()
+
+	proc := t.TempDir()
+	made := func(process, name, file, info string) {
+		folder := filepath.Join(proc, process)
+		write(t, filepath.Join(folder, "fd", "0"))
+		write(t, filepath.Join(folder, "fdinfo", "83"))
+
+		if err := errors.Join(
+			os.WriteFile(filepath.Join(folder, "comm"), []byte(name), 0o600),
+			os.WriteFile(filepath.Join(folder, "fdinfo", "83"), []byte(info), 0o600),
+			os.Symlink(file, filepath.Join(folder, "fd", "83")),
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const locked = "pos:\t0\nlock:\t1: FLOCK  ADVISORY  WRITE 1 00:00:0 0 EOF\n"
+	made("100", "one two\n", "/a", locked)
+	made("20", "sh\n", "/b", locked)
+	made("30", "backup\n", "/a", "pos:\t0\n")
+	made("40", "other\n", "/c", locked)
+	made("self", "sh\n", "/a", locked)
+
+	want := []Process{{20, "sh"}, {100, "one two"}}
+	if got := holders(proc, []string{"/a", "/b"}); !slices.Equal(got, want) {
+		t.Errorf("holders() = %v, want %v", got, want)
+	}
+}
+
 func TestMessage(t *testing.T) {
 	t.Parallel()
 
 	const (
 		start  = `an earlier womm run in this folder was killed, or could not stop everything, and something that it started is still running`
-		middle = `. It could write into the new clean copy, so womm ran nothing. Stop it, or wait until it has ended, then run womm again. To see all that is running, run: lsof '/it'\''s here/a' '/b'`
+		middle = `. It could write into a new clean copy, so womm runs nothing here until it has ended. Stop it or wait for it, then run womm again. To see all that is running, run: lsof '/it'\''s here/a' '/b'`
 		linux  = "\nor, if lsof is not installed: fuser -v '/it'\\''s here/a' '/b'"
 		end    = "\nIf that shows nothing, it may belong to another user. Then run the same with sudo."
 	)

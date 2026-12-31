@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/AdamAkhlaq/womm/internal/engine"
 	"github.com/AdamAkhlaq/womm/internal/git"
@@ -122,7 +123,7 @@ func conduct(ctx context.Context, flags *runFlags, process *Process, text io.Wri
 
 	printing.Go(func() { sayStopping(ctx, stopNow, ended, process.Stderr) })
 
-	summary := &summary{out: &output{to: text}}
+	summary := &summary{out: &output{to: text}, now: time.Now()}
 
 	subject, err := run.Choose(ctx, &run.Options{
 		Dir: process.Dir, Environ: process.Environ, CacheDir: cacheDir, Base: flags.base, WorkInProgress: flags.wip, Only: flags.only,
@@ -188,7 +189,14 @@ func conduct(ctx context.Context, flags *runFlags, process *Process, text io.Wri
 func test(ctx context.Context, subject *run.Subject, options *run.TestOptions) (outcome *run.Outcome) {
 	defer func() { release(subject, outcome) }()
 
-	return subject.Test(ctx, options)
+	outcome = subject.Test(ctx, options)
+
+	// Before anything is printed, because the lock is held until then.
+	if err := subject.RemoveExpired(ctx); err != nil {
+		outcome.Warnings = append(outcome.Warnings, err)
+	}
+
+	return outcome
 }
 
 // release gives up a lock. The outcome is nil after a panic.

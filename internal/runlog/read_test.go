@@ -430,3 +430,62 @@ func TestNoLogMessages(t *testing.T) {
 	assertAdvice(t, none, "no other logs either")
 	assertAdvice(t, none, "run womm again")
 }
+
+func TestReused(t *testing.T) {
+	t.Parallel()
+
+	run := start(t, t.TempDir())
+	writeLog(t, run, Check("lint"), "ran")
+
+	for _, name := range []string{"unit", "build", strings.Repeat("a", 200)} {
+		if err := run.NoteReused(Check(name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// What womm did not write.
+	for _, name := range []string{"setup.reused.log", "check-.reused", "check-a.log.reused", "check-bare", "other"} {
+		if err := os.WriteFile(filepath.Join(run.path, name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := os.Symlink("check-unit.reused", filepath.Join(run.path, "check-link.reused")); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := run.Reused()
+	if want := []Command{Check(strings.Repeat("a", 200)), Check("build"), Check("unit")}; err != nil || !slices.Equal(got, want) {
+		t.Errorf("reused were %v and %v, want %v", got, err, want)
+	}
+
+	// None of them is a log.
+	assertCommands(t, run, Check("lint"))
+	assertNoLog(t, run, Check("unit"), Check("lint"))
+
+	info, err := os.Stat(filepath.Join(run.path, "check-unit.reused"))
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Errorf("the note has the mode %v and the error %v", info, err)
+	}
+}
+
+func TestReusedCannotBeNoted(t *testing.T) {
+	t.Parallel()
+
+	run := start(t, t.TempDir())
+
+	for _, command := range []Command{{}, Setup(), Versions(1), Before(1), After(1), Check("../unit")} {
+		assertAdvice(t, run.NoteReused(command), "report it")
+	}
+
+	if err := os.Remove(run.path); err != nil {
+		t.Fatal(err)
+	}
+
+	assertAdvice(t, run.NoteReused(Check("unit")), "Make sure that the disk is not full")
+
+	_, err := run.Reused()
+	if _, removed := errors.AsType[*RemovedError](err); !removed {
+		t.Errorf("the notes of a run that is gone: %v", err)
+	}
+}
