@@ -3,9 +3,15 @@ package run
 import (
 	"context"
 	"crypto/sha256"
+	"slices"
+	"strings"
+	"testing"
 
+	"github.com/AdamAkhlaq/womm/internal/config"
+	"github.com/AdamAkhlaq/womm/internal/copyfiles"
 	"github.com/AdamAkhlaq/womm/internal/engine"
 	"github.com/AdamAkhlaq/womm/internal/fingerprint"
+	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/runenv"
 )
 
@@ -91,6 +97,44 @@ func CacheKey(ctx context.Context, s *Subject) (string, error) {
 	return setup.CacheKey(made.folder.Path())
 }
 
+// Source is what a run makes the fingerprints of its checks from. Nothing is run for them
+// here, and no git starts.
+type Source struct {
+	// Config is womm.yml, and Files has the other files with a digit for the content of each.
+	Config string
+	Files  map[string]string
+	// Copied is the content of a.env, and Output that of the versions command.
+	Copied, Output string
+	Environ        []string
+}
+
+func (s *Source) Fingerprints(t *testing.T) map[string]engine.CheckFingerprint {
+	t.Helper()
+
+	settings, err := config.Parse([]byte(s.Config), "v0.0.0-development")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f := someFingerprinter(t)
+	f.subject.Config, f.subject.Snapshot.Commit = settings, strings.Repeat("c", 40)
+	f.subject.entries = []git.TreeEntry{{Mode: "100644", Type: git.TypeBlob, Hash: strings.Repeat("0", 40), Path: configFile}}
+
+	for path, digit := range s.Files {
+		f.subject.entries = append(f.subject.entries, git.TreeEntry{Mode: "100644", Type: git.TypeBlob, Hash: strings.Repeat(digit, 40), Path: path})
+	}
+
+	slices.SortFunc(f.subject.entries, func(a, b git.TreeEntry) int { return strings.Compare(a.Path, b.Path) })
+
+	f.made.copied = hashed([]copyfiles.File{{Path: "a.env", Content: []byte(s.Copied)}})
+
+	if f.env, err = runenv.New(s.Environ, settings.Env, nil, runenv.Run{ID: "rabcdefgh2345", Root: "/copy"}); err != nil {
+		t.Fatal(err)
+	}
+
+	return f.ofChecks(t.Context(), settings.Checks, []engine.Result{{State: engine.Passed, Output: strings.Repeat(s.Output, 64)}})
+}
+
 // RemoveAfter prepares a clean copy, as far as that goes, and lets act change what is at
 // its path. It returns what womm says when it is stopped before it has removed that.
 func RemoveAfter(ctx context.Context, s *Subject, act func(path string) error) error {
@@ -106,10 +150,11 @@ func RemoveAfter(ctx context.Context, s *Subject, act func(path string) error) e
 	stopped, cancel := context.WithCancel(ctx)
 	cancel()
 
-	stopNow := make(chan struct{})
+	stopNow, before := make(chan struct{}), s.stopNow
 	close(stopNow)
 
 	s.stopNow = stopNow
+	defer func() { s.stopNow = before }()
 
 	return s.remove(stopped, made.folder, true)
 }

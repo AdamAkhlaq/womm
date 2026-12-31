@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/AdamAkhlaq/womm/internal/engine"
 	"github.com/AdamAkhlaq/womm/internal/fingerprint"
 	"github.com/AdamAkhlaq/womm/internal/gittest"
 	"github.com/AdamAkhlaq/womm/internal/run"
@@ -61,21 +62,9 @@ func newPrinted(t *testing.T, repo *gittest.Repo) *printed {
 	}}}}
 }
 
-func printedRepo(t *testing.T) *gittest.Repo {
-	t.Helper()
-
-	repo := gittest.New(t)
-	repo.Write(".gitignore", "a.env\n")
-	repo.Write("womm.yml", printedConfig)
-
-	for _, name := range []string{"lock", "src/a", "docs/a", "other"} {
-		repo.Write(name, "one\n")
-	}
-
-	repo.Commit("first")
-
-	return repo
-}
+var printedProject = template{name: "printed", files: map[string]string{
+	".gitignore": "a.env\n", "womm.yml": printedConfig, "lock": "one\n", "src/a": "one\n", "docs/a": "one\n", "other": "one\n",
+}}
 
 func (p *printed) edit(t *testing.T, old, replacement string) {
 	t.Helper()
@@ -103,10 +92,16 @@ func (p *printed) mustPrint(t *testing.T) map[string]fingerprint.Check {
 	outcome := p.test(t, t.Context(), subject, &run.TestOptions{}, 0)
 	assertWarnings(t, outcome)
 
+	return mustGet(t, outcome.Record.Fingerprints)
+}
+
+func mustGet(t *testing.T, found map[string]engine.CheckFingerprint) map[string]fingerprint.Check {
+	t.Helper()
+
 	made := map[string]fingerprint.Check{}
 
-	for name := range outcome.Record.Fingerprints {
-		each := outcome.Record.Fingerprints[name]
+	for name := range found {
+		each := found[name]
 
 		check, err := each.Get()
 		if err != nil {
@@ -136,81 +131,129 @@ func changed(before, after map[string]fingerprint.Check) string {
 	return strings.Join(names, " ")
 }
 
-// Each thing is changed alone.
-func TestFingerprintsOfChecks(t *testing.T) {
+// Each thing is changed alone, and goes through a whole run. The settings of womm.yml all go
+// the same way from there, and are in TestFingerprintsOfTheSettings.
+func TestFingerprintsOfChecks(t *testing.T) { //nolint:tparallel // The last change is for after the others.
 	t.Parallel()
 
 	put := func(path string) func(*testing.T, *printed) {
 		return func(_ *testing.T, p *printed) { p.repo.Write(path, "two\n") }
 	}
-	edit := func(old, replacement string) func(*testing.T, *printed) {
-		return func(t *testing.T, p *printed) { t.Helper(); p.edit(t, old, replacement) }
+
+	// A copy elsewhere has the same fingerprints, as TestFingerprintsOfEachSnapshot shows.
+	// The folder that SEEN names counts, so they share it.
+	first := newPrinted(t, printedProject.copy(t))
+	before := first.mustPrint(t)
+
+	t.Run("changed", func(t *testing.T) {
+		for name, test := range map[string]struct {
+			change func(*testing.T, *printed)
+			// want has the checks whose fingerprints change, besides tip if there is a commit.
+			want   string
+			commit bool
+		}{
+			"nothing that counts": {change: func(_ *testing.T, p *printed) { p.other = "2" }},
+			"another commit": {commit: true, change: func(t *testing.T, p *printed) {
+				t.Helper()
+				p.edit(t, "version: 1\n", "version: 1 # one\n")
+			}},
+			"a file in files":    {change: put("src/a"), want: "last lint whole", commit: true},
+			"another file there": {change: put("docs/b"), want: "free last tip whole", commit: true},
+			"a file outside":     {change: put("other"), want: "whole", commit: true},
+			"another womm.yml":   {change: put("docs/womm.yml"), want: "free last tip whole", commit: true},
+			"setup.files":        {change: put("lock"), want: everyCheck, commit: true},
+			"a setting": {want: "last lint", commit: true, change: func(t *testing.T, p *printed) {
+				t.Helper()
+				p.edit(t, `lint, run: "true"`, `lint, run: ":"`)
+			}},
+			"env.inherit": {change: func(_ *testing.T, p *printed) { p.region = "us" }, want: everyCheck},
+			"a copy file": {change: put("a.env"), want: everyCheck},
+			// The commit is the same, and what the disk holds for it is not.
+			"other line endings": {want: "last lint whole", change: func(_ *testing.T, p *printed) {
+				p.repo.Write(".git/info/attributes", "src/a text eol=crlf\n")
+			}},
+		} {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+
+				p := newPrinted(t, printedProject.copy(t))
+				p.seen = first.seen
+				test.change(t, p)
+
+				want := test.want
+				if test.commit {
+					p.repo.Commit(name)
+
+					if !strings.Contains(want, "tip") {
+						want = strings.TrimSpace(strings.Join(slices.Sorted(strings.FieldsSeq(want+" tip")), " "))
+					}
+				}
+
+				if got := changed(before, p.mustPrint(t)); got != want {
+					t.Errorf("%q have other fingerprints, want %q", got, want)
+				}
+			})
+		}
+	})
+
+	// The others have all read this file by now.
+	if err := os.WriteFile(filepath.Join(first.seen, "version"), []byte("2"), 0o600); err != nil {
+		t.Fatal(err)
 	}
 
-	for name, test := range map[string]struct {
-		change func(*testing.T, *printed)
-		// want has the checks whose fingerprints change, besides tip if there is a commit.
-		want   string
-		commit bool
-	}{
-		"nothing":            {change: func(*testing.T, *printed) {}},
-		"another commit":     {change: func(*testing.T, *printed) {}, commit: true},
-		"a file in files":    {change: put("src/a"), want: "last lint whole", commit: true},
-		"another file there": {change: put("docs/b"), want: "free last tip whole", commit: true},
-		"a file outside":     {change: put("other"), want: "whole", commit: true},
-		"another womm.yml":   {change: put("docs/womm.yml"), want: "free last tip whole", commit: true},
-		"setup.files":        {change: put("lock"), want: everyCheck, commit: true},
-		"run":                {change: edit(`lint, run: "true"`, `lint, run: ":"`), want: "last lint", commit: true},
-		"dir":                {change: edit("dir: src", "dir: docs"), want: "last lint", commit: true},
-		"timeout":            {change: edit("timeout: 5m", "timeout: 6m"), want: "free", commit: true},
-		"files":              {change: edit("[docs], timeout", "[docs, src], timeout"), want: "free", commit: true},
-		"a need":             {change: edit("[docs], timeout", "[docs], needs: [whole], timeout"), want: "free", commit: true},
-		"uses_git":           {change: edit("[docs], timeout", "[docs], uses_git: true, timeout"), want: "free", commit: true},
-		"setup.run":          {change: edit(`run: "true"`, `run: ":"`), want: everyCheck, commit: true},
-		"before":             {change: edit(`before: ["true"]`, `before: ["true", "true"]`), want: everyCheck, commit: true},
-		"after":              {change: edit(`after: ["true"]`, `after: [":"]`), want: everyCheck, commit: true},
-		"a port":             {change: edit("ports: [web]", "ports: [api]"), want: everyCheck, commit: true},
-		"env.set":            {change: edit("MODE: fast", "MODE: slow"), want: everyCheck, commit: true},
-		"env.inherit":        {change: func(_ *testing.T, p *printed) { p.region = "us" }, want: everyCheck},
-		"a copy file":        {change: put("a.env"), want: everyCheck},
-		"a versions output": {want: everyCheck, change: func(t *testing.T, p *printed) {
-			t.Helper()
+	if got := changed(before, first.mustPrint(t)); got != everyCheck {
+		t.Errorf("with another versions output %q have other fingerprints, want all", got)
+	}
+}
 
-			if err := os.WriteFile(filepath.Join(p.seen, "version"), []byte("2"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-		}},
-		// The commit is the same, and what the disk holds for it is not.
-		"other line endings": {want: "last lint whole", change: func(_ *testing.T, p *printed) {
-			p.repo.Write(".git/info/attributes", "src/a text eol=crlf\n")
-		}},
+const (
+	setupLines = "setup:\n  run: \"true\"\n  files: [lock]\n"
+	anySetup   = "setup:\n  run: \"true\"\n"
+	everySetup = "setup:\n  run: \"true\"\n  files: [\"**\"]\n"
+)
 
-		"advisory":              {change: edit(", advisory: true", ""), commit: true},
-		"a comment":             {change: edit("version: 1\n", "version: 1 # one\n"), commit: true},
-		"max_age":               {change: edit("timeout: 5m", "timeout: 5m, max_age: 1h"), commit: true},
-		"env.inherit_untracked": {change: func(_ *testing.T, p *printed) { p.other = "2" }},
+// source is the project with one change to womm.yml, or none for two empty texts.
+func source(t *testing.T, old, replacement string) *run.Source {
+	t.Helper()
+
+	if !strings.Contains(printedConfig, old) {
+		t.Fatalf("womm.yml does not have %q", old)
+	}
+
+	return &run.Source{
+		Config: strings.Replace(printedConfig, old, replacement, 1), Files: map[string]string{"lock": "1", "src/a": "1", "docs/a": "1", "other": "1"},
+		Copied: "1", Output: "1", Environ: []string{"SEEN=/seen", "REGION=eu"},
+	}
+}
+
+// Each setting is changed alone, with the same commit and the same files.
+func TestFingerprintsOfTheSettings(t *testing.T) {
+	t.Parallel()
+
+	before := mustGet(t, source(t, "", "").Fingerprints(t))
+
+	for name, test := range map[string]struct{ old, replacement, want string }{
+		"run":             {`lint, run: "true"`, `lint, run: ":"`, "last lint"},
+		"dir":             {"dir: src", "dir: docs", "last lint"},
+		"timeout":         {"timeout: 5m", "timeout: 6m", "free"},
+		"files":           {"[docs], timeout", "[docs, src], timeout", "free"},
+		"a need":          {"[docs], timeout", "[docs], needs: [whole], timeout", "free"},
+		"uses_git":        {"[docs], timeout", "[docs], uses_git: true, timeout", "free"},
+		"setup.run":       {"setup:\n  run: \"true\"", "setup:\n  run: \":\"", everyCheck},
+		"before":          {`before: ["true"]`, `before: ["true", "true"]`, everyCheck},
+		"after":           {`after: ["true"]`, `after: [":"]`, everyCheck},
+		"an exclusion":    {"files: [src]", `files: [src, "!scr"]`, ""},
+		"a port":          {"ports: [web]", "ports: [api]", everyCheck},
+		"env.set":         {"MODE: fast", "MODE: slow", everyCheck},
+		"no setup.files":  {setupLines, anySetup, everyCheck},
+		"advisory":        {", advisory: true", "", ""},
+		"a comment":       {"version: 1\n", "version: 1 # one\n", ""},
+		"max_age":         {"timeout: 5m", "timeout: 5m, max_age: 1h", ""},
+		"untracked names": {"[OTHER]", "[OTHER, MORE]", ""},
 	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-
-			p := newPrinted(t, printedRepo(t))
-			before := p.mustPrint(t)
-
-			test.change(t, p)
-
-			want := test.want
-			if test.commit {
-				p.repo.Commit(name)
-
-				if !strings.Contains(want, "tip") {
-					want = strings.TrimSpace(strings.Join(slices.Sorted(strings.FieldsSeq(want+" tip")), " "))
-				}
-			}
-
-			if got := changed(before, p.mustPrint(t)); got != want {
-				t.Errorf("%q have other fingerprints, want %q", got, want)
-			}
-		})
+		if got := changed(before, mustGet(t, source(t, test.old, test.replacement).Fingerprints(t))); got != test.want {
+			t.Errorf("%s: %q have other fingerprints, want %q", name, got, test.want)
+		}
 	}
 }
 
@@ -218,13 +261,10 @@ func TestFingerprintsOfChecks(t *testing.T) {
 func TestFingerprintOfARenamedCheck(t *testing.T) {
 	t.Parallel()
 
-	p := newPrinted(t, printedRepo(t))
-	before := p.mustPrint(t)
+	before := mustGet(t, source(t, "", "").Fingerprints(t))
 
-	p.edit(t, "name: free", "name: liberty")
-	p.repo.Commit("rename")
-
-	if after := p.mustPrint(t); after["liberty"] != before["free"] || after["liberty"] == before["lint"] {
+	after := mustGet(t, source(t, "name: free", "name: liberty").Fingerprints(t))
+	if after["liberty"] != before["free"] || after["liberty"] == before["lint"] {
 		t.Errorf("the fingerprint is %v, want %v", after["liberty"], before["free"])
 	}
 }
@@ -234,7 +274,7 @@ func TestFingerprintOfARenamedCheck(t *testing.T) {
 func TestFingerprintsOfEachSnapshot(t *testing.T) {
 	t.Parallel()
 
-	repo := printedRepo(t)
+	repo := printedProject.copy(t)
 	p := newPrinted(t, repo)
 	first := p.mustPrint(t)
 
@@ -285,29 +325,19 @@ func TestFingerprintsOfEachSnapshot(t *testing.T) {
 func TestFingerprintsWithoutSetupFiles(t *testing.T) {
 	t.Parallel()
 
-	p := newPrinted(t, printedRepo(t))
-	p.edit(t, "  files: [lock]\n", "")
-	p.repo.Commit("no files")
+	before := mustGet(t, source(t, setupLines, anySetup).Fingerprints(t))
 
-	before := p.mustPrint(t)
+	other := source(t, setupLines, anySetup)
+	other.Files["other"] = "2"
 
-	p.repo.Write("other", "two\n")
-	p.repo.Commit("a file that no check lists")
-
-	if got := changed(before, p.mustPrint(t)); got != everyCheck {
+	if got := changed(before, mustGet(t, other.Fingerprints(t))); got != everyCheck {
 		t.Errorf("%q have other fingerprints, want all", got)
 	}
 
-	p.edit(t, "  run: \"true\"\n", "  run: \"true\"\n  files: [\"**\"]\n")
-	p.repo.Commit("every file")
-
-	every := p.mustPrint(t)
-
-	p.edit(t, "setup:\n  run: \"true\"\n  files: [\"**\"]\n", "")
-	p.repo.Commit("no setup")
+	every := mustGet(t, source(t, setupLines, everySetup).Fingerprints(t))
 
 	// Its hash is that of no setup, which is not that of one without files.
-	if got := changed(every, p.mustPrint(t)); got != everyCheck {
+	if got := changed(every, mustGet(t, source(t, setupLines, "").Fingerprints(t))); got != everyCheck {
 		t.Errorf("%q have other fingerprints without a setup, want all", got)
 	}
 }
@@ -329,7 +359,7 @@ func TestFilesThatMatchNothing(t *testing.T) {
 	for name, test := range map[string]struct {
 		change func(*testing.T, *printed)
 		only   []string
-		// want is in the error, with and without a commit. Without it the run passes.
+		// want is in the error, with and without a commit. Without it Choose takes the file.
 		want string
 	}{
 		"a typo":                       {change: misspell, want: lint},
@@ -355,7 +385,7 @@ func TestFilesThatMatchNothing(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			p := newPrinted(t, printedRepo(t))
+			p := newPrinted(t, printedProject.copy(t))
 			p.options.Only = test.only
 			test.change(t, p)
 
@@ -370,13 +400,15 @@ func TestFilesThatMatchNothing(t *testing.T) {
 					want += committed
 				}
 
+				p.options.Environ = p.repo.Environ()
+
 				if test.want == "" {
-					p.mustPrint(t)
+					if err := p.choose(t).Release(); err != nil {
+						t.Error(err)
+					}
 
 					continue
 				}
-
-				p.options.Environ = p.repo.Environ()
 
 				_, err := run.Choose(t.Context(), &p.options)
 				if !isA[*run.ConfigError](err) || run.ExitCode(err) != 2 || !strings.Contains(err.Error(), test.want) || strings.Contains(err.Error(), committed) == wip {
@@ -393,7 +425,7 @@ func TestFilesThatMatchNothing(t *testing.T) {
 func TestFilesThatOnlyOneSideHas(t *testing.T) {
 	t.Parallel()
 
-	repo := printedRepo(t)
+	repo := printedProject.copy(t)
 	p := newPrinted(t, repo)
 
 	origin := repo.Clone()
@@ -428,31 +460,20 @@ func TestFilesThatOnlyOneSideHas(t *testing.T) {
 func TestFingerprintsWithoutASetup(t *testing.T) {
 	t.Parallel()
 
-	p := newPrinted(t, printedRepo(t))
-	p.edit(t, "setup:\n  run: \"true\"\n  files: [lock]\n", "")
-	p.repo.Commit("no setup")
+	before := mustGet(t, source(t, setupLines, "").Fingerprints(t))
 
-	before := p.mustPrint(t)
-
-	for _, change := range []struct {
-		name string
-		make func() error
-	}{
-		{"a copy file", func() error { p.repo.Write("a.env", "two\n"); return nil }},
-		{"env.inherit", func() error { p.region = "us"; return nil }},
-		{"env.set", func() error { p.edit(t, "MODE: fast", "MODE: slow"); p.repo.Commit("env.set"); return nil }},
-		{"a versions output", func() error { return os.WriteFile(filepath.Join(p.seen, "version"), []byte("2"), 0o600) }},
+	for name, change := range map[string]func(*run.Source){
+		"a copy file":       func(s *run.Source) { s.Copied = "2" },
+		"env.inherit":       func(s *run.Source) { s.Environ[1] = "REGION=us" },
+		"env.set":           func(s *run.Source) { s.Config = strings.Replace(s.Config, "MODE: fast", "MODE: slow", 1) },
+		"a versions output": func(s *run.Source) { s.Output = "2" },
 	} {
-		if err := change.make(); err != nil {
-			t.Fatal(err)
-		}
+		after := source(t, setupLines, "")
+		change(after)
 
-		after := p.mustPrint(t)
-		if got := changed(before, after); got != everyCheck {
-			t.Errorf("%s: %q have other fingerprints, want all", change.name, got)
+		if got := changed(before, mustGet(t, after.Fingerprints(t))); got != everyCheck {
+			t.Errorf("%s: %q have other fingerprints, want all", name, got)
 		}
-
-		before = after
 	}
 }
 
@@ -472,18 +493,19 @@ func TestVersionsCommandThatLeavesAFile(t *testing.T) {
 
 			file := strings.Trim(test.left, `"`)
 
-			p := newPrinted(t, printedRepo(t))
+			p := newPrinted(t, printedProject.copy(t))
 			p.repo.Write(".gitignore", "a.env\nignored\n")
 			p.repo.Write("womm.yml", "version: 1\nenv: {inherit: [SEEN]}\nversions: ['"+test.versions+"']\n"+
 				"checks: [{name: a, files: [src], run: 'test ! -e \""+file+"\" || grep -q 1 \""+file+"\"'}]\n")
 			p.repo.Commit(name)
 			p.options.Environ = append(p.repo.Environ(), "SEEN="+p.seen)
 
-			for content, code := range map[string]int{"1": 0, "2": 1} {
-				if test.left == "" {
-					code = 0
-				}
+			codes := map[string]int{"1": 0, "2": 1}
+			if test.left == "" {
+				codes = map[string]int{"2": 0}
+			}
 
+			for content, code := range codes {
 				if err := os.WriteFile(filepath.Join(p.seen, "version"), []byte(content), 0o600); err != nil {
 					t.Fatal(err)
 				}

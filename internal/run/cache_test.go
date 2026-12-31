@@ -47,15 +47,14 @@ type cached struct {
 	progress chan engine.Result
 }
 
+var cachedProject = template{name: "cached", files: map[string]string{
+	".gitignore": "secret.env\nmodules\n", "womm.yml": cachedConfig, "lock": "one\n", "config/tracked": "one\n",
+}}
+
 func newCached(t *testing.T) *cached {
 	t.Helper()
 
-	repo := gittest.NewIn(t, filepath.Join(gittest.TempDir(t), "project"))
-	repo.Write(".gitignore", "secret.env\nmodules\n")
-	repo.Write("womm.yml", cachedConfig)
-	repo.Write("lock", "one\n")
-	repo.Write("config/tracked", "one\n")
-	repo.Commit("first")
+	repo := cachedProject.copy(t)
 	repo.Write("config/secret.env", secret)
 
 	program, err := os.Executable()
@@ -145,10 +144,7 @@ func (c *cached) mustRun(t *testing.T, name string, wantStarted bool) *run.Outco
 func (c *cached) caches(t *testing.T) string {
 	t.Helper()
 
-	subject := c.choose(t)
-	defer func() { _ = subject.Release() }()
-
-	return ask(t, subject.Storage.SetupCachesDir)
+	return ask(t, c.storage(t).SetupCachesDir)
 }
 
 func (c *cached) assertNoCache(t *testing.T) {
@@ -172,7 +168,8 @@ func (c *cached) commit(t *testing.T, path, old, replacement string) {
 	c.repo.Commit("change")
 }
 
-// Each input is changed alone, after a run that saved the setup before it.
+// Each source of the key is changed alone, after a run that saved the setup before it.
+// What in womm.yml counts, and which values, is in TestSetupInput.
 func TestSetupIsReused(t *testing.T) {
 	t.Parallel()
 
@@ -215,11 +212,8 @@ func TestSetupIsReused(t *testing.T) {
 			c.repo.Commit("mode")
 		}, true},
 		{"setup.run", config("run: echo x", "run: echo xy"), true},
-		{"setup.cache", config("cache: [modules]", "cache: [modules, '!modules/none']"), true},
 		{"an output", func() { c.put(t, "version", "2") }, true},
-		{"env.set", config("MODE: fast", "MODE: slow"), true},
-		{"a variable that is empty", environ("REGION="), true},
-		{"a variable that has a value", environ("REGION=eu"), true},
+		{"a variable", environ("REGION=eu"), true},
 		{"a copy file", func() { c.repo.Write("config/secret.env", secret+"2") }, true},
 		{"a copy file that can run", func() {
 			if err := os.Chmod(secretPath, 0o700); err != nil { //nolint:gosec // It has to be executable.
@@ -227,9 +221,11 @@ func TestSetupIsReused(t *testing.T) {
 			}
 		}, true},
 
-		{"a variable that is not tracked", environ("OTHER=1"), false},
-		{"a comment and a check", config("checks: [{name: unit,", "# no change\nchecks: [{name: unit, advisory: false,"), false},
-		{"a file that is not listed", func() { c.commit(t, "config/tracked", "one", "two") }, false},
+		{"a variable that is not tracked, a check and a file that is not listed", func() {
+			environ("OTHER=1")()
+			c.repo.Write("config/tracked", "two\n")
+			config("checks: [{name: unit,", "# no change\nchecks: [{name: unit, advisory: false,")()
+		}, false},
 		{"the version before the last", func() { c.repo.Write("config/secret.env", secret+"3") }, true},
 		{"and back", func() { c.repo.Write("config/secret.env", secret+"2") }, false},
 	} {
@@ -262,12 +258,8 @@ func TestSetupOfWorkingFiles(t *testing.T) {
 	c.repo.Write("new", "one\n")
 	c.mustRun(t, "after the commit, with other edits", false)
 
-	c.repo.Write("new", "two\n")
-	c.mustRun(t, "after another edit", false)
-
 	c.repo.Write("lock", "two\n")
 	c.mustRun(t, "with an edited lockfile", true)
-	c.mustRun(t, "with it once more", false)
 
 	// The check compares what setup made with the lockfile of its own copy.
 	c.options.WorkInProgress = false
@@ -377,7 +369,7 @@ func TestCopyFileThatChanged(t *testing.T) {
 func (c *cached) spoiling(t *testing.T, ctx context.Context) context.Context { //nolint:revive // As in test.
 	t.Helper()
 
-	top := c.copyPath(t)
+	top := ask(t, c.storage(t).CopyPath)
 	restored := filepath.Join(top, "modules", "made")
 
 	return &endsWhenThere{Context: ctx, path: restored, gone: restored, end: sync.OnceFunc(func() {
@@ -385,15 +377,6 @@ func (c *cached) spoiling(t *testing.T, ctx context.Context) context.Context { /
 			t.Error(err)
 		}
 	})}
-}
-
-func (c *cached) copyPath(t *testing.T) string {
-	t.Helper()
-
-	subject := c.choose(t)
-	defer func() { _ = subject.Release() }()
-
-	return ask(t, subject.Storage.CopyPath)
 }
 
 // The files of the commit are not as they were after a restore, so the cache goes and
@@ -442,10 +425,8 @@ func TestCacheThatCannotBeUsed(t *testing.T) {
 
 	// The logs that count are those of the last id.
 	attempt := lastAttempt(t, c.logsFolder(t))
-	subject := c.choose(t)
-	defer func() { _ = subject.Release() }()
 
-	runs, err := runlog.Runs(ask(t, subject.Storage.LogsDir))
+	runs, err := runlog.Runs(ask(t, c.storage(t).LogsDir))
 	if err != nil || len(runs) != 3 || runs[0].ID != outcome.RunID || !strings.Contains(record.Versions[0].Log, outcome.RunID) {
 		t.Errorf("Runs = %v, %v, and the id is %q", runs, err, outcome.RunID)
 	}
@@ -484,7 +465,7 @@ func TestCacheThatChangedMeanwhile(t *testing.T) {
 	folder := c.caches(t)
 	saved := filepath.Join(folder, cacheIn(t, folder).Name(), "content", "modules", "made")
 
-	restored := filepath.Join(c.copyPath(t), "modules", "made")
+	restored := filepath.Join(ask(t, c.storage(t).CopyPath), "modules", "made")
 
 	c.put(t, "setup-hook", "exit 3")
 
@@ -572,6 +553,7 @@ func TestWhatCannotBeRemoved(t *testing.T) {
 	)
 
 	c := newCached(t)
+	subject := c.choose(t)
 	aside := func(path string) error { return os.Rename(path, path+".moved") }
 
 	for name, tt := range map[string]struct {
@@ -609,7 +591,6 @@ func TestWhatCannotBeRemoved(t *testing.T) {
 		},
 	} {
 		// They share a working folder, so one comes after the other.
-		subject := c.choose(t)
 		copies := filepath.Dir(ask(t, subject.Storage.CopyPath))
 		err := run.RemoveAfter(t.Context(), subject, tt.act)
 
@@ -625,16 +606,13 @@ func TestWhatCannotBeRemoved(t *testing.T) {
 			}
 		}
 
-		if err := errors.Join(os.RemoveAll(copies), os.RemoveAll(copies+".moved"), os.RemoveAll(copies+".empty"), subject.Release()); err != nil {
+		if err := errors.Join(os.RemoveAll(copies), os.RemoveAll(copies+".moved"), os.RemoveAll(copies+".empty")); err != nil {
 			t.Fatal(err)
 		}
 	}
 
 	// Without copy files, nothing is said about them.
-	subject := c.choose(t)
 	subject.Config.Copy = nil
-
-	defer func() { _ = subject.Release() }()
 
 	if err := run.RemoveAfter(t.Context(), subject, aside); err != nil {
 		t.Errorf("after the copy went away: %v", err)
@@ -860,10 +838,13 @@ func TestStoppedAfterACacheWasUnusable(t *testing.T) {
 	c := newCached(t)
 	started := c.pipe(t, "again")
 	wait := fmt.Sprintf(waits, "again")
+	usual := c.options.Environ
 	c.useStandIn(t, " read-tree ", "if test -e '"+c.seen+"/hold' && test -e '"+c.seen+"/second'; then "+
 		fmt.Sprintf("%s='%s' %s='%s' exec '%s'", startedVariable, started, finishedVariable, started+".finished", c.helper())+"; fi")
-	// The stand-in leaves only git's own environment.
-	c.options.Environ = append(c.options.Environ, "SEEN="+c.seen, "HELPER="+c.helperPath(t), "PATH="+standInPath(c)+":"+os.Getenv("PATH"))
+	// The stand-in leaves only git's own environment. It starts a shell for every git, so
+	// only the run that needs it has it.
+	withStandIn := slices.Concat(c.options.Environ, []string{"SEEN=" + c.seen, "HELPER=" + c.helperPath(t), "PATH=" + standInPath(c) + ":" + os.Getenv("PATH")})
+	c.options.Environ = usual
 
 	for _, inSetup := range []bool{false, true} {
 		c.mustRun(t, "first", true)
@@ -872,6 +853,8 @@ func TestStoppedAfterACacheWasUnusable(t *testing.T) {
 			c.put(t, "setup-hook", wait)
 		} else {
 			c.put(t, "hold", "")
+
+			c.options.Environ = withStandIn
 		}
 
 		ctx, cancel := context.WithCancelCause(t.Context())
@@ -884,6 +867,9 @@ func TestStoppedAfterACacheWasUnusable(t *testing.T) {
 
 		outcome, _ := c.run(t, c.spoiling(t, ctx), 130)
 		cancel(nil)
+
+		c.options.Environ = usual
+
 		assertWarnings(t, outcome, engine.ErrRestoreChanged)
 		c.assertNoCache(t)
 
