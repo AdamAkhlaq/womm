@@ -12,6 +12,8 @@ These choices add to sections 3 and 7 of the [build plan](../plan.md) and to the
 - **A command that has not started never does.**
 - **It must be closed, never sent on.** A command that takes a value stops as if the channel had been closed, but only one command receives it.
 
+`git.Alive` is an option for the same reasons. It gives git the file by which the next run finds [what a killed run left](2026-12-31-commands-of-a-killed-run.md#handing-it-to-git).
+
 ## What `Run` returns
 
 - **`ErrStopped`** whenever the context had ended or the channel was closed by the time womm saw git end, or before git started. This holds whatever git's exit code. A git that cleans up and exits 0 while it is being stopped is therefore never a success. If the context had ended, the error wraps its cause too, also when both had happened. womm asks for the context again when it finds the channel closed, so a caller that ends the context first always gets the cause.

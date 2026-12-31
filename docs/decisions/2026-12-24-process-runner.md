@@ -18,7 +18,7 @@ These choices add to sections 6 and 7 of the [build plan](../plan.md) and apply 
 - **The log file is appended to** and created readable only by its owner. The caller gives each run its own files. Appending also keeps later output in order when a command opens `/dev/stdout` again.
 - **An empty command, or a path that is not absolute, is refused.** An empty command would succeed, and a relative path would lead into the folder womm was started in. So is a command with a NUL byte in it, which no program can be given.
 - **A log path that holds something other than a regular file is refused** before it is opened. Opening a named pipe that nobody reads would wait for ever, before any timeout starts.
-- **Files womm opens are never inherited,** because Go marks them so. A file that womm was itself handed by the program that started it is passed on, as with any program.
+- **Files womm opens are never inherited,** because Go marks them so. A file that womm was itself handed by the program that started it is passed on, as with any program. Since 31 December 2026 this no longer holds for one that womm was handed as 3 to 82, when the command gets the [file of its run](2026-12-31-commands-of-a-killed-run.md) as 83. Go can put a file at a high number only by closing those in between. What a command finds then depends less on how womm was started.
 
 ## A session, not only a process group
 
@@ -60,7 +60,7 @@ A wall clock that is set forward can cause a timeout, which is a failure and nev
 ## For the pull requests that follow
 
 - **Ask `Passed`,** and never compare the exit code alone. It is -1 whenever the command did not end by itself.
-- **An error beside any result** says that something may still be running, and must be shown.
+- **An error beside any result** says that something may still be running, and must be shown. It is an `ErrStillRunning`, and then the run does not say that it left nothing: see [commands of a killed run](2026-12-31-commands-of-a-killed-run.md).
 - **Cancelled posts nothing.** It means the run was interrupted, not that the check failed.
 - **A second signal** closes the channel that every command of the run was given as `StopNow`, those of `after` included. A command of `after` that has not started by then does not run. If the channel is the `Done` of a context, make that context from `context.Background()` and not from the run's context, or the first signal already stops at once and `after` never runs.
 - **`after` needs a context of its own,** because a cancelled context stops a command before it starts. A deadline on a context counts as a cancellation, so a timeout goes in `Timeout`.
