@@ -732,23 +732,37 @@ func TestProcessThatMayNotBeStopped(t *testing.T) {
 	})
 }
 
-// The system says here that the group has gone, while its main process goes on.
+// The system says here that the group has gone, or keeps the signal from it, while its
+// main process goes on.
 func TestMainProcessThatDoesNotEnd(t *testing.T) {
 	t.Parallel()
 
-	started := newPipe(t)
-	c := newCommand(t, fmt.Sprintf("echo $$ 1<> %s; %s", started.path, forever))
-	r := newRunner()
-	r.group = grouper{
-		kill:  func(int, syscall.Signal) error { return syscall.ESRCH },
-		limit: time.Millisecond,
-	}
-	cancel, results := background(t, r, &c)
-	pid := killInTheEnd(t, started.next(t))
-	cancel()
-	result := <-results
-	if want := fmt.Sprintf("Process %d did not end when it was killed", pid); result.Outcome != Cancelled || !errors.Is(result.Err, ErrStillRunning) || !strings.Contains(result.Err.Error(), want) {
-		t.Errorf("result = %+v, want cancelled and an error with %q", result, want)
+	for answer, group := range map[error]string{syscall.ESRCH: "", syscall.EPERM: "was not empty"} {
+		t.Run(answer.Error(), func(t *testing.T) {
+			t.Parallel()
+			started := newPipe(t)
+			c := newCommand(t, fmt.Sprintf("echo $$ 1<> %s; %s", started.path, forever))
+			c.Grace = time.Millisecond
+			r := newRunner()
+			r.group = grouper{
+				kill:  func(int, syscall.Signal) error { return answer },
+				limit: time.Millisecond,
+			}
+			cancel, results := background(t, r, &c)
+			pid := killInTheEnd(t, started.next(t))
+			cancel()
+			result := <-results
+			if result.Outcome != Cancelled || !errors.Is(result.Err, ErrStillRunning) {
+				t.Fatalf("result = %+v, want cancelled and ErrStillRunning", result)
+			}
+			said := result.Err.Error()
+			if want := fmt.Sprintf("Process %d did not end when it was killed", pid); !strings.Contains(said, want) || !strings.Contains(said, group) {
+				t.Errorf("error = %q, want %q and %q", said, want, group)
+			}
+			if count := strings.Count(said, ErrStillRunning.Error()); count != 1 {
+				t.Errorf("error = %q, which says %d times that something may still be running, want once", said, count)
+			}
+		})
 	}
 }
 

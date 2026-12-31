@@ -191,7 +191,8 @@ func runWithFiles(dir, path, text string) error {
 }
 
 func runWithFewFiles(dir string) error {
-	limit := syscall.Rlimit{Cur: 64, Max: 64}
+	// The soft limit is what counts, and what the error must name.
+	limit := syscall.Rlimit{Cur: 64, Max: 100}
 	if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &limit); err != nil {
 		return err
 	}
