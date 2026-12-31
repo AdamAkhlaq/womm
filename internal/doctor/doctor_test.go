@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/AdamAkhlaq/womm/internal/git"
+	"github.com/AdamAkhlaq/womm/internal/githubtest"
 	"github.com/AdamAkhlaq/womm/internal/gittest"
 	"github.com/AdamAkhlaq/womm/internal/lock"
 	"github.com/AdamAkhlaq/womm/internal/storage"
@@ -20,25 +21,28 @@ import (
 
 const good = "version: 1\nbase: main\nchecks: [{name: unit, run: 'true'}]\n"
 
+// names has all that needs no network. After it womm looks at online.
 var names = []string{"git", "project", "storage", "leftovers", "commit", "womm.yml", "base", "files", "repository"}
 
 // patient is a project with nothing wrong, to begin with.
 type patient struct {
 	*Options
 
-	repo  *gittest.Repo
-	cache string
+	repo   *gittest.Repo
+	cache  string
+	server *githubtest.Server
 }
 
 func newPatient(t *testing.T) *patient {
 	t.Helper()
 
-	p := &patient{repo: gittest.New(t), cache: gittest.TempDir(t)}
+	p := &patient{repo: gittest.New(t), cache: gittest.TempDir(t), server: newServer(t)}
 	p.repo.Git("remote", "add", "origin", "git@github.com:octo/app.git")
 	p.commit(good)
 	p.Options = &Options{
-		Dir: p.repo.Dir(), Environ: p.repo.Environ(), Version: "v1.2.3",
+		Dir: p.repo.Dir(), Environ: p.server.Alone(t, p.repo.Environ(), ""), Version: "v1.2.3",
 		CacheDir: func() (string, error) { return p.cache, nil },
+		limit:    noTime,
 	}
 
 	return p
@@ -81,15 +85,15 @@ func (p *patient) look(t *testing.T) map[string]Finding {
 		order = append(order, finding.Name)
 	}))
 
-	if !slices.Equal(order, names) {
-		t.Errorf("womm looked at %q, want %q", order, names)
+	if want := slices.Concat(names, online); !slices.Equal(order, want) {
+		t.Errorf("womm looked at %q, want %q", order, want)
 	}
 
 	return found
 }
 
 // assert checks one finding, that those which need it were skipped because of it, and that
-// all others are fine.
+// all others are fine. It leaves out online.
 func assert(t *testing.T, found map[string]Finding, name string, kind Kind, skipped string, texts ...string) {
 	t.Helper()
 
@@ -134,7 +138,7 @@ func TestHealthy(t *testing.T) {
 		for name, want := range map[string]string{
 			"project": p.repo.Dir(), "storage": filepath.Join(p.cache, "womm") + ". womm looked at the folders that every run needs there, but not at what earlier runs left in them. It did not check that it may write in those for passes, ports and snapshots, which only some runs need", "leftovers": "nothing was found that a killed run left",
 			"commit": "main @ " + commit, "womm.yml": "valid at HEAD, with 1 check", "base": `"main", from womm.yml, which is the current branch`,
-			"files": "no submodules and no Git LFS files at HEAD", "repository": "octo/app, from origin. womm did not ask GitHub about it",
+			"files": "no submodules and no Git LFS files at HEAD", "repository": "octo/app, from origin",
 		} {
 			if found[name].Text != want {
 				t.Errorf("%s: %q, want %q", name, found[name].Text, want)

@@ -11,7 +11,7 @@ import (
 
 const testCommit = "3f9c2ab0123456789abcdef0123456789abcdef0"
 
-var testRepository = KnownRepository{Repository{"octo", "app", FromOrigin}, 7}
+var testRepository = KnownRepository{Repository{"octo", "app", FromOrigin}, 7, PushNotSaid, false}
 
 func TestStatus(t *testing.T) {
 	t.Parallel()

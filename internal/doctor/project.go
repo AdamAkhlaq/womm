@@ -22,6 +22,7 @@ const (
 	longestRead = 1 << 20
 
 	fromCommit = "womm reads it from the commit and not from your working files, so commit any correction"
+	unmarked   = "With --no-mark, --wip or --only nothing is marked, so they can do without this, but not without what else a run needs"
 	unchecked  = "This development build of womm cannot check the version that `requires` asks for. Use a released womm if something in the file is not understood"
 )
 
@@ -273,12 +274,14 @@ func (e *examination) lookAtFiles(ctx context.Context) (string, error) {
 func (e *examination) findRepository(ctx context.Context) (string, error) {
 	found, err := github.FindRepository(ctx, e.config.Repo, e.Environ, e.project)
 	if _, ok := errors.AsType[*github.RepositoryError](err); ok {
-		return "", &problemError{fmt.Errorf("%w.\nwomm needs it to mark a commit. With --no-mark, --wip or --only nothing is marked, so they can do without this, but not without what else a run needs", err)}
+		return "", &problemError{fmt.Errorf("%w.\nwomm needs it to mark a commit. %s", err, unmarked)}
 	}
 
 	if err != nil {
 		return "", err
 	}
 
-	return fmt.Sprintf("%s, from %s. womm did not ask GitHub about it", found, found.Source), nil
+	e.repository = found
+
+	return fmt.Sprintf("%s, from %s", found, found.Source), nil
 }

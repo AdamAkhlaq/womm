@@ -71,4 +71,4 @@ The plan has requests "retried for up to a minute on network errors, server erro
 - **Say it when `Override` is not empty,** on standard error and before anything is posted.
 - **Print the account and the repository** before posting.
 - **A request that writes** may have been carried out although its answer was lost. Whoever adds one says how womm finds that out before it sends it again. A comment has to be [looked for by its marker](2026-12-31-posting-the-comment.md) first.
-- **Rate limits and lost connections can take a minute** for each request, and the first request can take another minute for `gh`. `womm doctor` has to say so while it waits, or use a context with a deadline. The error then still says why there was no answer.
+- **Rate limits and lost connections can take a minute** for each request, and the first request can take another minute for `gh`. [`womm doctor`](2026-12-31-doctor.md) uses a context with a deadline. The error then still says why there was no answer.
