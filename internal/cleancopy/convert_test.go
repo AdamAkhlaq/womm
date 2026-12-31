@@ -475,22 +475,25 @@ func TestWordsForAttributes(t *testing.T) {
 		"text=set": {"", "`text`"}, "text=unset": {"", "`-text`"}, "crlf=set": {"", "`crlf`"}, "crlf=unset": {"", "`-crlf`"}, "ident=set": {"", "`ident`"}, "mine": {"", "`text`"},
 		"filter=set": {"filter.set.smudge", "another name"}, "filter=unset": {"filter.unset.required", "another name"}, "filter=unspecified": {"filter.unspecified.process", "another name"},
 	} {
-		// Rules that are written another way do not hide this one.
-		write(t, repo.Dir()+"/.git/info/attributes", "* -text -crlf -ident -filter\nb.i !text !crlf !ident !filter\n*.i "+rule+"\n")
+		// Rules that are written another way do not hide this one. In the second form
+		// no other file has a rule at all.
+		for _, others := range []string{"* -text -crlf -ident -filter\n", "* !text !crlf !ident !filter\n"} {
+			write(t, repo.Dir()+"/.git/info/attributes", others+"*.i "+rule+"\n")
 
-		given, err := attributesOf(t.Context(), source.Project, entries)
-		must(t, err)
+			given, err := attributesOf(t.Context(), source.Project, entries)
+			must(t, err)
 
-		carried := &conversion{values: map[string]string{test.filter: ""}}
-		err = carried.refuseWords(t.Context(), source.Project, given)
-		assertSays(t, err, `"a.i", "deep/b.i", with`, "`"+strings.Replace(rule, "mine", "text=set", 1)+"`", test.says)
+			carried := &conversion{values: map[string]string{test.filter: ""}}
+			err = carried.refuseWords(t.Context(), source.Project, given)
+			assertSays(t, err, `"a.i", "deep/b.i", with`, "`"+strings.Replace(rule, "mine", "text=set", 1)+"`", test.says)
 
-		// Git converts no link, and womm does not ask for the attributes of one.
-		delete(given, "a.i")
-		delete(given, "deep/b.i")
+			// Git converts no link, and womm does not ask for the attributes of one.
+			delete(given, "a.i")
+			delete(given, "deep/b.i")
 
-		given["0"] = attributes{text: "set"}
-		must(t, carried.refuseWords(t.Context(), source.Project, given))
+			given["0"] = attributes{text: "set"}
+			must(t, carried.refuseWords(t.Context(), source.Project, given))
+		}
 
 		// Nothing else would refuse these.
 		if rule == "text=set" || rule == "filter=unset" {
@@ -687,6 +690,11 @@ func TestPointerOnlyOnDisk(t *testing.T) {
 	}
 
 	write(t, repo.Dir()+"/.git/info/attributes", rules)
+
+	// An encoding alone is enough, in a project that has none of the settings.
+	source := sourceOf(t, repo)
+	assertSays(t, refusedAny(t, source, commit), "Git LFS files (", "little.UTF-16LE-BOM")
+
 	configure(t, repo, "[filter \"pointer\"]\n\tsmudge = \"echo 'version https://git-lfs.github.com/spec/v1'; cat\"\n")
 
 	want := []string{"a.filtered", "big.UTF-16BE-BOM", "far in", "little.UTF-16LE-BOM", "padded"}
@@ -704,7 +712,6 @@ func TestPointerOnlyOnDisk(t *testing.T) {
 	repo.Git("update-index", "--add", "--cacheinfo", "120000,"+link+",link")
 	commit = repo.Git("commit-tree", "-m", "pointers", repo.Git("write-tree"))
 
-	source := sourceOf(t, repo)
 	must(t, unsupported.Check(t.Context(), source.Project, commit))
 
 	found, ok := errors.AsType[*unsupported.ContentError](refusedAny(t, source, commit))
@@ -714,7 +721,7 @@ func TestPointerOnlyOnDisk(t *testing.T) {
 
 	either := func(name string) bool { return strings.HasSuffix(name, ".UTF-16") }
 	if !slices.ContainsFunc(found.LFSFiles.Listed, either) || found.LFSFiles.Total != len(want)+1 {
-		t.Errorf("error = %v, want %d pointers, and one of them in UTF-16", found, len(want)+1)
+		t.Errorf("error = %v, want the pointers %q and one of the two in UTF-16", found, want)
 	}
 
 	slices.Sort(want)

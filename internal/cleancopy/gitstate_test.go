@@ -476,6 +476,8 @@ func referencesAsGitReadsThem(t *testing.T, made *Copy) {
 			t.Fatalf("the content was %q", content)
 		}
 	}
+
+	must(t, os.RemoveAll(filepath.Join(made.Path(), ".git", "lfs")))
 }
 
 // Another program can put a file in the place of the one that womm saw, or remove it.
@@ -507,6 +509,7 @@ func gitChangesWithAnUnreadableFile(t *testing.T, made *Copy) {
 	write(t, name, "text\n")
 	must(t, chmod(name, 0))
 	assertGitChanges(t, made)
+	must(t, os.RemoveAll(filepath.Dir(name)))
 }
 
 func TestGitChangesWhenGitIsKilledOrStopped(t *testing.T) {
