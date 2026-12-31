@@ -43,7 +43,7 @@ At its end a run removes the passes of the project that are [too old](2026-12-30
 - **With `max_age: 0` everywhere,** the passes of this run stay until the next one, because this run is using them.
 - **Every run does it that came to its checks,** whatever became of them. After a stop it does nothing, and a stop in the middle ends it. The exit code is then 130, as for any stop before womm has let go of the folder.
 - **An error is a warning,** in `warnings` of `--json` too. No pass that is too old is reused because it is still there.
-- **The summary comes later by the time that this takes:** 0.04 seconds with 10,000 passes of which none is old, and 2.3 seconds if all 10,000 go at once, as measured for the note on pass expiry.
+- **The summary comes later by the time that this takes:** 0.04 seconds with 10,000 passes of which none is old. Without a limit it would be several seconds if all 10,000 go at once. So womm [stops after about a second](2026-12-30-pass-expiry.md#expired-passes), and the next run does the rest.
 
 ## What a user sees
 

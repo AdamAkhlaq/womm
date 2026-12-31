@@ -18,7 +18,14 @@ import (
 // tries bounds the waiting for somebody who is tidying up a folder, to about a second.
 const tries = 1000
 
+// longestRemoval is how long a run may take to remove what has expired. Its user waits
+// meanwhile, and so does the next run in the same working folder.
+const longestRemoval = time.Second
+
 var markPattern = regexp.MustCompile(`^run-[A-Z2-7]{26}$`)
+
+// errEnough ends each without a failure.
+var errEnough = errors.New("the rest can wait")
 
 // use takes the lock that says that a run uses the folder. Several can have it at once.
 // Whoever tidies up needs it alone, for a moment. If that takes too long, because that
@@ -67,12 +74,27 @@ func release(lock *os.File) {
 
 // RemoveExpired removes the results that are at least limit old, and what killed runs left.
 // Give it the longest max_age of the config, at the end of a run. It never removes a pass
-// that is younger, or one that a run in progress uses.
+// that is younger, or one that a run in progress uses. After about a second it leaves the
+// rest to the next run, and that is no error.
 //
 // An error is only worth a warning. The passes that are left are not used when they are too
 // old, and the next run tries again.
 func (s *Store) RemoveExpired(ctx context.Context, now time.Time, limit time.Duration) error {
-	_, err := s.tidy(ctx, func(seen fs.FileInfo) bool { return now.Sub(seen.ModTime()) >= limit }, func(record *Record) bool {
+	var began time.Time
+
+	// The clock starts at the first folder, so that a disk that is slow to list them does not
+	// use up the time in every run.
+	enough := func() bool {
+		if began.IsZero() {
+			began = s.clock()
+
+			return false
+		}
+
+		return s.clock().Sub(began) >= longestRemoval
+	}
+
+	_, err := s.tidy(ctx, enough, func(seen fs.FileInfo) bool { return now.Sub(seen.ModTime()) >= limit }, func(record *Record) bool {
 		return now.Sub(record.Started) >= limit
 	})
 
@@ -82,7 +104,7 @@ func (s *Store) RemoveExpired(ctx context.Context, now time.Time, limit time.Dur
 // RemoveUnused removes every result that no run in progress uses, whatever its age. It
 // returns how many were left because a run uses them.
 func (s *Store) RemoveUnused(ctx context.Context) (inUse int, err error) {
-	return s.tidy(ctx, func(fs.FileInfo) bool { return true }, func(*Record) bool { return true })
+	return s.tidy(ctx, func() bool { return false }, func(fs.FileInfo) bool { return true }, func(*Record) bool { return true })
 }
 
 // Usage returns how much of the disk the store takes, and how many results it has. After an
@@ -119,14 +141,18 @@ func sizeOf(info fs.FileInfo) int64 {
 	return info.Size()
 }
 
-// tidy goes through the folders that are old, and removes each result that is expired or
-// cannot be used, all marks, and the folder if nothing is left. Everything that womm did not
-// make stays.
+// tidy goes through the folders that are old, until it was enough, and removes each result
+// that is expired or cannot be used, all marks, and the folder if nothing is left.
+// Everything that womm did not make stays.
 //
 // It needs no sync: a pass that comes back after a power loss is as true as it was, until an
 // attempt begins or ends, and that syncs.
-func (s *Store) tidy(ctx context.Context, old func(folder fs.FileInfo) bool, expired func(*Record) bool) (inUse int, err error) {
+func (s *Store) tidy(ctx context.Context, enough func() bool, old func(folder fs.FileInfo) bool, expired func(*Record) bool) (inUse int, err error) {
 	err = s.each(ctx, "tidied up", func(seen fs.FileInfo) error {
+		if enough() {
+			return errEnough
+		}
+
 		// Whatever is made, renamed or removed in a folder makes it young again, so one look
 		// is enough for most of them.
 		if !old(seen) {
@@ -203,7 +229,8 @@ func (s *Store) isExpired(folder *os.Root, name string, expired func(*Record) bo
 	return err != nil || expired(record)
 }
 
-// each calls do for every folder of a fingerprint, and goes on after an error.
+// each calls do for every folder of a fingerprint, and goes on after an error, but not after
+// errEnough.
 func (s *Store) each(ctx context.Context, done string, do func(seen fs.FileInfo) error) error {
 	var (
 		first  error
@@ -227,6 +254,10 @@ func (s *Store) each(ctx context.Context, done string, do func(seen fs.FileInfo)
 		seen, err := os.Lstat(filepath.Join(s.folder, name))
 		if err == nil && seen.IsDir() {
 			err = do(seen)
+		}
+
+		if errors.Is(err, errEnough) {
+			break
 		}
 
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
