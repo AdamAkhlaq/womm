@@ -85,12 +85,16 @@ func TestAddressOfOrigin(t *testing.T) {
 		{`https://evil.example\@github.com/octo/app`, "", unknown},
 		{"https://[a@github.com/octo/app", "", unknown},
 		{"https://a%00@github.com/octo/app", "", unknown},
-		{"https://a%40example.com@github.com/octo/app", "", unknown},
+		{"https://a%40example.com@github.com/octo/app", "", "with a plain user name or none before the host"},
 		{"https://é@github.com/octo/app", "", unknown},
 		{"https://a b:" + hidden + "@github.com/octo/app", "", unknown},
 		{"https://github.com\t/octo/app", "", unknown},
 		{"https://github.com./octo/app", "", unknown},
 		{"https://github.com/octo/app\n", "", "ends in a line break"},
+		{"https://x:" + hidden + "\nrest@github.com/octo/app", "", "does not show"},
+		{"https://x:12" + "\n34@github.com/octo/app", "", "does not show"},
+		{"x:" + hidden + "\nrest@github.com:octo/app", "", "does not show"},
+		{"https://x:" + hidden + "\nrest", "", "does not show"},
 		{"ext::sh -c " + hidden + "% %S octo/app", "", "does not show"},
 		{hidden + " x://github.com/octo/app", "", "does not show"},
 
@@ -203,6 +207,8 @@ func TestSettingsOfOrigin(t *testing.T) {
 		{"several addresses of one repository", [][2]string{{url, app}, {pushURL, app}, {pushURL, "git@github.com:Octo/App.git"}}, "octo/app", ""},
 		{"several repositories", [][2]string{{url, app}, {pushURL, app}, {pushURL, "https://github.com/octo/mirror"}}, "", `"octo/app" and "octo/mirror"`},
 		{"a strange address among others", [][2]string{{url, app}, {pushURL, "origin"}, {pushURL, app}}, "", `github.com: "origin"`},
+		{"a password among several addresses", [][2]string{{pushURL, app}, {pushURL, "https://x:" + hidden + "@github.com/octo/app"}}, "", "holds a password or token: a text that womm does not show"},
+		{"a line without a password among others", [][2]string{{pushURL, "git@mirror.example:octo/app"}, {pushURL, app}}, "", `"git@mirror.example:octo/app"`},
 		{"another host as well", [][2]string{{url, app}, {url, "https://gitlab.com/octo/app"}}, "", "https://gitlab.com/octo/app"},
 	} {
 		t.Run(test.name, func(t *testing.T) {

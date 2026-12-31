@@ -58,6 +58,15 @@ It says that nothing was run, to stop what is left or wait for it, and how to se
 - **On macOS** there is no such list, so the message names no process. It gives the `lsof` command alone. `lsof` was seen to work there, as the note on the lock says. The option `-v` of `fuser` is from Linux, and whether macOS has it could not be confirmed.
 - **`sudo`** is suggested in case nothing is shown.
 
+## Handing it to git
+
+- **`git.Alive`** is an option of `git.Find`, as `StopNow` is, so no git command can forget it. It holds for everything that comes from that `Git`, repositories included. Git gets the file as descriptor 83 and hands it on to filters and to aliases.
+- **It takes a function,** which womm asks each time that git starts. The file belongs to a working folder, and only git can find that. Until then the function returns nil, and git starts without the file. Those first commands only read.
+- **A command with `Network`** does not get it. It may leave a credential cache or an ssh connection behind on purpose, and it writes only into womm's own repository.
+- **Files that womm itself was handed as 3 to 83** do not reach git with this option. Go can put a file at 83 only by closing the numbers in between, and it is done for `Network` too. Otherwise a womm that was started by a command of another run would pass that run's file on to a credential cache, which would then keep it for as long as it lives.
+- **A closed file** is an error, and git does not start.
+- **A low limit on open files** stops git from starting, already for the `git version` with which `Find` begins, and with `Network` as well. The error names the limit and advises at least 256.
+
 ## What the plan says about `before`
 
 Section 7 of the plan says that the next run after a hard kill removes the leftover copy, and that a project's `before` should be written to clear leftovers. If `before` started a server that left its process group and has the file, the next run now stops before its own `before` could clear that server, and the user has to stop it. Containers are not affected. Whether that is wanted has been asked, and the plan's sentence stays as it is until then. This package does not depend on the answer: a caller that does not want the commands of `before` to count does not give them the file.
