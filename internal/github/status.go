@@ -43,12 +43,20 @@ type Status struct {
 
 var commitPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
+func checkCommit(commit string) error {
+	if !commitPattern.MatchString(commit) {
+		return fmt.Errorf("womm cannot ask GitHub about the commit %q, because it is not a full SHA-1 hash, and GitHub names every commit by one", commit)
+	}
+
+	return nil
+}
+
 // Status returns the latest womm status of a commit, named by its full hash, or nil if
 // it has none. An error is an *APIError unless there is no token, the context ended or
 // womm cannot ask.
 func (c *Client) Status(ctx context.Context, repository KnownRepository, commit string) (*Status, error) {
-	if !commitPattern.MatchString(commit) {
-		return nil, fmt.Errorf("womm cannot ask GitHub about the commit %q, because it is not a full SHA-1 hash, and GitHub names every commit by one", commit)
+	if err := checkCommit(commit); err != nil {
+		return nil, err
 	}
 
 	problem := fmt.Sprintf("could not read the statuses of the commit %.7s in %s", commit, repository)
