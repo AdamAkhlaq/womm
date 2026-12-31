@@ -212,7 +212,9 @@ func TestSetupIsReused(t *testing.T) {
 			c.repo.Commit("mode")
 		}, true},
 		{"setup.run", config("run: echo x", "run: echo xy"), true},
+		{"setup.cache", config("cache: [modules]", "cache: [modules, '!modules/none']"), true},
 		{"an output", func() { c.put(t, "version", "2") }, true},
+		{"env.set", config("MODE: fast", "MODE: slow"), true},
 		{"a variable", environ("REGION=eu"), true},
 		{"a copy file", func() { c.repo.Write("config/secret.env", secret+"2") }, true},
 		{"a copy file that can run", func() {

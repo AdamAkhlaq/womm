@@ -1,6 +1,7 @@
 package run_test
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"maps"
 	"os"
@@ -16,7 +17,8 @@ import (
 )
 
 // In printedConfig only tip uses git, so another commit alone changes no other check.
-// The checks stand before those that they need.
+// The checks stand before those that they need. Each setting that counts has a value, and
+// not that of another.
 const printedConfig = `version: 1
 copy: [a.env]
 ports: [web]
@@ -29,9 +31,9 @@ setup:
   run: "true"
   files: [lock]
 before: ["true"]
-after: ["true"]
+after: [":"]
 checks:
-  - {name: last, run: "true", files: [docs], needs: [lint]}
+  - {name: last, run: "true", files: [docs, src], needs: [lint]}
   - {name: lint, run: "true", files: [src], dir: src}
   - {name: whole, run: "true"}
   - {name: tip, run: "true", files: [docs], uses_git: true}
@@ -145,6 +147,11 @@ func TestFingerprintsOfChecks(t *testing.T) { //nolint:tparallel // The last cha
 	first := newPrinted(t, printedProject.copy(t))
 	before := first.mustPrint(t)
 
+	// The tests that change one setting without a run show nothing about a run unless this holds.
+	if got := changed(before, mustGet(t, first.source(t).Fingerprints(t))); got != "tip" {
+		t.Errorf("a run makes other fingerprints of %q, want of tip alone, because its commit is another", got)
+	}
+
 	t.Run("changed", func(t *testing.T) {
 		for name, test := range map[string]struct {
 			change func(*testing.T, *printed)
@@ -221,12 +228,29 @@ func source(t *testing.T, old, replacement string) *run.Source {
 	}
 
 	return &run.Source{
-		Config: strings.Replace(printedConfig, old, replacement, 1), Files: map[string]string{"lock": "1", "src/a": "1", "docs/a": "1", "other": "1"},
+		Config: strings.Replace(printedConfig, old, replacement, 1), Files: map[string]string{"womm.yml": "0", "lock": "1", "src/a": "1", "docs/a": "1", "other": "1"},
 		Copied: "1", Output: "1", Environ: []string{"SEEN=/seen", "REGION=eu"},
 	}
 }
 
-// Each setting is changed alone, with the same commit and the same files.
+// source is what a run of the project has, but for the commit.
+func (p *printed) source(t *testing.T) *run.Source {
+	t.Helper()
+
+	made := source(t, "", "")
+	made.Copied, made.Output = secret, fmt.Sprintf("%x", sha256.Sum256([]byte("1")))
+	made.Environ = []string{"SEEN=" + p.seen, "REGION=" + p.region}
+
+	for line := range strings.Lines(p.repo.Git("ls-tree", "-r", "--format=%(objectname) %(path)", "HEAD")) {
+		hash, path, _ := strings.Cut(strings.TrimSpace(line), " ")
+		made.Files[path] = hash
+	}
+
+	return made
+}
+
+// Each setting is changed alone, with the same commit and the same files. That a run makes the
+// same of them is in TestFingerprintsOfChecks.
 func TestFingerprintsOfTheSettings(t *testing.T) {
 	t.Parallel()
 
@@ -241,7 +265,7 @@ func TestFingerprintsOfTheSettings(t *testing.T) {
 		"uses_git":        {"[docs], timeout", "[docs], uses_git: true, timeout", "free"},
 		"setup.run":       {"setup:\n  run: \"true\"", "setup:\n  run: \":\"", everyCheck},
 		"before":          {`before: ["true"]`, `before: ["true", "true"]`, everyCheck},
-		"after":           {`after: ["true"]`, `after: [":"]`, everyCheck},
+		"after":           {`after: [":"]`, `after: ["true"]`, everyCheck},
 		"an exclusion":    {"files: [src]", `files: [src, "!scr"]`, ""},
 		"a port":          {"ports: [web]", "ports: [api]", everyCheck},
 		"env.set":         {"MODE: fast", "MODE: slow", everyCheck},
@@ -251,8 +275,27 @@ func TestFingerprintsOfTheSettings(t *testing.T) {
 		"max_age":         {"timeout: 5m", "timeout: 5m, max_age: 1h", ""},
 		"untracked names": {"[OTHER]", "[OTHER, MORE]", ""},
 	} {
-		if got := changed(before, mustGet(t, source(t, test.old, test.replacement).Fingerprints(t))); got != test.want {
-			t.Errorf("%s: %q have other fingerprints, want %q", name, got, test.want)
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := changed(before, mustGet(t, source(t, test.old, test.replacement).Fingerprints(t))); got != test.want {
+				t.Errorf("%q have other fingerprints, want %q", got, test.want)
+			}
+		})
+	}
+}
+
+// Every check that is needed counts, wherever it stands in the list.
+func TestFingerprintOfTwoNeeds(t *testing.T) {
+	t.Parallel()
+
+	for _, needs := range []string{"[lint, whole]", "[whole, lint]"} {
+		before := source(t, "[docs], timeout", "[docs], needs: "+needs+", timeout")
+		after := *before
+		after.Config = strings.Replace(before.Config, `lint, run: "true"`, `lint, run: ":"`, 1)
+
+		if got := changed(mustGet(t, before.Fingerprints(t)), mustGet(t, after.Fingerprints(t))); got != "free last lint" {
+			t.Errorf("with the needs %s %q have other fingerprints", needs, got)
 		}
 	}
 }
