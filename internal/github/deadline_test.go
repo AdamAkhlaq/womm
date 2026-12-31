@@ -1,8 +1,10 @@
 package github
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"slices"
 	"strings"
@@ -97,8 +99,8 @@ func TestReadWithDeadline(t *testing.T) {
 				err := reader.ask(within(t, fake, test.left), client)
 				assertFailure(t, err, test.reason, test.says)
 
-				if errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "stopped") {
-					t.Errorf("%v says that womm was stopped", err)
+				if errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "no more time") {
+					t.Errorf("%v says that the time was over", err)
 				}
 
 				if !slices.Equal(fake.waits, test.waits) || len(server.Requests()) != len(test.waits)+1 {
@@ -120,7 +122,7 @@ func TestReadWithDeadline(t *testing.T) {
 			})
 
 			err := reader.ask(ctx, client)
-			assertFailure(t, err, Unreachable, "(it took too long to answer). womm was stopped while it asked GitHub: context deadline exceeded")
+			assertFailure(t, err, Unreachable, "(it took too long to answer). womm had no more time to ask GitHub: context deadline exceeded")
 
 			if !errors.Is(err, context.DeadlineExceeded) || len(server.Requests()) != 1 {
 				t.Errorf("%v after %d requests", err, len(server.Requests()))
@@ -136,8 +138,78 @@ func TestReadWithDeadline(t *testing.T) {
 			close(ctx.over)
 
 			err := reader.ask(ctx, client)
-			if _, blamed := errors.AsType[*APIError](err); blamed || !errors.Is(err, context.DeadlineExceeded) || len(server.Requests()) != 0 {
+			if _, blamed := errors.AsType[*APIError](err); blamed || !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "womm had no more time to ask GitHub") || len(server.Requests()) != 0 {
 				t.Errorf("%v after %d requests", err, len(server.Requests()))
+			}
+		})
+	}
+}
+
+func TestAnswerAtTheDeadline(t *testing.T) {
+	t.Parallel()
+
+	for name, reader := range readers {
+		// What GitHub said before the end is not lost, although it never says all of it.
+		t.Run(name+", a refusal without an end", func(t *testing.T) {
+			t.Parallel()
+
+			server := githubtest.New(t)
+			client, fake := testClient(t, server.Address)
+			ctx := within(t, fake, 20*time.Second)
+
+			server.Handle(http.MethodGet, reader.path, func(writer http.ResponseWriter, request *http.Request) {
+				writer.WriteHeader(http.StatusNotFound)
+
+				if err := http.NewResponseController(writer).Flush(); err != nil {
+					t.Error(err)
+				}
+
+				githubtest.Hang(writer, request)
+			})
+
+			next := client.http.Transport
+			client.http.Transport = roundTrip(func(request *http.Request) (*http.Response, error) {
+				defer close(ctx.over)
+
+				return next.RoundTrip(request)
+			})
+
+			err := reader.ask(ctx, client)
+			assertFailure(t, err, NotFound, "(HTTP status 404). womm had no more time to ask GitHub: context deadline exceeded")
+
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("%v does not wrap the reason of the context", err)
+			}
+		})
+
+		t.Run(name+", a good answer", func(t *testing.T) {
+			t.Parallel()
+
+			server := githubtest.New(t)
+			server.SetAccount(*octo)
+			server.AddRepository(7, "octo/app")
+			server.AddCommit(7, testCommit)
+			client, fake := testClient(t, server.Address)
+			ctx := within(t, fake, 20*time.Second)
+
+			next := client.http.Transport
+			client.http.Transport = roundTrip(func(request *http.Request) (*http.Response, error) {
+				response, err := next.RoundTrip(request)
+				if err != nil {
+					return nil, err
+				}
+
+				whole, err := io.ReadAll(response.Body)
+				response.Body = io.NopCloser(bytes.NewReader(whole))
+
+				close(ctx.over)
+
+				return response, err
+			})
+
+			err := reader.ask(ctx, client)
+			if _, blamed := errors.AsType[*APIError](err); blamed || !errors.Is(err, context.DeadlineExceeded) || len(server.Requests()) != 1 {
+				t.Errorf("%v after %d requests, want that the time is over", err, len(server.Requests()))
 			}
 		})
 	}

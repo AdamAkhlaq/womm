@@ -154,6 +154,27 @@ func TestPullRequestsFailures(t *testing.T) {
 	}
 }
 
+func TestPullRequestsOfAnUnknownRepository(t *testing.T) {
+	t.Parallel()
+
+	for name, repository := range map[string]KnownRepository{
+		"nothing": {}, "no id": {Repository: testRepository.Repository}, "an id below zero": {testRepository.Repository, -7},
+	} {
+		server := githubtest.New(t)
+		server.AddRepository(7, "octo/app")
+		client, _ := testClient(t, server.Address)
+
+		_, all, err := client.PullRequests(t.Context(), repository, testCommit)
+		if err == nil || all || !strings.Contains(err.Error(), "has not looked up on GitHub. This is a fault in womm") {
+			t.Errorf("%s: %t, %v", name, all, err)
+		}
+
+		if requests := server.Requests(); len(requests) != 0 {
+			t.Errorf("%s: %d requests, want none", name, len(requests))
+		}
+	}
+}
+
 // Without this, a GitHub that sends closed ones too would get comments on them.
 func TestPullRequestsOfAnyState(t *testing.T) {
 	t.Parallel()
