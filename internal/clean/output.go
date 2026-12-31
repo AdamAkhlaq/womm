@@ -90,7 +90,8 @@ func (o Output) Fence() string {
 	longest, run := 0, 0
 
 	for _, char := range o.text {
-		if char != '`' {
+		// A program that normalises text makes a backquote of the other two.
+		if char != '`' && char != '\u1fef' && char != '\uff40' {
 			run = 0
 
 			continue

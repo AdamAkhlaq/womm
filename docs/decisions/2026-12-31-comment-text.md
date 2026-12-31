@@ -2,7 +2,7 @@
 
 31 December 2026
 
-These choices add to section 9 of the [build plan](../plan.md), "The pull request comment". None of them changes a decision in the plan. They describe `internal/comment`, which takes values and returns text: it reads nothing and calls nobody, and nothing calls it yet. Output of checks comes in the next pull request. `internal/github` finds the comment and writes its first line, the hidden marker.
+These choices add to section 9 of the [build plan](../plan.md), "The pull request comment". None of them changes a decision in the plan. They describe `internal/comment`, which takes values and returns text: it reads nothing and calls nobody, and nothing calls it yet. `internal/github` finds the comment and writes its first line, the hidden marker.
 
 ## Text from outside
 
@@ -32,6 +32,25 @@ A report that contradicts itself is an error and gives no comment. So a mistake 
 - **Plain words,** without the "LGTM" of the terminal, since a reader may not know womm.
 - **"From a developer's machine"** is what the plan says. For the fallback in GitHub Actions it is not true. Milestone 6 decides that.
 
+## Output
+
+- **Which output is shown:** the last 40 lines of each check that failed or timed out, and the last 200 of each advisory check that ran, whatever came of it. The plan gives the 200 lines without saying which. The last ones fit what it says of failures, and a tool that reviews usually ends with its result.
+- **A failed setup, `before`, `versions` or `after` command shows its last 40 lines too.** The plan speaks only of "any failed check's output". But a run that failed in setup started no check, and its comment would not say why it failed.
+- **Clean, then cut, then fence.** A secret at the place of the cut would otherwise be left in part. The block is closed after the cut, never indented and never in a list.
+- **No output is shown** with `comment.excerpts: never`, and with `auto` if a `copy` file could not be read as `KEY=value` lines. The comment names up to 10 of these files. `always` shows it all the same.
+- **An output that cannot be searched for secrets is left out in every mode,** also with `always`, as the note on cleaning output decided.
+- **Everything that is missing is said:** lines left out in the block itself, and in a sentence if womm did not keep the output, if only its end was read, if the comment had no more room, or if one of the reasons above holds.
+
 ## Its length
 
 The plan allows 60,000 characters, and 100 of them are left for the marker line. The package counts bytes, which are never fewer than characters. There are at most 100 rows and 20 warnings, and then "and N more". If there are more rows, those that did not pass come first, so they are the last to be left out. The counts in the first line are about all of them. That takes less than three quarters of the allowed length, and the rest is for output.
+
+The room for output goes first to the blocking checks that failed, then to setup, `before`, `versions` and `after` commands that failed, and then to advisory checks. Each of these three groups gets only what the one before it left, so a long review can never push out why a check failed. Within a group all get the same, and what one does not need goes to the others. An output that does not fit loses more of its first lines. If not even 100 characters of it fit, it is left out, and a sentence counts these. So too much output leads to less output and never to no comment.
+
+## For the pull request that calls it
+
+- `Output` is the raw end of the log, from the start of a line on and with at most 1,048,576 characters. It must not be cleaned before: what is cleaned twice can lose more, and what was cut before it was cleaned can show half a secret. The cleaned text is saved nowhere.
+- Each output is cleaned as a whole, which takes about a second for an ordinary log of that length. So many failed checks with long logs take a while.
+- A reused check is given as passed and reused. A reused advisory check can be given as failed too. There is no output of it any more, unless womm still has its log.
+- A check that was not selected is no row.
+- If `Text` returns an error, the caller has to show it: an older comment may still say that the run passed.

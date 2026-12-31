@@ -56,6 +56,7 @@ func TestFence(t *testing.T) {
 		"nothing":           {"", "```"},
 		"short run":         {"a `b` ``c``", "```"},
 		"same fence":        {"```\n@name #123\n```\n", "````"},
+		"like backquotes":   {"\u1fef`\uff40 a", "````"},
 		"longer inside":     {"a `````b", "``````"},
 		"shorter run after": {"````` ```", "``````"},
 		"colour in a run":   {"``\x1b[1m``", "`````"},

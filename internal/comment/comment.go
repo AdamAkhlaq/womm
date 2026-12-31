@@ -32,6 +32,9 @@ type Report struct {
 	Rows []Row
 	// Warnings may hold secrets. They are cleaned.
 	Warnings []string
+	Excerpts Excerpts
+	// Unreadable are the files that clean.New could not read as KEY=value lines.
+	Unreadable []string
 }
 
 // Base is the commit of the base branch in a merge result.
@@ -80,6 +83,13 @@ type Row struct {
 	Reused bool
 	// Ran is when a reused result really ran.
 	Ran time.Time
+	// Output is the end of the raw log, from the start of a line on and with at most
+	// 1,048,576 characters. It is cleaned, so it must not have been before.
+	Output []byte
+	// Earlier says that the log has more before Output.
+	Earlier bool
+	// NoOutput says that there is no log any more, as for a reused result.
+	NoOutput bool
 }
 
 // Kind is what a command is for.
@@ -129,8 +139,8 @@ func Text(report *Report, cleaner *clean.Cleaner) (string, error) {
 	}
 
 	// Only clean.New makes a cleaner that works.
-	if (report.Mark.Detail != "" || len(report.Warnings) > 0) && (cleaner == nil || reflect.ValueOf(*cleaner).IsZero()) {
-		return "", errors.New("the comment cannot be written: there is no cleaner for its reason and warnings")
+	if report.needsCleaner() && (cleaner == nil || reflect.ValueOf(*cleaner).IsZero()) {
+		return "", errors.New("the comment cannot be written: there is no cleaner for its reason, warnings and output")
 	}
 
 	if err := report.check(); err != nil {
@@ -147,15 +157,20 @@ func Text(report *Report, cleaner *clean.Cleaner) (string, error) {
 		paragraphs = append(paragraphs, "**Warnings**", report.warnings(cleaner))
 	}
 
-	paragraphs = append(paragraphs, report.table(), report.facts(),
-		"This result is self-reported from a developer's machine. GitHub did not run these checks.")
+	paragraphs = append(paragraphs, report.table())
+	last := []string{report.facts(), "This result is self-reported from a developer's machine. GitHub did not run these checks."}
 
-	text := strings.Join(paragraphs, "\n\n") + "\n"
+	room := mostBytes - len(join(paragraphs, last))
+	text := join(paragraphs, report.outputs(cleaner, room), last)
 	if len(text) > mostBytes {
 		return "", fmt.Errorf("the comment has %d bytes, and %d are allowed", len(text), mostBytes)
 	}
 
 	return text, nil
+}
+
+func join(paragraphs ...[]string) string {
+	return strings.Join(slices.Concat(paragraphs...), "\n\n") + "\n"
 }
 
 // check returns an error if the report contradicts itself.
@@ -166,6 +181,10 @@ func (r *Report) check() error {
 
 	if r.Started.IsZero() {
 		return errors.New("the run has no time")
+	}
+
+	if r.Excerpts != Auto && r.Excerpts != Always && r.Excerpts != Never {
+		return fmt.Errorf("the value %q for showing output is not known", r.Excerpts)
 	}
 
 	passed, checks, needed, fresh := true, 0, true, false
@@ -236,6 +255,10 @@ func (r *Row) check() error {
 	case Failed, TimedOut, Blocked, NotStarted, Unverified:
 	default:
 		return fmt.Errorf("the state %q of a command is not known", r.State)
+	}
+
+	if r.NoOutput && len(r.Output) > 0 {
+		return errors.New("a command is given with output and as without a log")
 	}
 
 	if r.State == NotNeeded && r.Kind != Setup {
@@ -354,9 +377,8 @@ func (r *Report) mark(cleaner *clean.Cleaner) string {
 	return line
 }
 
-func (r *Report) table() string {
-	var rows []*Row
-
+// shown returns the rows of the table, and how many more there are.
+func (r *Report) shown() (rows []*Row, more int) {
 	for i := range r.Rows {
 		// What prepares or tidies up is only worth a row if it did not pass.
 		if row := &r.Rows[i]; row.Kind == Check || row.Kind == Setup || !row.good() {
@@ -368,13 +390,21 @@ func (r *Report) table() string {
 		slices.SortStableFunc(rows, func(a, b *Row) int { return cmp.Compare(a.rank(), b.rank()) })
 	}
 
+	kept := min(len(rows), mostRows)
+
+	return rows[:kept], len(rows) - kept
+}
+
+func (r *Report) table() string {
+	rows, more := r.shown()
+
 	lines := []string{"| Check | Result | Time | Run |", "|---|---|---|---|"}
-	for _, row := range rows[:min(len(rows), mostRows)] {
+	for _, row := range rows {
 		lines = append(lines, "| "+strings.Join([]string{span(row.Name, longestName), row.result(), row.took(), row.run()}, " | ")+" |")
 	}
 
 	table := strings.Join(lines, "\n")
-	if more := len(rows) - mostRows; more > 0 {
+	if more > 0 {
 		table += fmt.Sprintf("\n\nand %d more", more)
 	}
 

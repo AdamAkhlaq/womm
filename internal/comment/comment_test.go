@@ -20,14 +20,14 @@ var started = time.Date(2026, 12, 31, 12, 20, 40, 0, time.FixedZone("", 3600))
 
 func passed() *Report {
 	return &Report{
-		Commit: commit, Passed: true, Mark: Mark{State: MarkedPassed},
+		Commit: commit, Passed: true, Mark: Mark{State: MarkedPassed}, Excerpts: Auto,
 		Started: started, Took: 9*time.Minute + 32*time.Second, Version: "v0.1.0", Account: "octocat",
 		Rows: []Row{
 			{Name: "setup", Kind: Setup, State: Passed, Took: 12 * time.Second, Reused: true, Ran: started.Add(-2 * time.Hour)},
 			{Name: "before command 1", Kind: Before, State: Passed},
 			{Name: "unit", Kind: Check, State: Passed, Took: 41 * time.Second, Reused: true, Ran: started.Add(-119 * time.Minute)},
 			{Name: "e2e", Kind: Check, State: Passed, Took: 8*time.Minute + 31*time.Second},
-			{Name: "review", Kind: Check, Advisory: true, State: Passed, Took: 52 * time.Second},
+			{Name: "review", Kind: Check, Advisory: true, State: Passed, Took: 52 * time.Second, Output: []byte("Looks fine.\n")},
 		},
 	}
 }
@@ -38,9 +38,9 @@ func failed() *Report {
 	report.Rows = []Row{
 		{Name: "setup", Kind: Setup, State: Passed, Took: 12 * time.Second, Reused: true},
 		{Name: "lint", Kind: Check, State: Passed, Took: 4 * time.Second},
-		{Name: "unit", Kind: Check, State: Failed, ExitCode: 1, Took: 7 * time.Second},
+		{Name: "unit", Kind: Check, State: Failed, ExitCode: 1, Took: 7 * time.Second, Output: []byte("--- FAIL: TestLogin\n\x1b[31mgot 500\x1b[0m\n")},
 		{Name: "e2e", Kind: Check, State: Blocked, BlockedBy: "unit"},
-		{Name: "after command 1", Kind: After, State: Failed, ExitCode: 1, Took: time.Second},
+		{Name: "after command 1", Kind: After, State: Failed, ExitCode: 1, Took: time.Second, NoOutput: true},
 	}
 	report.Warnings = []string{"after command 1 did not pass, so something may still be running"}
 
@@ -76,7 +76,8 @@ func TestText(t *testing.T) {
 		rows  = head + "| `setup` | passed | 12s | reused from 31 December 2026, 09:20 UTC |\n" +
 			"| `unit` | passed | 41s | reused from 31 December 2026, 09:21 UTC |\n" +
 			"| `e2e` | passed | 8m 31s | fresh |\n" +
-			"| `review` | advisory, exit 0 | 52s | fresh |\n\n"
+			"| `review` | advisory, exit 0 | 52s | fresh |\n\n" +
+			"**Output of `review`**\n\n```text\nLooks fine.\n```\n\n"
 	)
 
 	for name, test := range map[string]struct {
@@ -90,7 +91,9 @@ func TestText(t *testing.T) {
 			"| `lint` | passed | 4s | fresh |\n" +
 			"| `unit` | failed, exit 1 | 7s | fresh |\n" +
 			"| `e2e` | not started, because `unit` did not pass | - | - |\n" +
-			"| `after command 1` | failed, exit 1 (only a warning) | 1s | fresh |\n\n" + facts},
+			"| `after command 1` | failed, exit 1 (only a warning) | 1s | fresh |\n\n" +
+			"**Output of `unit`**\n\n```text\n--- FAIL: TestLogin\ngot 500\n```\n\n" +
+			"**Output of `after command 1`** is left out, because womm did not keep it.\n\n" + facts},
 		"behind its base": {behind(), "**womm: 2 checks passed (1 reused) in 9m 32s, for the merge result**\n\n" +
 			"Not marked: `3f9c2ab` is behind `main`, so its own files are not what was tested. Merge it and run womm on `main`, or update the branch and run womm again.\n\n" +
 			rows + strings.Replace(facts, "the commit's own files", "the merge result with `main` at `"+base+"`", 1)},
@@ -250,14 +253,21 @@ func TestNothingToWriteFrom(t *testing.T) {
 	reason.Mark = Mark{State: Refused, Detail: "a"}
 	warning.Warnings = []string{"a"}
 
+	output, hidden := passed(), passed()
+	hidden.Excerpts = Never
+
+	for _, report := range []*Report{reason, warning} {
+		report.Excerpts = Never
+	}
+
 	for _, cleaner := range []*clean.Cleaner{nil, {}} {
-		for _, report := range []*Report{nil, reason, warning} {
+		for _, report := range []*Report{nil, reason, warning, output} {
 			if text, err := Text(report, cleaner); err == nil || text != "" {
 				t.Errorf("the comment is %q, and there is no error", text)
 			}
 		}
 
-		if _, err := Text(passed(), cleaner); err != nil {
+		if _, err := Text(hidden, cleaner); err != nil {
 			t.Errorf("nothing has to be cleaned, but the error is %v", err)
 		}
 	}
@@ -303,6 +313,8 @@ func TestReportContradictsItself(t *testing.T) {
 		"a kind that is not known":         func(r *Report) { r.Rows[3].Kind = "" },
 		"a state that is not known":        func(r *Report) { r.Rows[3].State = "interrupted" },
 		"an advisory state, not known":     func(r *Report) { r.Rows[4].State = "" },
+		"no value for showing output":      func(r *Report) { r.Excerpts = "" },
+		"output without a log":             func(r *Report) { r.Rows[4].NoOutput = true },
 		"a short commit":                   func(r *Report) { r.Commit = commit[:7] },
 		"a commit with something after it": func(r *Report) { r.Commit = commit + "\n" },
 		"a commit with something before":   func(r *Report) { r.Commit = "a" + commit },
@@ -339,6 +351,7 @@ func TestNothingFromOutsideGetsOut(t *testing.T) {
 		report.Version, report.Account = text, text
 		report.Rows[2].Name, report.Rows[3].Name, report.Rows[3].BlockedBy = text, text, text
 		report.Warnings = []string{text, text}
+		report.Rows[4].Name = text
 
 		return report
 	}
@@ -401,6 +414,7 @@ func TestCommentIsNeverTooLong(t *testing.T) {
 	t.Parallel()
 
 	report := failed()
+	report.Excerpts = Never
 	report.Mark, report.Base = Mark{State: Behind, Detail: strings.Repeat("d", 1000)}, &Base{strings.Repeat("b", 1000), base}
 	report.Version, report.Account = strings.Repeat("v", 1000), strings.Repeat("c", 1000)
 	report.Rows = nil
