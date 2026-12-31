@@ -77,7 +77,7 @@ func sayStopping(ctx context.Context, stopNow, ended <-chan struct{}, stderr io.
 	report(stderr, "stopping: waiting for what is running to end. Press Ctrl-C again to stop it at once.\n")
 
 	if comes(stopNow, ended) {
-		report(stderr, "stopping at once. If womm does not end, end it with `kill -9` and its process id. The next run in this folder then removes the clean copy, but whatever the checks started may go on until you stop it.\n")
+		report(stderr, "stopping at once. If womm does not end, end it with `kill -9` and its process id. Whatever the checks started may then go on until you stop it. The next run in this folder removes the clean copy once that has ended.\n")
 	}
 }
 
