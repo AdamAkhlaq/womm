@@ -2,7 +2,7 @@
 
 31 December 2026
 
-These choices add to sections 9 and 14 of the [build plan](../plan.md). None of them changes a decision in it. They describe the part of `internal/github` that sends requests to the GitHub API, and `internal/githubtest`, the stand-in for GitHub in tests. Which repository and which token are used is in the note on [the repository and the token](2026-12-31-github-repository-and-token.md). So far the client only reads, and it reads one thing, the account. Nothing calls it yet.
+These choices add to sections 9 and 14 of the [build plan](../plan.md). None of them changes a decision in it. They describe the part of `internal/github` that sends requests to the GitHub API, and `internal/githubtest`, the stand-in for GitHub in tests. Which repository and which token are used is in the note on [the repository and the token](2026-12-31-github-repository-and-token.md). So far the client only reads: the account, and [the repository](2026-12-31-repository-on-github.md). Nothing calls it yet.
 
 Everything here was tried against the stand-in. How GitHub answers is taken from its documentation as we know it. The first request to the real GitHub is part of milestone 4's proof.
 
@@ -11,7 +11,7 @@ Everything here was tried against the stand-in. How GitHub answers is taken from
 - **`GET /user`** gives the name of the account. The tokens of a developer answer it: the login of the GitHub CLI, and classic and fine-grained personal tokens.
 - **It is asked once per client,** and an error is kept too.
 - **A refusal (403)** is an error that says that the token has to be that of a person.
-- **Open for the fallback in GitHub Actions (milestone 6):** the token that a workflow gets is not that of a person, and we expect GitHub to refuse it here. womm then says so and assumes no name such as `github-actions[bot]`. How to find the account there needs a proof inside Actions.
+- **Open for the fallback in GitHub Actions (milestone 6):** the token that a workflow gets is not that of a person, and we expect GitHub to refuse it here. womm then says so and assumes no name such as `github-actions[bot]`. How to find the account there needs a proof inside Actions. The template of the plan's fallback gives womm that very token, so milestone 6 has to settle this before the fallback can post. Milestone 4 leaves it out.
 - **The name** may hold ASCII letters, digits, dashes and underscores, at most 100. womm prints it, so anything else is an answer that it cannot use.
 
 ## Requests
@@ -54,7 +54,9 @@ The plan has requests "retried for up to a minute on network errors, server erro
 
 ## The guard in the tests
 
-`TestMain` of every package that makes a client sets `HTTPS_PROXY` to `http://127.0.0.1:1`, where nobody listens, and unsets `NO_PROXY` and `no_proxy`. It does so before anything asks, because Go reads them once for each process. A request that is meant for the real GitHub by mistake then ends on this machine. So far that is only `internal/github`.
+`TestMain` of every package that makes a client sets `HTTPS_PROXY` to `http://127.0.0.1:1`, where nobody listens, and unsets `NO_PROXY` and `no_proxy`. It does so before anything asks, because Go reads them once for each process. A request that is meant for the real GitHub by mistake then ends on this machine, unless the proxy setting itself is lost. So far that is only `internal/github`.
+
+**The guard works only through the proxy setting.** A change to `NewClient` that keeps the real address and also sets the proxy to nil, as the override does, would let the tests look for `api.github.com`. So whoever tries single changes to that line still runs them without a network.
 
 ## Starting gh
 
