@@ -52,6 +52,10 @@ func (s *Subject) Test(ctx context.Context, options *TestOptions) *Outcome {
 	outcome := &Outcome{}
 	outcome.warn(s.StaleBase)
 
+	// It stays so if this panics.
+	settled := s.settled
+	s.settled = false
+
 	err := s.test(ctx, options, outcome)
 
 	// Asked last of all, so that no result stands once womm was told to stop.
@@ -63,6 +67,12 @@ func (s *Subject) Test(ctx context.Context, options *TestOptions) *Outcome {
 	}
 
 	outcome.conclude(err)
+	s.settled = settled && !outcome.leftRunning()
+
+	// Without any command there is an error already, as in Choose.
+	if err := s.end(outcome.ExitCode()); outcome.Record != nil {
+		outcome.warn(err)
+	}
 
 	return outcome
 }
@@ -144,7 +154,7 @@ func (s *Subject) runIn(ctx context.Context, options *TestOptions, outcome *Outc
 	folder := cache.made.folder
 	input := engine.Input{
 		Config: s.Config, Root: folder.Path(), Commit: s.Snapshot.Commit, Only: s.only,
-		Verify: folder.Changes, Untouched: cache.made.untouched, StopNow: s.stopNow, Progress: options.Progress,
+		Verify: folder.Changes, Untouched: cache.made.untouched, StopNow: s.stopNow, Alive: s.alive(), Progress: options.Progress,
 	}
 
 	var err error
@@ -225,12 +235,26 @@ func (s *Subject) startLogs(outcome *Outcome) (runlog.Run, error) {
 		return runlog.Run{}, err
 	}
 
-	logs, err := runlog.Start(dir, outcome.RunID)
-	if err == nil {
-		outcome.warn(logs.Prune(keptRuns))
+	// The id comes before the folder, or womm logs could find the folder and take it for
+	// one of an earlier run.
+	before := s.attempt.RunID
+	s.attempt.RunID = outcome.RunID
+
+	var logs runlog.Run
+
+	if err = s.writeAttempt(); err == nil {
+		logs, err = runlog.Start(dir, outcome.RunID)
 	}
 
-	return logs, err
+	if err != nil {
+		s.attempt.RunID = before
+
+		return runlog.Run{}, err
+	}
+
+	outcome.warn(logs.Prune(keptRuns))
+
+	return logs, nil
 }
 
 // claim makes the folder of the copy, and removes what an earlier run left there
