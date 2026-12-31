@@ -1,0 +1,75 @@
+# Commands of a killed run
+
+31 December 2026
+
+These choices add to section 7 of the [build plan](../plan.md). They describe `internal/survivors`, which finds what a killed run left running before the next run makes its clean copy. The problem is in the note on [the folder of the clean copy](2026-12-28-clean-copy-folder.md#commands-that-survive-a-hard-kill): an old command can write into the new copy, because both have the same path, and a check can pass on what it wrote. One sentence of the plan is affected, and [has its own section](#what-the-plan-says-about-before).
+
+Nothing calls the package yet. Until the engine does, and gives the file to every command and to git, nothing is found.
+
+## The design
+
+- **Each run has a file of its own,** `runs/<folder id>/run-` and 26 random letters and digits, in womm's storage. The run locks it with `flock`, as the [lock on the working folder](2026-12-28-folder-lock.md) does, and hands the open file to the programs that it starts. All of them share one lock, and the system keeps it until the last of them has closed the file or ended, whatever its group or session.
+- **The file is the record.** Nothing is written into it. A run that ends removes its file, and one that is killed cannot. The next run holds the lock of the working folder, so every file that it finds is from a run that did not end properly.
+- **The next run tries each lock without waiting.** If one is held, womm stops with a `StillRunningError` before it makes or removes a clean copy. Free files are removed, and the run makes its own.
+- **womm stops nothing and sends no signal.** A number read from the disk could belong to another program by now.
+- **What a finished run left on purpose does not matter,** such as a build daemon. `End` removes the file and ends the lock for everybody who has it. Either would do.
+- **A run that could not stop something does not call `End`.** The next run then finds it, as after a kill.
+- **There is no gap when a command starts.** A new process has the file from the first moment, so a kill at any point leaves either a held lock or nothing that runs. A kill between making the file and locking it leaves a free file, and no command had been started.
+- **After a power loss** every file is free, and nothing blocks.
+
+The other options in that note are worse. A process group and a start time on the disk would have to be written before the command does any work, are read differently on each system, and lead to signals to a number. A supervisor for each command can be killed together with womm.
+
+## The names and the folder
+
+- **A name is never used twice.** It has 130 random bits. So removing a file is safe here, and nobody can hold a lock on another file with the same path.
+- **The place and the names never change.** They are outside `v1`, because all versions of womm share the clean copy. A version that used others would not see what this one left.
+- **Only files with exactly such a name are looked at or removed.** Anything else in the folder is left alone and does not matter.
+- **Links are not followed.** `runs` and the folder in it must be real folders. If a link has the name of a run, womm stops and says to remove it.
+- **A storage that is full or can only be read** ends the run with an error, since womm could not note that the run goes on.
+
+## Who has the lock
+
+A program can close a file that it inherits, and some use low numbers for their own. So the callers hand the file on as descriptor 83. This was tried on 31 December 2026 on Linux only, with a stand-in for womm that killed itself:
+
+| Has the lock | as 3 | as 83 |
+|---|---|---|
+| `sh`, `bash`, `make -j4`, `setsid`, `nohup`, an alias of git, `os.system` in Python | yes | yes |
+| What node and `npm run` start | no | yes |
+| `sh` after `exec 3>file` | no | yes |
+| What perl, ruby, `go run` and git's filters start | not tried | yes |
+| What `subprocess` in Python, `ProcessBuilder` in Java and `sudo` start | no | no |
+
+The last row matters less than it seems, because the program itself keeps the file while it waits for what it started. That was seen for Python and `sudo`, and not tried for Java.
+
+## What is not found
+
+**A free lock means that nothing was found, and not that nothing is running.** These get away:
+
+- **What was started by a program that closes its files, once that program has ended.** A Python script that starts a server and ends is one. The lock was free while the server ran.
+- **Containers.** They are started by Docker's own service and never have the file.
+- **Daemons that close their files,** as many do on purpose. Gradle's probably does, which was not tried.
+- **Anything that a finished run left** outside its process group. The plan leaves that to the project's `after`.
+
+## The message
+
+It says that nothing was run, to stop what is left or wait for it, and how to see it.
+
+- **On Linux** womm names up to ten processes with their numbers. It looks in `/proc` for those that have the lock itself, so a backup that only reads the file is not among them. The open files of another user's processes are hidden there, and `/proc` can be missing. So the message always gives the command too: `lsof`, and `fuser -v` for systems without it.
+- **On macOS** there is no such list, so the message names no process. It gives the `lsof` command alone. `lsof` was seen to work there, as the note on the lock says. The option `-v` of `fuser` is from Linux, and whether macOS has it could not be confirmed.
+- **`sudo`** is suggested in case nothing is shown.
+
+## What the plan says about `before`
+
+Section 7 of the plan says that the next run after a hard kill removes the leftover copy, and that a project's `before` should be written to clear leftovers. If `before` started a server that left its process group and has the file, the next run now stops before its own `before` could clear that server, and the user has to stop it. Containers are not affected. Whether that is wanted has been asked, and the plan's sentence stays as it is until then. This package does not depend on the answer: a caller that does not want the commands of `before` to count does not give them the file.
+
+## What only CI shows
+
+Nothing was tried by hand on macOS. The tests run there, with real kills of a stand-in for womm. They cover a waiting command, a shell whose parent has ended, and a program in a session of its own. Apple documents that a copy made by starting a process refers to the same lock. The table and descriptor 83 were not tried there.
+
+## For the pull requests that follow
+
+- **Commands and git** need a way to hand on the file as descriptor 83. A git command that uses the network does not get it: it may leave a credential cache or an ssh connection behind on purpose, and writes only into womm's own repository. With a hard limit of 84 open files or fewer a program cannot be started that way, and the error has to name that limit.
+- **The engine** calls `Begin` right after it has locked the working folder, gives `File` to git and to every command, and calls `End` once the copy has been dealt with and before it gives up the lock. It does not call `End` if any error says that something may still be running. An error from `Begin` maps to exit code 4, and one from `End` is a warning.
+- **Passes** must not be reused before that is done.
+- **`womm clean`** takes the lock of the working folder and calls `Begin`. After a `StillRunningError` it leaves that folder's copy and caches alone and says so. Otherwise it calls `End` when it is done. It never removes a file in `runs` itself.
+- **`womm doctor`** needs a way to look without making or removing anything, which this package does not have yet. If the lock of the working folder is held, a run is going on and nothing is wrong.

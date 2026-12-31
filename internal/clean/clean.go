@@ -1,8 +1,7 @@
 // Package clean is to make the output of checks fit to be posted on GitHub, by
 // removing secrets, private paths and everything that a terminal would act on.
 //
-// It is not complete, and nothing may call it yet. It does not find secrets that
-// are encoded, or of which output holds only a part, and leaves paths as they are.
+// It is not complete, and nothing may call it yet. It leaves paths as they are.
 package clean
 
 import (
@@ -25,7 +24,7 @@ type Private struct {
 }
 
 // ErrTooHard means that output may still hold secrets, so it must not be shown.
-var ErrTooHard = errors.New("the output cannot be searched for secrets, because it is longer than a million characters or holds too many colour codes and other characters that are not shown")
+var ErrTooHard = errors.New("the output cannot be searched for secrets, because it is longer than a million characters or too much of it looks like the start of one or is not shown")
 
 // longestText is how many characters are searched at most.
 const longestText = 1 << 20
@@ -33,8 +32,10 @@ const longestText = 1 << 20
 // Cleaner cleans output. It may be used from several goroutines.
 type Cleaner struct {
 	secrets []secret
-	// starting holds the places in secrets by first character.
-	starting map[rune][]int
+	// starting holds the starts of the secrets by character, and inside the places
+	// from which on there is still enough of one to hide it.
+	starting map[rune][]place
+	inside   map[rune][]place
 	// names holds the names of the secrets by their marks.
 	names map[rune]string
 }
@@ -68,11 +69,18 @@ func New(private Private) (cleaner *Cleaner, unreadable []string) {
 		found.addLines(name, string(private.CopyFiles[name]))
 	}
 
-	cleaner = &Cleaner{secrets: found.unique(), starting: map[rune][]int{}, names: map[rune]string{}}
+	cleaner = &Cleaner{secrets: found.unique(), starting: map[rune][]place{}, inside: map[rune][]place{}, names: map[rune]string{}}
 	mark := rune(-1)
 
 	for i, secret := range cleaner.secrets {
-		cleaner.starting[secret.want[0]] = append(cleaner.starting[secret.want[0]], i)
+		cleaner.starting[secret.want[0]] = append(cleaner.starting[secret.want[0]], place{i, 0})
+
+		for j, char := range secret.want[:len(secret.want)-enough(secret.want)+1] {
+			if j > 0 {
+				cleaner.inside[char] = append(cleaner.inside[char], place{i, j})
+			}
+		}
+
 		cleaner.secrets[i].mark = mark
 		// A file may have any name.
 		cleaner.names[mark] = string(slices.DeleteFunc([]rune(secret.name), func(char rune) bool {
@@ -93,8 +101,8 @@ func (c Cleaner) Clean(output string) (string, error) {
 
 	hidden := text(output)
 
-	// The first search looks past everything that is then taken out. The second one
-	// is there in case it missed a way.
+	// The first search looks past nearly everything that is then taken out. The
+	// second one finds a code such as %2F that had a colour in it.
 	for range 2 {
 		var err error
 

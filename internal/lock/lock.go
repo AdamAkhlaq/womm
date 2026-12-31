@@ -4,12 +4,15 @@
 // once the new process runs its program or fails to.
 //
 // A lock file is never deleted, by this package or by its callers. Two processes
-// could otherwise each hold a lock on a different file with the same path.
+// could otherwise each hold a lock on a different file with the same path. The one
+// exception is internal/survivors, whose names are never used twice and which another
+// lock protects.
 package lock
 
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sync"
 	"syscall"
@@ -25,9 +28,12 @@ type Lock struct {
 	acquired bool
 	// fd is a bare descriptor because the garbage collector closes an os.File
 	// that nothing refers to, which would end the lock in the middle of a run.
-	fd      int
-	once    sync.Once
-	failure error
+	fd int
+	// mu guards what follows, so that File never copies a descriptor that has been
+	// closed and may be another file's by now.
+	mu       sync.Mutex
+	released bool
+	failure  error
 }
 
 // Acquire locks the file at an absolute path without waiting. It makes the file
@@ -63,14 +69,47 @@ func (l *Lock) Release() error {
 		return errors.New("there is no lock to release, because none was acquired. Call Acquire first and release the lock that it returns")
 	}
 
-	l.once.Do(func() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if !l.released {
 		// Closing is not enough on its own. A process that is being started has a
 		// copy of the descriptor for a moment, and the lock lasts as long as any
 		// copy does unless it is ended explicitly.
 		l.failure = releaseError(l.path, flock(l.fd, syscall.LOCK_UN), syscall.Close(l.fd))
-	})
+		l.released = true
+	}
 
 	return l.failure
+}
+
+// File returns a copy of the open lock file, to be handed to programs that this
+// process starts. A program that has it keeps the lock after this process has ended,
+// until it and all that inherited it from there have ended too. Release ends the lock
+// for them all.
+//
+// The caller closes the copy, which does not end the lock. No program gets it unless
+// it is given, as any file that Go opens.
+func (l *Lock) File() (*os.File, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if !l.acquired || l.released {
+		return nil, errors.New("there is no lock whose file could be handed on, because none is held. Call Acquire first, and File before Release")
+	}
+
+	// Until it is marked, a program that starts at this moment would get it.
+	syscall.ForkLock.RLock()
+	defer syscall.ForkLock.RUnlock()
+
+	fd, err := syscall.Dup(l.fd)
+	if err != nil {
+		return nil, fmt.Errorf("the open lock file %s could not be copied: %w. %s", l.path, err, adviceOnOpening(err))
+	}
+
+	syscall.CloseOnExec(fd)
+
+	return os.NewFile(uintptr(fd), l.path), nil
 }
 
 func open(path string) (int, error) {

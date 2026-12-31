@@ -297,6 +297,12 @@ func (s *Storage) LockPath() (string, error) {
 	return s.place("locks", s.folder)
 }
 
+// RunsPath is the folder in which each run in the working folder has a file while it
+// goes on. Every version of womm uses the same one, because they share the clean copy.
+func (s *Storage) RunsPath() (string, error) {
+	return s.place("runs", s.folder)
+}
+
 // PortsDir is for reserving ports. Every run on the machine by this user shares
 // it, whatever the project and the version of womm.
 func (s *Storage) PortsDir() (string, error) {
