@@ -1,6 +1,7 @@
 // Package github finds the GitHub repository that a run belongs to and the token
-// to post to it with. It contacts nobody itself. See
-// docs/decisions/2026-12-31-github-repository-and-token.md.
+// to post to it with, and asks the GitHub API. See
+// docs/decisions/2026-12-31-github-repository-and-token.md and
+// docs/decisions/2026-12-31-github-client.md.
 package github
 
 import (
