@@ -207,9 +207,21 @@ func (c *Client) askAccount(ctx context.Context) (string, error) {
 // when that can help. An error is an *APIError unless there is no token or the
 // context ended.
 func (c *Client) get(ctx context.Context, path string, answer any) error {
-	_, err := c.getPage(ctx, path, c.now().Add(retryLimit), answer)
+	end, err := c.retryEnd(ctx)
+	if err != nil {
+		return err
+	}
+
+	_, err = c.getPage(ctx, path, end, answer)
 
 	return err
+}
+
+// retryEnd returns when womm stops trying. The time to get the token does not count.
+func (c *Client) retryEnd(ctx context.Context) (time.Time, error) {
+	_, err := c.login.Token(ctx)
+
+	return c.now().Add(retryLimit), err
 }
 
 // getPage is get for a list, and says whether GitHub has another page of it. The time

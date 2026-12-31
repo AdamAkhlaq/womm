@@ -54,7 +54,11 @@ func (c *Client) Status(ctx context.Context, repository KnownRepository, commit 
 	problem := fmt.Sprintf("could not read the statuses of the commit %.7s in %s", commit, repository)
 
 	noNames := &APIError{Reason: BadAnswer, Status: http.StatusOK, detail: "the answer is not a list of statuses that each have a name"}
-	end := c.now().Add(retryLimit)
+
+	end, err := c.retryEnd(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", problem, err)
+	}
 
 	// The newest comes first. One that is posted meanwhile moves the others to a later
 	// page, so none is missed.
