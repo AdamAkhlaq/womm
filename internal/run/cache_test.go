@@ -434,6 +434,12 @@ func TestCacheThatCannotBeUsed(t *testing.T) {
 		t.Errorf("the cache is still the one that could not be used: %v", err)
 	}
 
+	// Only the second time saves passes, and each attempt of the first has ended.
+	files, err := filepath.Glob(filepath.Join(c.options.CacheDir, "womm", "v*", "projects", "*", "passes", "*", "*"))
+	if err != nil || len(files) == 0 || slices.ContainsFunc(files, func(file string) bool { return filepath.Base(file) != "pass" }) {
+		t.Errorf("the passes are %q, %v, want some and no mark", files, err)
+	}
+
 	// The logs that count are those of the last id.
 	subject := c.choose(t)
 	defer func() { _ = subject.Release() }()

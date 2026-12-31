@@ -81,6 +81,8 @@ func (s *summary) verdict(record *engine.Record, code int) {
 		s.print("%s%s passed in %s%s\n", praise, checks, took, left)
 	case errors.Is(record.Err, engine.ErrTouched):
 		s.print("Nothing ran after the `versions` commands, because files changed or could not be compared\n")
+	case errors.Is(record.Err, engine.ErrNotBegun):
+		s.print("No check was started, because an old result could not be deleted\n")
 	case stopper >= 0:
 		s.print("%s did not pass, so no check was started, after %s\n", label(first[stopper].Command), took)
 	case code != run.ExitFailed:
@@ -359,6 +361,14 @@ func notices(subject *run.Subject, outcome *run.Outcome) []notice {
 		add(warning, "%s", sentence(each))
 	}
 
+	for _, each := range record.PassWarnings {
+		add(warning, "%s", sentence(each))
+	}
+
+	if text := withoutPass(record); text != "" {
+		add(warning, "%s", text)
+	}
+
 	if record.Err != nil {
 		add(problem, "%s", sentence(problemOf(record, subject)))
 	}
@@ -374,6 +384,48 @@ func notices(subject *run.Subject, outcome *run.Outcome) []notice {
 	}
 
 	return found
+}
+
+// withoutPass says which checks of a run cannot have a pass, and why. After a stop, and
+// when nobody asked for fingerprints, it says nothing.
+func withoutPass(record *engine.Record) string {
+	if record.Interrupted || record.Fingerprints == nil {
+		return ""
+	}
+
+	var (
+		reasons []string
+		checks  = map[string]names{}
+	)
+
+	selected := record.Selected()
+	for i := range selected {
+		name := label(selected[i].Command)
+		found := record.Fingerprints[name]
+
+		_, err := found.Get()
+		if err == nil {
+			continue
+		}
+
+		reason := sentence(err)
+		if checks[reason] == nil {
+			reasons = append(reasons, reason)
+		}
+
+		checks[reason] = append(checks[reason], name)
+	}
+
+	if len(reasons) == 0 {
+		return ""
+	}
+
+	lines := []string{"womm cannot save the result of these checks for a later run, so they always run:"}
+	for _, reason := range reasons {
+		lines = append(lines, fmt.Sprintf("  %s: %s", checks[reason], reason))
+	}
+
+	return strings.Join(lines, "\n")
 }
 
 // all returns the results in the order of the config.

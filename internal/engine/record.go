@@ -109,9 +109,13 @@ type Record struct {
 	// Fingerprints has what Input.Fingerprints returned, by the name of the check. It is
 	// nil if nobody was asked, such as when a versions command did not pass.
 	Fingerprints map[string]CheckFingerprint
+	// PassWarnings say which passes could not be saved. They must be shown, and do not
+	// affect the verdict.
+	PassWarnings []error
 	// Err means that womm itself failed during the checks, or while it verified the
-	// files after setup, so that it cannot say that they pass. An ErrTouched means that
-	// nothing ran after the versions commands.
+	// files after setup, so that it cannot say that they pass. An ErrTouched or an
+	// ErrNotBegun means that nothing ran after the versions commands. It also says when an
+	// old pass of a check that did not pass may still be there.
 	Err error
 	// ChangedAtEnd has what Verify said about files that had changed only after
 	// every check was verified, and Warning says why womm could not find out. Both
