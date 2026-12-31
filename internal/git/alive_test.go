@@ -68,6 +68,11 @@ func handedFiles(from int) []int {
 	return files
 }
 
+// handedToTests are the open files from 91 on that the test binary was itself handed, as
+// CI does. They are listed before any test runs: later, a file that a test is just
+// opening can look like one of them for a moment.
+var handedToTests []int
+
 func report() error {
 	want, err := os.Stat(os.Getenv(aliveVariable)) //nolint:gosec // The test chose this path.
 	if err != nil {
@@ -233,8 +238,7 @@ func TestAliveIsTheOnlyFileAdded(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Whatever started the tests can have handed them files too, as CI does.
-	all := func(files ...int) string { return fmt.Sprint(append(files, handedFiles(91)...)) }
+	all := func(files ...int) string { return fmt.Sprint(append(files, handedToTests...)) }
 	want := strings.Join([]string{
 		// Without the option, which changes nothing: a command and one with Network, twice.
 		all(0, 1, 2, 5, 83, 90) + " false", all(0, 1, 2, 5, 83, 90) + " false",
