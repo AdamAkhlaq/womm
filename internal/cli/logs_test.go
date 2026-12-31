@@ -95,6 +95,55 @@ func TestVersionsWithoutTheCheckOfThatName(t *testing.T) {
 	run := newRun(t)
 	writeLog(t, run, runlog.Versions(1), "v1\n")
 	show(&Process{}, run, "versions").assertShown(t, "==> versions command 1 <==\nv1\n")
+
+	noteReused(t, run, "versions")
+	show(&Process{}, run, "versions").assertShown(t, "==> versions command 1 <==\nv1\n")
+}
+
+func TestLogsOfReusedChecks(t *testing.T) {
+	t.Parallel()
+
+	run := newRun(t)
+	noteReused(t, run, "unit", "lint")
+
+	const advice = "To run every check again and get its log, run womm with `--fresh`."
+
+	// Nothing else ran.
+	show(&Process{}, run).assertFailed(t, `the last run reused an earlier result, so it has no log of check "lint", check "unit". `+advice)
+
+	writeLog(t, run, runlog.Versions(1), "v1\n")
+	writeLog(t, run, runlog.Check("e2e"), "ran\n")
+
+	for _, name := range []string{"unit", `check "unit"`} {
+		got := show(&Process{}, run, name)
+		got.assertFailed(t, `the last run reused an earlier result, so it has no log of check "unit". `+advice)
+
+		if got.stdout != "" || strings.Contains(got.stderr, "lint") {
+			t.Errorf("%q: womm showed %q and %q", name, got.stdout, got.stderr)
+		}
+	}
+
+	show(&Process{}, run, "nope").assertFailed(t, `the run has no log called "nope"`, `versions command 1, check "e2e".`)
+	show(&Process{}, run, "e2e").assertShown(t, "ran\n")
+
+	got := show(&Process{}, run)
+	if want := "womm: it reused earlier results, which have no log here: check \"lint\", check \"unit\".\n"; got.code != exitOK || which.ReplaceAllString(got.stderr, "") != want {
+		t.Errorf("exit code %d and standard error %q, want 0 and %q", got.code, got.stderr, want)
+	}
+
+	if want := "==> versions command 1 <==\nv1\n==> check \"e2e\" <==\nran\n"; got.stdout != want {
+		t.Errorf("standard output %q, want %q", got.stdout, want)
+	}
+}
+
+func noteReused(t *testing.T, run runlog.Run, names ...string) {
+	t.Helper()
+
+	for _, name := range names {
+		if err := run.NoteReused(runlog.Check(name)); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 func TestUnknownNameHasAShortError(t *testing.T) {

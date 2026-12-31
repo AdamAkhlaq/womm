@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/AdamAkhlaq/womm/internal/config"
+	"github.com/AdamAkhlaq/womm/internal/passes"
 )
 
 func TestOnly(t *testing.T) {
@@ -178,6 +179,7 @@ func TestVerdictOfAPartialRun(t *testing.T) {
 	}{
 		"one passed":                      {&Record{Checks: []Result{of(Passed, false), left}}, SelectedPassed},
 		"all passed":                      {&Record{Checks: []Result{of(Passed, false)}}, SelectedPassed},
+		"one reused":                      {&Record{Checks: []Result{{State: Reused, Reused: &passes.Record{Passed: true}}, left}}, SelectedPassed},
 		"one failed":                      {&Record{Checks: []Result{of(Failed, false), left}}, RunFailed},
 		"one is unknown":                  {&Record{Checks: []Result{of(NotStarted, false), of(Passed, false)}}, CouldNotRun},
 		"stopped":                         {&Record{Checks: []Result{of(Passed, false), left}, Interrupted: true}, RunInterrupted},

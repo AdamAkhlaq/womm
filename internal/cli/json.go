@@ -76,6 +76,14 @@ type command struct {
 	Started    *string `json:"started"`
 	Duration   *int64  `json:"duration_ms"`
 	HasLog     bool    `json:"has_log"`
+	Reused     *reused `json:"reused"`
+}
+
+// reused has when the check really ran, for how long, and for which commit.
+type reused struct {
+	Started  *string `json:"started"`
+	Duration *int64  `json:"duration_ms"`
+	Commit   string  `json:"commit"`
 }
 
 type change struct {
@@ -195,6 +203,10 @@ func commandOf(result *engine.Result) command {
 
 	if result.State == engine.Blocked {
 		made.BlockedBy = orNull(label(result.By))
+	}
+
+	if pass := result.Reused; pass != nil {
+		made.Reused = &reused{Started: utc(pass.Started), Duration: milliseconds(pass.Took), Commit: pass.Commit}
 	}
 
 	if !result.Started.IsZero() {

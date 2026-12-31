@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"slices"
+	"strings"
 	"syscall"
 )
 
@@ -14,6 +15,17 @@ import (
 // Open and Tail it needs no lock, and returns a *RemovedError if the run's folder
 // is gone.
 func (r Run) Commands() ([]Command, error) {
+	return r.list(suffix)
+}
+
+// Reused returns the checks that NoteReused was called for, by name. Errors are as for
+// Commands.
+func (r Run) Reused() ([]Command, error) {
+	return r.list(reusedSuffix)
+}
+
+// list returns the commands with a file that ends like this.
+func (r Run) list(ending string) ([]Command, error) {
 	entries, err := os.ReadDir(r.path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, &RemovedError{ID: r.ID}
@@ -26,7 +38,8 @@ func (r Run) Commands() ([]Command, error) {
 	var commands []Command
 
 	for _, entry := range entries {
-		if command, ok := parseFileName(entry.Name()); ok && entry.Type().IsRegular() {
+		name, found := strings.CutSuffix(entry.Name(), ending)
+		if command, ok := parseFileName(name + suffix); found && ok && entry.Type().IsRegular() {
 			commands = append(commands, command)
 		}
 	}
