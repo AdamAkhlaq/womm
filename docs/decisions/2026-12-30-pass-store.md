@@ -51,7 +51,7 @@ So a pass is there only if its attempt was the last to begin, and no attempt tha
 
 **Two equal checks in one config** share a record. When both run, the one that begins last can save. If either ends without a pass, there is no pass, and both run again next time. If one has a longer `max_age`, it may reuse a pass that the other finds too old. The other then deletes that pass and runs, and marking reads the pass again and finds the new one or none.
 
-`Begin` makes a mark of its own. Then it lists the folder, removes the marks of all others, then the pass, and syncs the folder. `Discard` does the same without a mark, so it also works on a full disk. The order is what makes it right, without any lock:
+`Begin` makes a mark of its own. Then it lists the folder, removes the marks of all others, then the pass, and syncs the folder and `passes/`. `Discard` does the same without a mark, so it also works on a full disk. The order is what makes it right, without any lock:
 
 - **A save meanwhile:** if its mark is removed first, the renaming fails. If the renaming comes first, the pass is there before the other comes to remove it. Either way there is no pass from an earlier attempt when `Begin` or `Discard` returns, and none can come after that.
 - **Two attempts that begin at once:** each makes its mark before it lists, so at least one sees that of the other. One of them can save, or neither. Neither costs one more run.
@@ -90,6 +90,4 @@ Marking a commit:
 
 `womm clean` and the removal of old passes:
 
-- **They may remove a file at any time.** A run that loses its mark only cannot save. If they remove the folder of a fingerprint just when `Begin` has made it, `Begin` fails with an error, so they must not do that while a run is in progress, or `Begin` has to try again.
-- **They must sync the folder that they removed something from,** or a power loss could bring back a pass that a later run has found missing.
-- **Folders of old fingerprints stay** until then, each with one small file or none.
+- **They have [a note of their own](2026-12-30-pass-expiry.md),** which settles what stood here. `Begin` tries again when the folder of a fingerprint is removed just then. Whoever removes an old pass need not sync, because `Begin` and `Discard` now sync `passes/` as well.
