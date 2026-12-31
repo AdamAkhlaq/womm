@@ -1,4 +1,6 @@
-// Package githubtest is a stand-in for the GitHub API on this machine, for tests.
+// Package githubtest is a stand-in for the GitHub API on this machine, for tests. What
+// it knows about GitHub is womm's reading of the documentation, and proves nothing
+// about the real one.
 package githubtest
 
 import (
@@ -17,14 +19,16 @@ type Request struct {
 	Body         string
 }
 
-// Server records every request and gives the answers that a test chose for it.
+// Server records every request and gives the answers that a test chose for it. To the
+// others it answers from the repositories that it was given.
 type Server struct {
 	// Address is where the server listens, such as http://127.0.0.1:40123.
 	Address string
 
-	mutex    sync.Mutex
-	answers  map[string][]http.HandlerFunc
-	requests []Request
+	mutex        sync.Mutex
+	answers      map[string][]http.HandlerFunc
+	requests     []Request
+	repositories []repository
 }
 
 // New starts a server that knows no path yet. It stops when the test ends.
@@ -78,7 +82,7 @@ func (s *Server) next(request *http.Request, body string) http.HandlerFunc {
 
 	switch len(answers) {
 	case 0:
-		return Answer(http.StatusNotFound, `{"message": "Not Found"}`)
+		return s.known(request.Method, request.URL.Path)
 	case 1:
 	default:
 		s.answers[key] = answers[1:]
