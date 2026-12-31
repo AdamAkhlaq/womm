@@ -47,19 +47,39 @@ type lineEnd struct {
 	next        []reading
 }
 
-// Limits on the steps of a search. An ordinary log takes a few for a character.
+// Limits on steps. One search may take leastSteps, and stepsByCharacter more for each
+// character. All searches of one output together may take leastSteps, and
+// allStepsByCharacter more for each. An ordinary log takes a few for a character.
 const (
-	leastSteps       = 100_000
-	stepsByCharacter = 100
+	leastSteps          = 2_000_000
+	stepsByCharacter    = 100
+	allStepsByCharacter = 200
 )
 
-func newSearch(output text) *search {
+// budget is how many steps the searches of one output may still take.
+type budget struct {
+	least, left int
+}
+
+func newBudget(least, characters int) *budget {
+	return &budget{least, least + allStepsByCharacter*characters}
+}
+
+// take takes the steps of a search off the budget. It returns false if the search
+// took too long.
+func (b *budget) take(done *search) bool {
+	b.left -= done.steps
+
+	return !done.gaveUp()
+}
+
+func (b *budget) search(output text) *search {
 	end := len(output)
 	for end > 0 && unicode.IsSpace(output[end-1]) {
 		end--
 	}
 
-	return &search{text: output, most: leastSteps + stepsByCharacter*len(output), end: end}
+	return &search{text: output, most: min(b.least+stepsByCharacter*len(output), b.left), end: end}
 }
 
 // gaveUp reports whether the search took too long, so that secrets may be left.
@@ -431,21 +451,25 @@ func (t text) has(i int, part string) bool {
 	return i+len(part) <= len(t) && string(t[i:i+len(part)]) == part
 }
 
-// isNameEnd reports whether the name of a file or folder ends at i.
-func (t text) isNameEnd(i int) bool {
-	if i == len(t) {
+// isSlash reports whether the text at i stands for a slash.
+func (t text) isSlash(i int) bool {
+	return t[i] == '/' || t.has(i, `\/`) || slices.ContainsFunc(t.decoded(i), func(at reading) bool { return at.char == '/' })
+}
+
+// isNameEnd reports whether the name of a file or folder ends at i. It also does
+// where something was removed, and apart says where that is.
+func (t text) isNameEnd(i int, apart []bool) bool {
+	if apart[i] {
 		return true
 	}
 
 	char := t[i]
 	for _, reading := range t.decoded(i) {
-		if !invisible(reading.char) {
-			char = reading.char
-		}
+		char = reading.char
 	}
 
 	if char == '.' {
-		return t.has(i, "..") || t.isNameEnd(i+1)
+		return t.has(i, "..") || t.isNameEnd(i+1, apart)
 	}
 
 	return char != '_' && char != '-' && !unicode.IsLetter(char) && !unicode.IsDigit(char)

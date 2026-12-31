@@ -144,27 +144,40 @@ func shownName(name string) string {
 // of the folders, and removes what a terminal does not show. The only error is
 // ErrTooHard.
 func (c Cleaner) Clean(output string) (Output, error) {
+	return c.clean(output, leastSteps)
+}
+
+func (c Cleaner) clean(output string, leastSteps int) (Output, error) {
 	if utf8.RuneCountInString(output) > longestText {
 		return Output{}, ErrTooHard
 	}
 
-	known := c.known()
+	known, all := c.known(), []rune(output)
+	steps := newBudget(leastSteps, len(all))
 
-	hidden, err := known.hide([]rune(output))
+	hidden, apart, err := known.hide(all, nil, steps)
 	if err != nil {
 		return Output{}, err
 	}
 
-	short, err := known.shorten(hidden)
+	// The first search does not find a code such as %2F that had a colour in it. It
+	// has to be found before a path in the same secret is shorter.
+	hidden, apart, err = known.hide(hidden, apart, steps)
 	if err != nil {
 		return Output{}, err
 	}
 
-	// A shorter path can be a part of a secret, and the first search does not find a
-	// code such as %2F that had a colour in it.
-	hidden, err = known.hide(short)
+	hidden, changed, err := known.shorten(hidden, apart, steps)
 	if err != nil {
 		return Output{}, err
+	}
+
+	// A shorter path can be a part of a secret.
+	if changed {
+		hidden, _, err = known.hide(hidden, nil, steps)
+		if err != nil {
+			return Output{}, err
+		}
 	}
 
 	var cleaned strings.Builder
@@ -181,17 +194,18 @@ func (c Cleaner) Clean(output string) (Output, error) {
 }
 
 // hide replaces every secret by its mark,
-// and removes what a terminal does not show.
-func (k *known) hide(output text) (text, error) {
-	search := newSearch(output)
+// and removes what a terminal does not show. It also returns before which places
+// something was removed, now or already earlier. The end counts as one.
+func (k *known) hide(output text, earlier []bool, steps *budget) (hidden text, apart []bool, err error) {
+	search := steps.search(output)
 	secrets := search.regions(k)
 
-	if search.gaveUp() {
-		return nil, ErrTooHard
+	if !steps.take(search) {
+		return nil, nil, ErrTooHard
 	}
 
-	hidden := make(text, 0, len(output))
-	line, returned := 0, false
+	hidden, apart = make(text, 0, len(output)), make([]bool, 0, len(output)+1)
+	line, returned, removed := 0, false, false
 
 	for i := 0; i < len(output); {
 		char, next := output[i], i+1
@@ -207,6 +221,7 @@ func (k *known) hide(output text) (text, error) {
 			}
 
 			returned = returned || char == '\r'
+			removed = true
 			i = next
 
 			continue
@@ -214,11 +229,12 @@ func (k *known) hide(output text) (text, error) {
 
 		// What follows a carriage return is written over the line.
 		if returned && char != '\n' {
-			hidden = hidden[:line]
+			hidden, apart = hidden[:line], apart[:line]
 		}
 
 		hidden = append(hidden, char)
-		returned = false
+		apart = append(apart, removed || i < len(earlier) && earlier[i])
+		returned, removed = false, false
 		i = next
 
 		if char == '\n' {
@@ -226,24 +242,26 @@ func (k *known) hide(output text) (text, error) {
 		}
 	}
 
-	return hidden, nil
+	return hidden, append(apart, true), nil
 }
 
-// shorten replaces the paths of the folders.
-func (k *known) shorten(output text) (text, error) {
-	search := newSearch(output)
-	short := make(text, 0, len(output))
+// shorten replaces the paths of the folders, and reports whether there were any.
+func (k *known) shorten(output text, apart []bool, steps *budget) (short text, changed bool, err error) {
+	search := steps.search(output)
+	short = make(text, 0, len(output))
 
 	for i := 0; i < len(output); {
 		char, next := output[i], i+1
 
-		for _, folder := range k.folders {
-			// A path is never found in part.
-			end, ok := search.match(i, folder.path, 0, len(folder.path))
-			if ok && output.isNameEnd(end) {
-				char, next = folder.short, end
+		if output.isSlash(i) {
+			for _, folder := range k.folders {
+				// A path is never found in part.
+				end, ok := search.match(i, folder.path, 0, len(folder.path))
+				if ok && output.isNameEnd(end, apart) {
+					char, next, changed = folder.short, end, true
 
-				break
+					break
+				}
 			}
 		}
 
@@ -251,11 +269,11 @@ func (k *known) shorten(output text) (text, error) {
 		i = next
 	}
 
-	if search.gaveUp() {
-		return nil, ErrTooHard
+	if !steps.take(search) {
+		return nil, false, ErrTooHard
 	}
 
-	return short, nil
+	return short, changed, nil
 }
 
 // invisible reports whether a character is left out of cleaned output: control

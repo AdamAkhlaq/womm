@@ -1,6 +1,7 @@
 package clean
 
 import (
+	"math"
 	"strings"
 	"testing"
 )
@@ -17,6 +18,12 @@ func TestFirstAndLast(t *testing.T) {
 		"all":               {"a\nb\n", 2, 4, "a\nb", "a\nb"},
 		"one line more":     {"a\nb\nc\n", 2, 100, "a\nb\n[1 more line left out]", "[1 more line left out]\nb\nc"},
 		"lines more":        {"a\nb\nc\nd", 1, 100, "a\n[3 more lines left out]", "[3 more lines left out]\nd"},
+		"exact characters":  {"a\nb\n", 2, 3, "a\nb", "a\nb"},
+		"one too few":       {"a\nb\n", 2, 2, "a\n[1 more line left out]", "[1 more line left out]\nb"},
+		"empty lines":       {"a\n\n\n", 9, 100, "a\n\n", "a\n\n"},
+		"any number":        {"a\nb", math.MaxInt, math.MaxInt, "a\nb", "a\nb"},
+		"no characters":     {"abc", 9, 0, "[1 more line left out]", "[1 more line left out]"},
+		"less than none":    {"abc", 9, -1, "[1 more line left out]", "[1 more line left out]"},
 		"characters":        {"aé\nbb\ncc", 9, 6, "aé\nbb\n[1 more line left out]", "[1 more line left out]\nbb\ncc"},
 		"one long line":     {"aébbcc", 9, 2, "aé\n[4 characters of this line left out]", "[4 characters of this line left out]\ncc"},
 		"long lines":        {"abc\nxyz", 9, 2, "ab\n[1 characters of this line and 1 more line left out]", "[1 characters of this line and 1 more line left out]\nyz"},

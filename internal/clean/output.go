@@ -56,23 +56,21 @@ func (o Output) lines() []string {
 // them. Only if not even one line fits does it shorten that.
 func cut(all []string, lines, characters int, shorten func([]rune, int) []rune) (kept []string, left string) {
 	for _, line := range all[:min(max(lines, 0), len(all))] {
-		size := utf8.RuneCountInString(line) + 1
+		size := utf8.RuneCountInString(line)
 		if size > characters {
 			break
 		}
 
-		characters -= size
+		// Another line needs a line break before it.
+		characters -= size + 1
 
 		kept = append(kept, line)
 	}
 
 	if len(kept) == 0 && len(all) > 0 && lines > 0 && characters > 0 {
 		line := []rune(all[0])
-		kept = append(kept, string(shorten(line, min(characters, len(line)))))
-
-		if more := len(line) - characters; more > 0 {
-			left = fmt.Sprintf("%d characters of this line", more)
-		}
+		kept = append(kept, string(shorten(line, characters)))
+		left = fmt.Sprintf("%d characters of this line", len(line)-characters)
 	}
 
 	switch more := len(all) - len(kept); {
