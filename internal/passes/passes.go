@@ -13,6 +13,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
@@ -36,10 +37,17 @@ const (
 	fault = "This is a fault in womm, so please report it at https://github.com/AdamAkhlaq/womm/issues"
 )
 
+var errChanged = errors.New("another program changed it at that moment")
+
 // Store is the folder that holds the passes of one project. Every womm of this user may
-// use it at the same time, and no lock is needed.
+// use it at the same time. No lock is needed for a pass to be true. The locks in it only
+// keep what a run uses from being tidied away.
 type Store struct {
 	folder string
+
+	mutex sync.Mutex
+	// held has the lock of each folder whose pass this run has found or saved.
+	held map[string]*os.File
 
 	// The rest is replaced in tests.
 
@@ -47,11 +55,42 @@ type Store struct {
 	sync func(*os.File) error
 	// reached is called at each point where a test does what another womm could do.
 	reached func(point string)
+	// pause is called between two tries to lock a folder.
+	pause func()
 }
 
 // New takes the folder that storage.PassesDir returned.
 func New(folder string) *Store {
-	return &Store{folder: folder, sync: (*os.File).Sync, reached: func(string) {}}
+	return &Store{
+		folder: folder, held: map[string]*os.File{}, sync: (*os.File).Sync, reached: func(string) {},
+		pause: func() { <-time.After(time.Millisecond) },
+	}
+}
+
+// Close lets go of the passes that Find returned and Save saved, once the run does not
+// need them any more. Until then RemoveExpired and RemoveUnused leave them alone.
+func (s *Store) Close() {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	for path, lock := range s.held {
+		release(lock)
+		delete(s.held, path)
+	}
+}
+
+// hold keeps a lock until Close. One lock for each folder is enough.
+func (s *Store) hold(path string, lock *os.File) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	if _, found := s.held[path]; found {
+		release(lock)
+
+		return
+	}
+
+	s.held[path] = lock
 }
 
 // Find returns the record of a check with this fingerprint that passed, less than maxAge
@@ -77,6 +116,19 @@ func (s *Store) Find(of fingerprint.Fingerprint, now time.Time, maxAge time.Dura
 		return nil, "", cannot("read", path, err)
 	}
 	defer func() { _ = folder.Close() }()
+
+	lock, err := s.use(folder)
+	if err != nil {
+		return nil, "", cannot("lock", path, err)
+	}
+
+	defer func() {
+		if found == nil {
+			release(lock)
+		} else {
+			s.hold(path, lock)
+		}
+	}()
 
 	text, err := s.read(folder)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -123,7 +175,7 @@ func (s *Store) read(folder *os.Root) ([]byte, error) {
 
 	opened, err := file.Stat()
 	if err == nil && !os.SameFile(seen, opened) {
-		err = errors.New("another program changed it at that moment")
+		err = errChanged
 	}
 
 	if err != nil {
@@ -145,6 +197,8 @@ type Attempt struct {
 	path  string
 	// mark is the name of a file that is there while the attempt may save a pass.
 	mark string
+	// lock keeps the folder from being tidied away until the attempt ends.
+	lock *os.File
 }
 
 // Begin deletes the saved result for a fingerprint, which must happen before the check
@@ -167,8 +221,19 @@ func (s *Store) Begin(of fingerprint.Fingerprint) (*Attempt, error) {
 	return attempt, nil
 }
 
-// begin gives the attempt a new mark, and leaves nothing else.
-func (a *Attempt) begin() error {
+// begin gives the attempt a new mark, and leaves nothing else. It tries again when somebody
+// has tidied the folder away in between.
+func (a *Attempt) begin() (err error) {
+	for range tries {
+		if err = a.tryToBegin(); !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+
+	return err
+}
+
+func (a *Attempt) tryToBegin() error {
 	a.mark = "run-" + rand.Text()
 
 	// This makes nothing behind a link that takes the place of the last folder.
@@ -182,14 +247,23 @@ func (a *Attempt) begin() error {
 	}
 	defer func() { _ = folder.Close() }()
 
+	a.lock, err = a.store.use(folder)
+	if err != nil {
+		return cannot("lock", a.path, err)
+	}
+
+	a.store.reached("folder locked")
+
 	// The mark comes before the rest, so that of two attempts that begin at once, at least
-	// one sees the other.
+	// one sees the other. It cannot be made in a folder that was removed.
 	mark, err := folder.OpenFile(a.mark, os.O_WRONLY|os.O_CREATE|os.O_EXCL, fileMode)
 	if err == nil {
 		err = mark.Close()
 	}
 
 	if err != nil {
+		a.unlock()
+
 		return cannot("write in", a.path, err)
 	}
 
@@ -198,11 +272,20 @@ func (a *Attempt) begin() error {
 	err = a.clear(folder)
 	if err != nil {
 		_ = folder.Remove(a.mark)
+		a.unlock()
 
 		return cannot("delete from", a.path, err)
 	}
 
 	return nil
+}
+
+func (a *Attempt) unlock() {
+	if a.lock != nil {
+		release(a.lock)
+	}
+
+	a.lock = nil
 }
 
 // clear deletes the pass and all marks but the own one. The marks go first: whoever still
@@ -238,7 +321,23 @@ func (a *Attempt) clear(folder *os.Root) error {
 	a.store.reached("pass removed")
 
 	// Also when nothing was there: whoever removed it may not have come to this.
-	return a.store.sync(top)
+	if err := a.store.sync(top); err != nil {
+		return err
+	}
+
+	return a.store.syncItself()
+}
+
+// syncItself is for a folder that was removed with an old pass in it and made again. A
+// power loss could bring back the old folder instead.
+func (s *Store) syncItself() error {
+	itself, err := os.Open(s.folder)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = itself.Close() }()
+
+	return s.sync(itself)
 }
 
 // remove accepts that a folder with something in it stays, because that is never a pass.
@@ -282,6 +381,8 @@ func (a *Attempt) Save(record *Record) (bool, error) {
 		}
 	}
 
+	defer a.unlock()
+
 	folder, err := a.store.openFolder(a.path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
@@ -301,6 +402,11 @@ func (a *Attempt) Save(record *Record) (bool, error) {
 		_ = folder.Remove(a.mark)
 
 		return false, fmt.Errorf("womm did not save the result of the check %q, so it runs again next time: %w", record.Name, cannot("write in", a.path, err))
+	}
+
+	if a.lock != nil {
+		a.store.hold(a.path, a.lock)
+		a.lock = nil
 	}
 
 	return true, nil
@@ -339,12 +445,16 @@ func (a *Attempt) publish(folder *os.Root, text []byte) error {
 func (a *Attempt) Discard() error {
 	a.mark = noMark
 
+	defer a.unlock()
+
 	folder, err := a.store.openFolder(a.path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-
-	if err == nil {
+		// Whoever tidied it away did not sync.
+		err = a.store.syncItself()
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+	} else if err == nil {
 		defer func() { _ = folder.Close() }()
 
 		err = a.clear(folder)
@@ -359,8 +469,19 @@ func (a *Attempt) Discard() error {
 
 // openFolder opens the folder of a fingerprint, and follows no link in its place, because
 // womm deletes what it finds there. The folder of all passes may be a link. The dots make it
-// fail, and not wait, for a named pipe.
-func (s *Store) openFolder(path string) (*os.Root, error) {
+// fail, and not wait, for a named pipe. It looks again when somebody has tidied the folder
+// away and somebody else has made it again.
+func (s *Store) openFolder(path string) (folder *os.Root, err error) {
+	for range tries {
+		if folder, err = s.tryToOpen(path); !errors.Is(err, errChanged) {
+			break
+		}
+	}
+
+	return folder, err
+}
+
+func (s *Store) tryToOpen(path string) (*os.Root, error) {
 	store, err := os.OpenRoot(filepath.Dir(path) + "/.")
 	if err != nil {
 		return nil, err
@@ -388,7 +509,7 @@ func (s *Store) openFolder(path string) (*os.Root, error) {
 	// A link may have taken its place since.
 	opened, err := folder.Stat(".")
 	if err == nil && !os.SameFile(seen, opened) {
-		err = errors.New("another program changed it at that moment")
+		err = errChanged
 	}
 
 	if err != nil {
