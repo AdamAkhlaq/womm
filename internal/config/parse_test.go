@@ -612,3 +612,23 @@ func FuzzParse(f *testing.F) {
 		}
 	})
 }
+
+func TestLongestMaxAge(t *testing.T) {
+	t.Parallel()
+
+	for text, want := range map[string]time.Duration{
+		"checks: [{name: a, run: a}]":                                                           24 * time.Hour,
+		"max_age: 0\nchecks: [{name: a, run: a}]":                                               0,
+		"max_age: 2h\nchecks: [{name: a, run: a, max_age: 1h}]":                                 2 * time.Hour,
+		"max_age: 2h\nchecks: [{name: a, run: a, max_age: 3h}, {name: b, run: b, max_age: 1h}]": 3 * time.Hour,
+	} {
+		config, err := Parse([]byte("version: 1\n"+text+"\n"), runningVersion)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if got := config.LongestMaxAge(); got != want {
+			t.Errorf("%q: %s, want %s", text, got, want)
+		}
+	}
+}
