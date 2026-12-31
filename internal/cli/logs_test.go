@@ -299,6 +299,20 @@ func TestLogsSayWhichRun(t *testing.T) {
 	if err = held.Release(); err != nil {
 		t.Error(err)
 	}
+
+	// A run that cannot write anything down must not leave what the one before it wrote.
+	blocked := filepath.Join(filepath.Dir(filepath.Dir(logPath(t, run, runlog.Check("unit")))), "last-attempt.new", "in it")
+	if err = os.MkdirAll(blocked, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	process := p.process(p.repo.Dir())
+	process.Stops = stops(false, false, false)
+	execute(t, process, "--no-mark", "--base", "none").assertCode(t, exitCouldNotRun, "could not write down")
+
+	if got := execute(t, p.process(p.repo.Dir()), "logs"); !strings.HasPrefix(got.stderr, want) || !strings.HasSuffix(got.stderr, ". If a later run ended before its first command, it left no logs.\n") {
+		t.Errorf("standard error %q", got.stderr)
+	}
 }
 
 func TestNoRunHasLogs(t *testing.T) {

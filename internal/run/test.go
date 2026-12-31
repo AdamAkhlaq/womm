@@ -227,12 +227,12 @@ func (s *Subject) startLogs(outcome *Outcome) (runlog.Run, error) {
 	before := s.attempt.RunID
 	s.attempt.RunID = outcome.RunID
 
-	err = s.writeAttempt()
-	if err != nil {
-		return runlog.Run{}, err
+	var logs runlog.Run
+
+	if err = s.writeAttempt(); err == nil {
+		logs, err = runlog.Start(dir, outcome.RunID)
 	}
 
-	logs, err := runlog.Start(dir, outcome.RunID)
 	if err != nil {
 		s.attempt.RunID = before
 

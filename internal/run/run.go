@@ -108,8 +108,8 @@ func chooseFetching(ctx context.Context, options *Options, fetch fetcher) (*Subj
 		return subject, nil
 	}
 
-	// The attempt that was begun is there in any case, so womm logs still says something
-	// of this run if its end cannot be written down.
+	// If this cannot be written down, nothing is left that womm logs could take for the
+	// last run, and there is an error already.
 	_ = subject.end(ExitCode(err))
 
 	return nil, errors.Join(err, subject.Release())
