@@ -226,9 +226,9 @@ func TestNoCaching(t *testing.T) {
 	t.Parallel()
 
 	for _, setup := range []*config.Setup{nil, {Run: "true"}} {
-		s := &Subject{Config: &config.Config{Setup: setup}}
-		if err := s.lookAtSetup(t.Context()); err != nil || s.caching != nil {
-			t.Errorf("lookAtSetup = %v with %v", err, s.caching)
+		s := &Subject{Config: &config.Config{Setup: setup}, entries: tree()}
+		if err := s.lookAtFiles(t.Context()); err != nil || s.caching != nil {
+			t.Errorf("lookAtFiles = %v with %v", err, s.caching)
 		}
 	}
 }

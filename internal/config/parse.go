@@ -144,6 +144,8 @@ func (p *parser) setup(label string, node *yaml.Node) Setup {
 	}, "run")
 
 	switch {
+	case len(setup.Cache) == 0 && len(setup.Files) > 0 && !includesAny(setup.Files):
+		p.report(files, `"files" only excludes files, so womm could not tell when a check has to run again. List everything that setup reads, such as the lockfile. To depend on every other file, put "**" first in the list`)
 	case len(setup.Cache) == 0:
 	case !includesAny(setup.Cache):
 		p.report(cache, `"cache" only excludes files, so womm would save an empty cache and later skip the install. List the folders that the install creates, such as node_modules`)

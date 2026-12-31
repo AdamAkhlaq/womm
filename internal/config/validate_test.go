@@ -433,7 +433,7 @@ func TestValidateSettings(t *testing.T) {
 			`1:8: an item in "copy" ` + git, `1:21: an item in "copy" ` + git, `2:25: an item in "files" ` + git, `2:36: an item in "files" ` + git,
 			`2:54: an item in "cache" ` + git, `2:60: an item in "cache" ` + git,
 		}},
-		{"control character in a path", "copy: [\"a\\nb\"]\nsetup: {run: x, files: [\"!\\ta\"]}\n", []string{`1:8: an item in "copy" contains a line break or another control character. Remove it`, `2:25: an item in "files" contains a line break`}},
+		{"control character in a path", "copy: [\"a\\nb\"]\nsetup: {run: x, files: [\"!\\ta\"]}\n", []string{`1:8: an item in "copy" contains a line break or another control character. Remove it`, `2:24: "files" only excludes files`, `2:25: an item in "files" contains a line break`}},
 		{"long path in a suggestion", "copy: [./" + strings.Repeat("a", 60) + "]\n", []string{`1:8: an item in "copy" has a "." or an extra "/" that is not needed. Write it as "` + strings.Repeat("a", 60) + `"`}},
 		{"copy of a folder", "copy: [certs/]\n", []string{`1:8: an item in "copy" must be a file, and a "/" at the end means a folder. Name each file in the folder that is needed`}},
 		{"copy of a folder by its dot", "copy: [a/.]\n", []string{`1:8: an item in "copy" must be a file, and a "/." at the end means a folder. Name each file in the folder that is needed`}},
@@ -441,6 +441,7 @@ func TestValidateSettings(t *testing.T) {
 		{"cache without files", "setup:\n  run: x\n  cache: [a]\n", []string{`3:10: "cache" is set and "files" is not, ` + stale + `. Add "files" to "setup", listing everything the install reads, such as the lockfile`}},
 		{"cache with empty files", "setup: {run: x, files: [], cache: [a]}\n", []string{`1:24: "files" includes no files, ` + stale + `. List everything the install reads`}},
 		{"cache with files that only exclude", "setup: {run: x, cache: [a], files: ['!b']}\n", []string{`1:36: "files" includes no files, ` + stale}},
+		{"setup files that only exclude, without a cache", "setup: {run: x, files: ['!b', '!c']}\n", []string{`1:24: "files" only excludes files, so womm could not tell when a check has to run again. List everything that setup reads, such as the lockfile. To depend on every other file, put "**" first in the list`}},
 		{"cache that only excludes", "setup: {run: x, files: [a], cache: ['!x']}\n", []string{`1:36: "cache" only excludes files, so womm would save an empty cache and later skip the install. List the folders that the install creates`}},
 		{"no suggestion of a refused variable", "env: {inherit: [$PATH, WOMM-X, $LC_ALL]}\n", []string{
 			`1:17: "$PATH" ` + badName + "Choose another name", `1:24: "WOMM-X" ` + badName + "Choose another name", `1:32: "$LC_ALL" ` + badName + "Choose another name",
