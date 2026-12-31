@@ -443,9 +443,11 @@ func TestTwoWriters(t *testing.T) {
 	var writers sync.WaitGroup
 
 	for _, seen := range sights {
+		own := store.another()
+
 		writers.Go(func() {
 			for range rounds {
-				if err := store.Save(unit, seen); err != nil {
+				if err := own.Save(unit, seen); err != nil {
 					t.Error(err)
 				}
 			}

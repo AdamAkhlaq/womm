@@ -87,12 +87,17 @@ type Paths struct {
 	First []string
 }
 
-// Store has the records of one project, which all its worktrees share.
+// Store has the records of one project, which all its worktrees share. Each run makes one
+// for all its checks, and uses it for one thing at a time.
 type Store struct {
 	folder string
 	// lists is the folder of the lists of files. Checks that see the same files share one.
 	lists string
 	write func(path string, content []byte) error
+	// changed is true if a record may have named a list that it does not name now.
+	changed bool
+	// pauses is how often the Store may still wait for the lock on the lists.
+	pauses int
 
 	// The rest is replaced in tests.
 
@@ -111,14 +116,15 @@ func New(files *storage.Storage) (*Store, error) {
 		return nil, err
 	}
 
-	return &Store{folder: folder, lists: folder + "-files", write: files.WriteFile, limit: maxRecord, pause: pause, reached: func(string) {}}, nil
+	return &Store{folder: folder, lists: folder + "-files", write: files.WriteFile, pauses: maxPauses, limit: maxRecord, pause: pause, reached: func(string) {}}, nil
 }
 
 // Save replaces what the check's record says. The caller holds the lock of the working
 // folder, as for every use of storage.WriteFile. After an error womm may explain less or
 // compare with an earlier run, so it is only worth a warning.
 //
-// The list of the files is only written if it is not there yet.
+// The list of the files is only written if it is not there yet. Call Finish after the last
+// check.
 func (s *Store) Save(check string, sight *Sight) error {
 	if sight.Parts.Files.IsZero() {
 		return cannotNote(check, errors.New("there is no fingerprint of its files"))
@@ -126,10 +132,18 @@ func (s *Store) Save(check string, sight *Sight) error {
 
 	old, err := s.save(check, sight)
 	if old == nil || old.Parts.Files != sight.Parts.Files {
-		s.removeLists()
+		s.changed = true
 	}
 
 	return err
+}
+
+// Finish removes the lists that no record names, if what was saved can have left one.
+func (s *Store) Finish() {
+	if s.changed {
+		s.changed = false
+		s.removeLists()
+	}
 }
 
 func cannotNote(check string, err error) error {
@@ -142,7 +156,7 @@ func (s *Store) save(check string, sight *Sight) (old *record, err error) {
 		return nil, s.cannotUse(err)
 	}
 
-	folder, err := s.lock(syscall.LOCK_SH, tries)
+	folder, err := s.lock(syscall.LOCK_SH)
 	if err != nil {
 		return nil, s.cannotUse(err)
 	}
@@ -180,7 +194,7 @@ func (s *Store) cannotUse(err error) error {
 func (s *Store) Compare(check string, parts *fingerprint.Check, files fingerprint.Files) Difference {
 	// Without the lock the list may be removed after the record was read. Then nothing is
 	// known, so an error does not matter.
-	if folder, err := s.lock(syscall.LOCK_SH, tries); err == nil {
+	if folder, err := s.lock(syscall.LOCK_SH); err == nil {
 		defer unlock(folder)
 	}
 

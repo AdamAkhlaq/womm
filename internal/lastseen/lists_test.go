@@ -23,6 +23,14 @@ func (s *Store) another() *Store {
 	return &other
 }
 
+// saveAll is a run with one check.
+func (s *Store) saveAll(check string, seen *Sight) error {
+	err := s.Save(check, seen)
+	s.Finish()
+
+	return err
+}
+
 // assertLists checks which lists there are, by the files that they are of.
 func (s *Store) assertLists(t *testing.T, when string, want ...*Sight) {
 	t.Helper()
@@ -243,32 +251,32 @@ func TestListsThatNobodyNamesGo(t *testing.T) {
 	store := newStore(t)
 	first, second, third := sight(t, input(file1("a", "1"))), sight(t, input(file1("a", "2"))), sight(t, input(file1("a", "3")))
 
-	must(t, store.Save("one", first), store.Save("two", first), store.Save("one", second))
+	must(t, store.saveAll("one", first), store.saveAll("two", first), store.saveAll("one", second))
 	store.assertLists(t, "while another check still names the first", first, second)
 
-	must(t, store.Save("two", second))
+	must(t, store.saveAll("two", second))
 	store.assertLists(t, "when no check names the first", second)
 
 	// A run that was killed left one.
 	must(t, store.write(store.listPath(first.Parts.Files), []byte("anything")))
-	must(t, store.Save("one", second))
+	must(t, store.saveAll("one", second))
 	store.assertLists(t, "when nothing has changed", first, second)
 
 	unknown := *third
 	unknown.Files = nil
-	must(t, store.Save("one", &unknown))
+	must(t, store.saveAll("one", &unknown))
 	store.assertLists(t, "after a check whose files are not known", second)
-	must(t, store.Save("two", &unknown))
+	must(t, store.saveAll("two", &unknown))
 	store.assertLists(t, "after all of them")
 
 	// A record that nobody can use names nothing.
-	must(t, store.Save("one", first), store.Save("two", second), writeFile(store.path("one"), []byte("damaged")), os.Mkdir(store.path("folder"), 0o700), os.Symlink("nothing", store.path("link")))
+	must(t, store.saveAll("one", first), store.saveAll("two", second), writeFile(store.path("one"), []byte("damaged")), os.Mkdir(store.path("folder"), 0o700), os.Symlink("nothing", store.path("link")))
 	must(t, writeFile(store.path("large"), nil), os.Truncate(store.path("large"), maxRecord+1))
-	must(t, store.Save("two", third))
+	must(t, store.saveAll("two", third))
 	store.assertLists(t, "with records that cannot be used", third)
 
 	// After an old record that cannot be used, what it named is not known.
-	must(t, store.Save("one", first), writeFile(store.path("one"), []byte("damaged")), store.Save("one", second))
+	must(t, store.saveAll("one", first), writeFile(store.path("one"), []byte("damaged")), store.saveAll("one", second))
 	store.assertLists(t, "after a damaged record", second, third)
 }
 
@@ -277,13 +285,13 @@ func TestOnlyListsGo(t *testing.T) {
 
 	store := newStore(t)
 	first, second := sight(t, input(file1("a", "1"))), sight(t, input(file1("a", "2")))
-	must(t, store.Save(unit, first))
+	must(t, store.saveAll(unit, first))
 
 	hash := func(char string) string { return filepath.Join(store.lists, strings.Repeat(char, 64)) }
 	outside := filepath.Join(t.TempDir(), "precious")
 	must(t, writeFile(outside, nil), writeFile(filepath.Join(store.lists, "notes.txt"), nil), writeFile(hash("a")+"0", nil),
 		os.Mkdir(hash("b"), 0o700), os.Symlink(outside, hash("c")), syscall.Mkfifo(hash("d"), 0o600), writeFile(hash("e"), nil))
-	must(t, store.Save(unit, second))
+	must(t, store.saveAll(unit, second))
 
 	entries, err := os.ReadDir(store.lists)
 	must(t, err)
@@ -317,6 +325,17 @@ func TestLinkForTheLists(t *testing.T) {
 
 	// Nobody waits for the other end of a pipe.
 	must(t, os.Remove(store.lists), syscall.Mkfifo(store.lists, 0o600))
+
+	// With this end open, a womm that opens the pipe does not hang here.
+	end, err := os.OpenFile(store.lists, os.O_RDWR|syscall.O_NONBLOCK, 0)
+	must(t, err)
+
+	if opened, err := store.lock(syscall.LOCK_SH); err == nil {
+		unlock(opened)
+		t.Error("a pipe was taken for the folder")
+	}
+
+	must(t, end.Close())
 	store.assertUnknown(t, unit, "not seen a check with this name")
 
 	// The link takes the place of the folder in the middle.
@@ -348,10 +367,10 @@ func TestRemovingWhileAnotherSaves(t *testing.T) {
 		}
 
 		saver.at(t, "list saved", func() {
-			must(t, remover.Save("other", third))
+			must(t, remover.saveAll("other", third))
 			saver.assertLists(t, "while the other one saves", first, second, third)
 		})
-		must(t, saver.Save(unit, second))
+		must(t, saver.saveAll(unit, second))
 		saver.assertKnown(t, unit, second)
 		saver.assertLists(t, "after both", second, third)
 	}
@@ -378,11 +397,23 @@ func TestSavingWhileAnotherRemoves(t *testing.T) {
 
 	saver := remover.another()
 	pauses := 0
-	saver.pause = func() { pauses++ }
+	saver.pause = func() {
+		pauses++
+		if pauses > maxPauses {
+			t.Fatal("Save waits for longer than it may")
+		}
+	}
 
 	remover.at(t, "lists locked", func() {
-		if err := saver.Save(unit, second); err == nil || !strings.Contains(err.Error(), "Ctrl-Z") || pauses != tries-1 {
-			t.Errorf("error = %v after %d pauses, want what to do after %d", err, pauses, tries-1)
+		if err := saver.Save(unit, second); err == nil || !strings.Contains(err.Error(), "Ctrl-Z") || pauses != maxPauses {
+			t.Errorf("error = %v after %d pauses, want what to do after %d", err, pauses, maxPauses)
+		}
+
+		// The other checks of the run do not wait again, and neither does what compares.
+		for _, check := range []string{"second", "third"} {
+			if err := saver.Save(check, second); err == nil || !strings.Contains(err.Error(), "Ctrl-Z") {
+				t.Errorf("error = %v for %q, want what to do", err, check)
+			}
 		}
 
 		// Reading does not need the lock.
@@ -392,8 +423,12 @@ func TestSavingWhileAnotherRemoves(t *testing.T) {
 	remover.assertLists(t, "after the removal", first)
 	remover.assertUnknown(t, unit, "not seen a check with this name")
 
-	// This time the other one is done before that.
-	stopped, err := remover.lock(syscall.LOCK_EX, 1)
+	// The run can still save once the other one goes on.
+	must(t, saver.Save("fourth", second))
+
+	// The next run finds that the other one is done before a second has passed.
+	saver = remover.another()
+	stopped, err := remover.lock(syscall.LOCK_EX)
 	must(t, err)
 
 	saver.pause = func() { unlock(stopped); saver.pause = func() { t.Error("Save waits for nobody") } }
@@ -411,11 +446,11 @@ func TestSavingWhileAnotherCompares(t *testing.T) {
 
 	saver := reader.another()
 
-	reader.at(t, "record read", func() { must(t, saver.Save(unit, second)) })
+	reader.at(t, "record read", func() { must(t, saver.saveAll(unit, second)) })
 	reader.assertKnown(t, unit, first)
 	reader.assertKnown(t, unit, second)
 
-	must(t, saver.Save("other", first))
+	must(t, saver.saveAll("other", first))
 	reader.assertLists(t, "after the next change", first, second)
 }
 
@@ -427,7 +462,7 @@ func TestLockEndsDespiteACopy(t *testing.T) {
 	store := newStore(t)
 	must(t, store.Save(unit, sight(t, input())))
 
-	folder, err := store.lock(syscall.LOCK_EX, 1)
+	folder, err := store.lock(syscall.LOCK_EX)
 	must(t, err)
 
 	copied, err := syscall.Dup(int(folder.Fd()))
@@ -435,13 +470,14 @@ func TestLockEndsDespiteACopy(t *testing.T) {
 
 	defer func() { _ = syscall.Close(copied) }()
 
-	if second, twice := store.lock(syscall.LOCK_SH, 1); second != nil || !errors.Is(twice, syscall.EWOULDBLOCK) {
+	store.pauses = 0
+	if second, twice := store.lock(syscall.LOCK_SH); second != nil || !errors.Is(twice, syscall.EWOULDBLOCK) {
 		t.Errorf("the lock was given twice (%v)", twice)
 	}
 
 	unlock(folder)
 
-	again, err := store.lock(syscall.LOCK_EX, 1)
+	again, err := store.lock(syscall.LOCK_EX)
 	must(t, err)
 	unlock(again)
 }
@@ -460,7 +496,7 @@ func TestRecordThatCannotBeRead(t *testing.T) {
 		t.Skip("this user may read everything")
 	}
 
-	must(t, store.Save("one", second), os.Chmod(store.path("two"), 0o600))
+	must(t, store.saveAll("one", second), os.Chmod(store.path("two"), 0o600))
 	store.assertLists(t, "after a record that could not be read", first, second)
 	store.assertKnown(t, "two", first)
 }
@@ -536,7 +572,9 @@ func TestManySaversAtOnce(t *testing.T) {
 
 			for round := range rounds {
 				seen := sights[(i*3+round)%len(sights)]
-				failed = errors.Join(failed, own.Save(check, seen))
+				// Each round is a run.
+				own.pauses = maxPauses
+				failed = errors.Join(failed, own.saveAll(check, seen))
 
 				if found := own.Compare(check, &parts, none); found.Files == nil || found.Files.Removed.Count != 1 {
 					failed = errors.Join(failed, fmt.Errorf("Compare = %+v for %q", found, check))

@@ -13,15 +13,20 @@ import (
 	"github.com/AdamAkhlaq/womm/internal/fingerprint"
 )
 
-// tries bounds the waiting for a womm that is removing lists, to about a second.
-const tries = 1000
+// maxPauses bounds the waiting of a Store for a womm that is removing lists, to about a
+// second in all.
+const maxPauses = 1000
 
 // lock opens the folder of the lists and locks it. Whoever saves a list and the record that
 // names it, or reads the two, shares the lock with others. Whoever removes lists needs it
-// alone. So no list goes between the two.
+// alone, and does not wait for it. So no list goes between the two.
+//
+// One that was stopped can keep the lock for ever. Once a Store has waited for as long as it
+// may, it tries each further lock only once, so that a run with many checks does not wait for
+// each of them.
 //
 // A link is refused, because womm removes files from the folder. Give the result to unlock.
-func (s *Store) lock(how, tries int) (*os.File, error) {
+func (s *Store) lock(how int) (*os.File, error) {
 	folder, err := os.OpenFile(s.lists, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return nil, err
@@ -33,14 +38,13 @@ func (s *Store) lock(how, tries int) (*os.File, error) {
 			return folder, nil
 		}
 
-		tries--
-
-		if tries <= 0 || (!errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EINTR)) {
+		if how == syscall.LOCK_EX || s.pauses <= 0 || (!errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EINTR)) {
 			_ = folder.Close()
 
 			return nil, err
 		}
 
+		s.pauses--
 		s.pause()
 	}
 }
@@ -132,7 +136,7 @@ func nameOf(files fingerprint.Files) (fingerprint.Fingerprint, error) {
 // them all to whoever finds them next. Nothing depends on it but the room that they take, so
 // nobody is told of a failure.
 func (s *Store) removeLists() {
-	folder, err := s.lock(syscall.LOCK_EX, 1)
+	folder, err := s.lock(syscall.LOCK_EX)
 	if err != nil {
 		return
 	}

@@ -3,6 +3,7 @@ package run
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -18,12 +19,13 @@ func TestNotesAreSavedOnTheSide(t *testing.T) {
 		fails, want string
 		says        string
 	}{
-		"all":               {want: "a b c"},
-		"a stop":            {stop: true, want: "a"},
-		"one fails":         {fails: "b", want: "a b c", says: "cannot save b"},
-		"several fail":      {fails: "b c", want: "a b c", says: "cannot save b"},
-		"a panic":           {fails: "a", fault: true, want: "a b c", says: "stopped unexpectedly"},
-		"a stop, a failure": {stop: true, fails: "a", want: "a", says: "cannot save a"},
+		"all":                {want: "a b c finish"},
+		"a stop":             {stop: true, want: "a"},
+		"one fails":          {fails: "b", want: "a b c finish", says: "cannot save b"},
+		"several fail":       {fails: "b c", want: "a b c finish", says: "cannot save b"},
+		"a panic":            {fails: "a", fault: true, want: "a b c finish", says: "stopped unexpectedly"},
+		"a panic at the end": {fails: "finish", want: "a b c finish", says: "stopped unexpectedly"},
+		"a stop, a failure":  {stop: true, fails: "a", want: "a", says: "cannot save a"},
 	} {
 		ctx, cancel := context.WithCancel(t.Context())
 		begun, goOn := make(chan struct{}), make(chan struct{})
@@ -37,12 +39,16 @@ func TestNotesAreSavedOnTheSide(t *testing.T) {
 			}
 
 			switch {
-			case !strings.Contains(test.fails, check):
+			case !slices.Contains(strings.Fields(test.fails), check):
 				return nil
 			case test.fault:
 				panic("fault")
 			default:
 				return errors.New("cannot save " + check)
+			}
+		}, finish: func() {
+			if saved = append(saved, "finish"); test.fails == "finish" {
+				panic("fault")
 			}
 		}}
 		for _, check := range []string{"a", "b", "c"} {
