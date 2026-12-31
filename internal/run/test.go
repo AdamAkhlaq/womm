@@ -51,6 +51,10 @@ func (s *Subject) Test(ctx context.Context, options *TestOptions) *Outcome {
 	outcome := &Outcome{}
 	outcome.warn(s.StaleBase)
 
+	// It stays so if this panics.
+	settled := s.settled
+	s.settled = false
+
 	err := s.test(ctx, options, outcome)
 
 	// Asked last of all, so that no result stands once womm was told to stop.
@@ -62,6 +66,7 @@ func (s *Subject) Test(ctx context.Context, options *TestOptions) *Outcome {
 	}
 
 	outcome.conclude(err)
+	s.settled = settled && !outcome.leftRunning()
 
 	return outcome
 }
@@ -137,7 +142,7 @@ func (s *Subject) runIn(ctx context.Context, options *TestOptions, outcome *Outc
 	folder := cache.made.folder
 	input := engine.Input{
 		Config: s.Config, Root: folder.Path(), Commit: s.Snapshot.Commit, Only: s.only,
-		Verify: folder.Changes, Untouched: cache.made.untouched, StopNow: s.stopNow, Progress: options.Progress,
+		Verify: folder.Changes, Untouched: cache.made.untouched, StopNow: s.stopNow, Alive: s.alive(), Progress: options.Progress,
 	}
 
 	var err error

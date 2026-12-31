@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/AdamAkhlaq/womm/internal/lock"
 	"github.com/AdamAkhlaq/womm/internal/snapshot"
 	"github.com/AdamAkhlaq/womm/internal/storage"
+	"github.com/AdamAkhlaq/womm/internal/survivors"
 	"github.com/AdamAkhlaq/womm/internal/unsupported"
 )
 
@@ -77,6 +79,12 @@ type Subject struct {
 	entries  []git.TreeEntry
 	lock     *lock.Lock
 	released bool
+	// going is what the next run finds if this one is killed. It is set before anything
+	// runs at the same time as something else.
+	going *survivors.Run
+	// settled means that nothing which this run started is still running, as far as womm
+	// knows, but for what a finished command left on purpose.
+	settled bool
 
 	// These are those of the Options.
 	only    []string
@@ -104,6 +112,8 @@ func chooseFetching(ctx context.Context, options *Options, fetch fetcher) (*Subj
 	// Asked last of all, because some steps do not run git, and because a step can
 	// fail for its own reason in the moment when womm is told to stop.
 	err := interrupted(ctx, options.StopNow, subject.choose(ctx, options, fetch))
+	subject.settled = !stillRuns(err)
+
 	if err == nil {
 		return subject, nil
 	}
@@ -115,6 +125,9 @@ func chooseFetching(ctx context.Context, options *Options, fetch fetcher) (*Subj
 // gone. Further calls do nothing and return the same result. Without a lock, as
 // for a nil Subject, it does nothing.
 //
+// If something that the run started may still be running, or if Test panicked, the next
+// run looks for that, as after a kill.
+//
 // An error is no more than a warning: it says nothing about the checks. The lock
 // then counts as held until the process ends.
 func (s *Subject) Release() error {
@@ -124,7 +137,14 @@ func (s *Subject) Release() error {
 
 	s.released = true
 
-	return s.lock.Release()
+	var err error
+
+	// Under the lock, so that no other run looks at the file meanwhile.
+	if s.going != nil && s.settled {
+		err = s.going.End()
+	}
+
+	return errors.Join(err, s.lock.Release())
 }
 
 func (s *Subject) choose(ctx context.Context, options *Options, fetch fetcher) error {
@@ -172,12 +192,13 @@ func (s *Subject) confirmOnly() error {
 	return nil
 }
 
-// open finds the project and locks the working folder. Before the lock it only
-// reads, and makes womm's own folders.
+// open finds the project, locks the working folder and makes sure that nothing of a
+// killed run is still running there. Before the lock it only reads, and makes womm's own
+// folders.
 func (s *Subject) open(ctx context.Context, options *Options) error {
 	var err error
 
-	if s.Git, err = git.Find(ctx, options.Environ, git.StopNow(options.StopNow)); err != nil {
+	if s.Git, err = git.Find(ctx, options.Environ, git.StopNow(options.StopNow), git.Alive(s.alive)); err != nil {
 		return err
 	}
 
@@ -194,9 +215,27 @@ func (s *Subject) open(ctx context.Context, options *Options) error {
 		return err
 	}
 
-	s.lock, err = lock.Acquire(path)
+	if s.lock, err = lock.Acquire(path); err != nil {
+		return err
+	}
+
+	runs, err := s.Storage.RunsPath()
+	if err != nil {
+		return err
+	}
+
+	s.going, err = survivors.Begin(runs)
 
 	return err
+}
+
+// alive is the file for everything that the run starts, or nil before there is one.
+func (s *Subject) alive() *os.File {
+	if s.going == nil {
+		return nil
+	}
+
+	return s.going.File()
 }
 
 // take reads HEAD, decides between the commit there and its merge result, unless
