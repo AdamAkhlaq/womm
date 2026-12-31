@@ -628,6 +628,26 @@ func TestFirstStatusAfterLostAnswer(t *testing.T) {
 	}
 }
 
+func TestFirstStatusWithoutID(t *testing.T) {
+	t.Parallel()
+
+	for _, id := range []string{"", `"id": 0, `, `"id": -1, `} {
+		server := githubtest.New(t)
+		server.SetAccount(*octo)
+		server.AddRepository(7, "octo/app")
+		server.AddCommit(7, testCommit)
+		server.Handle(http.MethodPost, postPath, githubtest.Answer(http.StatusCreated, "{"+id+`"state": "failure", "context": "womm", "creator": {"login": "Octo-Cat"}}`))
+		client, _ := testClient(t, server.Address)
+
+		err := client.Fail(t.Context(), testRepository, testCommit, "")
+		assertFailure(t, err, BadAnswer, "does not say that it was done")
+
+		if !errors.Is(err, ErrMaybeDone) {
+			t.Errorf("%v, want that it may be done", err)
+		}
+	}
+}
+
 func TestThousandStatuses(t *testing.T) {
 	t.Parallel()
 

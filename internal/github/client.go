@@ -64,7 +64,7 @@ type Client struct {
 	wait func(ctx context.Context, duration time.Duration)
 
 	once       sync.Once
-	account    string
+	account    account
 	accountErr error
 }
 
@@ -173,35 +173,45 @@ func wait(ctx context.Context, duration time.Duration) {
 // accountPattern keeps what womm prints to a plain name.
 var accountPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,100}$`)
 
+// account is a GitHub account. Its name can change hands, and its id cannot.
+type account struct {
+	Login string `json:"login"`
+	ID    int64  `json:"id"`
+}
+
 // Account returns the name of the account that the token belongs to. The first call
 // asks GitHub and every later one gets the same answer, an error included.
 func (c *Client) Account(ctx context.Context) (string, error) {
+	own, err := c.ownAccount(ctx)
+
+	return own.Login, err
+}
+
+func (c *Client) ownAccount(ctx context.Context) (account, error) {
 	c.once.Do(func() { c.account, c.accountErr = c.askAccount(ctx) })
 
 	return c.account, c.accountErr
 }
 
-func (c *Client) askAccount(ctx context.Context) (string, error) {
-	var user struct {
-		Login string `json:"login"`
-	}
+func (c *Client) askAccount(ctx context.Context) (account, error) {
+	var user account
 
 	const problem = "could not find out which GitHub account the token belongs to"
 
 	err := c.get(ctx, "/user", &user)
 	if failure, ok := errors.AsType[*APIError](err); ok && failure.Reason == NotAllowed {
-		return "", fmt.Errorf(`%s: %w. It has to be the token of a person, from "gh auth login" or a personal access token. The token that GitHub Actions gives a workflow is not`, problem, err)
+		return account{}, fmt.Errorf(`%s: %w. It has to be the token of a person, from "gh auth login" or a personal access token. The token that GitHub Actions gives a workflow is not`, problem, err)
 	}
 
 	if err != nil {
-		return "", fmt.Errorf("%s: %w", problem, err)
+		return account{}, fmt.Errorf("%s: %w", problem, err)
 	}
 
-	if !accountPattern.MatchString(user.Login) {
-		return "", fmt.Errorf("%s: %w", problem, &APIError{Reason: BadAnswer, Status: http.StatusOK, detail: "the answer has no name of an account"})
+	if !accountPattern.MatchString(user.Login) || user.ID <= 0 {
+		return account{}, fmt.Errorf("%s: %w", problem, &APIError{Reason: BadAnswer, Status: http.StatusOK, detail: "the answer has no name or no id of an account"})
 	}
 
-	return user.Login, nil
+	return user, nil
 }
 
 // get reads something from GitHub into answer. It tries again for up to a minute
@@ -218,11 +228,18 @@ func (c *Client) get(ctx context.Context, path string, answer any) error {
 	return err
 }
 
-// retryEnd returns when womm stops trying. The time to get the token does not count.
+// retryEnd returns when womm stops trying: after a minute, without the time to get the
+// token, or when the time of the caller is over. To wait beyond that would only hide why
+// GitHub did not answer.
 func (c *Client) retryEnd(ctx context.Context) (time.Time, error) {
 	_, err := c.login.Token(ctx)
 
-	return c.now().Add(retryLimit), err
+	end := c.now().Add(retryLimit)
+	if deadline, ok := ctx.Deadline(); ok && deadline.Before(end) {
+		end = deadline
+	}
+
+	return end, err
 }
 
 // getPage is get for a list, and says whether GitHub has another page of it. The time
@@ -236,9 +253,18 @@ func (c *Client) getPage(ctx context.Context, path string, end time.Time, answer
 	request := call{method: http.MethodGet, path: path, status: http.StatusOK}
 
 	for pause := time.Second; ; pause *= 2 {
+		if ctx.Err() != nil {
+			return false, stopped(ctx)
+		}
+
 		content, more, failure := c.try(ctx, token, request, min(tryLimit, end.Sub(c.now())))
 
-		if ctx.Err() != nil {
+		switch {
+		case ctx.Err() == nil:
+		case failure != nil && errors.Is(ctx.Err(), context.DeadlineExceeded):
+			// Nobody stopped womm, so what happened to the request matters too.
+			return false, fmt.Errorf("%w. %w", failure, stopped(ctx))
+		default:
 			return false, stopped(ctx)
 		}
 
@@ -259,7 +285,7 @@ func (c *Client) getPage(ctx context.Context, path string, end time.Time, answer
 			return false, failure
 		}
 
-		// If the context ends meanwhile, the next try fails before it sends anything.
+		// If the context ends meanwhile, there is no other try.
 		c.wait(ctx, next)
 	}
 }
@@ -363,7 +389,7 @@ func (c *Client) refusal(response *http.Response, content []byte, token Token) *
 		failure.Reason = BadToken
 	case status == http.StatusForbidden:
 		failure.Reason = NotAllowed
-	case status == http.StatusNotFound:
+	case status == http.StatusNotFound, status == http.StatusGone:
 		failure.Reason = NotFound
 	case status == http.StatusUnprocessableEntity:
 		failure.Reason = Refused

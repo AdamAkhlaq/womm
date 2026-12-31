@@ -2,13 +2,13 @@
 
 31 December 2026
 
-These choices add to sections 9 and 14 of the [build plan](../plan.md). None of them changes a decision in it. They describe the part of `internal/github` that sends requests to the GitHub API, and `internal/githubtest`, the stand-in for GitHub in tests. Which repository and which token are used is in the note on [the repository and the token](2026-12-31-github-repository-and-token.md). The client reads the account, [the repository](2026-12-31-repository-on-github.md), [the womm status of a commit](2026-12-31-womm-status-of-a-commit.md), and [its open pull requests](2026-12-31-pull-requests-of-a-commit.md). It writes [a status](2026-12-31-posting-a-status.md). Nothing calls it yet.
+These choices add to sections 9 and 14 of the [build plan](../plan.md). None of them changes a decision in it. They describe the part of `internal/github` that sends requests to the GitHub API, and `internal/githubtest`, the stand-in for GitHub in tests. Which repository and which token are used is in the note on [the repository and the token](2026-12-31-github-repository-and-token.md). The client reads the account, [the repository](2026-12-31-repository-on-github.md), [the womm status of a commit](2026-12-31-womm-status-of-a-commit.md), and [its open pull requests](2026-12-31-pull-requests-of-a-commit.md). It writes [a status](2026-12-31-posting-a-status.md) and [a comment](2026-12-31-posting-the-comment.md). Nothing calls it yet.
 
 Everything here was tried against the stand-in. How GitHub answers is taken from its documentation as we know it. The first request to the real GitHub is part of milestone 4's proof.
 
 ## The account
 
-- **`GET /user`** gives the name of the account. The tokens of a developer answer it: the login of the GitHub CLI, and classic and fine-grained personal tokens.
+- **`GET /user`** gives the name of the account and its numeric `id`. An answer without either is an error. The tokens of a developer answer it: the login of the GitHub CLI, and classic and fine-grained personal tokens.
 - **It is asked once per client,** and an error is kept too.
 - **A refusal (403)** is an error that says that the token has to be that of a person.
 - **Open for the fallback in GitHub Actions (milestone 6):** the token that a workflow gets is not that of a person, and we expect GitHub to refuse it here. womm then says so and assumes no name such as `github-actions[bot]`. How to find the account there needs a proof inside Actions. The template of the plan's fallback gives womm that very token, so milestone 6 has to settle this before the fallback can post. Milestone 4 leaves it out.
@@ -29,6 +29,7 @@ Everything here was tried against the stand-in. How GitHub answers is taken from
 The plan has requests "retried for up to a minute on network errors, server errors and rate limits".
 
 - **The minute is counted from the first try,** without the time to get the token. A try does not begin after it, and none may take longer than what is left of it. A request that writes has [its own rules](2026-12-31-posting-a-status.md).
+- **If the caller's context has a deadline that comes earlier,** womm stops trying then. When there is no time left for the next wait, it returns at once with the reason, such as that GitHub could not be reached. If the time runs out while a request is under way, the error says what happened to it and also wraps the context's own reason. This holds for `Account`, `Repository`, `Status` and `PullRequests`, and so for what `Pass`, `Fail` and `Comment` read with the first three before they start. What they do after that keeps its minutes and only ends when the context does: the tries to write, the looks between them, and the search for the comment. Only the error of such a look or search is longer too if the time runs out during its request. A caller without a deadline sees no difference.
 - **The waits** are 1, 2, 4, 8 and 16 seconds, or longer if GitHub asks for it.
 - **A rate limit** is status 429, or 403 with `Retry-After`, with `X-RateLimit-Remaining: 0`, or with "rate limit" in the message. womm waits for as long as `Retry-After` or `X-RateLimit-Reset` says, and for a minute if neither does. When that is longer than what is left, womm stops at once and says until when GitHub takes no requests. A time that has passed or is more than a day away is not shown: the text then says "for a while". womm does not try again when it is more than a day away.
 - **What does not get better by waiting** is not tried again: every other refusal, an answer that womm cannot read, a redirect that womm does not follow or cannot read, a certificate that is not trusted, and a proxy address that cannot be read.
@@ -69,5 +70,5 @@ The plan has requests "retried for up to a minute on network errors, server erro
 - **Print errors only through `report`,** and never `APIError.Message` by itself: it is GitHub's text as it came, control characters included.
 - **Say it when `Override` is not empty,** on standard error and before anything is posted.
 - **Print the account and the repository** before posting.
-- **A request that writes** may have been carried out although its answer was lost. Whoever adds one says how womm finds that out before it sends it again. A comment has to be looked for by its marker first.
-- **Rate limits and lost connections can take a minute** for each request, and the first request can take another minute for `gh`. `womm doctor` has to say so while it waits, or use a shorter context.
+- **A request that writes** may have been carried out although its answer was lost. Whoever adds one says how womm finds that out before it sends it again. A comment has to be [looked for by its marker](2026-12-31-posting-the-comment.md) first.
+- **Rate limits and lost connections can take a minute** for each request, and the first request can take another minute for `gh`. `womm doctor` has to say so while it waits, or use a context with a deadline. The error then still says why there was no answer.

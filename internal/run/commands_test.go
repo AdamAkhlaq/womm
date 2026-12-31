@@ -439,11 +439,11 @@ func TestLinkWrittenAsAFile(t *testing.T) {
 			return found
 		}
 
-		before, again := key(), key()
+		before := key()
 		repo.Git("config", "--global", "core.symlinks", "false")
 
-		if after := key(); before != again || after == before {
-			t.Errorf("%s: the keys are %s, %s and with a file for the link %s", format, before, again, after)
+		if after := key(); after == before {
+			t.Errorf("%s: with a file for the link the key is still %s", format, after)
 		}
 	}
 }

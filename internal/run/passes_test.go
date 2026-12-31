@@ -17,7 +17,7 @@ import (
 func TestPassesAreHeldUntilRelease(t *testing.T) {
 	t.Parallel()
 
-	p := newPrinted(t, printedRepo(t))
+	p := newPrinted(t, printedProject.copy(t))
 	p.options.Environ = append(p.repo.Environ(), "SEEN="+p.seen)
 
 	subject := p.choose(t)

@@ -86,7 +86,7 @@ func TestDescribe(t *testing.T) {
 		"- not started, because files changed or could not be compared": {State: engine.Unverified},
 		"- not started, because before command 2 did not pass":          {State: engine.Blocked, By: runlog.Before(2)},
 	} {
-		if got := mark(&result, false) + " " + describe(&result, now); got != want {
+		if got := markOf(&result, false).text(false) + " " + describe(&result, now); got != want {
 			t.Errorf("%q, want %q", got, want)
 		}
 	}

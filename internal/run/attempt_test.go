@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/AdamAkhlaq/womm/internal/lock"
 	"github.com/AdamAkhlaq/womm/internal/run"
 	"github.com/AdamAkhlaq/womm/internal/runlog"
 	"github.com/AdamAkhlaq/womm/internal/snapshot"
@@ -74,8 +75,9 @@ func TestAttemptBesideAnother(t *testing.T) {
 	subject := c.choose(t)
 	before := *lastAttempt(t, c.logsFolder(t))
 
-	if _, err := run.Choose(t.Context(), &c.options); run.ExitCode(err) != 4 {
-		t.Errorf("a second Choose = %v, want exit code 4", err)
+	second, err := run.Choose(t.Context(), &c.options)
+	if held, ok := errors.AsType[*lock.HeldError](err); !ok || second != nil || run.ExitCode(err) != 4 || held.Path != c.lockPath(t) {
+		t.Errorf("a second Choose = %v, %v, want that the lock is held", second, err)
 	}
 
 	if last := lastAttempt(t, c.logsFolder(t)); *last != before {

@@ -25,6 +25,8 @@ type summary struct {
 	out     *output
 	screen  *screen
 	subject *run.Subject
+	// inWords is set if the marks cannot be symbols.
+	inWords bool
 	// now is when the run began, from which the age of a pass is told.
 	now time.Time
 	// restoring is set while setup is being restored.
