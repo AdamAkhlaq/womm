@@ -24,6 +24,8 @@ const (
 	// roleHoldWithChild is roleHold, after starting a roleWait process that
 	// shares its input and output.
 	roleHoldWithChild = "hold-with-child"
+	// roleHandOn is roleHoldWithChild, with a child that is given the lock's file.
+	roleHandOn = "hand-on"
 	// roleRace waits for descriptor 3 to end and then acts as roleHold.
 	roleRace = "race"
 	// roleWait reports, waits and reports again.
@@ -83,7 +85,7 @@ func help(role, path string) error {
 		}
 	}
 
-	_, err := Acquire(path)
+	lock, err := Acquire(path)
 	if _, held := errors.AsType[*HeldError](err); held {
 		fmt.Println(sayHeld)
 
@@ -94,10 +96,21 @@ func help(role, path string) error {
 		return err
 	}
 
-	if role == roleHoldWithChild {
+	if role == roleHoldWithChild || role == roleHandOn {
 		child := helperCommand(roleWait, "")
 		child.Stdin = os.Stdin
 		child.Stdout = os.Stdout
+
+		// Open in both roles, because a child must get it only when it is given.
+		file, err := lock.File()
+		if err != nil {
+			return err
+		}
+		defer file.Close() //nolint:errcheck // Nothing is written to it.
+
+		if role == roleHandOn {
+			child.ExtraFiles = []*os.File{file}
+		}
 
 		if err := child.Start(); err != nil {
 			return err
