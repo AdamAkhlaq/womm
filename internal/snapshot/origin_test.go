@@ -446,6 +446,8 @@ func TestReasonShowsNoSecrets(t *testing.T) {
 
 	const leaking = "SSHPASS=hunter2secret no-such-program -p hunter2secret"
 
+	refusing := script(t, "ssh", `echo "ssh: $1: refused" >&2; exit 255`)
+
 	for name, configure := range map[string]func(project *gittest.Repo, address string) []string{
 		"ssh command in the environment": func(project *gittest.Repo, _ string) []string {
 			set(project, "remote.origin.url", "ssh://host.invalid/project")
@@ -482,6 +484,67 @@ func TestReasonShowsNoSecrets(t *testing.T) {
 			set(project, "remote.origin.url", strings.Replace(address, "http://", "http://me:hunter2secret@", 1)+"?token=hunter2secret")
 
 			return nil
+		},
+		"address with a line break in its password": func(project *gittest.Repo, address string) []string {
+			set(project, "remote.origin.url", strings.Replace(address, "http://", "http://me:hunter2secret\nsecret-part@", 1))
+
+			return nil
+		},
+		"address with a line break after an @ in its password": func(project *gittest.Repo, address string) []string {
+			set(project, "remote.origin.url", strings.Replace(address, "http://", "http://me:a@hunter2secret\nsecret-part@", 1))
+
+			return nil
+		},
+		"address with a slash in its password": func(project *gittest.Repo, address string) []string {
+			set(project, "remote.origin.url", strings.Replace(address, "http://", "http://me:a@hunter2secret/secret-part@", 1))
+
+			return nil
+		},
+		"address that another stands for, with a slash in its password": func(project *gittest.Repo, address string) []string {
+			set(project, "url."+strings.Replace(address, "http://", "http://me:hunter2secret/secret-part@", 1)+".insteadOf", "test:project")
+			set(project, "remote.origin.url", "test:project")
+
+			return nil
+		},
+		"address with a question mark in its password": func(project *gittest.Repo, address string) []string {
+			set(project, "remote.origin.url", strings.Replace(address, "http://", "http://me:bad/hunter2secret?secret-part#x@", 1))
+
+			return nil
+		},
+		"address that git decodes for ssh": func(project *gittest.Repo, _ string) []string {
+			set(project, "remote.origin.url", "ssh://me:hunter2secret%2fsecret-part@host.invalid/project")
+
+			return []string{"GIT_SSH_VARIANT=simple", "GIT_SSH=" + refusing}
+		},
+		"address with a semicolon after a # in its password": func(project *gittest.Repo, address string) []string {
+			set(project, "remote.origin.url", strings.Replace(address, "http://", "http://me:aaaabbbbccccdddd#hunter2secret;secret-part://x@", 1))
+
+			return nil
+		},
+		"address with an equals sign and a slash in its password": func(project *gittest.Repo, _ string) []string {
+			set(project, "remote.origin.url", "ssh://octocat-work:hunter2secret=secret-part/x@host.invalid/project")
+
+			return []string{"GIT_SSH_VARIANT=simple", "GIT_SSH=" + refusing}
+		},
+		"address with an ampersand after a # in its password": func(project *gittest.Repo, _ string) []string {
+			set(project, "remote.origin.url", "ssh://me:aaaabbbb#ccccccccccccccccc:dddddddd&secret-part/x@host.invalid/project")
+
+			return []string{"GIT_SSH_VARIANT=simple", "GIT_SSH=" + refusing}
+		},
+		"address that still has a percent sign when git has decoded it": func(project *gittest.Repo, _ string) []string {
+			set(project, "remote.origin.url", "ssh://me:hunter2secret%25absecret-part@host.invalid/project")
+
+			return []string{"GIT_SSH_VARIANT=simple", "GIT_SSH=" + refusing}
+		},
+		"address that is not valid UTF-8 when git has decoded it": func(project *gittest.Repo, _ string) []string {
+			set(project, "remote.origin.url", "ssh://me:hunter2secret%E9secret-part@host.invalid/project")
+
+			return []string{"GIT_SSH_VARIANT=simple", "GIT_SSH=" + refusing}
+		},
+		"address with a user name alone that git decodes": func(project *gittest.Repo, _ string) []string {
+			set(project, "remote.origin.url", "ssh://hunter2secret%25ab%E9secret-part@host.invalid/project")
+
+			return []string{"GIT_SSH_VARIANT=simple", "GIT_SSH=" + refusing}
 		},
 		"address with percent signs, which git reads and writes again": func(project *gittest.Repo, address string) []string {
 			set(project, "credential.useHttpPath", "true")
@@ -569,6 +632,11 @@ func TestExplain(t *testing.T) {
 		{name: "credential.usehttppath", value: "true"},
 		{name: "remote.origin.url", value: "https://host/b?w%2folf%2Bcub;leopard,p%41&%41%42=100%25"},
 		{name: "protocol.version", value: "2"},
+		{name: "remote.origin.url", value: "https://u:heron\nstork@crane@host/project"},
+		{name: "remote.origin.url", value: "https://git@host/project"},
+		{name: "remote.origin.url", value: "https://u:a@goose@heath\nplover@host/project"},
+		{name: "url.https://u:finch\nrobin@host/.insteadof", value: "https://u:raven\negret@host/"},
+		{name: "url.https://u:quail\npipit@host/.pushinsteadof", value: "https://u:snipe\nlinnet@host/"},
 	}
 
 	for printed, want := range map[string]string{ //nolint:gosec // Not real.
@@ -605,6 +673,15 @@ func TestExplain(t *testing.T) {
 		"...2Folf%2Bcub: no":                                       "git printed: ...[remote.origin.url]: no",
 		"for x%3Fbadger":                                           "git printed: for x%3F[remote.origin.url]",
 		"one\ttwo\rthree":                                          "git printed: one two three",
+		"at https://u:heron\nstork@crane@host/project/":            "git printed: at https://[remote.origin.url]@host/project/",
+		"at https://u:heron%0Astork%40crane@host/project/":         "git printed: at https://[remote.origin.url]@host/project/",
+		"at https://u:heron":                                       "git printed: at https://[remote.origin.url]",
+		"stork@crane@host/project/":                                "git printed: [remote.origin.url]@host/project/",
+		"at https://heath\nplover@host/project/":                   "git printed: at https://[remote.origin.url]@host/project/",
+		"at https://git@host/project/":                             "git printed: at https://git@host/project/",
+		"for heron, stork, crane, https://u:heron/stork":           "git printed: for [remote.origin.url], [remote.origin.url], [remote.origin.url], https://[remote.origin.url]/[remote.origin.url]",
+		"for u:finch, robin, u:raven, egret":                       "git printed: for [url.insteadof], [url.insteadof], [url.insteadof], [url.insteadof]",
+		"for u:quail, pipit, u:snipe, linnet":                      "git printed: for [url.pushinsteadof], [url.pushinsteadof], [url.pushinsteadof], [url.pushinsteadof]",
 		"true version 2":                                           "git printed: true version 2",
 		"\x1b[31mred\x1b[0m\a\u009b":                               "git printed: red",
 		"":                                                         "git stopped without saying why",
@@ -618,6 +695,77 @@ func TestExplain(t *testing.T) {
 	got := explain(fmt.Errorf("git: %w\nbad port swordfish", git.ErrStillRunning), secretsIn(settings))
 	if !errors.Is(got, git.ErrStillRunning) || !strings.HasSuffix(got.Error(), "bad port [core.sshcommand]") {
 		t.Errorf("explain = %v, want git.ErrStillRunning and no secret", got)
+	}
+}
+
+// An address can hold anything before its last @, and git and its programs name each
+// piece of it in their own way.
+func TestExplainHidesUser(t *testing.T) {
+	t.Parallel()
+
+	const shown = "[remote.origin.url]"
+
+	for _, test := range []struct{ user, printed, want string }{
+		{"heron?x", "host: heron", "host: " + shown},
+		{"u:abcd@heron#x", "host: heron", "host: " + shown},
+		{"u:abcd/heron?stork#x", "at u:abcd/heron?stork", "at u:" + shown + "/" + shown + "?" + shown},
+		{"heron[stork]crane", "heron, stork, crane", shown + ", " + shown + ", " + shown},
+		{`heron\stork`, "heron, stork", shown + ", " + shown},
+		{"u:heron%2fstork", "u:heron: refused, stork", "u:" + shown + ": refused, " + shown},
+		{"u:heron%0astork", "u:heron, stork", shown + ", " + shown},
+		{"u:heron\x01stork", "u:heron?stork", "u:" + shown + "?" + shown},
+		{"u:x\x1bheron", "heron, u:x\x1bheron", shown + ", " + shown},
+		{"u:x/\x1bheron", "host: \x1bheron", "host: " + shown},
+		{"u:x/%1bheron", "host: \x1bheron", "host: " + shown},
+		{"u:x/%1bheron", "host: ?heron", "host: ?" + shown},
+		{"u:x/heron%252fstork", "host: heron%252fstork", "host: " + shown},
+		{"x:a/1@cow@ox", "for cow@ox", "for " + shown},
+		{"u:aaaa%3aheron=stork%2fx", "host: u:aaaa:heron=stork", "host: u:" + shown + ":" + shown},
+		{"u:aaaa#cranecrane:heron&stork/x", "host: u:aaaa#cranecrane:heron&stork", "host: u:" + shown + "#" + shown + "&" + shown},
+		{"u:aaaa#cranecrane%3aheron&stork%2fx", "host: u:aaaa#cranecrane:heron&stork", "host: u:" + shown + "#" + shown + "&" + shown},
+		{"u:ab%3acd/x", "host: ab%3acd", "host: " + shown},
+		{"u:crane;heronstork/x", "host: heronstork", "host: " + shown},
+		{"octocat@x:heron", "heron, octocat", shown + ", " + shown},
+
+		{"octocat", "octocat/project, octocat@host: refused", "octocat/project, " + shown + "@host: refused"},
+		{"me%40example.com", "me@example.com@host: refused, me@example.com", shown + "@host: refused, me@example.com"},
+		{"octocat:heron", "octocat/heron, octocat:heron@host: refused", "octocat/" + shown + ", " + shown + "@host: refused"},
+		{"octocat:heron%25abstork", "octocat:heron%25abstork@host, heron%25abstork", shown + "@host, " + shown},
+		{"octocat:heron%25abstork", "octocat:heron%abstork@host, heron%abstork", shown + "@host, " + shown},
+		{"octocat:heron:stork@crane", "heron, stork, crane", shown + ", " + shown + ", " + shown},
+		{"octocat:", "octocat: refused", "octocat: refused"},
+		{"git", "git@host: refused", "git@host: refused"},
+		{"git:heron", "git@host: heron", "git@host: " + shown},
+	} {
+		hidden := secretsIn([]setting{{name: "remote.origin.url", value: "https://" + test.user + "@host/project"}})
+		if got := explain(&git.CommandError{Stderr: test.printed}, hidden).Error(); got != "git printed: "+test.want {
+			t.Errorf("%q: explain(%q) = %q, want %q", test.user, test.printed, got, test.want)
+		}
+	}
+}
+
+// With an ordinary user name in the address, git's messages stay whole.
+func TestExplainKeepsOrdinaryWords(t *testing.T) {
+	t.Parallel()
+
+	for _, address := range []string{
+		"https://octocat@github.com/octocat/project", "https://user:madeup-pass@github.com/octo/project",
+		"https://token:madeup-pass@github.com/octo/project", "https://host@github.com/octo/project",
+	} {
+		hidden := secretsIn([]setting{{name: "remote.origin.url", value: address}})
+
+		for _, printed := range []string{
+			"fatal: repository 'https://github.com/octocat/project/' not found",
+			"remote: Permission to octocat/project.git denied to octocat.",
+			"remote: Invalid username or password.",
+			"remote: The token has expired. Create a new personal access token.",
+			"fatal: unable to access 'https://github.com/octocat/project/': Could not resolve host: github.com",
+			"Host key verification failed.\nfatal: Could not read from remote repository.",
+		} {
+			if got := explain(&git.CommandError{Stderr: printed}, hidden).Error(); got != "git printed: "+printed {
+				t.Errorf("%s: explain(%q) = %q", address, printed, got)
+			}
+		}
 	}
 }
 

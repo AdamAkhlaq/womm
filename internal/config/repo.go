@@ -62,9 +62,10 @@ func cutScheme(address string) (scheme, rest string) {
 func visible(address string) (text string, ok bool) {
 	scheme, rest := cutScheme(address)
 
-	// A query can hold a token, and a remote helper can be given a whole command.
+	// A query can hold a token, a remote helper can be given a whole command, and of two
+	// addresses each can have a password.
 	if scheme != "" && !schemePattern.MatchString(strings.TrimSuffix(scheme, "://")) ||
-		strings.ContainsAny(address, "?#") || strings.Contains(address, "::") {
+		strings.ContainsAny(address, "?#") || strings.Contains(address, "::") || strings.Count(address, "://") > 1 {
 		return "", false
 	}
 
