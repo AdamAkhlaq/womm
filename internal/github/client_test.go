@@ -456,7 +456,7 @@ func TestSlowAnswer(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, failure := client.try(t.Context(), token, "/user", 20*time.Millisecond)
+	_, _, failure := client.try(t.Context(), token, "/user", 20*time.Millisecond)
 	if failure == nil || !failure.again {
 		t.Fatalf("%v, want that another try can help", failure)
 	}
@@ -797,5 +797,67 @@ func TestBrokenAnswer(t *testing.T) {
 
 	if strings.Contains(err.Error(), hidden) {
 		t.Error("the error holds a part of the answer")
+	}
+}
+
+// The first call for the token can take a minute of its own, for gh.
+func TestSlowToken(t *testing.T) {
+	t.Parallel()
+
+	fault := githubtest.Answer(http.StatusInternalServerError, "")
+
+	for name, test := range map[string]struct {
+		path, answer string
+		ask          func(ctx context.Context, client *Client) error
+	}{
+		"Account": {"/user", octocat, func(ctx context.Context, client *Client) error {
+			_, err := client.Account(ctx)
+
+			return err
+		}},
+		"Repository": {"/repos/octo/app", `{"id": 7, "full_name": "octo/app"}`, func(ctx context.Context, client *Client) error {
+			_, err := client.Repository(ctx, testRepository.Repository)
+
+			return err
+		}},
+		"Status": {"/repos/octo/app/commits/" + testCommit + "/statuses", "[]", func(ctx context.Context, client *Client) error {
+			_, err := client.Status(ctx, testRepository, testCommit)
+
+			return err
+		}},
+		"PullRequests": {"/repos/octo/app/pulls", "[]", func(ctx context.Context, client *Client) error {
+			_, _, err := client.PullRequests(ctx, testRepository, testCommit)
+
+			return err
+		}},
+	} {
+		for _, faults := range []int{0, 5} {
+			t.Run(fmt.Sprintf("%s after %d faults", name, faults), func(t *testing.T) {
+				t.Parallel()
+
+				server := githubtest.New(t)
+				server.Handle(http.MethodGet, test.path, append(slices.Repeat([]http.HandlerFunc{fault}, faults), githubtest.Answer(http.StatusOK, test.answer))...)
+
+				client, fake := testClient(t, server.Address)
+				read := client.login.read
+				client.login.read = func(ctx context.Context) (Token, error) {
+					fake.wait(ctx, 61*time.Second)
+
+					return read(ctx)
+				}
+
+				if err := test.ask(t.Context(), client); err != nil {
+					t.Error(err)
+				}
+
+				if requests := len(server.Requests()); requests != faults+1 {
+					t.Errorf("%d requests, want %d", requests, faults+1)
+				}
+
+				if want := append(seconds(61), seconds(1, 2, 4, 8, 16)[:faults]...); !slices.Equal(fake.waits, want) {
+					t.Errorf("waited %v, want %v", fake.waits, want)
+				}
+			})
+		}
 	}
 }
