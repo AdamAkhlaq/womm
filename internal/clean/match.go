@@ -24,10 +24,10 @@ type place struct {
 type search struct {
 	text        text
 	steps, most int
-	// next holds where a secret may go on after the line break at lineBreak, which
-	// is the last one that was looked at.
-	lineBreak int
-	next      []int
+	// next holds where a secret may go on after the blanks from first to last, which
+	// are the last that were looked at. The line break counts as one.
+	first, last int
+	next        []int
 }
 
 // Limits on the steps of a search. An ordinary log takes a few for a character.
@@ -37,7 +37,7 @@ const (
 )
 
 func newSearch(output text) *search {
-	return &search{text: output, most: leastSteps + stepsByCharacter*len(output), lineBreak: -1}
+	return &search{text: output, most: leastSteps + stepsByCharacter*len(output)}
 }
 
 // gaveUp reports whether the search took too long, so that secrets may be left.
@@ -160,12 +160,6 @@ func (s *search) skip(at place, want []rune) []place {
 // skips returns where a secret may go on after the text at i.
 func (s *search) skips(i int) []int {
 	switch char := s.text[i]; {
-	case char == '\n':
-		if s.lineBreak != i {
-			s.lineBreak, s.next = i, s.afterLineBreak(i)
-		}
-
-		return s.next
 	case invisible(char):
 		end := s.text.sequenceEnd(i)
 		ends := make([]int, 0, end-i)
@@ -175,29 +169,53 @@ func (s *search) skips(i int) []int {
 		}
 
 		return ends
-	// A terminal writes over this character.
-	case i+1 < len(s.text) && s.text[i+1] == '\b':
+	// A terminal writes over this character, or over the one before it with this
+	// blank. A spinner does so again and again, and is not skipped as a whole.
+	case char != '\n' && i+1 < len(s.text) && s.text[i+1] == '\b' && (i == 0 || s.text[i-1] != '\b' || isBlank(char)):
 		return []int{i + 2}
+	// A line may have blanks at its end. The first of them stands for all.
+	case char == '\n', isBlank(char) && i > 0 && s.text[i-1] != '\n' && !isBlank(s.text[i-1]):
+		if i < s.first || i >= s.last {
+			s.next = s.afterLine(i)
+		}
+
+		return s.next
 	default:
 		return nil
 	}
 }
 
-// afterLineBreak returns where a secret may go on after the line break at i,
-// because a long line may be wrapped. That is after an indent, which may have
-// escape sequences in it, and also after each carriage return on the next line,
-// since what is before that is written over. If the next line is empty, this was
-// the end of a paragraph.
-func (s *search) afterLineBreak(i int) []int {
+// afterLine returns where a secret may go on if the line ends at i, apart from
+// blanks and escape sequences, because a long line may be wrapped. That is after
+// the indent of the next line, and also after each carriage return on it, since
+// what is before that is written over. If nothing is on the next line, this was the
+// end of a paragraph.
+func (s *search) afterLine(i int) []int {
+	s.first = i
+	for i < len(s.text) && (isBlank(s.text[i]) || invisible(s.text[i])) {
+		i = s.text.sequenceEnd(i)
+	}
+
+	s.last = i
+	s.steps += s.last - s.first
+
+	if i == len(s.text) || s.text[i] != '\n' {
+		return nil
+	}
+
+	s.last++
+
 	var ends []int
 
-	start := i + 1
+	for i++; i < len(s.text) && s.text[i] != '\n'; {
+		blank := i
 
-	for i = start; i < len(s.text) && s.text[i] != '\n'; {
 		for i < len(s.text) && (isBlank(s.text[i]) || invisible(s.text[i])) {
 			// A blank ends after itself.
 			for end := s.text.sequenceEnd(i); i < end; i++ {
-				if !invisible(s.text[i]) {
+				if isBlank(s.text[i]) {
+					blank = i
+				} else if !invisible(s.text[i]) {
 					ends = append(ends, i)
 				}
 			}
@@ -205,6 +223,9 @@ func (s *search) afterLineBreak(i int) []int {
 
 		if i < len(s.text) && s.text[i] != '\n' {
 			ends = append(ends, i)
+		} else if isBlank(s.text[blank]) {
+			// The secret may have a blank here.
+			ends = append(ends, blank)
 		}
 
 		for i < len(s.text) && s.text[i] != '\n' && s.text[i] != '\r' {
@@ -212,7 +233,7 @@ func (s *search) afterLineBreak(i int) []int {
 		}
 	}
 
-	s.steps += i - start
+	s.steps += i - s.last
 
 	return ends
 }

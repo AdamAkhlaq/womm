@@ -26,6 +26,9 @@ func cleaned(t *testing.T, variables map[string]string, output string) string {
 func TestCleanRemovesSecrets(t *testing.T) {
 	t.Parallel()
 
+	// This is the spinner of pip.
+	const spinner = "-\b \b\\\b \b|\b \b/\b \b"
+
 	const lines = "first line 1\nsecond line\nthird"
 
 	for name, test := range map[string]struct{ value, output, want string }{
@@ -67,6 +70,20 @@ func TestCleanRemovesSecrets(t *testing.T) {
 		"moved over a blank":                   {"correct horse", "correct\x1b[1Chorse", "[KEY]"},
 		"blank at the end":                     {"hunter2 ", "hunter2\nx", "hunter2\nx"},
 		"typed wrong":                          {value, "hunter2x\b-Zq9x", "[KEY]"},
+		"typed wrong and erased":               {value, "hunter2x\b \b-Zq9x", "[KEY]"},
+		"blank at the end of a line":           {value, "hunter2 \n-Zq9x", "[KEY]"},
+		"padded on both sides":                 {"hunter2-Zq9xAbCdEf0123456789xyz", "  hunter2-Zq9xAbCdEf01  \n  23456789xyz           \n", "  [KEY]           \n"},
+		"blanks before a Windows line break":   {value, "hunter2 \t\r\n  -Zq9x", "[KEY]"},
+		"coloured blanks at the end":           {value, "hunter2\x1b[0m \x1b[44m \x1b[K\n-Zq9x", "[KEY]"},
+		"blanks at the end of the output":      {value, "hunter2  ", "hunter2  "},
+		"wrapped at a blank, then padded":      {"correct horse", "correct   \n horse", "[KEY]"},
+		"blank, then an empty line":            {value, "hunter2 \n\n-Zq9x", "hunter2 \n\n-Zq9x"},
+		"blank on its own line":                {"correct horse", "correct\nxx\r \x1b[0m\n  horse", "[KEY]"},
+		"several blanks on their own line":     {"correct horse", "correct\n  \nhorse", "[KEY]"},
+		"empty line in a value of two lines":   {"abcdefg\nhijk", "abcdefg\n\n hijk", "[KEY]"},
+		"backspaces after a line break":        {value, "\x1b[hunter2\n\b\b  -Zq9x", "[KEY]"},
+		"line of coloured blanks":              {value, "hunter2\n\x1b[44m  \x1b[0m\n-Zq9x", "hunter2\n  \n-Zq9x"},
+		"spinner":                              {"----------", "a " + strings.Repeat(spinner, 40), "a " + strings.Repeat(`- \ | / `, 40)},
 		"bold by typing twice":                 {value, "h\bhu\bun\bnt\bte\ber\br2\b2-\b-Z\bZq\bq9\b9x\bx!", "[KEY]x!"},
 		"empty line inside":                    {value, "hunter2\n \n-Zq9x", "hunter2\n \n-Zq9x"},
 		"lines":                                {lines, "a " + lines + " b", "a [KEY] b"},
@@ -175,13 +192,20 @@ func manySecrets() Private {
 func TestStepsOfAnOrdinaryLog(t *testing.T) {
 	t.Parallel()
 
-	cleaner, _ := New(manySecrets())
+	private := manySecrets()
+	private.Variables["PEM"] = "-----BEGIN PRIVATE KEY-----"
+	private.Variables["RULE"] = "----------"
+	cleaner, _ := New(private)
 
 	for name, line := range map[string]string{
-		"colours": "\x1b[32m✓\x1b[0m \x1b[2mcompiling the package in production... done\x1b[22m (12 ms)\n",
-		"rules":   strings.Repeat("-", 80) + "\r\n\r\n",
-		"path":    "    at Object.<anonymous> (/home/user/project/node_modules/parser/lib/index.js:10:5)\n",
-		"spinner": "\r\x1b[K\x1b[36m|\x1b[39m pulling",
+		"colours":                 "\x1b[32m✓\x1b[0m \x1b[2mcompiling the package in production... done\x1b[22m (12 ms)\n",
+		"rules":                   strings.Repeat("-", 80) + "\r\n\r\n",
+		"path":                    "    at Object.<anonymous> (/home/user/project/node_modules/parser/lib/index.js:10:5)\n",
+		"spinner of pip":          strings.Repeat("-\b \b\\\b \b|\b \b/\b \b", 20),
+		"coloured box":            "a map\n" + strings.Repeat("\x1b[44m"+strings.Repeat(" ", 60)+"\x1b[0m\n", 5),
+		"coloured bar":            "a map " + strings.Repeat("\x1b[42m \x1b[43m ", 100) + "\x1b[0m\n",
+		"coloured bar, then text": "a map " + strings.Repeat("\x1b[42m \x1b[43m ", 100) + "\x1b[0m 100%\n",
+		"spinner":                 "\r\x1b[K\x1b[36m|\x1b[39m pulling",
 	} {
 		search := newSearch(text(strings.Repeat(line, 200)))
 		search.regions(cleaner)
@@ -207,7 +231,8 @@ func TestStepsAreCounted(t *testing.T) {
 		"plain":              {value, len(value) + len(value)},
 		"many skips":         {"h" + strings.Repeat("\x00", 100), 101 + 1 + 100*(1+10+1) + 1},
 		"a long skip":        {"h\x1b]" + strings.Repeat("a", 100), 103 + 1 + (1 + 10 + 102) + 102},
-		"an indent":          {"h\n" + blanks + "x", 103 + 1 + 101 + (1 + 10 + 101) + 101},
+		"an indent":          {"h\n" + blanks + "x", 103 + 1 + 101 + (1 + 10 + 1) + 1},
+		"blanks at the end":  {"h" + blanks + "\nxy", 104 + 1 + 100 + 2 + (1 + 10 + 1) + 1},
 		"a line without end": {"h\n" + strings.Repeat("a", 100), 102 + 1 + 100 + (1 + 10 + 1) + 1},
 	} {
 		search := newSearch(text(test.output))
@@ -223,7 +248,7 @@ func TestStepsAreCounted(t *testing.T) {
 	search := newSearch(text("h\n" + blanks + "x"))
 	search.regions(two)
 
-	if want := 103 + 101 + 2*(1+(1+10+101)+101); search.steps != want {
+	if want := 103 + 101 + 2*(1+(1+10+1)+1); search.steps != want {
 		t.Errorf("two secrets took %d steps, want %d", search.steps, want)
 	}
 
@@ -320,7 +345,7 @@ func TestNoSecretIsEverLeft(t *testing.T) {
 	characters := strings.Split(`abcdefXYZ0123456789-_=+/\"'<>&%$#@!~.:;,mK[] é€`, "")
 	noise := []string{
 		"\x1b[31m", "\x1b[0m", "\x1b(B", "\x00", "\u202e", "\x1b]0;t\x07", "\r", "x\b",
-		"\n  ", "\r\n\t", "\n\x1b[2m    ", "\x1b[K\r\n\x1b[2K", "\nxxx\r", "\n 10%\r 20%\r", "\n  \x1b[1;2\x1b[m  ",
+		"\n  ", "\r\n\t", "\n\x1b[2m    ", "\x1b[K\r\n\x1b[2K", "\nxxx\r", "\n 10%\r 20%\r", "  \n", " \x1b[0m \t\r\n ", "x\b \b", "\n  \x1b[1;2\x1b[m  ",
 	}
 	broken := []string{"", "", "\x1b", "\x1b[", "\x1b[1;2", "\x1b]0;", "\x1b(", "\u009b3", "\u202e", "\r"}
 
