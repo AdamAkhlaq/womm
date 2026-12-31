@@ -250,13 +250,18 @@ func TestFilesThatAreNotKnown(t *testing.T) {
 	}
 
 	// A list that is too long by one byte is left out, and the parts are kept.
-	long := sight(t, input(file1("a", "1"), file1("b", "1")))
+	from := input()
+	for i := range 50 {
+		from.Files = append(from.Files, file1(fmt.Sprint(i), "1"))
+	}
+
+	long := sight(t, from)
 	must(t, store.Save(unit, long))
-	store.limit = len(readFile(t, store.path(unit)))
+	store.limit = len(readFile(t, store.listPath(long.Parts.Files)))
 
 	for _, short := range []int{0, 1} {
 		store.limit -= short
-		must(t, store.Save(unit, long))
+		must(t, os.Remove(store.listPath(long.Parts.Files)), store.Save(unit, long))
 
 		if found := store.Compare(unit, &now, fingerprint.Files{}); found.Unknown != "" || !slices.Equal(found.Parts, []Part{Files}) || (found.Files == nil) != (short > 0) {
 			t.Errorf("Compare = %+v after a list that is too long by %d", found, short)
@@ -325,7 +330,7 @@ func TestNothingIsKnown(t *testing.T) {
 	whole := readFile(t, path)
 
 	store.limit = 1 << 16
-	content := string(whole[len(seal(nil)):])
+	content := string(whole[len(sealOf(recordFormat, nil)):])
 	copied := func(text []byte) func() error { return func() error { return writeFile(path, text) } }
 
 	for name, test := range map[string]struct {
@@ -333,14 +338,13 @@ func TestNothingIsKnown(t *testing.T) {
 		why string
 	}{
 		"empty":          {copied(nil), "damaged or comes from another version"},
-		"another format": {copied([]byte(strings.Replace(string(whole), "seen 1", "seen 2", 1))), "damaged or comes from another version"},
-		"only a format":  {copied([]byte(format)), "it is damaged"},
+		"another format": {copied([]byte(strings.Replace(string(whole), "seen 2", "seen 3", 1))), "damaged or comes from another version"},
+		"only a format":  {copied([]byte(recordFormat)), "it is damaged"},
 		"cut short":      {copied(whole[:len(whole)-1]), "it is damaged"},
 		"longer":         {copied(append(slices.Clone(whole), '\n')), "it is damaged"},
 		"one other byte": {copied([]byte(strings.Replace(string(whole), "0.1.0", "0.1.1", 1))), "it is damaged"},
-		"no JSON":        {copied(seal([]byte(content[1:]))), "it is damaged"},
-		"another check":  {copied(seal([]byte(strings.Replace(content, unit, "lint", 1)))), "it belongs to another check"},
-		"bad path":       {copied(seal([]byte(strings.Replace(content, `"Path":"a"`, `"Path":"\\"`, 1)))), "it is damaged"},
+		"no JSON":        {copied(seal(recordFormat, []byte(content[1:]))), "it is damaged"},
+		"another check":  {copied(seal(recordFormat, []byte(strings.Replace(content, unit, "lint", 1)))), "it belongs to another check"},
 		"too large":      {copied(append(slices.Clone(whole), make([]byte, 1<<16)...)), "it is too large"},
 		"folder":         {func() error { return os.Mkdir(path, 0o700) }, "it is not a file"},
 		"pipe":           {func() error { return syscall.Mkfifo(path, 0o600) }, "it is not a file"},
@@ -488,7 +492,7 @@ func TestItCannotDecideReuse(t *testing.T) {
 	place := filepath.Join(folder, of.String(), "pass")
 	must(t, os.MkdirAll(filepath.Dir(place), 0o700))
 
-	for name, planted := range map[string][]byte{"none": nil, "record": text, "its content": text[len(seal(nil)):]} {
+	for name, planted := range map[string][]byte{"none": nil, "record": text, "its content": text[len(sealOf(recordFormat, nil)):]} {
 		if planted != nil {
 			must(t, os.WriteFile(place, planted, 0o600))
 		}
@@ -532,7 +536,7 @@ func TestNoFileIsLeft(t *testing.T) {
 	must(t, store.Save(unit, sight(t, input())))
 
 	must(t, filepath.WalkDir(filepath.Dir(store.folder), func(path string, entry fs.DirEntry, err error) error {
-		if err == nil && !entry.IsDir() && path != store.path(unit) {
+		if err == nil && !entry.IsDir() && path != store.path(unit) && path != store.listPath(partsFor(t, input()).Files) {
 			t.Errorf("%q was left", path)
 		}
 

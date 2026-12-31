@@ -22,11 +22,14 @@ import (
 )
 
 const (
-	// maxRecord bounds the memory that a record takes. A list of 50,000 files has about 10 MB.
+	// maxRecord bounds the memory that a record or a list takes. A list of 50,000 files has
+	// about 10 MB.
 	maxRecord = 32 << 20
 
 	// maxPaths is how many paths of a kind a Difference names.
 	maxPaths = 10
+
+	folderMode = 0o700
 )
 
 // Sight is what a run saw of a check, whatever came of it.
@@ -87,9 +90,18 @@ type Paths struct {
 // Store has the records of one project, which all its worktrees share.
 type Store struct {
 	folder string
-	write  func(path string, content []byte) error
-	// limit is maxRecord, and less in tests.
+	// lists is the folder of the lists of files. Checks that see the same files share one.
+	lists string
+	write func(path string, content []byte) error
+
+	// The rest is replaced in tests.
+
+	// limit is maxRecord.
 	limit int
+	// pause is called between two tries to lock the lists.
+	pause func()
+	// reached is called at each point where a test does what another womm could do.
+	reached func(point string)
 }
 
 // New makes the folder for the records if it is missing.
@@ -99,24 +111,79 @@ func New(files *storage.Storage) (*Store, error) {
 		return nil, err
 	}
 
-	return &Store{folder: folder, write: files.WriteFile, limit: maxRecord}, nil
+	return &Store{folder: folder, lists: folder + "-files", write: files.WriteFile, limit: maxRecord, pause: pause, reached: func(string) {}}, nil
 }
 
 // Save replaces what the check's record says. The caller holds the lock of the working
 // folder, as for every use of storage.WriteFile. After an error womm may explain less or
 // compare with an earlier run, so it is only worth a warning.
+//
+// The list of the files is only written if it is not there yet.
 func (s *Store) Save(check string, sight *Sight) error {
-	text, err := encode(check, sight, s.limit)
-	if err != nil {
-		return fmt.Errorf("womm could not note what the check %q saw: %w. This is a fault in womm, so please report it at https://github.com/AdamAkhlaq/womm/issues", check, err)
+	if sight.Parts.Files.IsZero() {
+		return cannotNote(check, errors.New("there is no fingerprint of its files"))
 	}
 
-	return s.write(s.path(check), text)
+	old, err := s.save(check, sight)
+	if old == nil || old.Parts.Files != sight.Parts.Files {
+		s.removeLists()
+	}
+
+	return err
+}
+
+func cannotNote(check string, err error) error {
+	return fmt.Errorf("womm could not note what the check %q saw: %w. This is a fault in womm, so please report it at https://github.com/AdamAkhlaq/womm/issues", check, err)
+}
+
+// save returns the record that was there before, or nil if there was none to use.
+func (s *Store) save(check string, sight *Sight) (old *record, err error) {
+	if err = os.MkdirAll(s.lists, folderMode); err != nil {
+		return nil, s.cannotUse(err)
+	}
+
+	folder, err := s.lock(syscall.LOCK_SH, tries)
+	if err != nil {
+		return nil, s.cannotUse(err)
+	}
+	defer unlock(folder)
+
+	listed, err := s.saveList(sight.Parts.Files, sight.Files)
+	if err != nil {
+		return nil, err
+	}
+
+	s.reached("list saved")
+
+	text, err := encode(check, sight, listed)
+	if err != nil {
+		return nil, cannotNote(check, err)
+	}
+
+	if before, readErr := read(s.path(check), s.limit); readErr == nil {
+		old, _ = decode(before)
+	}
+
+	return old, s.write(s.path(check), text)
+}
+
+func (s *Store) cannotUse(err error) error {
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		return fmt.Errorf("another womm has kept the folder %q locked for about a second. If one was stopped with Ctrl-Z, let it go on or end it", s.lists)
+	}
+
+	return fmt.Errorf("womm cannot use its folder %q: %w. Make sure that it is a folder and not a link and that you may read and write there, or remove it, and womm makes it again", s.lists, err)
 }
 
 // Compare says what changed between the most recent run and what the check sees now. The
 // lists of files are not changed.
 func (s *Store) Compare(check string, parts *fingerprint.Check, files fingerprint.Files) Difference {
+	// Without the lock the list may be removed after the record was read. Then nothing is
+	// known, so an error does not matter.
+	if folder, err := s.lock(syscall.LOCK_SH, tries); err == nil {
+		defer unlock(folder)
+	}
+
 	text, err := read(s.path(check), s.limit)
 	if errors.Is(err, fs.ErrNotExist) {
 		return Difference{Unknown: "womm has not seen a check with this name before"}
@@ -124,12 +191,18 @@ func (s *Store) Compare(check string, parts *fingerprint.Check, files fingerprin
 
 	var before *record
 	if err == nil {
-		before, err = decode(text, check)
+		before, err = decode(text)
+	}
+
+	if err == nil && string(before.Check) != check {
+		err = errors.New("it belongs to another check")
 	}
 
 	if err != nil {
-		return Difference{Unknown: fmt.Sprintf("what womm noted at the last run cannot be used: %v", err)}
+		return cannotTell(err)
 	}
+
+	s.reached("record read")
 
 	changed := changedParts(&before.Parts, parts)
 	if len(changed) == len(partsOf(parts)) {
@@ -137,11 +210,20 @@ func (s *Store) Compare(check string, parts *fingerprint.Check, files fingerprin
 	}
 
 	found := Difference{At: before.At, Womm: before.Womm, Parts: changed}
-	if slices.Contains(changed, Files) && before.Files != nil && files != nil {
-		found.Files = changedFiles(before.Files, files)
+	if slices.Contains(changed, Files) && before.Listed && files != nil {
+		list, err := s.readList(before.Parts.Files)
+		if err != nil {
+			return cannotTell(err)
+		}
+
+		found.Files = changedFiles(list, files)
 	}
 
 	return found
+}
+
+func cannotTell(err error) Difference {
+	return Difference{Unknown: fmt.Sprintf("what womm noted at the last run cannot be used: %v", err)}
 }
 
 type namedPart struct {
@@ -174,12 +256,12 @@ func changedParts(before, now *fingerprint.Check) []Part {
 	return changed
 }
 
-func changedFiles(before []file, now fingerprint.Files) *FileChanges {
+func changedFiles(before, now fingerprint.Files) *FileChanges {
 	var added, removed, changed []string
 
-	old := make(map[string]file, len(before))
+	old := make(map[string]fingerprint.File, len(before))
 	for _, was := range before {
-		old[string(was.Path)] = was
+		old[was.Path] = was
 	}
 
 	for _, is := range now {
@@ -189,7 +271,7 @@ func changedFiles(before []file, now fingerprint.Files) *FileChanges {
 		switch {
 		case !found:
 			added = append(added, is.Path)
-		case was != file{Path: was.Path, Mode: is.Mode, Kind: is.Kind, Hash: is.Hash, Written: is.Written}:
+		case was != is:
 			changed = append(changed, is.Path)
 		}
 	}
@@ -234,7 +316,7 @@ func read(path string, limit int) ([]byte, error) {
 
 	text, err := io.ReadAll(io.LimitReader(opened, int64(limit)+1))
 	if err == nil && len(text) > limit {
-		err = errors.New("it is too large")
+		err = errTooLarge
 	}
 
 	return text, err
