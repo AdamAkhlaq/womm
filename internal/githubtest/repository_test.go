@@ -250,3 +250,60 @@ func TestPostStatus(t *testing.T) {
 	assert(path, `{"state": "success", "context": "b"}`, "gone")
 	assert(path, `{"state": "success", "context": "b"}`, `201 {"id":1003,`)
 }
+
+func TestComments(t *testing.T) {
+	t.Parallel()
+
+	server := New(t)
+	server.SetAccount(User{"octocat", 1})
+	server.AddRepository(7, "octo/app")
+	server.AddPullRequests(7, PullRequest{Number: 3})
+	server.AddComments(7, 3, Comment{Body: "a"}, Comment{ID: 5, Body: "b", User: &User{"other", 2}}, Comment{Body: "c"})
+
+	assert := func(method, path, body, want string) {
+		t.Helper()
+
+		request, err := http.NewRequestWithContext(t.Context(), method, server.Address+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		answer, err := io.ReadAll(response.Body)
+		_ = response.Body.Close()
+
+		if got := response.Status[:4] + string(answer); err != nil || !strings.Contains(got, want) {
+			t.Errorf("%s %s with %.200s: %s, %v, want %s", method, path, body, got, err, want)
+		}
+	}
+
+	const (
+		list = "/repos/octo/app/issues/3/comments"
+		one  = "/repos/octo/app/issues/comments/"
+	)
+
+	assert(http.MethodGet, list, "", `200 [{"id":1,"body":"a","user":null},{"id":5,"body":"b","user":{"login":"other","id":2}},{"id":6,"body":"c","user":null}]`)
+	assert(http.MethodGet, list+"?per_page=1&page=3", "", `200 [{"id":6,`)
+	assert(http.MethodGet, "/repos/octo/app/issues/4/comments", "", "404 ")
+	assert(http.MethodPost, "/repos/octo/app/issues/4/comments", `{"body": "d"}`, "404 ")
+	assert(http.MethodPost, list, `{"body": ""}`, "this is no comment")
+	assert(http.MethodPost, list, `{"body": "d", "user": 1}`, "this is no comment")
+	assert(http.MethodPost, list, `{"body": "`+strings.Repeat("é", 65537)+`"}`, "too long")
+	assert(http.MethodPost, list, `{"body": "d"}`, `201 {"id":7,"body":"d","user":{"login":"octocat","id":1}}`)
+	assert(http.MethodPatch, one+"5", `{"body": "e"}`, `200 {"id":5,"body":"e","user":{"login":"other","id":2}}`)
+	assert(http.MethodPatch, one+"4", `{"body": "e"}`, "404 ")
+	assert(http.MethodPost, one+"5", `{"body": "e"}`, "404 ")
+	assert(http.MethodPatch, list, `{"body": "e"}`, "404 ")
+
+	if got := server.Comments(7, 3); len(got) != 4 || got[1].Body != "e" {
+		t.Errorf("%+v", got)
+	}
+
+	server.DeleteComments(7, 3)
+	assert(http.MethodPatch, one+"5", `{"body": "e"}`, "404 ")
+	assert(http.MethodGet, list, "", "200 []")
+}

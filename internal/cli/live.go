@@ -61,7 +61,7 @@ type liveLine struct {
 // another job has that. The caller calls end once nothing is drawn any more.
 func newScreen(process *Process, text io.Writer, script bool) (made *screen, end func()) {
 	made = &screen{to: text}
-	name, live := terminalName(process.Environ), process.Live
+	name, live := lastValue(process.Environ, "TERM"), process.Live
 
 	// The text of a run for a script goes elsewhere, and size asks about standard output.
 	if script || live == nil || name == "" || name == "dumb" {
@@ -89,19 +89,6 @@ func (s *screen) ticks() (ticks <-chan time.Time, end func()) {
 	}
 
 	return s.live.Ticks(redrawEvery)
-}
-
-// terminalName returns TERM, of which the last one counts.
-func terminalName(environ []string) string {
-	name := ""
-
-	for _, variable := range environ {
-		if value, found := strings.CutPrefix(variable, "TERM="); found {
-			name = value
-		}
-	}
-
-	return name
 }
 
 // begin shows that a command is running, in the place of what was shown of it before. If

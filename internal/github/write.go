@@ -26,9 +26,14 @@ type write struct {
 	// look is asked before every other try, and its error ends the write. It may go on
 	// until a time.
 	look func(ctx context.Context, end time.Time) error
+	// end is when it does not begin another try, or zero for a minute after the first.
+	end time.Time
+	// onceMore ends it with the first try after a lost answer, because each of them can
+	// leave something behind.
+	onceMore bool
 }
 
-// write sends a request that writes, for up to a minute, and returns no error only with
+// write sends a request that writes, until its end, and returns no error only with
 // an answer that is a proof. An error is an *APIError unless there is no token, the
 // context ended, or before or look said no, and also an ErrMaybeDone if GitHub may have
 // done it.
@@ -44,10 +49,7 @@ func (c *Client) write(ctx context.Context, what *write) error {
 	}
 
 	request := call{method: what.method, path: what.path, body: body, status: what.status}
-
-	var end time.Time
-
-	lost := false
+	end, lost := what.end, false
 
 	// Once an answer was lost, no error is sure any more: GitHub can be late to list what
 	// it has carried out.
@@ -83,10 +85,11 @@ func (c *Client) write(ctx context.Context, what *write) error {
 			failure = &APIError{Reason: BadAnswer, Status: what.status, detail: "the answer does not say that it was done"}
 		}
 
+		last := lost && what.onceMore
 		lost = lost || failure.again && failure.Reason == Unreachable || failure.Status/100 == http.StatusOK/100
 
 		next := max(pause, failure.Until.Sub(c.now()))
-		if !failure.again || !c.now().Add(next).Before(end) {
+		if last || !failure.again || !c.now().Add(next).Before(end) {
 			return fail(failure)
 		}
 
