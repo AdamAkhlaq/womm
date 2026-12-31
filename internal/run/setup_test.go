@@ -105,6 +105,7 @@ func someSources() *sources {
 			Setup:    &config.Setup{Run: "npm ci", Files: []string{"*.lock"}, Cache: []string{"node_modules"}},
 			Env:      config.Env{Set: map[string]string{"CI": "1"}, Inherit: []string{"REGION", "MIRROR"}, InheritUntracked: []string{"SEEN"}},
 			Checks:   []config.Check{{Name: "unit", Run: "npm test"}},
+			Copy:     []string{".env"},
 		},
 		tree:     tree(),
 		versions: []engine.Result{{Output: strings.Repeat("a", 64)}, {Output: strings.Repeat("b", 64)}},

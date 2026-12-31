@@ -154,6 +154,12 @@ func (f *fingerprinter) ofCheck(ctx context.Context, check *config.Check, common
 		return engine.NotFingerprinted(err)
 	}
 
+	// The commit is only text to OfCheck. Its files are from the same repository, and so
+	// their hashes are of one kind.
+	if commit := input.Definition.Commit; check.UsesGit && len(input.Files) > 0 && len(commit) != len(input.Files[0].Hash) {
+		return engine.NotFingerprinted(fmt.Errorf("the commit %q and the files of the check have hashes of two kinds. This is a fault in womm, so please report it at https://github.com/AdamAkhlaq/womm/issues", commit))
+	}
+
 	made, err := fingerprint.OfCheck(&input)
 	if err != nil {
 		return engine.NotFingerprinted(err)
