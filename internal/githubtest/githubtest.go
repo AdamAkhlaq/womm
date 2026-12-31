@@ -4,6 +4,7 @@
 package githubtest
 
 import (
+	"bytes"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -31,6 +32,7 @@ type Server struct {
 	repositories []repository
 	lastID       int64
 	ignoreState  bool
+	account      *User
 }
 
 // New starts a server that knows no path yet. It stops when the test ends.
@@ -70,6 +72,7 @@ func (s *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		panic(http.ErrAbortHandler)
 	}
 
+	request.Body = io.NopCloser(bytes.NewReader(body))
 	s.next(request, string(body))(writer, request)
 }
 
@@ -84,7 +87,7 @@ func (s *Server) next(request *http.Request, body string) http.HandlerFunc {
 
 	switch len(answers) {
 	case 0:
-		return s.known(request.Method, request.URL)
+		return s.known(request.Method, request.URL, body)
 	case 1:
 	default:
 		s.answers[key] = answers[1:]
@@ -104,6 +107,29 @@ func Answer(status int, body string, header ...string) http.HandlerFunc {
 		writer.WriteHeader(status)
 		_, _ = io.WriteString(writer, body)
 	}
+}
+
+// Known answers as the server does by itself. It is for a test that has other plans for
+// only some of the requests with a method and path.
+func (s *Server) Known(writer http.ResponseWriter, request *http.Request) {
+	s.carryOut(request)(writer, request)
+}
+
+// Lost carries a request out and then gives another answer, such as Gone.
+func (s *Server) Lost(answer http.HandlerFunc) http.HandlerFunc {
+	return func(writer http.ResponseWriter, request *http.Request) {
+		s.carryOut(request)
+		answer(writer, request)
+	}
+}
+
+func (s *Server) carryOut(request *http.Request) http.HandlerFunc {
+	body, _ := io.ReadAll(request.Body) // It is in memory.
+
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	return s.known(request.Method, request.URL, string(body))
 }
 
 // Gone ends the connection without an answer.

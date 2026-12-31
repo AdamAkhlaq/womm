@@ -2,7 +2,7 @@
 
 31 December 2026
 
-These choices add to sections 9 and 14 of the [build plan](../plan.md). None of them changes a decision in it. They describe the part of `internal/github` that sends requests to the GitHub API, and `internal/githubtest`, the stand-in for GitHub in tests. Which repository and which token are used is in the note on [the repository and the token](2026-12-31-github-repository-and-token.md). So far the client only reads: the account, [the repository](2026-12-31-repository-on-github.md), [the womm status of a commit](2026-12-31-womm-status-of-a-commit.md), and [its open pull requests](2026-12-31-pull-requests-of-a-commit.md). Nothing calls it yet.
+These choices add to sections 9 and 14 of the [build plan](../plan.md). None of them changes a decision in it. They describe the part of `internal/github` that sends requests to the GitHub API, and `internal/githubtest`, the stand-in for GitHub in tests. Which repository and which token are used is in the note on [the repository and the token](2026-12-31-github-repository-and-token.md). The client reads the account, [the repository](2026-12-31-repository-on-github.md), [the womm status of a commit](2026-12-31-womm-status-of-a-commit.md), and [its open pull requests](2026-12-31-pull-requests-of-a-commit.md). It writes [a status](2026-12-31-posting-a-status.md). Nothing calls it yet.
 
 Everything here was tried against the stand-in. How GitHub answers is taken from its documentation as we know it. The first request to the real GitHub is part of milestone 4's proof.
 
@@ -19,7 +19,7 @@ Everything here was tried against the stand-in. How GitHub answers is taken from
 - **The token is read for the first request** and not before. Making a client reads nothing and sends nothing.
 - **One request may take 15 seconds,** the answer included.
 - **An answer may have 10 MiB.** A page of pull request comments can be large, and there has to be some limit. A longer one is refused, and womm stops reading there.
-- **Redirects** are followed up to three times, and only to the same scheme, host and port. The token goes nowhere else. GitHub redirects within its API after a repository was renamed. This holds for reading. What a redirect means for a request that writes is decided with the first one that does.
+- **Redirects** are followed up to three times, and only to the same scheme, host and port. The token goes nowhere else. GitHub redirects within its API after a repository was renamed. This holds for reading. A request that writes follows none.
 - **A proxy** from the environment (`HTTPS_PROXY`, `NO_PROXY`) is used as Go does by default.
 - **Only HTTP/1.1.** With `GODEBUG=http2debug=2` in the environment, Go prints every header of HTTP/2 to standard error, the token among them. It has nothing like that for HTTP/1.1.
 - **No connection stays open after its answer.** The checks can run for many minutes between the first request and the next, and a request that writes could then fail on a connection that died meanwhile, without womm knowing whether GitHub carried it out. The price is a new connection, with its TLS handshake, for each request. Whoever adds the tick can measure whether that matters.
@@ -28,7 +28,7 @@ Everything here was tried against the stand-in. How GitHub answers is taken from
 
 The plan has requests "retried for up to a minute on network errors, server errors and rate limits".
 
-- **The minute is counted from the first try,** without the time to get the token. A try does not begin after it, and none may take longer than what is left of it.
+- **The minute is counted from the first try,** without the time to get the token. A try does not begin after it, and none may take longer than what is left of it. A request that writes has [its own rules](2026-12-31-posting-a-status.md).
 - **The waits** are 1, 2, 4, 8 and 16 seconds, or longer if GitHub asks for it.
 - **A rate limit** is status 429, or 403 with `Retry-After`, with `X-RateLimit-Remaining: 0`, or with "rate limit" in the message. womm waits for as long as `Retry-After` or `X-RateLimit-Reset` says, and for a minute if neither does. When that is longer than what is left, womm stops at once and says until when GitHub takes no requests. A time that has passed or is more than a day away is not shown: the text then says "for a while". womm does not try again when it is more than a day away.
 - **What does not get better by waiting** is not tried again: every other refusal, an answer that womm cannot read, a redirect that womm does not follow or cannot read, a certificate that is not trusted, and a proxy address that cannot be read.
@@ -37,7 +37,7 @@ The plan has requests "retried for up to a minute on network errors, server erro
 
 - **`*APIError`** has the reason, the HTTP status, GitHub's message and where the token came from. Its text says what to do.
 - **It never holds the token, a header of the answer, or the password of a proxy.** The message is shown in quotes, with control characters written out, and cut at 200 characters.
-- **A message with a piece of the token is dropped whole.** womm keeps the first 1,000 bytes of GitHub's message, and nothing of it if they hold any four characters in a row of the token, in capitals or not. A token of fewer than four characters counts as one piece. Whether the message speaks of a rate limit is still read from all of it.
+- **A message with a piece of the token is dropped whole.** womm keeps the first 1,000 bytes of GitHub's message, with those from its list of `errors` after it, and nothing of it if they hold any four characters in a row of the token, in capitals or not. A token of fewer than four characters counts as one piece. Whether the message speaks of a rate limit is still read from all of it.
 - **The public prefix of a token is no secret:** `github_pat_`, `ghp_`, `gho_`, `ghu_`, `ghs_` and `ghr_`. A piece that lies wholly within the one that the token begins with does not count, so a message that says which kind of token to use is shown. A piece that reaches one character past the prefix counts.
 - **What this does not find** is the token in another form, such as Base64.
 - **Go's own words for a network error** are shown only for a failed connection and an untrusted certificate, and the latter in quotes, because they can hold text from the certificate. Others can quote a broken answer, or the address of a proxy with its password, so womm uses its own.
@@ -69,5 +69,5 @@ The plan has requests "retried for up to a minute on network errors, server erro
 - **Print errors only through `report`,** and never `APIError.Message` by itself: it is GitHub's text as it came, control characters included.
 - **Say it when `Override` is not empty,** on standard error and before anything is posted.
 - **Print the account and the repository** before posting.
-- **A request that writes** may have been carried out although its answer was lost. Whoever adds one says whether it may be sent again. A comment has to be looked for by its marker first.
+- **A request that writes** may have been carried out although its answer was lost. Whoever adds one says how womm finds that out before it sends it again. A comment has to be looked for by its marker first.
 - **Rate limits and lost connections can take a minute** for each request, and the first request can take another minute for `gh`. `womm doctor` has to say so while it waits, or use a shorter context.
