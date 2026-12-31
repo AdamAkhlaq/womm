@@ -128,7 +128,7 @@ func (s *summary) commands(outcome *run.Outcome) {
 
 	for i := range results {
 		result := &results[i]
-		s.print("  %s %-*s   %s\n", mark(result, i >= len(results)-len(record.After)), width, label(result.Command), describe(result, s.now))
+		s.print("  %s %-*s   %s\n", markOf(result, i >= len(results)-len(record.After)).text(s.inWords), width, label(result.Command), describe(result, s.now))
 	}
 
 	if len(record.Changed) > 0 {
@@ -264,16 +264,16 @@ func countCommands(settings *config.Config) int {
 	return len(settings.Versions) + 1 + len(settings.Before) + len(settings.Checks) + len(settings.After)
 }
 
-func mark(result *engine.Result, after bool) string {
+func markOf(result *engine.Result, after bool) mark {
 	switch {
 	case result.Started.IsZero() && !failed(result) && result.Reused == nil:
-		return "-"
+		return markNone
 	case result.Advisory, after && failed(result):
-		return "~"
+		return markNote
 	case result.State == engine.Passed, result.State == engine.SetupRestored, result.State == engine.Reused:
-		return "✓"
+		return markPassed
 	default:
-		return "✗"
+		return markFailed
 	}
 }
 

@@ -128,7 +128,7 @@ func conduct(ctx context.Context, flags *runFlags, process *Process, text io.Wri
 
 	printing.Go(func() { sayStopping(ctx, stopNow, ended, stderr) })
 
-	summary := &summary{out: &output{to: stdout}, screen: screen, now: time.Now()}
+	summary := &summary{out: &output{to: stdout}, screen: screen, inWords: needsWords(process.Environ), now: time.Now()}
 
 	subject, err := run.Choose(ctx, &run.Options{
 		Dir: process.Dir, Environ: process.Environ, CacheDir: cacheDir, Base: flags.base, WorkInProgress: flags.wip, Only: flags.only,

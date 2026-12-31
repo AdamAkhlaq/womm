@@ -112,7 +112,7 @@ func TestStoppedRun(t *testing.T) {
 		"before":  {stops(true, false, false), "", "womm: stopping: waiting for what is running to end. Press Ctrl-C again to stop it at once.\n" + stopped},
 		"at once": {stops(true, false, true), "", "again to stop it at once.\nwomm: stopping at once. If womm does not end, end it with `kill -9` and its process id. Whatever the checks started may then go on until you stop it. The next run in this folder removes the clean copy once that has ended.\n"},
 		"at the last moment": {
-			stops(false, true, false), "\n  ✓ unit   0s\n\nStopped after 0s, so no result counts\nNot marked: --no-mark was given\n",
+			stops(false, true, false), "\n  ok   unit   0s\n\nStopped after 0s, so no result counts\nNot marked: --no-mark was given\n",
 			"with `requires`, which this development build cannot check. Use a released womm if something in the file is not understood.\n" + stopped,
 		},
 	} {
