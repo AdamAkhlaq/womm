@@ -29,7 +29,7 @@ const (
 	notMarked = "Not marked: --no-mark was given\n"
 	keptUntil = "\nThe next run in this folder removes it\n"
 	// unverified is what the output has for the only check, if the copy changed.
-	unverified = "  unit started\n  unit ended: 0s, " + changed + "\n\n  ✗ unit   0s, " + changed + "\n"
+	unverified = "  unit started\n  unit ended: 0s, " + changed + "\n\n  FAIL unit   0s, " + changed + "\n"
 	changed    = "does not count, because files changed or could not be compared"
 )
 
@@ -111,14 +111,14 @@ func TestRun(t *testing.T) {
 		{
 			"pass", "parallel: 1\nchecks: [{name: unit, run: 'echo \"$WOMM_ROOT\"; cat file'}, {name: review, run: exit 3, advisory: true}]", 0,
 			"  unit started\n  unit ended: 0s\n  review started\n  review ended: advisory, exit 3\n" +
-				"\n  ✓ unit     0s\n  ~ review   advisory, exit 3\n" +
+				"\n  ok   unit     0s\n  note review   advisory, exit 3\n" +
 				"\nLGTM  1 check passed in 0s\nAdvisory only: review did not pass\n" + notMarked, "",
 		},
 		{
 			// The second check goes on until its time is over.
 			"fail", "parallel: 1\nchecks: [{name: unit, run: 'echo first; yes | head -n 40; exit 3'}, {name: slow, run: exec sleep 40, timeout: 1s}]", 1,
 			"  unit started\n  unit ended: 0s, exit 3\n  slow started\n  slow ended: 0s, timed out\n" +
-				"\n  ✗ unit   0s, exit 3\n  ✗ slow   0s, timed out\n" +
+				"\n  FAIL unit   0s, exit 3\n  FAIL slow   0s, timed out\n" +
 				"\nunit, last 40 of 41 lines:\n" + strings.Repeat("  y\n", 40) + "  full log: womm logs unit\n\nslow printed nothing.\n" +
 				"\n2 of 2 checks did not pass, after 0s: unit, slow\n" + notMarked, "",
 		},
@@ -136,14 +136,14 @@ func TestRun(t *testing.T) {
 		{
 			"after moves", "copy: [secret]\nafter: ['mv \"$WOMM_ROOT\" \"" + moved + " too\"']\nchecks: [{name: unit, run: 'true'}]", 0,
 			"  unit started\n  unit ended: 0s\n  after command 1 started\n  after command 1 ended: 0s\n" +
-				"\n  ✓ unit              0s\n  ✓ after command 1   0s\n\nLGTM  1 check passed in 0s\n" + notMarked,
+				"\n  ok   unit              0s\n  ok   after command 1   0s\n\nLGTM  1 check passed in 0s\n" + notMarked,
 			"womm: warning: the clean copy no longer matched the commit after the last check had passed. It changes no result, but look at what the `after` commands and anything left running do:\n" +
 				"  the clean copy itself was removed or replaced\n" + advice,
 		},
 		{
 			"versions", "versions: [echo no tool; exit 1]\nchecks: [{name: unit, run: 'true'}]", 4,
 			"  versions command 1 started\n  versions command 1 ended: 0s, exit 1\n" +
-				"\n  ✗ versions command 1   0s, exit 1\n  - unit                 not started, because versions command 1 did not pass\n" +
+				"\n  FAIL versions command 1   0s, exit 1\n  -    unit                 not started, because versions command 1 did not pass\n" +
 				"\nversions command 1, its output:\n  no tool\n  full log: womm logs \"versions command 1\"\n" +
 				"\nversions command 1 did not pass, so no check was started, after 0s\n" + notMarked, "",
 		},
@@ -355,7 +355,7 @@ checks:
 	for _, flags := range [][]string{nil, {"--no-mark"}} {
 		finish(t, womm(t, repo, append(flags, "--only", "e2e", "--only=e2e")...)).assert(t, 0,
 			header+"  unit started\n  unit ended: 0s\n  e2e started\n  e2e ended: 0s\n"+
-				"\n  ✓ unit     0s\n  - lint     not selected\n  ✓ e2e      0s\n  - review   not selected\n"+
+				"\n  ok   unit     0s\n  -    lint     not selected\n  ok   e2e      0s\n  -    review   not selected\n"+
 				"\n2 selected checks passed in 0s, 2 not selected\n"+reason, "")
 	}
 
@@ -364,7 +364,7 @@ checks:
 
 	finish(t, womm(t, repo, "--only", "lint")).assert(t, 1,
 		header+"  lint started\n  lint ended: 0s, exit 3\n"+
-			"\n  - unit     not selected\n  ✗ lint     0s, exit 3\n  - e2e      not selected\n  - review   not selected\n"+
+			"\n  -    unit     not selected\n  FAIL lint     0s, exit 3\n  -    e2e      not selected\n  -    review   not selected\n"+
 			"\nlint printed nothing.\n\n1 of 1 selected check did not pass, after 0s: lint, 3 not selected\n"+reason, "")
 
 	finish(t, womm(t, repo, "--only", "unit", "--only", "nope")).assert(t, 2, "", `womm.yml has no check named "nope". Its checks are: unit, lint, e2e, review.`)
@@ -465,7 +465,7 @@ func TestWorkInProgress(t *testing.T) {
 	// There is no base, which only a run on a commit needs.
 	finish(t, womm(t, repo, "--no-mark")).assert(t, 2, "", "base")
 	assertUnchanged(t, repo.Dir(), func() {
-		finish(t, womm(t, repo, "--wip")).assert(t, 0, header+"  (your files are those of the commit)\n\n  unit started\n  unit ended: 0s\n\n  ✓ unit   0s\n"+
+		finish(t, womm(t, repo, "--wip")).assert(t, 0, header+"  (your files are those of the commit)\n\n  unit started\n  unit ended: 0s\n\n  ok   unit   0s\n"+
 			"\nLGTM  1 check passed in 0s, for your files as they were\n"+reason, "")
 	})
 
@@ -483,7 +483,7 @@ func TestWorkInProgress(t *testing.T) {
 
 	assertUnchanged(t, repo.Dir(), func() {
 		finish(t, womm(t, repo, "--wip", "--no-mark")).assert(t, 1, header+", with your files as they are now\n\n"+
-			"  unit started\n  unit ended: 0s\n  lint started\n  lint ended: 0s, exit 3\n\n  ✓ unit   0s\n  ✗ lint   0s, exit 3\n"+
+			"  unit started\n  unit ended: 0s\n  lint started\n  lint ended: 0s, exit 3\n\n  ok   unit   0s\n  FAIL lint   0s, exit 3\n"+
 			"\nlint printed nothing.\n\n1 of 2 checks did not pass, after 0s: lint\n"+reason, "")
 	})
 
@@ -723,7 +723,7 @@ func TestRunOnABranch(t *testing.T) {
 	tip := origin.Commit("behind")[:7]
 
 	finish(t, womm(t, project, "--no-mark")).assert(t, 0,
-		"womm  feature @ "+commit+", merged with main @ "+tip+"\n\n"+"  unit started\n  unit ended: 0s\n\n  ✓ unit   0s\n"+
+		"womm  feature @ "+commit+", merged with main @ "+tip+"\n\n"+"  unit started\n  unit ended: 0s\n\n  ok   unit   0s\n"+
 			"\nLGTM  1 check passed in 0s, for the merge result\n"+notMarked, "")
 	finish(t, womm(t, project, "logs", "unit")).assert(t, 0, "from the base\nfrom the branch\n", "womm: these logs are from run r")
 
@@ -863,7 +863,7 @@ func TestStoppedRun(t *testing.T) {
 	h.next(t, "cleared")
 	h.finish(t).assert(t, 130, "womm  main @ "+hash+"\n\n  unit started\n  unit ended: 0s, interrupted\n"+
 		"  after command 1 started\n  after command 1 ended: 0s\n"+
-		"\n  ✗ unit              0s, interrupted\n  ✓ after command 1   0s\n\nStopped after 0s, so no result counts\n"+notMarked, first+"womm: stopped (interrupt signal)"+last)
+		"\n  FAIL unit              0s, interrupted\n  ok   after command 1   0s\n\nStopped after 0s, so no result counts\n"+notMarked, first+"womm: stopped (interrupt signal)"+last)
 	assertGone(t, h.folder)
 
 	t.Log("a run of some checks, and one signal")
@@ -877,7 +877,7 @@ func TestStoppedRun(t *testing.T) {
 	h.next(t, "cleared")
 	h.finish(t).assert(t, 130, "womm  main @ "+hash+"\n\n  unit started\n  unit ended: 0s, interrupted\n"+
 		"  after command 1 started\n  after command 1 ended: 0s\n"+
-		"\n  - other             not selected\n  ✗ unit              0s, interrupted\n  ✓ after command 1   0s\n\n"+
+		"\n  -    other             not selected\n  FAIL unit              0s, interrupted\n  ok   after command 1   0s\n\n"+
 		"Stopped after 0s, so no result counts\nNot marked: --only was given\n", first+"womm: stopped (interrupt signal)"+last)
 	assertGone(t, h.folder)
 
@@ -1014,9 +1014,9 @@ func TestSetupCache(t *testing.T) {
 		versions = "  versions command 1 started\n  versions command 1 ended: 0s\n"
 		asks     = versions + "  setup is being restored from an earlier run\n"
 		ran      = "  setup started\n  setup is being saved for later runs\n  setup ended: 0s\n"
-		check    = "  unit started\n  unit ended: 0s\n\n  ✓ versions command 1   0s\n"
+		check    = "  unit started\n  unit ended: 0s\n\n  ok   versions command 1   0s\n"
 		passed   = "\nLGTM  1 check passed in 0s\n" + notMarked
-		saved    = "  ✓ setup                0s\n  ✓ unit                 0s\n"
+		saved    = "  ok   setup                0s\n  ok   unit                 0s\n"
 	)
 
 	for _, tt := range []struct {
@@ -1024,7 +1024,7 @@ func TestSetupCache(t *testing.T) {
 		starts               int
 	}{
 		{"saved", asks + ran + check + saved + "\nsetup was not reused: there is no setup cache for this setup yet.\n" + passed, "", 1},
-		{"reused", asks + "  setup reused\n" + check + "  ✓ setup                reused\n  ✓ unit                 0s\n" + passed, "", 1},
+		{"reused", asks + "  setup reused\n" + check + "  ok   setup                reused\n  ok   unit                 0s\n" + passed, "", 1},
 		{
 			"spoiled", asks + "  setup could not be reused, so womm begins again\n" + versions + ran + check + saved +
 				"\nsetup was not reused: what was saved could not be used, as a warning says.\n" + passed,
@@ -1314,7 +1314,7 @@ func TestVersionsCommandThatChangesFiles(t *testing.T) {
 
 		finish(t, womm(t, repo, "--no-mark")).assert(t, 4, "womm  main @ "+hash+"  (the base is none)\n\n"+
 			"  versions command 1 started\n  versions command 1 ended: 0s\n\n"+
-			"  ✓ versions command 1   0s\n  - setup                "+never+"  - unit                 "+never+"  - after command 1      "+never+
+			"  ok   versions command 1   0s\n  -    setup                "+never+"  -    unit                 "+never+"  -    after command 1      "+never+
 			"\nNothing ran after the `versions` commands, because files changed or could not be compared\n"+notMarked, "womm: "+text+"\n")
 
 		if object := finish(t, womm(t, repo, "--no-mark", "--json")).object(t); object.ExitCode != 4 || object.Result != "could_not_run" || object.Error != text {
@@ -1651,6 +1651,38 @@ func TestRunInTheBackground(t *testing.T) {
 		output, live := terminaltest.Run(t, cmd, job), job == terminaltest.Front
 		if strings.Contains(output, "\x1b") != live || strings.Contains(output, "  unit started\r\n") == live || !strings.Contains(output, "LGTM") || cmd.ProcessState.ExitCode() != 0 {
 			t.Errorf("%s: %s, with the output %q", job, cmd.ProcessState, output)
+		}
+	}
+}
+
+// womm itself has no colours, and what a check prints brings none in either.
+func TestMarksAndColours(t *testing.T) {
+	t.Parallel()
+
+	repo := gittest.New(t)
+	repo.Write("womm.yml", "version: 1\nbase: main\nchecks: [{name: unit, run: 'true'}, {name: lint, run: \"printf '\\\\033[31mred\\\\n'; exit 3\"}, {name: review, run: 'false', advisory: true}]\n")
+	repo.Commit("checks")
+
+	const symbols, words = "  ✓ unit     0s\r\n  ✗ lint     0s, exit 3\r\n  ~ review   ", "  ok   unit     0s\r\n  FAIL lint     0s, exit 3\r\n  note review   "
+
+	// A colour, unlike the sequences that move the cursor.
+	colour := regexp.MustCompile(`\x1b\[[0-9;:]*m`)
+
+	// One after the other, because they share a working folder.
+	for _, test := range []struct{ environ, want string }{
+		{"LC_ALL=C.UTF-8", symbols},
+		{"LC_ALL=C", words},
+		{"LC_ALL=C.UTF-8 NO_COLOR=1", symbols},
+		{"LC_ALL=C.UTF-8 CLICOLOR_FORCE=1 COLORTERM=truecolor", symbols},
+	} {
+		output, err := onATerminal(t, repo, "TERM=xterm-256color "+test.environ+" '"+program+"' --no-mark")
+		if exit, ok := errors.AsType[*exec.ExitError](err); !ok || exit.ExitCode() != 1 {
+			t.Errorf("%s: %v, want exit code 1", test.environ, err)
+		}
+
+		output = durations.ReplaceAllString(output, "0s")
+		if !strings.Contains(output, test.want) || !strings.Contains(output, "  red\r\n") || colour.MatchString(output) {
+			t.Errorf("%s: the output is %q", test.environ, output)
 		}
 	}
 }
