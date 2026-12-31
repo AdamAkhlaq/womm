@@ -35,6 +35,21 @@ var errTooLong = errors.New("the GitHub CLI took too long")
 type Token struct {
 	// Nothing that prints a value by looking inside it calls a function.
 	reveal func() string
+	source TokenSource
+}
+
+// TokenSource is the place that a token came from, worded for a person.
+type TokenSource string
+
+// The places in the order in which they count.
+const (
+	FromTokenVariable TokenSource = tokenVariable
+	FromGh            TokenSource = "the GitHub CLI"
+)
+
+// Source returns the place that the token came from.
+func (t Token) Source() TokenSource {
+	return t.source
 }
 
 // Reveal returns the token itself, for the header of a request to the GitHub API
@@ -77,7 +92,7 @@ func newLogin(environ []string, limit time.Duration) *Login {
 				return Token{}, errors.New(tokenVariable + " does not hold a token: it has a space, a line break or another character that no token has, or it is too long. Set it to the token alone")
 			}
 
-			return newToken(value), nil
+			return newToken(FromTokenVariable, value), nil
 		}
 
 		return askGh(ctx, environ, limit)
@@ -95,8 +110,8 @@ func (l *Login) Token(ctx context.Context) (Token, error) {
 	return l.token, l.err
 }
 
-func newToken(value string) Token {
-	return Token{reveal: func() string { return value }}
+func newToken(source TokenSource, value string) Token {
+	return Token{reveal: func() string { return value }, source: source}
 }
 
 // isToken judges a text that is not empty, and accepts what can stand in the
@@ -167,7 +182,7 @@ func askGh(ctx context.Context, environ []string, limit time.Duration) (Token, e
 	case !isToken(token):
 		return Token{}, fmt.Errorf(`"gh auth token" printed something that is not a token. Check that %q is an ordinary gh, or set %s`, program, tokenVariable)
 	default:
-		return newToken(token), nil
+		return newToken(FromGh, token), nil
 	}
 }
 

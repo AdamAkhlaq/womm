@@ -389,7 +389,7 @@ func (a *Attempt) Save(record *Record) (bool, error) {
 	}
 
 	if err != nil {
-		return false, cannot("read", a.path, err)
+		return false, notSaved(record, cannot("read", a.path, err))
 	}
 	defer func() { _ = folder.Close() }()
 
@@ -401,7 +401,7 @@ func (a *Attempt) Save(record *Record) (bool, error) {
 	if err != nil {
 		_ = folder.Remove(a.mark)
 
-		return false, fmt.Errorf("womm did not save the result of the check %q, so it runs again next time: %w", record.Name, cannot("write in", a.path, err))
+		return false, notSaved(record, cannot("write in", a.path, err))
 	}
 
 	if a.lock != nil {
@@ -410,6 +410,10 @@ func (a *Attempt) Save(record *Record) (bool, error) {
 	}
 
 	return true, nil
+}
+
+func notSaved(record *Record, err error) error {
+	return fmt.Errorf("womm did not save the result of the check %q, so it runs again next time: %w", record.Name, err)
 }
 
 // publish writes into the mark and never makes it anew. If the mark is gone, either the
