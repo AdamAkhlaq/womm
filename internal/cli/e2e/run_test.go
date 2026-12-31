@@ -1245,7 +1245,7 @@ func TestVersionsCommandThatChangesFiles(t *testing.T) {
 
 		const (
 			never = "not started, because files changed or could not be compared\n"
-			text  = "after the `versions` commands, the clean copy was no longer as womm had made it, so womm ran nothing else in it:\n\"src/a\" has other content\nCorrect the `versions` command that does this. It may change neither the files that are tested nor `copy` files."
+			text  = "after the `versions` commands, the clean copy was no longer as womm had made it, so womm ran nothing else in it:\n\"src/a\" has other content\nCorrect the `versions` command that does this. It may change neither the files that are tested nor `copy` files, and nothing by which git answers in the clean copy, such as its index, tags, branches or settings."
 		)
 
 		finish(t, womm(t, repo, "--no-mark")).assert(t, 4, "womm  main @ "+hash+"  (the base is none)\n\n"+
@@ -1281,6 +1281,95 @@ func TestVersionsCommandWithoutSetup(t *testing.T) {
 		if got := finish(t, womm(t, repo, "--no-mark")); got.code != code || strings.Contains(got.stdout, "unit started") != (code == 0) {
 			t.Errorf("%s: %+v, want exit code %d", command, got, code)
 		}
+	}
+}
+
+// Setup asks git, and git answers with what a versions command left behind. No file of
+// the commit is another one then. In each case the checks would pass, and a cache would
+// let every later run pass, though the commit is worth a failure.
+func TestVersionsCommandThatChangesWhatGitSays(t *testing.T) {
+	t.Parallel()
+
+	const (
+		added  = "was added, and git can give other answers because of it"
+		staged = `"src/a" is not in git's index as it is in the commit`
+	)
+
+	for name, tt := range map[string]struct {
+		change, setup, want string
+		kept                []string
+	}{
+		"index":            {"echo good > src/a; git add src/a; git show HEAD:src/a > src/a", "git show :src/a", staged, nil},
+		"tag":              {"git tag good", "git describe --tags --always", `".git/refs/tags/good" ` + added, nil},
+		"a file to add":    {": > good; git add -N good; rm good", "git ls-files", `"good" is not in git's index as it is in the commit`, nil},
+		"a reference":      {"git update-ref refs/good HEAD", "git for-each-ref", `".git/refs/good" ` + added, nil},
+		"a setting":        {"git config some.good good", "git config some.good || :", `".git/config" has other content`, nil},
+		"a mark":           {"git update-index --assume-unchanged src/a", "git ls-files -v | sed s/^h/good/", `"src/a" is marked in git's index, so that git does not look at the file`, nil},
+		"an ignored file":  {"echo good >> .git/info/exclude", "cat .git/info/exclude", `".git/info/exclude" has other content`, []string{"secret"}},
+		"with a copy file": {"git tag good", "git tag", `".git/refs/tags/good" ` + added, []string{"secret"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			repo := gittest.New(t)
+			flag := filepath.Join(gittest.TempDir(t), "flag")
+			script := filepath.Join(gittest.TempDir(t), "change")
+
+			for path, content := range map[string]string{flag: "", script: tt.change + "\n"} {
+				if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			repo.Write(".gitignore", "secret\n")
+			repo.Write("secret", "hush\n")
+			repo.Write("src/a", "bad\n")
+			repo.Write("setup", "mkdir mod && { "+tt.setup+"; } > mod/x\n")
+			repo.Write("womm.yml", "version: 1\nbase: none\ncopy: ["+strings.Join(tt.kept, ", ")+"]\n"+
+				"versions: ['if test -f \""+flag+"\"; then . \""+script+"\"; fi']\n"+
+				"setup: {run: sh setup, files: [setup, src/a], cache: [mod]}\n"+
+				"checks: [{name: unit, run: grep -q good mod/x}]\n")
+			repo.Commit("first")
+
+			for _, arguments := range [][]string{{"--no-mark"}, {"--wip"}} {
+				got := finish(t, womm(t, repo, append(arguments, "--json")...))
+				if object := got.object(t); got.code != 4 || object.Result != "could_not_run" || len(object.Changes) != 0 ||
+					!strings.Contains(object.Error, "\n"+tt.want+"\nCorrect the `versions` command") || !strings.Contains(got.stderr, "\n"+tt.want+"\n") {
+					t.Errorf("%q: %+v, want %q", arguments, got, tt.want)
+				}
+			}
+
+			if err := os.Remove(flag); err != nil {
+				t.Fatal(err)
+			}
+
+			// Nothing was saved that lets this pass.
+			if got := finish(t, womm(t, repo, "--no-mark")); got.code != 1 || !strings.Contains(got.stdout, "there is no setup cache for this setup yet") {
+				t.Errorf("without the change: %+v", got)
+			}
+		})
+	}
+}
+
+// A tool may ask git what it likes, also with copy files, which womm lists for git.
+func TestVersionsCommandsThatOnlyAskGit(t *testing.T) {
+	t.Parallel()
+
+	repo := gittest.New(t)
+	repo.Write(".gitignore", "secret\n")
+	repo.Write("secret", "hush\n")
+	repo.Write("file", "one\n")
+	repo.Write("womm.yml", "version: 1\nbase: none\ncopy: [secret]\n"+
+		"versions: [git status, git describe --always, git rev-parse HEAD, git log -1, git diff, git ls-files -v, git gc --quiet]\n"+
+		"setup: {run: mkdir mod, files: [file], cache: [mod]}\nchecks: [{name: unit, run: 'true'}]\n")
+	repo.Commit("first")
+
+	for _, arguments := range [][]string{{"--no-mark"}, {"--wip"}} {
+		if got := finish(t, womm(t, repo, arguments...)); got.code != 0 || got.stderr != "" {
+			t.Errorf("%q: %+v", arguments, got)
+		}
+
+		repo.Write("file", "two\n")
 	}
 }
 

@@ -199,7 +199,8 @@ func some(names []string) string {
 }
 
 // untouched has the changes of the tracked files or, if there are none, the first copy
-// file that is not as it was copied.
+// file that is not as it was copied or, if there is none either, what git keeps in
+// another way than before.
 func (p *prepared) untouched(ctx context.Context) (engine.Touched, error) {
 	changes, err := p.folder.Changes(ctx)
 	if err != nil || len(changes) > 0 {
@@ -211,7 +212,13 @@ func (p *prepared) untouched(ctx context.Context) (engine.Touched, error) {
 		return engine.Touched{}, fmt.Errorf("the `copy` files could not be compared: %w", err)
 	}
 
-	return engine.Touched{CopyFile: file}, nil
+	if file != "" {
+		return engine.Touched{CopyFile: file}, nil
+	}
+
+	changes, err = p.folder.GitChanges(ctx)
+
+	return engine.Touched{Changes: changes}, err
 }
 
 // foreign returns the first path in the clean copy that is neither of the commit nor a
