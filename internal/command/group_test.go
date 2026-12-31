@@ -34,7 +34,7 @@ func TestUnsafeGroupIsRefused(t *testing.T) {
 	for _, id := range unsafeGroups() {
 		record := &recorder{}
 		err := grouper{kill: record.kill}.stop(id, 0, nil)
-		if !errors.Is(err, errNotSignalled) || len(record.sent) != 0 {
+		if !errors.Is(err, errNotSignalled) || !errors.Is(err, ErrStillRunning) || len(record.sent) != 0 {
 			t.Errorf("group %d: error = %v, sent %q, want a refusal and nothing sent", id, err, record.sent)
 
 			continue
@@ -89,7 +89,7 @@ func TestCommandThatWasNotSignalledIsNotAPass(t *testing.T) {
 			own <- id
 
 			result := <-results
-			if result.Outcome != want || result.Passed() || !errors.Is(result.Err, errNotSignalled) || len(record.sent) != 0 {
+			if result.Outcome != want || result.Passed() || !errors.Is(result.Err, ErrStillRunning) || len(record.sent) != 0 {
 				t.Errorf("result = %+v, sent %q, want %s, a refusal and nothing sent", result, record.sent, want)
 			}
 			if result.Err != nil && strings.Contains(result.Err.Error(), "when it was killed") {

@@ -75,10 +75,20 @@ Section 7 of the plan says that the next run after a hard kill removes the lefto
 
 Nothing was tried by hand on macOS. The tests run there, with real kills of a stand-in for womm. They cover a waiting command, a shell whose parent has ended, and a program in a session of its own. Apple documents that a copy made by starting a process refers to the same lock. The table and descriptor 83 were not tried there.
 
+## Handing it to commands
+
+- **`Command.Alive`** is the file, and the command gets it as descriptor 83. Without it nothing changes. Whoever makes the command decides, so it can be left out for some.
+- **A file that was closed before** is an error, and nothing starts. Go would start the command without it and say nothing.
+- **Files that womm itself was handed as 3 to 82** do not reach such a command, as the note on [running commands](2026-12-24-process-runner.md) says.
+- **A low limit on open files** stops the command from starting. Go needs a few numbers above 83 for a moment: a hard limit of 86 was too low on Linux, and 87 was enough. How many it needs is Go's affair, so womm compares with no number. When a start fails for this reason, the error names the limit and advises at least 256. A soft limit does not matter, because Go raises it to the hard one for itself.
+- **A womm that was started by such a command** has inherited the file, and so has a shell in between. If the first womm is killed, the second one and that shell are among what is still running, and they may be the user's own terminal session. womm does not close the file at its start, because it really was started by that run, and closing it could hide something else that is left.
+- **`ErrStillRunning`** says that something of the command may still run: womm refused to signal the group because its number could not be right, the group was not seen empty after womm had killed it, or the main process did not end when it was killed. The run then does not call `End`. In a container whose first process does not clear away orphans it can also come from processes that have ended. Those hold no file, so the next run is not stopped by them.
+
 ## For the pull requests that follow
 
-- **Commands and git** need a way to hand on the file as descriptor 83. A git command that uses the network does not get it: it may leave a credential cache or an ssh connection behind on purpose, and writes only into womm's own repository. With a hard limit of 84 open files or fewer a program cannot be started that way, and the error has to name that limit.
-- **The engine** calls `Begin` right after it has locked the working folder, gives `File` to git and to every command, and calls `End` once the copy has been dealt with and before it gives up the lock. It does not call `End` if any error says that something may still be running. An error from `Begin` maps to exit code 4, and one from `End` is a warning.
+- **Commands** get the file through `Command.Alive`, as [the next section](#handing-it-to-commands) says.
+- **Git** needs a way to hand it on as descriptor 83. A git command that uses the network does not get it: it may leave a credential cache or an ssh connection behind on purpose, and writes only into womm's own repository. The limit on open files is the same as for commands.
+- **The engine** calls `Begin` right after it has locked the working folder, gives `File` to git and to every command, and calls `End` once the copy has been dealt with and before it gives up the lock. It does not call `End` if any error is a `command.ErrStillRunning` or a `git.ErrStillRunning`. An error from `Begin` maps to exit code 4, and one from `End` is a warning.
 - **Passes** must not be reused before that is done.
 - **`womm clean`** takes the lock of the working folder and calls `Begin`. After a `StillRunningError` it leaves that folder's copy and caches alone and says so. Otherwise it calls `End` when it is done. It never removes a file in `runs` itself.
 - **`womm doctor`** needs a way to look without making or removing anything, which this package does not have yet. If the lock of the working folder is held, a run is going on and nothing is wrong.

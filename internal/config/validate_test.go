@@ -482,7 +482,6 @@ func TestValidateRepo(t *testing.T) {
 		"octo/.":                           ".",
 		"-octo/app":                        ".",
 		"octo/a b":                         ".",
-		"octo/app?x":                       ".",
 		"https://example.com/octo/app":     ".",
 		"octo/app.git":                     meant,
 		"github.com/octo/app":              meant,
@@ -584,5 +583,73 @@ func TestValidateAccepts(t *testing.T) {
 				t.Error(err)
 			}
 		})
+	}
+}
+
+// A wrong "repo" is often a whole address, and that can hold a password.
+func TestRepoHidesPassword(t *testing.T) {
+	t.Parallel()
+
+	const (
+		problem = `1:7: "repo" must be the owner and name of a GitHub repository, such as "octo/app", not `
+		secret  = "made-up-secret"
+		hidden  = "a text that womm does not show, because it can hold a password."
+	)
+
+	for input, shown := range map[string]string{
+		"https://x:" + secret + "@github.com/octo/app":          `"https://***@github.com/octo/app".`,
+		"https://" + secret + "@github.com/octo/app":            `"https://***@github.com/octo/app".`,
+		"https://x:" + secret + "/@" + secret + "@host/a":       `"https://***@host/a".`,
+		"git@" + secret + "@github.com:octo/app":                `"***@github.com:octo/app".`,
+		"x:" + secret + "@github.com/octo/app":                  `"***@github.com/octo/app".`,
+		"https://x:a\n" + secret + "@github.com/octo/app":       `"https://***@github.com/octo/app".`,
+		"https://github.com/octo/app?token=" + secret:           hidden,
+		"https://github.com/octo/app#" + secret:                 hidden,
+		"octo/app?x":                                            hidden,
+		"ext::" + secret:                                        hidden,
+		secret + " https://github.com/octo/app":                 hidden,
+		"https://x:" + secret:                                   hidden,
+		"https://x:" + secret + "/octo/app":                     hidden,
+		"https://x:12" + secret + "/octo/app":                   hidden,
+		"https://example.com:8080/octo/app":                     `"https://example.com:8080/octo/app".`,
+		"https://example.com/octo:app":                          `"https://example.com/octo:app".`,
+		"work:octo/app":                                         `"work:octo/app".`,
+		"git@example.com:octo/app":                              `"git@example.com:octo/app".`,
+		"ssh://git@example.com/octo/" + strings.Repeat("a", 20): `"ssh://git@example.com/octo/aaaaaaaaaaaaa...".`,
+	} {
+		t.Run(shown, func(t *testing.T) {
+			t.Parallel()
+
+			assertProblems(t, fmt.Sprintf("repo: %q", input)+restOfFile, []string{problem + shown})
+		})
+	}
+}
+
+func TestShowLine(t *testing.T) {
+	t.Parallel()
+
+	const line = "https://github.com/octo/app"
+
+	for _, tt := range []struct {
+		others []string
+		want   string
+	}{
+		{nil, `"` + line + `"`},
+		{[]string{"git@github.com:octo/app", "ssh://git@github.com/octo/app", "a"}, `"` + line + `"`},
+		{[]string{"a", "x@host"}, notShown},
+		{[]string{"https://x@host", "a"}, notShown},
+		{[]string{"@host"}, notShown},
+	} {
+		if got := ShowLine(line, append(tt.others, line)); got != tt.want {
+			t.Errorf("beside %q: %s, want %s", tt.others, got, tt.want)
+		}
+	}
+
+	if got := ShowLine("https://x@host", []string{"https://x@host"}); got != `"https://***@host"` {
+		t.Errorf("a line alone: %s", got)
+	}
+
+	if got, want := ShowAddress(strings.Repeat("a", 300)), `"`+strings.Repeat("a", 200)+`"`; got != want {
+		t.Errorf("a long text: %s", got)
 	}
 }

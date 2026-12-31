@@ -486,7 +486,7 @@ func TestCouldNotStart(t *testing.T) {
 			if result.Outcome != NotStarted || result.ExitCode != -1 || result.Passed() {
 				t.Errorf("result = %+v, want not started", result)
 			}
-			if result.Err == nil || !strings.Contains(result.Err.Error(), test.want) {
+			if result.Err == nil || errors.Is(result.Err, ErrStillRunning) || !strings.Contains(result.Err.Error(), test.want) {
 				t.Errorf("error = %v, want it to contain %q", result.Err, test.want)
 			}
 		})
@@ -604,7 +604,7 @@ func TestUnknownEndingIsNotAPass(t *testing.T) {
 			if result.Outcome != Unknown || result.ExitCode != -1 || result.Passed() {
 				t.Errorf("result = %+v, want unknown", result)
 			}
-			if result.Err == nil || !strings.Contains(result.Err.Error(), test.want) {
+			if result.Err == nil || errors.Is(result.Err, ErrStillRunning) || !strings.Contains(result.Err.Error(), test.want) {
 				t.Errorf("error = %v, want it to contain %q", result.Err, test.want)
 			}
 		})
@@ -629,7 +629,7 @@ func TestLeftoverThatSurvivesIsNotAPass(t *testing.T) {
 	if result.Outcome != Exited || result.ExitCode != 0 || result.Passed() {
 		t.Errorf("result = %+v, want an exit that does not pass", result)
 	}
-	if want := fmt.Sprintf("process group %d was not empty", group); result.Err == nil || !strings.Contains(result.Err.Error(), want) {
+	if want := fmt.Sprintf("Process group %d was not empty", group); !errors.Is(result.Err, ErrStillRunning) || !strings.Contains(result.Err.Error(), want) {
 		t.Errorf("error = %v, want it to contain %q", result.Err, want)
 	}
 }
@@ -648,7 +648,7 @@ func TestGroupOfZombiesIsNotSeenEmpty(t *testing.T) {
 	}
 	group := newRunner().group
 	group.limit = 50 * time.Millisecond
-	if err := group.stop(process.Pid, time.Millisecond, nil); err == nil || !strings.Contains(err.Error(), "--init") {
+	if err := group.stop(process.Pid, time.Millisecond, nil); !errors.Is(err, ErrStillRunning) || !strings.Contains(err.Error(), "--init") {
 		t.Errorf("stop() = %v, want an error that explains --init", err)
 	}
 	if _, err := process.Wait(); err != nil {
@@ -703,7 +703,7 @@ func TestProcessThatMayNotBeStopped(t *testing.T) {
 		r := newRunner()
 		r.group = refuse
 		result := r.run(t.Context(), &c)
-		if result.Outcome != Exited || result.Passed() || !errors.Is(result.Err, syscall.EPERM) {
+		if result.Outcome != Exited || result.Passed() || !errors.Is(result.Err, syscall.EPERM) || !errors.Is(result.Err, ErrStillRunning) {
 			t.Errorf("result = %+v, want an exit that does not pass", result)
 		}
 	})
@@ -719,18 +719,38 @@ func TestProcessThatMayNotBeStopped(t *testing.T) {
 		pid := killInTheEnd(t, started.next(t))
 		cancel()
 		result := <-results
-		if result.Outcome != Cancelled || result.Err == nil {
+		if result.Outcome != Cancelled || !errors.Is(result.Err, ErrStillRunning) {
 			t.Fatalf("result = %+v, want cancelled with an error", result)
 		}
 		for _, want := range []string{
-			fmt.Sprintf("process group %d was not empty", pid),
-			fmt.Sprintf("process %d did not end when it was killed", pid),
+			fmt.Sprintf("Process group %d was not empty", pid),
+			fmt.Sprintf("Process %d did not end when it was killed", pid),
 		} {
 			if !strings.Contains(result.Err.Error(), want) {
 				t.Errorf("error = %v, want it to contain %q", result.Err, want)
 			}
 		}
 	})
+}
+
+// The system says here that the group has gone, while its main process goes on.
+func TestMainProcessThatDoesNotEnd(t *testing.T) {
+	t.Parallel()
+
+	started := newPipe(t)
+	c := newCommand(t, fmt.Sprintf("echo $$ 1<> %s; %s", started.path, forever))
+	r := newRunner()
+	r.group = grouper{
+		kill:  func(int, syscall.Signal) error { return syscall.ESRCH },
+		limit: time.Millisecond,
+	}
+	cancel, results := background(t, r, &c)
+	pid := killInTheEnd(t, started.next(t))
+	cancel()
+	result := <-results
+	if want := fmt.Sprintf("Process %d did not end when it was killed", pid); result.Outcome != Cancelled || !errors.Is(result.Err, ErrStillRunning) || !strings.Contains(result.Err.Error(), want) {
+		t.Errorf("result = %+v, want cancelled and an error with %q", result, want)
+	}
 }
 
 func TestManyAtOnce(t *testing.T) {
