@@ -125,8 +125,10 @@ func (r Run) open(command Command, open opener) (*os.File, int64, error) {
 }
 
 // openRegular neither follows a link nor waits for the other end of a named pipe.
-func openRegular(path string) (*os.File, int64, error) {
-	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0) //nolint:gosec // LogPath made the path.
+func openRegular(path string) (*os.File, int64, error) { return openFor(os.O_RDONLY, path) }
+
+func openFor(access int, path string) (*os.File, int64, error) {
+	file, err := os.OpenFile(path, access|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0) //nolint:gosec // LogPath made the path.
 	if err != nil {
 		return nil, 0, err
 	}

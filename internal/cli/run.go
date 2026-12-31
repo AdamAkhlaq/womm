@@ -189,7 +189,14 @@ func conduct(ctx context.Context, flags *runFlags, process *Process, text io.Wri
 func test(ctx context.Context, subject *run.Subject, options *run.TestOptions) (outcome *run.Outcome) {
 	defer func() { release(subject, outcome) }()
 
-	return subject.Test(ctx, options)
+	outcome = subject.Test(ctx, options)
+
+	// Before anything is printed, because the lock is held until then.
+	if err := subject.RemoveExpired(ctx); err != nil {
+		outcome.Warnings = append(outcome.Warnings, err)
+	}
+
+	return outcome
 }
 
 // release gives up a lock. The outcome is nil after a panic.

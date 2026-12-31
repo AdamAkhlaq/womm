@@ -1,6 +1,8 @@
 package run_test
 
 import (
+	"context"
+	"os"
 	"testing"
 	"time"
 
@@ -48,4 +50,49 @@ func TestPassesAreHeldUntilRelease(t *testing.T) {
 			t.Error(err)
 		}
 	}
+}
+
+// With a limit of 0 every pass is too old that no run uses.
+func TestRemoveExpired(t *testing.T) {
+	t.Parallel()
+
+	c := newCached(t)
+	c.mustRun(t, "first", true)
+	c.repo.Write("womm.yml", "max_age: 0\n"+cachedConfig)
+	c.repo.Write("config/tracked", "two\n")
+	c.repo.Commit("no pass is young enough")
+
+	subject := c.choose(t)
+	left := func() int {
+		found, err := os.ReadDir(ask(t, subject.Storage.PassesDir))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return len(found)
+	}
+	remove := func(ctx context.Context, want int) {
+		t.Helper()
+
+		if err := subject.RemoveExpired(ctx); err != nil || left() != want {
+			t.Errorf("RemoveExpired = %v and leaves %d passes, want %d", err, left(), want)
+		}
+	}
+
+	// Before the run has come to its passes.
+	remove(t.Context(), 1)
+
+	c.test(t, t.Context(), subject, &run.TestOptions{}, 0)
+
+	stopped, stop := context.WithCancel(t.Context())
+	stop()
+	remove(stopped, 2)
+	remove(t.Context(), 1)
+
+	if err := subject.Release(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Without the lock it leaves alone what is no longer held.
+	remove(t.Context(), 1)
 }

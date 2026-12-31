@@ -65,6 +65,10 @@ The first two happen also when the engine panics, and the panic goes on to the c
 
 `Options.Only` has the names that `--only` was given. `Choose` refuses a name that no check in the snapshot's `womm.yml` has, with an `UnknownCheckError` that lists the names there are. The exit code is 2, and nothing has run by then. A name may be given twice, because that asks for nothing else than giving it once. [What a partial run is](2026-12-29-engine-commands.md#a-partial-run) has a part of its own in the note on the engine.
 
+### What a killed run left running
+
+`Choose` looks for it as soon as it has the lock, and `Release` says that this run left nothing. The note on [commands of a killed run](2026-12-31-commands-of-a-killed-run.md#in-a-run) has the rules.
+
 ### The exit code of an outcome
 
 `Outcome.ExitCode` is `ExitCode` of `Outcome.Err` if there is one, and otherwise follows the verdict: 0, 1, 4 or 130.
@@ -132,7 +136,6 @@ After a restore that ended half-way, that changed files of the commit, or after 
 
 ## For the pull requests that follow
 
-- **Commands of a killed run** can still be alive when the next run makes its copy at the same path, as the note on the [folder of the clean copy](2026-12-28-clean-copy-folder.md) says. Nothing settles that yet, and it has to be settled before a pass or a tick can rest on a run.
 - **The command line** fills `Options`, and prints `Decision.Reason`, `Snapshot.Base`, `StaleBase` and `Snapshot.OwnFiles` in the summary. It quotes `Decision.Base`, says when `requires` was not checked, prints a failed `Release` as a warning, shows `Outcome.Err`, every warning and every `Err` in the record, ends with `Outcome.ExitCode`, and passes all text through `report` in `internal/cli`.
 - **Signals:** the first cancels the context, and the second closes `StopNow`. That channel must not come from the run's own context. A third does nothing more, as the note on the [run command](2026-12-29-run-command.md) decides, although a file system that hangs can hold up even the second.
 - **`--keep`** is `TestOptions.Keep`. **`--json`** changes nothing here. It acts on what follows.

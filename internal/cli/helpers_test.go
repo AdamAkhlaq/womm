@@ -111,7 +111,7 @@ func execute(t *testing.T, process *Process, args ...string) result {
 
 // show shows the logs of a run as womm does once it has found it.
 func show(process *Process, run runlog.Run, names ...string) result {
-	return capture(process, func() int { return showLogs(process, run, names, false) })
+	return capture(process, func() int { return showLogs(process, run, nil, names, false) })
 }
 
 func capture(process *Process, action func() int) result {

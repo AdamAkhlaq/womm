@@ -3,6 +3,8 @@ package git
 import (
 	"slices"
 	"testing"
+
+	"github.com/AdamAkhlaq/womm/internal/gittest"
 )
 
 func TestBaseEnvironment(t *testing.T) {
@@ -13,10 +15,8 @@ func TestBaseEnvironment(t *testing.T) {
 		"SSH_AUTH_SOCK": true,
 		"https_proxy":   true,
 
-		// A credential helper can need the first two.
-		"GH_TOKEN":          true,
-		"GITHUB_TOKEN":      true,
-		"WOMM_GITHUB_TOKEN": false,
+		"WOMM_GITHUB_TOKEN":   false,
+		"WOMM_GITHUB_TOKEN_2": true,
 
 		"GIT_ALLOW_PROTOCOL":              true,
 		"GIT_CONFIG_COUNT":                true,
@@ -55,6 +55,27 @@ func TestBaseEnvironment(t *testing.T) {
 	} {
 		if got := slices.Contains(baseEnvironment([]string{name + "=inherited"}), name+"=inherited"); got != kept {
 			t.Errorf("%s: kept = %t, want %t", name, got, kept)
+		}
+	}
+}
+
+func TestTokensOnlyForTheNetwork(t *testing.T) {
+	t.Parallel()
+
+	git := find(t, append(gittest.New(t).Environ(),
+		"GH_TOKEN=made-up", "GITHUB_TOKEN=made-up", "WOMM_GITHUB_TOKEN=made-up", "GH_TOKEN_2=made-up", "GITHUB_TOKEN_2=made-up"))
+
+	// The first commands must not change what later ones get.
+	for _, network := range []bool{true, false, true} {
+		environment := git.prepare(&Command{Network: network}).Env
+
+		for name, want := range map[string]bool{
+			"GH_TOKEN": network, "GITHUB_TOKEN": network, "WOMM_GITHUB_TOKEN": false,
+			"GH_TOKEN_2": true, "GITHUB_TOKEN_2": true,
+		} {
+			if got := slices.Contains(environment, name+"=made-up"); got != want {
+				t.Errorf("network %t: %s is passed on: %t", network, name, got)
+			}
 		}
 	}
 }
