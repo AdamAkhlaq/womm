@@ -86,7 +86,9 @@ func newLogin(environ []string, limit time.Duration) *Login {
 
 // Token returns WOMM_GITHUB_TOKEN if it is set and not empty, otherwise the token
 // that the GitHub CLI has for github.com. The first call reads it and every later
-// one gets the same answer, an error included.
+// one gets the same answer, an error included. So the context of the first caller
+// decides for all of them. The first call can take about a minute and 2 seconds, and
+// the others wait for it.
 func (l *Login) Token(ctx context.Context) (Token, error) {
 	l.once.Do(func() { l.token, l.err = l.read(ctx) })
 
@@ -120,7 +122,7 @@ func askGh(ctx context.Context, environ []string, limit time.Duration) (Token, e
 	cmd := exec.CommandContext(limited, program, "auth", "token", "--hostname", host) //nolint:gosec // The program is gh, and no shell reads the arguments.
 	// No file of the project may choose the gh that a version manager starts.
 	cmd.Dir = "/"
-	cmd.Env = append(slices.Clone(environ), "GH_PROMPT_DISABLED=1", "GH_NO_UPDATE_NOTIFIER=1")
+	cmd.Env = append(slices.Clone(environ), "PWD=/", "GH_PROMPT_DISABLED=1", "GH_NO_UPDATE_NOTIFIER=1")
 	cmd.Stdout = &printed
 	cmd.WaitDelay = outputDelay
 	// A session of its own has no terminal to ask on, and is a group that can be

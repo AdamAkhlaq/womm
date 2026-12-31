@@ -75,6 +75,7 @@ func TestTokenFromGh(t *testing.T) {
 		{"killed", printed + "kill -9 $$", "(signal: killed)"},
 		{"nothing", "", `printed nothing. Run "gh auth login" or set WOMM_GITHUB_TOKEN`},
 		{"an empty line", "echo", "printed nothing"},
+		{"two line ends", printed + "echo", "not a token"},
 		{"two lines", printed + printed, "not a token"},
 		{"a space after it", "echo '" + madeUp + " '", "not a token"},
 		{"a sentence", "echo " + madeUp + " is it", "not a token"},
@@ -94,7 +95,7 @@ func TestTokenFromGh(t *testing.T) {
 
 			if test.says == "" {
 				if err != nil || token.Reveal() != madeUp {
-					t.Errorf("%q, %v, want the token", token.Reveal(), err)
+					t.Errorf("%s, %v, want the token", shownToken(token, madeUp), err)
 				}
 
 				return
@@ -105,7 +106,7 @@ func TestTokenFromGh(t *testing.T) {
 			}
 
 			if strings.Contains(err.Error(), madeUp) || token.Reveal() != "" {
-				t.Errorf("%v, %q: what gh printed came out", err, token.Reveal())
+				t.Errorf("%s: what gh printed came out", shownToken(token, madeUp))
 			}
 		})
 	}
@@ -179,11 +180,13 @@ func TestRelativePathIsSkipped(t *testing.T) {
 	project := standIn(t, "echo from-the-project")
 	good := standIn(t, "echo "+madeUp)
 
-	t.Chdir(project)
+	// Without its folder, a program is looked up on the PATH of this process.
+	t.Setenv("PATH", project)
+	t.Chdir(filepath.Dir(project))
 
-	token, err := NewLogin([]string{"PATH=.::" + good}).Token(t.Context())
+	token, err := NewLogin([]string{"PATH=" + filepath.Base(project) + ":.::" + good}).Token(t.Context())
 	if err != nil || token.Reveal() != madeUp {
-		t.Errorf("%q, %v, want the token of the gh with a full path", token.Reveal(), err)
+		t.Errorf("%s, %v, want the token of the gh with a full path", shownToken(token, madeUp), err)
 	}
 }
 
@@ -234,6 +237,29 @@ echo `+madeUp)
 	}
 }
 
+func TestWhatGhIsGiven(t *testing.T) {
+	t.Parallel()
+
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	folder := gittest.TempDir(t)
+	if err = os.Symlink(self, filepath.Join(folder, "gh")); err != nil {
+		t.Fatal(err)
+	}
+
+	token, err := NewLogin([]string{path(folder), "PWD=/made/up/project"}).Token(t.Context())
+	if err != nil || token.Reveal() != madeUp {
+		t.Fatalf("%s, %v, want the token", shownToken(token, madeUp), err)
+	}
+
+	if report := read(t, filepath.Join(folder, "report")); report != "PWD=/, leads a session: true" {
+		t.Error(report)
+	}
+}
+
 func TestTokenFromVariable(t *testing.T) {
 	t.Parallel()
 
@@ -255,9 +281,9 @@ func TestTokenFromVariable(t *testing.T) {
 
 		switch {
 		case test.ok && (err != nil || token.Reveal() != test.value):
-			t.Errorf("%s: %q, %v", test.name, token.Reveal(), err)
+			t.Errorf("%s: %s, %v", test.name, shownToken(token, test.value), err)
 		case !test.ok && (err == nil || !strings.Contains(err.Error(), "WOMM_GITHUB_TOKEN does not hold a token") || strings.Contains(err.Error(), madeUp) || token.Reveal() != ""):
-			t.Errorf("%s: %q, %v, want a refusal without the value", test.name, token.Reveal(), err)
+			t.Errorf("%s: %s, want a refusal without the value", test.name, shownToken(token, test.value))
 		}
 	}
 
@@ -284,7 +310,7 @@ func TestTokenIsReadOnce(t *testing.T) {
 			group.Go(func() {
 				token, err := login.Token(t.Context())
 				if (err == nil) != (end != "exit 1") || (token.Reveal() == madeUp) != (err == nil) {
-					t.Errorf("%s: %q, %v", end, token.Reveal(), err)
+					t.Errorf("%s: %s, %v", end, shownToken(token, madeUp), err)
 				}
 			})
 		}
@@ -367,7 +393,7 @@ func TestTokenIsNeverPrinted(t *testing.T) {
 
 	token, err := login.Token(t.Context())
 	if err != nil || token.Reveal() != madeUp {
-		t.Fatalf("%q, %v", token.Reveal(), err)
+		t.Fatalf("%s, %v", shownToken(token, madeUp), err)
 	}
 
 	values := []any{token, &token, login, struct{ T Token }{token}, struct{ t Token }{token}, []Token{token}, map[string]Token{"a": token}}
@@ -390,7 +416,7 @@ func TestTokenIsNeverPrinted(t *testing.T) {
 		for _, text := range append(printed, string(encoded)) {
 			for _, form := range []string{madeUp, inHex, inHexCapitals, inBytes} {
 				if strings.Contains(text, form) {
-					t.Errorf("%T shows the token: %s", value, text)
+					t.Errorf("%T shows the token", value)
 				}
 			}
 		}
@@ -415,7 +441,7 @@ func TestTokenIsNotPassedOn(t *testing.T) {
 
 	token, err := NewLogin(os.Environ()).Token(t.Context())
 	if err != nil || token.Reveal() != madeUp+"-read" {
-		t.Fatalf("%q, %v", token.Reveal(), err)
+		t.Fatalf("%s, %v", shownToken(token, madeUp+"-read"), err)
 	}
 
 	if all := strings.Join(os.Environ(), "\n"); strings.Contains(all, token.Reveal()) {

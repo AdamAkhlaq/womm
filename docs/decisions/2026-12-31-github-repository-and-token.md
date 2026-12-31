@@ -7,7 +7,7 @@ These choices add to section 9 of the [build plan](../plan.md), "Login and repos
 ## The repository
 
 - **The first place that is set wins:** `repo` in `womm.yml`, then `WOMM_REPO`, then `origin`. An empty text counts as not set. A later place is not looked at, so a `WOMM_REPO` that is wrong does not matter when `repo` is set, and git is not asked when either is set.
-- **One rule for owner and name,** the one that `internal/config` has for `repo`, through `config.IsRepo`. The owner has ASCII letters, digits, dashes and underscores and does not start with a dash. The name has those and dots, is not `.` or `..` and does not end in `.git`. That is a little wider than what GitHub allows, so a name that passes may still not exist. Only GitHub can say so.
+- **One rule for owner and name,** the one that `internal/config` has for `repo`, through `config.IsRepo`. The owner has ASCII letters, digits, dashes and underscores and does not start with a dash. The name has those and dots, is not `.` or `..` and does not end in `.git`. That is a little wider than what GitHub allows, so a name that passes may still not exist: `octo/-app` is one that womm lets through without knowing whether GitHub has such names. Only GitHub can say so, and a wrong name gives no more than "not found".
 - **`WOMM_REPO` is not an address.** It takes the owner and name only, as `repo` does. When it holds an address that womm knows, the error gives the text to set.
 - **Letter case** is ignored in the host and kept as written in the owner and name. GitHub ignores it there, so anything that compares two repositories has to as well.
 - **The result says where it came from,** so that womm can print the repository and its source before it posts.
@@ -19,6 +19,9 @@ These choices add to section 9 of the [build plan](../plan.md), "Login and repos
 - **`internal/snapshot` fetches the base from the other address,** the one for fetching. The two can be different repositories. Setting `repo` decides it for the posting.
 - **Several push addresses:** git pushes to all of them. womm accepts them when all name the same repository on github.com, and otherwise asks for `repo`. It does not choose one.
 - **A push address that is no address,** such as `no_push`, which some developers set to prevent a push, is refused, and the error shows it.
+- **An empty `url` or `pushurl`** resets the list of addresses from git 2.46 on, seen with 2.56.1. Before that it is one more address, and womm refuses it. womm follows whichever git runs.
+- **`remote.pushDefault` and `branch.<name>.pushRemote`** make a plain `git push` go to another remote than `origin`. womm does not look at them, as the plan names `origin`, and `repo` is the answer there.
+- **`remote.origin.vcs`,** which gives the remote to a helper program, is not looked at either.
 - **Other remotes** are never looked at, also when there is no `origin`.
 
 ### Which addresses are known
@@ -31,6 +34,8 @@ These choices add to section 9 of the [build plan](../plan.md), "Login and repos
 | `git://github.com/octo/app` | No user |
 
 Each may end in `.git`, in `/`, or in `.git/`. Everything else is refused, and the error shows the address and asks for `repo` or `WOMM_REPO`. That includes some addresses that would work: `http://`, `www.github.com`, `ssh.github.com` on port 443, `git@github.com:/octo/app`, and an ssh user that is not `git`, as some organisations have. A list that is too short costs one line in `womm.yml`. One that is too long could post to the wrong place.
+
+**Which characters may stand before the path.** An address with `?` or `#` anywhere is refused before it is taken apart. For git, which leaves this to libcurl, both end the host: `https://evil.example?@github.com/octo/app` leads to `evil.example`, although `github.com` stands where a host usually does. The host has to be exactly `github.com` in any letter case, over ssh with `:22` or without, so no other character can be in it. A user name over https has ASCII letters, digits, `.`, `_` and `-` only. Git reads some others today as womm would, but a short list cannot be surprised by the next difference between two programs that read addresses. The price is that a user name such as `name%40example.com` is refused. A line break at the end of an address is refused too.
 
 An ssh configuration can give the name `github.com` itself to another machine. womm does not read that file and does not notice.
 
@@ -64,6 +69,7 @@ So a developer who has `GH_TOKEN` or `GITHUB_TOKEN` in their shell posts as the 
 | `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN` | Passed on, without effect: `gh` does not use them for github.com |
 | `GH_CONFIG_DIR`, `XDG_CONFIG_HOME`, `HOME` | Passed on. They say where `gh` keeps its login. A relative path does not work, because `gh` starts in `/` |
 | `GH_PROMPT_DISABLED`, `GH_NO_UPDATE_NOTIFIER` | Set to `1`, so that `gh` asks nothing and does not look for a newer version |
+| `PWD` | Set to `/`, where `gh` starts. It would otherwise still name the project |
 | `PATH` | Says which `gh` runs. An entry that is not a full path is skipped, because it could find a program in the project. It is passed on as it is |
 
 The order and the effect of `--hostname` were seen with gh 2.89.0, with made-up tokens.
@@ -88,6 +94,8 @@ The order and the effect of `--hostname` were seen with gh 2.89.0, with made-up 
 
 - **Exit codes:** a `*RepositoryError` is meant to be exit code 2, "bad usage or invalid config", as a missing base is. It can be known before the checks run, since finding the repository needs no network. Any other error of `FindRepository` comes from git and must be treated as such: `git.ErrStopped` and `git.ErrStillRunning` can be in it. An error from `Token` comes after the checks.
 - **After an error, look at the run's context** before reporting it. An error of `Token` wraps the reason when the run was stopped.
+- **`Token` can block** for about a minute and 2 seconds. Callers that come meanwhile wait, and the context of the first one decides for all.
+- **Do not compare two `Repository` values with `==`.** The letter case and the source can differ for the same repository.
 - **Print the account and the repository** before posting, with `Repository.Source`.
 - **Use `Reveal` only in the header of a request,** to the API address that the plan allows, and never in an error from the HTTP client.
 - **A run that does not post** must not ask for the token, and has no need of the repository.

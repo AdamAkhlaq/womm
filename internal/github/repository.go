@@ -33,7 +33,7 @@ const (
 )
 
 // Repository is a repository on github.com. The letter case is as it was written,
-// and GitHub ignores it.
+// and GitHub ignores it, so two of them are not to be compared with ==.
 type Repository struct {
 	Owner, Name string
 	Source      Source
@@ -97,10 +97,11 @@ func fromOrigin(ctx context.Context, project *git.Repository) (Repository, error
 		return Repository{}, fmt.Errorf("could not ask git where it pushes origin to: %w", err)
 	}
 
-	addresses := strings.FieldsFunc(string(output), func(r rune) bool { return r == '\n' })
+	addresses := strings.Split(strings.TrimSuffix(string(output), "\n"), "\n")
 
-	// This is how git answers for a remote without an address.
-	if len(addresses) == 0 || slices.Equal(addresses, []string{"origin"}) {
+	// This is how git answers for a remote without an address, before 2.46 for one
+	// with an empty address too.
+	if len(addresses) == 1 && (addresses[0] == "origin" || addresses[0] == "") {
 		return Repository{}, refuseOrigin("the remote origin has no address, so womm cannot tell which GitHub repository this is")
 	}
 
@@ -110,6 +111,8 @@ func fromOrigin(ctx context.Context, project *git.Repository) (Repository, error
 		repository, hasPassword := parseAddress(address)
 
 		switch {
+		case address == "":
+			return Repository{}, refuseOrigin("an address that git pushes origin to is empty or ends in a line break")
 		case hasPassword:
 			return Repository{}, refuseOrigin("the address that git pushes origin to holds a password or token: %s. Take that out of the address", shown(address))
 		case repository == "":
@@ -138,6 +141,12 @@ func split(source Source, repository string) Repository {
 // github.com, or nothing for any other address. If only a password is wrong with
 // the address, it says so.
 func parseAddress(address string) (repository string, hasPassword bool) {
+	// For git these end the host, so what follows is not the user or the host that
+	// it looks like. No address of a repository needs them.
+	if strings.ContainsAny(address, "?#") {
+		return "", false
+	}
+
 	scheme, rest, isURL := strings.Cut(address, "://")
 
 	separator := "/"
@@ -166,7 +175,7 @@ func parseAddress(address string) (repository string, hasPassword bool) {
 
 	// Over https a name only chooses the account to log in with. Over ssh GitHub
 	// knows no other user than git.
-	known := scheme == "https" || scheme == "ssh" && name == "git" || scheme == "git" && !hasUser
+	known := scheme == "https" && userPattern.MatchString(name) || scheme == "ssh" && name == "git" || scheme == "git" && !hasUser
 
 	switch {
 	case !known:
@@ -178,7 +187,11 @@ func parseAddress(address string) (repository string, hasPassword bool) {
 	}
 }
 
-var schemePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*$`)
+var (
+	schemePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*$`)
+	// userPattern keeps to characters that every program reads in the same way.
+	userPattern = regexp.MustCompile(`^[A-Za-z0-9._-]*$`)
+)
 
 // shown quotes an address for a message, without anything that can be a password
 // or a token.
