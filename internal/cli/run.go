@@ -126,7 +126,13 @@ func conduct(ctx context.Context, flags *runFlags, process *Process, text io.Wri
 
 	stdout, stderr := screen.above(text), screen.aboveToo(process.Stderr)
 
-	printing.Go(func() { sayStopping(ctx, stopNow, ended, stderr) })
+	said := make(chan struct{})
+
+	printing.Go(func() {
+		defer close(said)
+
+		sayStopping(ctx, stopNow, ended, stderr)
+	})
 
 	summary := &summary{out: &output{to: stdout}, screen: screen, inWords: needsWords(process.Environ), now: time.Now()}
 
@@ -141,19 +147,19 @@ func conduct(ctx context.Context, flags *runFlags, process *Process, text io.Wri
 		// With this much room the engine never drops a result, even if all commands
 		// have to run once more after a restore.
 		progress := make(chan engine.Result, 2*(2*countCommands(subject.Config)+2))
+		tested := make(chan *run.Outcome, 1)
 
 		printing.Go(func() {
 			summary.header()
+			summary.watch(progress)
 
-			ticks, endTicks := screen.ticks()
-			defer endTicks()
-
-			summary.follow(progress, ticks)
+			summary.results(ctx, <-tested, said)
 		})
 
-		outcome = test(ctx, subject, &run.TestOptions{Keep: flags.keep, Progress: progress})
-
-		close(progress)
+		outcome = test(ctx, subject, &run.TestOptions{Keep: flags.keep, Progress: progress}, func(outcome *run.Outcome) {
+			close(progress)
+			tested <- outcome
+		})
 	}
 
 	// From here on nothing has to be put away, and a signal may end womm.
@@ -164,10 +170,6 @@ func conduct(ctx context.Context, flags *runFlags, process *Process, text io.Wri
 	code := outcome.ExitCode()
 	if ctx.Err() != nil {
 		code = exitInterrupted
-	}
-
-	if outcome.Record != nil {
-		summary.commands(outcome)
 	}
 
 	for _, each := range notices(subject, outcome) {
@@ -191,13 +193,16 @@ func conduct(ctx context.Context, flags *runFlags, process *Process, text io.Wri
 	return finished{subject: subject, outcome: outcome, cause: context.Cause(ctx), code: code, left: left}
 }
 
-// test tests the subject and gives up its lock, also after a panic.
-func test(ctx context.Context, subject *run.Subject, options *run.TestOptions) (outcome *run.Outcome) {
+// test tests the subject and gives up its lock, also after a panic. It calls tested while the
+// lock is still held and signals are still caught, and no command runs any more. That must
+// not wait for anything that is printed.
+func test(ctx context.Context, subject *run.Subject, options *run.TestOptions, tested func(*run.Outcome)) (outcome *run.Outcome) {
 	defer func() { release(subject, outcome) }()
 
 	outcome = subject.Test(ctx, options)
+	tested(outcome)
 
-	// Before anything is printed, because the lock is held until then.
+	// The lock is held until then, so nothing here may wait for what is printed.
 	if err := subject.RemoveExpired(ctx); err != nil {
 		outcome.Warnings = append(outcome.Warnings, err)
 	}
