@@ -58,12 +58,16 @@ func (c *Client) PullRequests(ctx context.Context, repository KnownRepository, c
 		}
 
 		for _, one := range answer {
-			if one.Number <= 0 || one.State != "open" || !commitPattern.MatchString(one.Head.SHA) || one.Base.Repo.ID <= 0 {
-				return nil, false, fmt.Errorf("%s: %w", problem, &APIError{Reason: BadAnswer, Status: http.StatusOK, detail: "the answer has a pull request that is not open, or has no number, head or repository"})
+			if one.Number <= 0 || one.State != "open" || !commitPattern.MatchString(one.Head.SHA) {
+				return nil, false, fmt.Errorf("%s: %w", problem, &APIError{Reason: BadAnswer, Status: http.StatusOK, detail: "the answer has a pull request that is not open, or has no number or head"})
+			}
+
+			if one.Base.Repo.ID != repository.ID {
+				return nil, false, fmt.Errorf("%s: %w. If a newer womm says this too, report it at https://github.com/AdamAkhlaq/womm/issues", problem, &APIError{Reason: BadAnswer, Status: http.StatusOK, detail: fmt.Sprintf("the answer has the pull request %d, which is into another repository or does not say into which", one.Number)})
 			}
 
 			// One that is opened meanwhile moves the others on, so a page can repeat some.
-			if one.Head.SHA == commit && one.Base.Repo.ID == repository.ID && !slices.Contains(numbers, one.Number) {
+			if one.Head.SHA == commit && !slices.Contains(numbers, one.Number) {
 				numbers = append(numbers, one.Number)
 			}
 		}
