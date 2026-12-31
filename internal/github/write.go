@@ -23,14 +23,15 @@ type write struct {
 	before func(ctx context.Context) error
 	// proof reports whether an answer says that GitHub did what it was asked.
 	proof func(answer []byte) bool
-	// look finds out whether a try was carried out although its answer was lost. It may
-	// go on until a time.
-	look func(ctx context.Context, end time.Time) (done bool, err error)
+	// look is asked before every other try, and its error ends the write. It may go on
+	// until a time.
+	look func(ctx context.Context, end time.Time) error
 }
 
-// write sends a request that writes, for up to a minute. After a lost
-// answer it looks before it sends it again. An error is an *APIError unless there is no token, the context
-// ended or before said no, and also an ErrMaybeDone if GitHub may have done it.
+// write sends a request that writes, for up to a minute, and returns no error only with
+// an answer that is a proof. An error is an *APIError unless there is no token, the
+// context ended, or before or look said no, and also an ErrMaybeDone if GitHub may have
+// done it.
 func (c *Client) write(ctx context.Context, what *write) error {
 	token, err := c.login.Token(ctx)
 	if err != nil {
@@ -43,7 +44,8 @@ func (c *Client) write(ctx context.Context, what *write) error {
 	}
 
 	request := call{method: what.method, path: what.path, body: body, status: what.status}
-	end := c.now().Add(retryLimit)
+
+	var end time.Time
 
 	lost := false
 
@@ -66,6 +68,10 @@ func (c *Client) write(ctx context.Context, what *write) error {
 			return fail(stopped(ctx))
 		}
 
+		if end.IsZero() {
+			end = c.now().Add(retryLimit)
+		}
+
 		// To break off a request that GitHub may already carry out would only lose its
 		// answer, so it gets its whole time, also when womm is to stop.
 		answer, _, failure := c.try(context.WithoutCancel(ctx), token, request, tryLimit)
@@ -77,8 +83,7 @@ func (c *Client) write(ctx context.Context, what *write) error {
 			failure = &APIError{Reason: BadAnswer, Status: what.status, detail: "the answer does not say that it was done"}
 		}
 
-		unanswered := failure.again && failure.Reason == Unreachable
-		lost = lost || unanswered || failure.Status/100 == http.StatusOK/100
+		lost = lost || failure.again && failure.Reason == Unreachable || failure.Status/100 == http.StatusOK/100
 
 		next := max(pause, failure.Until.Sub(c.now()))
 		if !failure.again || !c.now().Add(next).Before(end) {
@@ -87,14 +92,8 @@ func (c *Client) write(ctx context.Context, what *write) error {
 
 		c.wait(ctx, next)
 
-		if !unanswered {
-			continue
-		}
-
-		if done, err := what.look(ctx, end); err != nil {
+		if err := what.look(ctx, end); err != nil {
 			return fail(err)
-		} else if done {
-			return nil
 		}
 	}
 }

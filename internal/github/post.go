@@ -47,13 +47,14 @@ func (c *Client) postStatus(ctx context.Context, repository KnownRepository, com
 		return fmt.Errorf("%s: %w", problem, err)
 	}
 
-	// Only with the one from before can womm tell after a lost answer whether one is new.
+	// Only with the one from before can womm tell whether one is new.
 	before, err := c.Status(ctx, repository, commit)
 	if err != nil {
 		return fmt.Errorf("%s: %w", problem, err)
 	}
 
-	isNew := func(id int64) bool { return id > 0 && (before == nil || id != before.ID) }
+	// The list can be late, so another one can also be older.
+	isNew := func(id int64) bool { return id > 0 && (before == nil || id > before.ID) }
 
 	err = c.write(ctx, &write{
 		method: http.MethodPost, path: fmt.Sprintf("/repos/%s/statuses/%s", repository, commit), status: http.StatusCreated,
@@ -67,18 +68,20 @@ func (c *Client) postStatus(ctx context.Context, repository KnownRepository, com
 
 			return isNew(got.ID) && got.State == state && got.Context != nil && strings.EqualFold(*got.Context, statusContext) && strings.EqualFold(got.Creator.Login, account)
 		},
-		look: func(ctx context.Context, end time.Time) (bool, error) {
+		look: func(ctx context.Context, end time.Time) error {
 			latest, failure := c.status(ctx, repository, commit, end)
 
 			switch {
 			case failure != nil:
-				return false, failure
+				return failure
 			case latest == nil, !isNew(latest.ID):
-				return false, nil
+				return nil
 			case latest.State == state && strings.EqualFold(latest.Creator, account):
-				return true, nil
+				// It is no proof that GitHub shows nothing newer, and to post it again does
+				// no harm.
+				return nil
 			default:
-				return false, fmt.Errorf("another womm status was posted meanwhile, %s by %.100q, and womm does not replace it. Run womm again", latest.State, latest.Creator)
+				return fmt.Errorf("another womm status was posted meanwhile, %s by %.100q, and womm does not replace it. Run womm again", latest.State, latest.Creator)
 			}
 		},
 	})

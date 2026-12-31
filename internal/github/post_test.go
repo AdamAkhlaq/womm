@@ -5,13 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"go/ast"
-	"go/parser"
-	"go/token"
-	"io/fs"
 	"net/http"
 	"net/url"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -138,18 +133,21 @@ func TestPassAgain(t *testing.T) {
 		maybe  bool
 	}{
 		{name: "lost, but carried out", posts: func(s *githubtest.Server) []http.HandlerFunc {
-			return []http.HandlerFunc{s.Lost(githubtest.Gone)}
-		}, asked: []string{"look", "post", "look"}, waits: seconds(1)},
+			return []http.HandlerFunc{s.Lost(githubtest.Gone), s.Known}
+		}, asked: []string{"look", "post", "look", "post"}, waits: seconds(1)},
 		{name: "cut off, but carried out", posts: func(s *githubtest.Server) []http.HandlerFunc {
 			return []http.HandlerFunc{s.Lost(func(writer http.ResponseWriter, request *http.Request) {
 				writer.Header().Set("Content-Length", "1000000")
 				writer.WriteHeader(http.StatusCreated)
 				githubtest.Cut("{")(writer, request)
-			})}
-		}, asked: []string{"look", "post", "look"}, waits: seconds(1)},
+			}), s.Known}
+		}, asked: []string{"look", "post", "look", "post"}, waits: seconds(1)},
 		{name: "server error, but carried out", posts: func(s *githubtest.Server) []http.HandlerFunc {
+			return []http.HandlerFunc{s.Lost(answer(502, "")), s.Known}
+		}, asked: []string{"look", "post", "look", "post"}, waits: seconds(1)},
+		{name: "carried out each time, but never confirmed", posts: func(s *githubtest.Server) []http.HandlerFunc {
 			return []http.HandlerFunc{s.Lost(answer(502, ""))}
-		}, asked: []string{"look", "post", "look"}, waits: seconds(1)},
+		}, asked: slices.Repeat([]string{"look", "post"}, 6), waits: seconds(1, 2, 4, 8, 16), reason: Unreachable, says: "(HTTP status 502). " + maybeDone, maybe: true},
 		{name: "server errors, then well", posts: func(s *githubtest.Server) []http.HandlerFunc {
 			return []http.HandlerFunc{answer(500, ""), githubtest.Gone, s.Known}
 		}, asked: []string{"look", "post", "look", "post", "look", "post"}, waits: seconds(1, 2)},
@@ -181,8 +179,8 @@ func TestPassAgain(t *testing.T) {
 			return []http.HandlerFunc{func(writer http.ResponseWriter, request *http.Request) {
 				s.AddCommit(7, testCommit, githubtest.Status{State: "success", Context: "womm", Creator: &githubtest.User{Login: "octo-cat"}})
 				githubtest.Gone(writer, request)
-			}}
-		}, asked: []string{"look", "post", "look"}, waits: seconds(1)},
+			}, s.Known}
+		}, asked: []string{"look", "post", "look", "post"}, waits: seconds(1)},
 		{name: "the look has to wait too long", posts: func(*githubtest.Server) []http.HandlerFunc {
 			return []http.HandlerFunc{githubtest.Gone}
 		}, looks: func(s *githubtest.Server) []http.HandlerFunc {
@@ -204,11 +202,22 @@ func TestPassAgain(t *testing.T) {
 		}, asked: []string{"look", "post", "look", "post"}, waits: seconds(1), reason: Refused, says: "(HTTP status 422). " + maybeDone, maybe: true},
 		{name: "a pass is gone after a rate limit", posts: func(*githubtest.Server) []http.HandlerFunc {
 			return []http.HandlerFunc{answer(429, "", "Retry-After", "7")}
-		}, gone: 2, asked: []string{"look", "post"}, waits: seconds(7), says: errGone.Error()},
+		}, gone: 2, asked: []string{"look", "post", "look"}, waits: seconds(7), says: errGone.Error()},
 
 		{name: "rate limit, then well", posts: func(s *githubtest.Server) []http.HandlerFunc {
 			return []http.HandlerFunc{answer(429, "", "Retry-After", "7"), s.Known}
-		}, asked: []string{"look", "post", "post"}, waits: seconds(7)},
+		}, asked: []string{"look", "post", "look", "post"}, waits: seconds(7)},
+		{name: "somebody else was faster during a rate limit", posts: func(s *githubtest.Server) []http.HandlerFunc {
+			return []http.HandlerFunc{func(writer http.ResponseWriter, request *http.Request) {
+				s.AddCommit(7, testCommit, githubtest.Status{State: "failure", Context: "womm", Creator: &githubtest.User{Login: "other"}})
+				answer(429, "", "Retry-After", "5")(writer, request)
+			}}
+		}, asked: []string{"look", "post", "look"}, waits: seconds(5), says: `meanwhile, failure by "other", and womm does not replace it`},
+		{name: "the look fails after a rate limit", posts: func(*githubtest.Server) []http.HandlerFunc {
+			return []http.HandlerFunc{answer(429, "", "Retry-After", "5")}
+		}, looks: func(s *githubtest.Server) []http.HandlerFunc {
+			return []http.HandlerFunc{s.Known, answer(403, "")}
+		}, asked: []string{"look", "post", "look"}, waits: seconds(5), reason: NotAllowed, says: "could not read the statuses of the commit"},
 		{name: "rate limit for long", posts: func(*githubtest.Server) []http.HandlerFunc {
 			return []http.HandlerFunc{answer(429, "", "Retry-After", "60")}
 		}, asked: []string{"look", "post"}, reason: RateLimited, says: postProblem + "GitHub takes no more requests"},
@@ -243,6 +252,20 @@ func TestPassAgain(t *testing.T) {
 		{name: "the one from before", posts: func(*githubtest.Server) []http.HandlerFunc {
 			return []http.HandlerFunc{answer(201, strings.Replace(written("success", "womm", "octo-cat"), `"id": 2`, `"id": 1`, 1))}
 		}, asked: []string{"look", "post"}, reason: BadAnswer, says: "does not say", maybe: true},
+		{name: "one that is older than the one from before", posts: func(*githubtest.Server) []http.HandlerFunc {
+			return []http.HandlerFunc{answer(201, written("success", "womm", "octo-cat"))}
+		}, looks: func(*githubtest.Server) []http.HandlerFunc {
+			return []http.HandlerFunc{answer(200, `[{"id": 3, "state": "failure", "context": "womm"}]`)}
+		}, asked: []string{"look", "post"}, reason: BadAnswer, says: "does not say", maybe: true},
+		{name: "creator is null", posts: func(*githubtest.Server) []http.HandlerFunc {
+			return []http.HandlerFunc{answer(201, `{"id": 2, "state": "success", "context": "womm", "creator": null}`)}
+		}, asked: []string{"look", "post"}, reason: BadAnswer, says: "does not say", maybe: true},
+		{name: "no creator", posts: func(*githubtest.Server) []http.HandlerFunc {
+			return []http.HandlerFunc{answer(201, `{"id": 2, "state": "success", "context": "womm"}`)}
+		}, asked: []string{"look", "post"}, reason: BadAnswer, says: "does not say", maybe: true},
+		{name: "not modified", posts: func(*githubtest.Server) []http.HandlerFunc {
+			return []http.HandlerFunc{answer(304, "")}
+		}, asked: []string{"look", "post"}, reason: BadAnswer, says: "if it stays like this (HTTP status 304)"},
 		{name: "nothing in the answer", posts: func(*githubtest.Server) []http.HandlerFunc {
 			return []http.HandlerFunc{answer(201, `{"id": 2, "state": "success"}`)}
 		}, asked: []string{"look", "post"}, reason: BadAnswer, says: "does not say", maybe: true},
@@ -305,6 +328,115 @@ func TestPassAgain(t *testing.T) {
 				t.Errorf("waited %v, want %v", fake.waits, test.waits)
 			}
 		})
+	}
+}
+
+// GitHub can be late to list a status. One that womm then finds is no sign that its own
+// arrived.
+func TestPostWithLateList(t *testing.T) {
+	t.Parallel()
+
+	for _, wanted := range []State{StateSuccess, StateFailure} {
+		other := StateSuccess
+		if wanted == StateSuccess {
+			other = StateFailure
+		}
+
+		first := githubtest.Status{ID: 1, State: "success", Context: "womm", Creator: &githubtest.User{Login: "other"}}
+		second := githubtest.Status{ID: 2, State: string(wanted), Context: "womm", Creator: octo}
+		third := githubtest.Status{ID: 3, State: string(other), Context: "womm", Creator: octo}
+
+		late := func(statuses ...githubtest.Status) http.HandlerFunc {
+			list, err := json.Marshal(statuses)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			return githubtest.Answer(http.StatusOK, string(list))
+		}
+
+		for name, reads := range map[string][]http.HandlerFunc{
+			"after the lost answer": {late(third, second, first), late(second, first)},
+			"both times":            {late(first), late(second, first)},
+		} {
+			t.Run(string(wanted)+", late "+name, func(t *testing.T) {
+				t.Parallel()
+
+				server := githubtest.New(t)
+				server.SetAccount(*octo)
+				server.AddRepository(7, "octo/app")
+
+				for _, status := range []githubtest.Status{first, second, third} {
+					status.ID = 0
+					server.AddCommit(7, testCommit, status)
+				}
+
+				server.Handle(http.MethodGet, statusesPath, append(reads, server.Known)...)
+				server.Handle(http.MethodPost, postPath, githubtest.Gone, server.Known)
+				client, _ := testClient(t, server.Address)
+
+				var err error
+				if wanted == StateSuccess {
+					err = client.Pass(t.Context(), testRepository, testCommit, "", func(context.Context) error { return nil })
+				} else {
+					err = client.Fail(t.Context(), testRepository, testCommit, "")
+				}
+
+				if err != nil {
+					t.Error(err)
+				}
+
+				if got := asked(t, server); !slices.Equal(got, []string{"look", "post", "look", "post"}) {
+					t.Errorf("asked %q", got)
+				}
+
+				if got, err := client.Status(t.Context(), testRepository, testCommit); err != nil || got.State != wanted || got.ID != 4 {
+					t.Errorf("GitHub shows %+v, %v", got, err)
+				}
+			})
+		}
+	}
+}
+
+// deadlines notes until when each request that writes may take.
+type deadlines struct {
+	http.RoundTripper
+	seen []time.Time
+}
+
+func (d *deadlines) RoundTrip(request *http.Request) (*http.Response, error) {
+	if request.Method == http.MethodPost {
+		deadline, _ := request.Context().Deadline()
+		d.seen = append(d.seen, deadline)
+	}
+
+	return d.RoundTripper.RoundTrip(request)
+}
+
+func TestPostMinute(t *testing.T) {
+	t.Parallel()
+
+	server, client, fake := posting(t)
+	server.Handle(http.MethodPost, postPath, githubtest.Answer(429, "", "Retry-After", "59"), server.Known)
+
+	noted := &deadlines{RoundTripper: client.http.Transport}
+	client.http.Transport = noted
+	start := time.Now()
+
+	// The time of the first look at the passes does not count.
+	err := client.Pass(t.Context(), testRepository, testCommit, "", func(context.Context) error {
+		if len(fake.waits) == 0 {
+			fake.time = fake.time.Add(61 * time.Second)
+		}
+
+		return nil
+	})
+	if err != nil || !slices.Equal(fake.waits, seconds(59)) {
+		t.Errorf("%v, after waiting %v", err, fake.waits)
+	}
+
+	if len(noted.seen) != 2 || noted.seen[1].Before(start.Add(tryLimit)) {
+		t.Errorf("a try to write had to end before its time: %v, all began after %v", noted.seen, start)
 	}
 }
 
@@ -528,80 +660,5 @@ func TestDescribe(t *testing.T) {
 
 	if got, err := client.Status(t.Context(), testRepository, testCommit); err != nil || got.Description != strings.Repeat("é", 137)+"..." {
 		t.Errorf("%+v, %v, after %d requests", got, err, len(server.Requests()))
-	}
-}
-
-// Section 9 of the plan allows one place in the code that can produce a success status.
-func TestOnlyPassPostsSuccess(t *testing.T) {
-	t.Parallel()
-
-	uses := map[string][]string{}
-
-	err := filepath.WalkDir(filepath.Join("..", ".."), func(path string, entry fs.DirEntry, err error) error {
-		switch {
-		case err != nil:
-			return err
-		case entry.IsDir() && path != filepath.Join("..", "..") && strings.HasPrefix(entry.Name(), "."):
-			return filepath.SkipDir
-		case entry.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") || strings.Contains(filepath.ToSlash(path), "/githubtest/"):
-			return nil
-		}
-
-		file, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
-		if err != nil {
-			return err
-		}
-
-		ours := filepath.Base(filepath.Dir(path)) == "github"
-
-		for _, declaration := range file.Decls {
-			where := "outside of a function"
-			if function, ok := declaration.(*ast.FuncDecl); ok {
-				where = function.Name.Name
-			}
-
-			ast.Inspect(declaration, func(node ast.Node) bool {
-				name := ""
-
-				switch node := node.(type) {
-				case *ast.Ident:
-					name = node.Name
-				case *ast.BasicLit:
-					name = strings.Trim(node.Value, "\"`")
-				}
-
-				// Other packages may use such words for something else.
-				if slices.Contains([]string{"StateSuccess", "StatePending", "StateError"}, name) ||
-					ours && slices.Contains([]string{"success", "pending", "postStatus", "MethodPost"}, name) {
-					uses[name] = append(uses[name], where)
-				}
-
-				return true
-			})
-		}
-
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	const outside = "outside of a function"
-
-	want := map[string][]string{
-		"success": {outside}, "pending": {outside},
-		// The status that womm reads may have any state.
-		"StateSuccess": {"Pass", outside, "status"}, "StatePending": {outside, "status"}, "StateError": {outside, "status"},
-		"postStatus": {"Fail", "Pass", "postStatus"}, "MethodPost": {"postStatus"},
-	}
-
-	for name, places := range want {
-		got := slices.Clone(uses[name])
-		slices.Sort(got)
-		slices.Sort(places)
-
-		if !slices.Equal(got, places) {
-			t.Errorf("%s is used in %q, want %q", name, got, places)
-		}
 	}
 }

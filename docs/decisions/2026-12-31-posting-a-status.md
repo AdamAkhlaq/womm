@@ -6,13 +6,15 @@ These choices add to section 9 of the [build plan](../plan.md), "The tick", and 
 
 ## One place for a success
 
-- **Only `Pass` posts `success`,** and only `Pass` and `Fail` post anything. A test reads the source of womm and holds that, and that nothing posts `pending` or `error`.
+- **Only `Pass` posts `success`,** and only `Pass` and `Fail` post a status. Nothing posts `pending` or `error`.
+- **`TestOnlyPassPostsSuccess` reads the source of womm and holds that.** No package but `internal/github` may import one that makes connections. In there, a table names each function that may write to GitHub, send any request, or name a state. What is not in it fails the test, and so does a line that nothing uses any more.
+- **What the test cannot hold:** a program that womm starts and that posts something, such as `gh`, and a text that was put together on purpose so that it is not seen. The other half is the review of every pull request that adds a line to the table. A new function that writes must not send a state.
 - **`Pass` takes a function `confirm`** and asks it before every try, the first one included. Another run can delete a pass while womm waits to try again. An error from it ends the matter without a status. Without the function, `Pass` refuses.
 - **What `confirm` looks at is not decided here.** Section 9 lists what a success requires. Which passes have to exist, and how old they may be, waits for the maintainer and belongs to the pull request that calls `Pass`.
 
 ## When a status counts as posted
 
-- **GitHub answers 201, and the answer has the state, the name `womm`, the account of the token and an `id` that is not that of the status before.** womm does not read the addresses in the answer.
+- **GitHub answers 201, and the answer has the state, the name `womm`, the account of the token and an `id` that is higher than that of the status before.** Nothing else counts, and above all not that womm finds such a status in the list. womm does not read the addresses in the answer.
 - **An answer of 2xx that does not say so** is an error that leaves open whether the status is there. womm does not send it again, because it would get the same answer.
 - **`ErrMaybeDone`** marks every error after which only GitHub knows. The text then says to look there. After any other error from the two, no status was posted. Once an answer was lost, every later error has the mark too, also a refusal or an error from `confirm`: that womm found no new status is no proof that none arrived, because GitHub can be late to list it.
 
@@ -20,19 +22,19 @@ These choices add to section 9 of the [build plan](../plan.md), "The tick", and 
 
 A read can be repeated at will. For a request that writes:
 
-- **A lost answer and a server error (5xx) are the same:** GitHub may have carried the request out. womm waits, reads the latest `womm` status, asks `confirm` and only then sends again.
+- **Before every other try, womm waits, reads the latest `womm` status and asks `confirm`.** That holds after a lost answer and after a server error (5xx), when GitHub may have carried the request out, and also after a rate limit, when it has not. Another run can post in each of these waits.
 - **womm reads the latest status before the first try too.** Only so can it tell afterwards whether one is new. That costs one request for each run that posts.
-- **A status is new if its `id` is another one.** An older tick by the same account can look the same in all else.
-- **A new one with the state that womm wanted, by the same account,** counts as posted. It can be from another run of the same developer, and then GitHub shows what womm wanted it to show.
+- **A status is new if its `id` is higher.** Another `id` alone says little: GitHub can be late to list a status, and then an older one comes first. This rests on ids that grow with time. If they did not, womm would take its own status for an old one, and end with an `ErrMaybeDone`. It would never say that a status is there when it is not.
+- **A new one with the state that womm wanted, by the same account,** does not end the matter. It can be womm's own, or one from another run of the same developer, but the list can be late both times, and then GitHub shows a newer one with another state. So womm asks `confirm` and posts again, which changes nothing if it was posted before.
 - **Any other new one** stays. womm does not post over what another run has found meanwhile. It says who posted it, and to run womm again.
-- **After a rate limit** nothing was carried out, so womm sends again without looking, but not without `confirm`.
+- **The price** is that a commit can get the same status twice after a lost answer, and both count towards GitHub's limit of 1,000. And if GitHub carries out each request but answers with a server error each time, womm ends with an `ErrMaybeDone` although the status is there. That is the safe side. The minute bounds how often womm repeats it.
 - **Every other refusal is final.**
-- **All of this has one minute,** counted from the first try, and the looks are part of it. Each try to write may take its whole 15 seconds, even if less than that is left, because breaking it off could lose the answer to a status that is there.
+- **All of this has one minute,** counted from the first try, and the looks are part of it. The time for the first `confirm` is not. Each try to write may take its whole 15 seconds, even if less than that is left, because breaking it off could lose the answer to a status that is there.
 - **If the run is stopped while a request is under way,** that one is finished, and its outcome returned. womm sends nothing after that. The caller has to look at the run's context itself.
 
 ## No redirect
 
-A request that writes follows none, and any 3xx is an error. Go sends a `POST` again as a `GET` after 301, 302 and 303, and that can succeed without anything having been posted. GitHub's guide says to repeat the request at the new address. womm asks for the present name of the repository first instead, so a redirect means that it was renamed in between, and the next run finds the new name.
+A request that writes follows none, and any 3xx is an error. A 304 is no redirect, and the error then does not speak of one. Go sends a `POST` again as a `GET` after 301, 302 and 303, and that can succeed without anything having been posted. GitHub's guide says to repeat the request at the new address. womm asks for the present name of the repository first instead, so a redirect means that it was renamed in between, and the next run finds the new name.
 
 womm does not ask for the repository again right before it posts, to compare the `id`. That would cost a request for each try, and still leave a moment in between. Instead the caller asks `Repository` after the checks, right before `Pass` or `Fail`. For a status to land in the wrong place, the repository would have to be renamed in the seconds after that, another one with the same commit take its name, and the token be allowed to write there.
 
@@ -65,6 +67,7 @@ The words of a validation error are not given, so womm cannot tell the limit of 
 - how GitHub answers for a commit that it does not have
 - that 140 characters are taken, and how a character outside of ASCII is counted
 - that a status that was just posted is the first in the list when womm looks for it
+- that the ids of statuses grow with time
 - that a token with only the permissions for statuses and pull requests may do all of this
 
 ## For the pull request that calls them

@@ -367,7 +367,7 @@ func (c *Client) refusal(response *http.Response, content []byte, token Token) *
 		failure.Reason = NotFound
 	case status == http.StatusUnprocessableEntity:
 		failure.Reason = Refused
-	case status >= http.StatusMultipleChoices && status < http.StatusBadRequest:
+	case status >= http.StatusMultipleChoices && status < http.StatusBadRequest && status != http.StatusNotModified:
 		failure.Reason, failure.detail = BadAnswer, errRedirect.Error()
 	case status >= http.StatusInternalServerError:
 		failure.Reason, failure.again = Unreachable, true

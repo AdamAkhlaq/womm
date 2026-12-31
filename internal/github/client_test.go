@@ -38,6 +38,10 @@ type clock struct {
 func (c *clock) wait(_ context.Context, duration time.Duration) {
 	c.waits = append(c.waits, duration)
 	c.time = c.time.Add(duration)
+
+	if len(c.waits) > 100 {
+		panic("womm goes on for ever")
+	}
 }
 
 func testClient(t *testing.T, address string) (*Client, *clock) {
@@ -105,6 +109,7 @@ func TestFailures(t *testing.T) {
 		{"not allowed", []http.HandlerFunc{answer(403, message("Resource not accessible"))}, NotAllowed, `(HTTP status 403, and GitHub said "Resource not accessible"). It has to be the token of a person`, nil},
 		{"not found", []http.HandlerFunc{answer(404, "")}, NotFound, "or the token may not see it (HTTP status 404)", nil},
 		{"another status", []http.HandlerFunc{answer(418, "")}, BadAnswer, "cannot use", nil},
+		{"not modified", []http.HandlerFunc{answer(304, "")}, BadAnswer, "if it stays like this (HTTP status 304)", nil},
 		{"no content", []http.HandlerFunc{answer(204, "")}, BadAnswer, "status 204", nil},
 		{"not found, with the limit used up", []http.HandlerFunc{answer(404, "", "X-RateLimit-Remaining", "0")}, NotFound, "", nil},
 		{"control characters in a message", []http.HandlerFunc{answer(401, `{"message": "a\u001b[1m\nb"}`)}, BadToken, `"a\x1b[1m\nb"`, nil},
