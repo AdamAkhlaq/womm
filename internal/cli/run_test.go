@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -1055,44 +1056,231 @@ func (c *heldContext) Err() error {
 	return c.Context.Err()
 }
 
-// The results are there while the lock is still held, and are one piece.
+// The results are there while the lock is still held, also after a stop, and are one piece.
 func TestResultsComeBeforeTheEnd(t *testing.T) {
 	t.Parallel()
 
-	p := newProject(t)
-	printed, held := make(chan struct{}), false
-	process := p.waitingProcess(func() {})
-	process.Stops = func(ctx context.Context) (context.Context, <-chan struct{}, func()) {
-		return &heldContext{ctx, func() {
-			held = true
+	for name, code := range map[string]int{"passed": exitOK, "stopped": exitInterrupted} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-			select {
-			case <-printed:
-			case <-time.After(time.Minute):
-				t.Error("no results are printed before womm gives up the lock")
+			p := newProject(t)
+			ctx, stop := context.WithCancel(t.Context())
+			defer stop()
+
+			printed, held := make(chan struct{}), false
+			process := p.waitingProcess(func() {})
+			process.Stops = func(context.Context) (context.Context, <-chan struct{}, func()) {
+				return &heldContext{ctx, func() {
+					held = true
+
+					select {
+					case <-printed:
+					case <-time.After(time.Minute):
+						t.Error("no results are printed before womm gives up the lock")
+					}
+
+					if _, err := p.lock(t); err == nil {
+						t.Error("the lock is free")
+					}
+				}}, nil, func() {}
+			}
+			process.Stderr = io.Discard
+			process.Stdout = callingWriter(func(text string) {
+				switch {
+				case strings.HasPrefix(text, "  unit started") && code == exitInterrupted:
+					stop()
+				case strings.HasPrefix(text, "\n  "):
+					if !strings.HasSuffix(text, "\n\n") {
+						t.Errorf("the results come in pieces, of which one is %q", text)
+					}
+
+					close(printed)
+				}
+			})
+
+			if got := Main(t.Context(), []string{"--no-mark"}, process); got != code {
+				t.Errorf("exit code %d, want %d", got, code)
 			}
 
-			if _, err := p.lock(t); err == nil {
-				t.Error("the lock is free")
+			if !held {
+				t.Error("womm did not ask the context before it gave up the lock")
 			}
-		}}, nil, func() {}
+		})
 	}
-	process.Stdout = callingWriter(func(text string) {
-		if strings.Contains(durations.ReplaceAllString(text, "0s"), table) {
-			if !strings.HasPrefix(text, "\n") || !strings.HasSuffix(text, "\n\n") {
-				t.Errorf("the results come in pieces, of which one is %q", text)
-			}
+}
 
-			close(printed)
+// writerTo stands in for a stream that leads to a file.
+type writerTo struct {
+	callingWriter
+
+	path string
+}
+
+func (w writerTo) Stat() (os.FileInfo, error) { return os.Stat(w.path) }
+
+// If both streams lead to one place, all that womm prints until the run has ended goes
+// through one lock. So no message about a stop is ever written to the second one.
+func TestOneLockForOnePlace(t *testing.T) {
+	t.Parallel()
+
+	p := newProject(t)
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+
+	stopNow := make(chan struct{})
+	process := p.waitingProcess(nil)
+	process.Stops = func(context.Context) (context.Context, <-chan struct{}, func()) { return ctx, stopNow, func() {} }
+
+	// Without the lock, the race detector would find this too.
+	var printed strings.Builder
+
+	process.Stdout = writerTo{func(text string) {
+		printed.WriteString(text)
+
+		switch {
+		case strings.HasPrefix(text, "  unit started"):
+			stop()
+		case strings.HasPrefix(text, "womm: stopping: waiting"):
+			close(stopNow)
 		}
-	})
+	}, p.cache}
+	process.Stderr = writerTo{func(text string) {
+		if strings.HasPrefix(text, "womm: stopping") {
+			t.Errorf("without the lock comes %q", text)
+		}
+	}, p.cache}
 
-	if code := Main(t.Context(), []string{"--no-mark"}, process); code != exitOK {
+	if code := Main(t.Context(), []string{"--no-mark"}, process); code != exitInterrupted {
 		t.Errorf("exit code %d", code)
 	}
 
-	if !held {
-		t.Error("womm did not ask the context before it gave up the lock")
+	first, results := strings.Index(printed.String(), "womm: stopping: waiting"), strings.LastIndex(printed.String(), " unit ")
+	if first < 0 || results < first {
+		t.Errorf("womm printed %q, want that it is stopping, and then the results", printed.String())
+	}
+}
+
+// Both streams lead to one pipe. It is full while womm prints the results, and only then
+// womm is told to stop, twice.
+func TestMessagesDoNotCutTheResults(t *testing.T) {
+	t.Parallel()
+
+	reader, stdout, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// As in a shell with 2>&1. For one os.File, Go itself would keep the writes apart.
+	second, err := syscall.Dup(int(stdout.Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stderr := os.NewFile(uintptr(second), "stderr")
+
+	p := newProject(t)
+	process := p.waitingProcess(nil)
+	// The other checks fail with more output than a pipe holds.
+	loud := `line=$(printf %0900d 0); i=0; while [ $i -lt 40 ]; do echo $line; i=$((i+1)); done; exit 1`
+	p.repo.Write("womm.yml", "version: 1\nbase: main\nchecks:\n  - {name: unit, run: 'true'}\n"+
+		"  - {name: a, run: '"+loud+"'}\n  - {name: b, run: '"+loud+"'}\n  - {name: c, run: '"+loud+"'}\n")
+	p.repo.Commit("loud checks")
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	begun, stopped, stopNow := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	stop := sync.OnceFunc(func() {
+		<-begun
+		cancel()
+		close(stopNow)
+		close(stopped)
+	})
+	process.Stops = func(context.Context) (context.Context, <-chan struct{}, func()) {
+		return &heldContext{ctx, stop}, stopNow, func() {}
+	}
+	process.Stdout, process.Stderr = stdout, stderr
+
+	var reading sync.WaitGroup
+
+	var text strings.Builder
+
+	reading.Go(func() {
+		wait := sync.OnceFunc(func() {
+			close(begun)
+			<-stopped
+		})
+		// Each block makes room for whoever comes first.
+		block := make([]byte, 4096)
+
+		for {
+			n, err := reader.Read(block)
+			text.Write(block[:n])
+
+			if strings.Contains(text.String(), " its output:\n") {
+				wait()
+			}
+
+			if err != nil {
+				return
+			}
+		}
+	})
+
+	code := Main(t.Context(), []string{"--no-mark"}, process)
+
+	if err := errors.Join(stdout.Close(), stderr.Close()); err != nil {
+		t.Error(err)
+	}
+
+	reading.Wait()
+
+	if err := reader.Close(); err != nil {
+		t.Error(err)
+	}
+
+	_, results, _ := strings.Cut(text.String(), "\n\n  ")
+	_, results, _ = strings.Cut(results, "\n\n  ")
+	end := strings.LastIndex(results, "  full log: womm logs")
+
+	if code != exitInterrupted || strings.Count(results, "full log:") != 3 || strings.Contains(results[:max(end, 0)], "womm: ") {
+		t.Errorf("exit code %d, and a message is in the results: %s", code, strings.ReplaceAll(results, strings.Repeat("0", 100), ""))
+	}
+
+	for _, message := range []string{"\nwomm: stopping: waiting", "\nwomm: stopping at once. "} {
+		if strings.Count(text.String(), message) != 1 {
+			t.Errorf("womm did not say %q once on a line of its own", message)
+		}
+	}
+}
+
+// Two places stay two, so that one that takes nothing cannot hold up the other.
+func TestAsOne(t *testing.T) {
+	t.Parallel()
+
+	open := func(name string) *os.File {
+		file, err := os.OpenFile(name, os.O_CREATE|os.O_WRONLY, 0o600) //nolint:gosec // The path is in the test's own folder.
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		t.Cleanup(func() { _ = file.Close() })
+
+		return file
+	}
+
+	folder := t.TempDir()
+	a, again, b := open(filepath.Join(folder, "a")), open(filepath.Join(folder, "a")), open(filepath.Join(folder, "b"))
+
+	if out, err := asOne(a, again); out != err {
+		t.Error("one file is not one stream")
+	}
+
+	for _, stderr := range []io.Writer{b, &bytes.Buffer{}} {
+		if out, err := asOne(a, stderr); out != a || err != stderr {
+			t.Errorf("asOne returned %v and %v for two places", out, err)
+		}
 	}
 }
 
@@ -1162,55 +1350,53 @@ func TestStoppingIsSaidBeforeTheResults(t *testing.T) {
 	})
 }
 
-// The same in a whole run.
-func TestStoppingIsSaidBeforeTheResultsOfARun(t *testing.T) {
+// What the results wait for comes right after the first message, neither sooner nor with a
+// later one. If there is none, it comes with the end.
+func TestSaidComesAfterTheFirstMessage(t *testing.T) {
 	t.Parallel()
 
-	p := newProject(t)
-	ctx, stop := context.WithCancelCause(t.Context())
-	ended := make(chan struct{})
-	process := p.waitingProcess(nil)
-	process.Stops = func(context.Context) (context.Context, <-chan struct{}, func()) {
-		return ctx, nil, func() {
-			// This only gives results that do not wait the time to come too early.
-			p.repo.Git("status")
-			close(ended)
+	is := func(closed <-chan struct{}) bool {
+		select {
+		case <-closed:
+			return true
+		default:
+			return false
 		}
 	}
 
-	var (
-		mutex sync.Mutex
-		said  []string
-	)
+	ctx, stop := context.WithCancel(t.Context())
+	stopNow, ended, said, first := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
 
-	say := func(what string) {
-		mutex.Lock()
-		defer mutex.Unlock()
+	var saying sync.WaitGroup
 
-		said = append(said, what)
-	}
+	saying.Go(func() {
+		sayStopping(ctx, stopNow, ended, said, callingWriter(func(text string) {
+			switch {
+			case strings.HasPrefix(text, "womm: stopping: waiting"):
+				if is(said) {
+					t.Error("the results need not wait for the message")
+				}
 
-	process.Stdout = callingWriter(func(text string) {
-		switch {
-		case strings.HasPrefix(text, "  unit started"):
-			stop(errors.New("test signal"))
-		case strings.HasPrefix(text, "\n  "):
-			say("results")
-		}
-	})
-	process.Stderr = callingWriter(func(text string) {
-		if strings.HasPrefix(text, "womm: stopping: ") {
-			<-ended
-			say("stopping")
-		}
+				close(first)
+			case strings.HasPrefix(text, "womm: stopping at once") && !is(said):
+				t.Error("the results wait for the second message")
+			}
+		}))
 	})
 
-	if code := Main(t.Context(), []string{"--no-mark"}, process); code != exitInterrupted {
-		t.Errorf("exit code %d", code)
-	}
+	stop()
+	<-first
+	<-said
+	close(stopNow)
+	saying.Wait()
 
-	if got := strings.Join(said, ", "); got != "stopping, results" {
-		t.Errorf("womm printed %s", got)
+	close(ended)
+
+	said = make(chan struct{})
+	sayStopping(t.Context(), nil, ended, said, io.Discard)
+
+	if !is(said) {
+		t.Error("the results of a run that nobody stops wait for ever")
 	}
 }
 
