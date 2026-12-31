@@ -21,6 +21,7 @@ import (
 	"github.com/AdamAkhlaq/womm/internal/cleancopy"
 	"github.com/AdamAkhlaq/womm/internal/command"
 	"github.com/AdamAkhlaq/womm/internal/config"
+	"github.com/AdamAkhlaq/womm/internal/fingerprint"
 	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/runenv"
 	"github.com/AdamAkhlaq/womm/internal/runlog"
@@ -62,9 +63,14 @@ type Input struct {
 	// Fingerprints makes the fingerprint of each check that is to run, or says why there
 	// is none, by the name of the check. It gets these checks and the results of the
 	// versions commands, and is called once, after Untouched and before setup. It must
-	// return soon after its context ends. Nothing that it returns stops the run. If it
-	// is nil, no check has a fingerprint.
+	// return soon after its context ends. If Begin is set, a check without a fingerprint
+	// stops the run. If this is nil, no check has one.
 	Fingerprints func(ctx context.Context, checks []config.Check, versions []Result) map[string]CheckFingerprint
+	// Begin deletes the old pass of a check that is to run. It is called for one after the
+	// other, after Fingerprints and before setup. After an error, or if a check has no
+	// fingerprint, nothing more runs, and Err is an ErrNotBegun. If it is nil, nothing is
+	// deleted or saved.
+	Begin func(check string, made *fingerprint.Check) (Attempt, error)
 	// Cache, if set, is asked for what an earlier setup made, and to keep what this
 	// one makes. The files are then verified once more, straight after either. It
 	// does nothing if the config has no setup.
@@ -95,8 +101,8 @@ type Input struct {
 //
 // When ctx ends, the running commands are stopped, and after still runs if before
 // had begun. The caller must look at ctx again before it acts on the record. Every
-// field of in but Untouched, Fingerprints, Cache, Progress, Alive and StopNow must be set, or
-// Run can panic.
+// field of in but Untouched, Fingerprints, Begin, Cache, Progress, Alive and StopNow must
+// be set, or Run can panic.
 // A Verify that panics or is nil is an error in the Record, and so is an Untouched or
 // a Cache that panics.
 func Run(ctx context.Context, in Input) *Record { //nolint:gocritic // a copy cannot change during the run
@@ -119,6 +125,13 @@ type run struct {
 	// clean says that the last verification found every file as it was. Once one has
 	// not, there is no other, so it stays false.
 	clean bool
+
+	// attempts has one for each check that was begun, until it ends.
+	attempts []Attempt
+	// ending guards what the ends of attempts leave in the record and in notDiscarded.
+	ending sync.Mutex
+	// notDiscarded says which old passes may still be there.
+	notDiscarded []error
 }
 
 func newRun(in *Input, execute func(context.Context, command.Command) command.Result) *run {
@@ -143,7 +156,7 @@ func newRun(in *Input, execute func(context.Context, command.Command) command.Re
 		record.selectOnly(in.Config.Checks, in.Only)
 	}
 
-	return &run{Input: in, execute: execute, record: record, env: in.Env.Variables()}
+	return &run{Input: in, execute: execute, record: record, env: in.Env.Variables(), attempts: make([]Attempt, len(record.Checks))}
 }
 
 func results(count int, name func(n int) runlog.Command) []Result {
@@ -161,6 +174,9 @@ func (r *run) run(ctx context.Context) *Record {
 		return record
 	}
 
+	// Only after a panic is there still one that is not over.
+	defer r.endAll()
+
 	begun := r.prepare(ctx) && !r.interrupted(ctx)
 	if begun && r.inOrder(ctx, record.Before, r.Config.Before, nil) {
 		r.verify(ctx)
@@ -172,6 +188,8 @@ func (r *run) run(ctx context.Context) *Record {
 	}
 
 	r.explain(ctx, record.Versions, record.Setup, record.Before, record.Checks)
+	// Before after, which can take long.
+	r.endAll()
 
 	if begun {
 		r.after(context.WithoutCancel(ctx))
@@ -183,6 +201,11 @@ func (r *run) run(ctx context.Context) *Record {
 	if r.clean && record.Err == nil && !r.interrupted(ctx) {
 		changed, _, err := r.ask(ctx, r.Verify)
 		record.ChangedAtEnd, record.Warning = changed, unverified(err)
+	}
+
+	// Not earlier, because it says nothing about the files.
+	if len(r.notDiscarded) > 0 {
+		record.Err = errors.Join(append([]error{record.Err}, r.notDiscarded...)...)
 	}
 
 	record.Interrupted = r.interrupted(ctx)
@@ -202,6 +225,10 @@ func (r *run) prepare(ctx context.Context) bool {
 	}
 
 	r.fingerprints(ctx)
+
+	if !r.begin(ctx) {
+		return false
+	}
 
 	if r.Config.Setup == nil {
 		return true
@@ -430,7 +457,11 @@ func (r *run) checks(ctx context.Context) {
 	}
 
 	outcomes, err := schedule.Run(ctx, tasks, schedule.Options{Limit: parallel}, func(limit context.Context, name string) schedule.Verdict {
-		return r.check(ctx, limit, index(name))
+		i := index(name)
+		verdict := r.check(ctx, limit, i)
+		r.end(i, verdict.Passed)
+
+		return verdict
 	})
 	if err != nil {
 		// Telling somebody may be what panicked, and after must still run.
@@ -591,6 +622,8 @@ func (r *run) explain(ctx context.Context, lists ...[]Result) {
 				result.State, result.By = Blocked, r.cause
 			case r.interrupted(ctx):
 				result.State = Interrupted
+			case errors.Is(r.record.Err, ErrNotBegun):
+				// The record says why.
 			case !r.clean:
 				result.State = Unverified
 			}

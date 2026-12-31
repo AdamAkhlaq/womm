@@ -195,19 +195,61 @@ func TestFingerprinter(t *testing.T) {
 	}
 }
 
+// What a versions command left has no part in the fingerprint, which is therefore the one
+// under which an earlier run saved a pass.
+func TestFingerprintWithALeftover(t *testing.T) {
+	t.Parallel()
+
+	f := someFingerprinter(t)
+	f.subject.Config.Versions = nil
+	before := f.ofChecks(t.Context(), f.subject.Config.Checks, nil)
+
+	f.leave(t, "new")
+
+	after := f.ofChecks(t.Context(), f.subject.Config.Checks, nil)
+
+	for _, name := range []string{"a", "b", "c"} {
+		old, now := before[name], after[name]
+
+		made, err := old.Get()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err = now.Get(); err == nil || now != engine.Uncovered(&made, err) {
+			t.Errorf("%s was %+v and is %+v", name, old, now)
+		}
+	}
+
+	// If womm cannot tell what is there, it makes none.
+	if err := os.RemoveAll(f.made.folder.Path()); err != nil {
+		t.Fatal(err)
+	}
+
+	f.uncovered = nil
+
+	unknown := f.ofChecks(t.Context(), f.subject.Config.Checks, nil)["b"]
+	if _, err := unknown.Get(); err == nil || unknown != engine.NotFingerprinted(err) {
+		t.Errorf("without the copy, b is %+v", unknown)
+	}
+}
+
 // A project of womm.yml alone has no file that counts, which is something to be said.
 func TestFingerprintWithoutFiles(t *testing.T) {
 	t.Parallel()
 
 	f := someFingerprinter(t)
 	f.subject.entries = slices.DeleteFunc(f.subject.entries, func(entry git.TreeEntry) bool { return entry.Path != configFile })
-	f.subject.Config = &config.Config{Setup: &config.Setup{Run: "true"}, Checks: []config.Check{{Name: "a", Run: "true", Timeout: 1}}}
+	f.subject.Config = &config.Config{Setup: &config.Setup{Run: "true"}, Checks: []config.Check{{Name: "a", Run: "true", Timeout: 1}, {Name: "b", Run: "true", Timeout: 1, UsesGit: true}}}
+	f.subject.Snapshot.Commit = strings.Repeat("1", 40)
 
 	found := f.ofChecks(t.Context(), f.subject.Config.Checks, nil)
 
-	each := found["a"]
-	if _, err := each.Get(); err != nil {
-		t.Error(err)
+	for _, name := range []string{"a", "b"} {
+		each := found[name]
+		if _, err := each.Get(); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
 }
 

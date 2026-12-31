@@ -5,16 +5,16 @@ package run
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"slices"
-	"strconv"
-	"strings"
+	"time"
 
 	"github.com/AdamAkhlaq/womm/internal/base"
 	"github.com/AdamAkhlaq/womm/internal/config"
 	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/lock"
+	"github.com/AdamAkhlaq/womm/internal/passes"
+	"github.com/AdamAkhlaq/womm/internal/runlog"
 	"github.com/AdamAkhlaq/womm/internal/snapshot"
 	"github.com/AdamAkhlaq/womm/internal/storage"
 	"github.com/AdamAkhlaq/womm/internal/survivors"
@@ -75,10 +75,13 @@ type Subject struct {
 	Config *config.Config
 
 	caching *caching
+	// passes is nil until Test needs it.
+	passes *passes.Store
 	// entries are the files of the snapshot, once somebody has asked for them.
 	entries  []git.TreeEntry
 	lock     *lock.Lock
 	released bool
+	attempt  runlog.Attempt
 	// going is what the next run finds if this one is killed. It is set before anything
 	// runs at the same time as something else.
 	going *survivors.Run
@@ -88,6 +91,7 @@ type Subject struct {
 
 	// These are those of the Options.
 	only    []string
+	version string
 	environ []string
 	stopNow <-chan struct{}
 }
@@ -107,7 +111,7 @@ func Choose(ctx context.Context, options *Options) (*Subject, error) {
 type fetcher func(store *snapshot.Store, ctx context.Context, name string) (snapshot.Base, error)
 
 func chooseFetching(ctx context.Context, options *Options, fetch fetcher) (*Subject, error) {
-	subject := &Subject{only: options.Only, environ: options.Environ, stopNow: options.StopNow}
+	subject := &Subject{only: options.Only, version: options.Version, environ: options.Environ, stopNow: options.StopNow}
 
 	// Asked last of all, because some steps do not run git, and because a step can
 	// fail for its own reason in the moment when womm is told to stop.
@@ -118,11 +122,15 @@ func chooseFetching(ctx context.Context, options *Options, fetch fetcher) (*Subj
 		return subject, nil
 	}
 
+	// If this cannot be written down, nothing is left that womm logs could take for the
+	// last run, and there is an error already.
+	_ = subject.end(ExitCode(err))
+
 	return nil, errors.Join(err, subject.Release())
 }
 
 // Release ends the lock on the working folder. Call it when the clean copy is
-// gone. Further calls do nothing and return the same result. Without a lock, as
+// gone, and nothing needs the passes of the run any more. Further calls do nothing and return the same result. Without a lock, as
 // for a nil Subject, it does nothing.
 //
 // If something that the run started may still be running, or if Test panicked, the next
@@ -136,6 +144,10 @@ func (s *Subject) Release() error {
 	}
 
 	s.released = true
+
+	if s.passes != nil {
+		s.passes.Close()
+	}
 
 	var err error
 
@@ -219,6 +231,13 @@ func (s *Subject) open(ctx context.Context, options *Options) error {
 		return err
 	}
 
+	s.attempt.Began = time.Now()
+
+	err = s.writeAttempt()
+	if err != nil {
+		return err
+	}
+
 	runs, err := s.Storage.RunsPath()
 	if err != nil {
 		return err
@@ -227,6 +246,27 @@ func (s *Subject) open(ctx context.Context, options *Options) error {
 	s.going, err = survivors.Begin(runs)
 
 	return err
+}
+
+// writeAttempt writes down how far this run has come, for whoever asks for its logs.
+func (s *Subject) writeAttempt() error {
+	folder, err := s.Storage.LogsDir()
+	if err != nil {
+		return err
+	}
+
+	return s.attempt.Write(folder)
+}
+
+// end writes down that the run is over. Without the lock there is no run.
+func (s *Subject) end(code int) error {
+	if s.lock == nil || s.released {
+		return nil
+	}
+
+	s.attempt.Ended, s.attempt.ExitCode = time.Now(), code
+
+	return s.writeAttempt()
 }
 
 // alive is the file for everything that the run starts, or nil before there is one.
@@ -286,22 +326,10 @@ func (s *Subject) take(ctx context.Context, options *Options, fetch fetcher) err
 
 // readConfig loads womm.yml from the snapshot.
 func (s *Subject) readConfig(ctx context.Context, running string) (*config.Config, error) {
-	commit := s.Snapshot.Commit
-
-	size, err := s.Store.Run(ctx, &git.Command{
-		Args: []string{"cat-file", "--batch-check=%(objectsize)"}, Stdin: fmt.Appendf(nil, "%s:%s\n", commit, configFile),
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	// Git prints no number when there is no such file, which gives 0 here and an
-	// error from ReadFile.
-	if bytes, _ := strconv.ParseInt(strings.TrimSpace(string(size)), 10, 64); bytes > longestRead {
+	content, err := s.Store.ReadFileUpTo(ctx, s.Snapshot.Commit, configFile, longestRead)
+	if errors.Is(err, git.ErrFileTooLarge) {
 		return nil, s.refused(errHuge)
 	}
-
-	content, err := s.Store.ReadFile(ctx, commit, configFile)
 
 	for _, reason := range []error{git.ErrFileNotInCommit, git.ErrNotRegularFile} {
 		if errors.Is(err, reason) {

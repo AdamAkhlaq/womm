@@ -13,6 +13,7 @@ import (
 	"github.com/AdamAkhlaq/womm/internal/copyfiles"
 	"github.com/AdamAkhlaq/womm/internal/engine"
 	"github.com/AdamAkhlaq/womm/internal/git"
+	"github.com/AdamAkhlaq/womm/internal/passes"
 	"github.com/AdamAkhlaq/womm/internal/ports"
 	"github.com/AdamAkhlaq/womm/internal/runenv"
 	"github.com/AdamAkhlaq/womm/internal/runlog"
@@ -68,6 +69,11 @@ func (s *Subject) Test(ctx context.Context, options *TestOptions) *Outcome {
 	outcome.conclude(err)
 	s.settled = settled && !outcome.leftRunning()
 
+	// Without any command there is an error already, as in Choose.
+	if err := s.end(outcome.ExitCode()); outcome.Record != nil {
+		outcome.warn(err)
+	}
+
 	return outcome
 }
 
@@ -111,6 +117,12 @@ func (s *Subject) test(ctx context.Context, options *TestOptions, outcome *Outco
 	// Before the copy goes, because that can take long and be stopped.
 	defer func() { outcome.warn(reserved.Release()) }()
 
+	folder, err := s.Storage.PassesDir()
+	if err != nil {
+		return err
+	}
+
+	s.passes = passes.New(folder)
 	first := &setupCache{subject: s, made: made}
 
 	err = s.runIn(ctx, options, outcome, reserved, first)
@@ -160,6 +172,7 @@ func (s *Subject) runIn(ctx context.Context, options *TestOptions, outcome *Outc
 		return err
 	}
 
+	input.Begin = s.begin
 	input.Fingerprints = (&fingerprinter{subject: s, made: cache.made, env: input.Env}).ofChecks
 
 	if s.caching != nil {
@@ -222,12 +235,26 @@ func (s *Subject) startLogs(outcome *Outcome) (runlog.Run, error) {
 		return runlog.Run{}, err
 	}
 
-	logs, err := runlog.Start(dir, outcome.RunID)
-	if err == nil {
-		outcome.warn(logs.Prune(keptRuns))
+	// The id comes before the folder, or womm logs could find the folder and take it for
+	// one of an earlier run.
+	before := s.attempt.RunID
+	s.attempt.RunID = outcome.RunID
+
+	var logs runlog.Run
+
+	if err = s.writeAttempt(); err == nil {
+		logs, err = runlog.Start(dir, outcome.RunID)
 	}
 
-	return logs, err
+	if err != nil {
+		s.attempt.RunID = before
+
+		return runlog.Run{}, err
+	}
+
+	outcome.warn(logs.Prune(keptRuns))
+
+	return logs, nil
 }
 
 // claim makes the folder of the copy, and removes what an earlier run left there

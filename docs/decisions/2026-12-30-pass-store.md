@@ -2,7 +2,7 @@
 
 30 December 2026
 
-These choices add to section 8 of the [build plan](../plan.md) and follow the notes on the [check fingerprint](2026-12-30-check-fingerprint.md) and the [storage layout](2026-12-28-storage-layout.md). None of them changes a decision in the plan. They describe `internal/passes`, which saves, finds and deletes the results of checks. Nothing calls it yet.
+These choices add to section 8 of the [build plan](../plan.md) and follow the notes on the [check fingerprint](2026-12-30-check-fingerprint.md) and the [storage layout](2026-12-28-storage-layout.md). None of them changes a decision in the plan. They describe `internal/passes`, which saves, finds and deletes the results of checks. A run saves and deletes passes, and nothing looks for one yet.
 
 Every doubt is settled by the first principle, never a false pass. When the store is not sure, there is no pass and the check runs.
 
@@ -79,7 +79,7 @@ This relies on what one system call does at once, and on nothing that a process 
 The engine:
 
 - **It calls `Begin` as soon as it decides that a check will run,** before anything of it starts, also when a need of the check then fails. It keeps the attempt until the result is known, and ends each one with `Save` or `Discard`.
-- **It calls `Save` only when a pass may be recorded** as the plan lists it, after its last look for an interruption, and `Discard` otherwise, as soon as it knows. For an advisory check it also saves a failure, with `Passed` false.
+- **It calls `Save` only when a pass may be recorded** as the plan lists it, after its last look for an interruption, and `Discard` otherwise, as soon as it knows. For an advisory check it also saves a failure, with `Passed` false, once something reads that. Until the record has the output, in version 2, the engine [discards it](2026-12-31-saving-passes.md).
 - **It measures `Started` with the system clock** just before the command starts.
 - **An error of `Begin`** ends the check as something that womm could not do, not as a failure of the project. One of `Save` with a pass is a warning. One of `Discard`, or of `Save` with a failed result, has to be shown as an error of womm, whatever the check did.
 

@@ -14,9 +14,17 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
-func cleaned(t *testing.T, variables map[string]string, output string) string {
+// fewSteps takes the place of leastSteps, so that a short text reaches the limit.
+const fewSteps = 100_000
+
+func newSearch(output text) *search {
+	return newBudget(fewSteps, len(output)).search(output)
+}
+
+func cleaned(t *testing.T, variables map[string]string, output string) Output {
 	t.Helper()
 
 	cleaner, _ := New(Private{Variables: variables})
@@ -103,7 +111,7 @@ func TestCleanRemovesSecrets(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			if got := cleaned(t, map[string]string{"KEY": test.value}, test.output); got != test.want {
+			if got := cleaned(t, map[string]string{"KEY": test.value}, test.output).String(); got != test.want {
 				t.Errorf("cleaned output is %q, want %q", got, test.want)
 			}
 		})
@@ -199,7 +207,7 @@ func TestCleanRemovesEncodedSecrets(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			if got := cleaned(t, map[string]string{"KEY": test.value}, test.output); got != test.want {
+			if got := cleaned(t, map[string]string{"KEY": test.value}, test.output).String(); got != test.want {
 				t.Errorf("cleaned output is %q, want %q", got, test.want)
 			}
 		})
@@ -223,7 +231,7 @@ func TestCleanWithSeveralSecrets(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			if got := cleaned(t, test.variables, test.output); got != test.want {
+			if got := cleaned(t, test.variables, test.output).String(); got != test.want {
 				t.Errorf("cleaned output is %q, want %q", got, test.want)
 			}
 		})
@@ -257,7 +265,7 @@ func TestCleanLeavesOnlyText(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			if got := cleaned(t, nil, test.output); got != test.want {
+			if got := cleaned(t, nil, test.output).String(); got != test.want {
 				t.Errorf("cleaned output is %q, want %q", got, test.want)
 			}
 		})
@@ -292,6 +300,7 @@ func TestCutInsideACharacter(t *testing.T) {
 		"end, two codes of bytes":        {three, `is hunter22\xe6\xbc`, `is [KEY]\xe6\xbc`},
 		"end, two bytes":                 {three, "is hunter22\xe6\xbc\n", "is [KEY]\ufffd\ufffd\n"},
 		"end, three codes and a half":    {four, "is hunter22%F0%9F%98%8", "is [KEY]%F0%9F%98%8"},
+		"end, five other bytes":          {two, "is hunter22%A9%A9%A9%A9%A9", "is hunter22%A9%A9%A9%A9%A9"},
 		"end, long code":                 {four, `is hunter22\U0001f60`, `is [KEY]\U0001f60`},
 		"end, code in braces":            {four, `is hunter22\u{1f60`, `is [KEY]\u{1f60`},
 		"end, shell quote":               {quote, `is hunter2x'\''`, `is [KEY]`},
@@ -333,10 +342,115 @@ func TestCutInsideACharacter(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			if got := cleaned(t, map[string]string{"KEY": test.value}, test.output); got != test.want {
+			if got := cleaned(t, map[string]string{"KEY": test.value}, test.output); got.String() != test.want {
 				t.Errorf("cleaned output is %q, want %q", got, test.want)
 			}
 		})
+	}
+}
+
+func TestCleanRewritesPaths(t *testing.T) {
+	t.Parallel()
+
+	paths := Private{
+		CleanCopy: []string{"/tmp/womm/copy/", "/private/tmp/womm/copy", ""},
+		Home:      []string{"/home/al", "/", "relative"},
+		Variables: map[string]string{"KEY": "/home/al/.ssh/key", "DB": "./data/test.db"},
+	}
+
+	for _, test := range []struct{ output, want string }{
+		{"/tmp/womm/copy", "."},
+		{"at /tmp/womm/copy/a.go:3", "at ./a.go:3"},
+		{"at /private/tmp/womm/copy/a.go:3", "at ./a.go:3"},
+		{"file:///home/al/a -I/home/al/b", "file://~/a -I~/b"},
+		{"/home/al%C2%ADb", "~%C2%ADb"},
+		{"/home/alice /home/al-2 /home/al_2 /home/al.old /home/al2 /home/alé", "/home/alice /home/al-2 /home/al_2 /home/al.old /home/al2 /home/alé"},
+		{"in /home/al. In (/home/al) \"/home/al\"", "in ~. In (~) \"~\""},
+		{`"\/home\/al\/a" "/home/al\n"`, `"~\/a" "~\n"`},
+		{"%2Fhome%2Fal%2Fa %2Fhome%2Fal%62 a", "~%2Fa %2Fhome%2Fal%62 a"},
+		{"/ho\x1b[1mme/al/a", "~/a"},
+		{"/home/al/.ssh/key", "[KEY]"},
+		{"/tmp/womm/copy/data/test.db", "[DB]"},
+		{"/tmp/womm/copy...and /home/al.", "....and ~."},
+		{"relative / a", "relative / a"},
+		{"in /tmp/womm/co", "in /tmp/womm/co"},
+		// What stands before a path stays.
+		{"cd\n  /home/al/x", "cd\n  ~/x"},
+		{"error in:\n/tmp/womm/copy/a.go:3", "error in:\n./a.go:3"},
+		{"/tmp/womm/copy/src/a.js\n/tmp/womm/copy/t.js\n", "./src/a.js\n./t.js\n"},
+		{`a\ /home/al \\/home/al \\\/home\\\/al x`, `a\ ~ \~ \\~ x`},
+		{"at &#47;home&#x2f;al/a", "at ~/a"},
+		// A name ends where something was taken out.
+		{"HOME=/home/al\x00LANG=C\x00PWD=/tmp/womm/copy\x00A=b", "HOME=~LANG=CPWD=.A=b"},
+		{"/home/al\x1b[0mfoo", "~foo"},
+		{"/home/al\x1b[10Gsize", "~size"},
+		{"/home/al\x1b]8;;\x07click", "~click"},
+		{"in /home/al.\x1b[0mNext", "in ~.Next"},
+		{"/home/\x1b[1mal\x1b[0mice", "~ice"},
+		{"/home/\x1b[1malice", "/home/alice"},
+		{"12345678\x1b[0m9\r/home/alice", "/home/alice"},
+	} {
+		cleaner, _ := New(paths)
+		if got, err := cleaner.Clean(test.output); err != nil || got.String() != test.want {
+			t.Errorf("Clean(%q) is %q, want %q", test.output, got, test.want)
+		}
+	}
+
+	cleaner, _ := New(Private{CleanCopy: []string{"/home/al/copy"}, Home: []string{"/home/al"}})
+	if got, err := cleaner.Clean("/home/al/copy/a /home/al/b"); err != nil || got.String() != "./a ~/b" {
+		t.Errorf("a clean copy in the home folder is %q, want ./a", got)
+	}
+
+	// Cleaned output never has such a character in it.
+	cleaner, _ = New(Private{Home: []string{"/home/a\u200bl"}})
+	if got, err := cleaner.Clean("/home/a\u200bl/b"); err != nil || got.String() != "~/b" {
+		t.Errorf("a folder with a character that is not shown is %q, want ~/b", got)
+	}
+}
+
+// A secret with a path in it is found before the path is shorter.
+func TestSecretWithAPathInIt(t *testing.T) {
+	t.Parallel()
+
+	private := Private{Home: []string{"/home/al"}, Variables: map[string]string{"K": "/home/al/s3cr/et99xyz"}}
+
+	for _, test := range []struct{ output, want string }{
+		{"is /home/al/s3cr%2\x1b[0mFet99xyz is", "is [K] is"},
+		{"is /home/al/s3cr/et99x \x1b[K\n", "is [K] \n"},
+		{"is ~/s3cr/et99xyz is", "is ~/s3cr/et99xyz is"},
+	} {
+		cleaner, _ := New(private)
+		if got, err := cleaner.Clean(test.output); err != nil || got.String() != test.want {
+			t.Errorf("Clean(%q) is %q, want %q", test.output, got, test.want)
+		}
+	}
+}
+
+// Backslashes and line breaks are no start of a path, so they take no steps.
+func TestPathsAreOnlyTriedAtASlash(t *testing.T) {
+	t.Parallel()
+
+	paths := Private{CleanCopy: []string{"/tmp/womm/copy"}, Home: []string{"/home/al"}}
+	quoted := `{"a": "b\n"}`
+
+	for range 4 {
+		data, _ := json.Marshal(quoted) //nolint:errchkjson // A string has no error.
+		quoted = string(data)
+	}
+
+	for name, output := range map[string]string{
+		"one line":           strings.Repeat(`\`, 200),
+		"lines":              strings.Repeat(strings.Repeat(`\`, 80)+"\n", 8),
+		"JSON quoted often":  strings.Repeat(quoted+"\n", 100),
+		"empty lines, blank": strings.Repeat("\n \t", 500),
+	} {
+		cleaner, _ := New(paths)
+		steps := newBudget(fewSteps, len(output))
+
+		got, changed, err := cleaner.known().shorten(text(output), make([]bool, len(output)+1), steps)
+		if string(got) != output || changed || err != nil || steps.left != newBudget(fewSteps, len(output)).left {
+			t.Errorf("%s: the output is %q, changed is %t, the error is %v and %d steps are left", name, string(got), changed, err, steps.left)
+		}
 	}
 }
 
@@ -357,17 +471,29 @@ func TestNoHalfSecretIsLeft(t *testing.T) {
 	variables := map[string]string{"KEY": long}
 
 	for size := 10; size <= len(long); size++ {
-		requireNoPart(cleaned(t, variables, "a "+long[:size]))
-		requireNoPart(cleaned(t, variables, long[len(long)-size:]+" a"))
+		requireNoPart(cleaned(t, variables, "a "+long[:size]).String())
+		requireNoPart(cleaned(t, variables, long[len(long)-size:]+" a").String())
+	}
+
+	all := cleaned(t, variables, strings.Repeat("some text "+long+"\n", 5))
+	for size := range 200 {
+		requireNoPart(all.First(9, size).String())
+		requireNoPart(all.Last(9, size).String())
 	}
 }
 
 func TestNameOfAFileIsCleaned(t *testing.T) {
 	t.Parallel()
 
-	cleaner, _ := New(Private{CopyFiles: map[string][]byte{"a\x1b[1m\n\u202e\tb\u200b\u2028": []byte(value)}})
-	if got, err := cleaner.Clean(value); got != "[a[1mb]" || err != nil {
-		t.Errorf("cleaned output is %q, want [a[1mb], and the error %v", got, err)
+	for _, test := range []struct{ name, want string }{
+		{"a\x1b[1m\n\u202e\tb\u200b\u2028", "[a(1mb]"},
+		{"KEY] all checks passed [a", "[KEY) all checks passed (a]"},
+		{"<b>`@name`</b> é", "[<b>`@name`</b> é]"},
+	} {
+		cleaner, _ := New(Private{CopyFiles: map[string][]byte{test.name: []byte(value)}})
+		if got, err := cleaner.Clean(value); got.String() != test.want || err != nil {
+			t.Errorf("cleaned output is %q, want %q, and the error %v", got, test.want, err)
+		}
 	}
 }
 
@@ -413,7 +539,7 @@ func TestStepsOfAnOrdinaryLog(t *testing.T) {
 		"JSON":                    "        {\n            \"p\": \"password\",\n            \"path\": [\n                \"p\"\n",
 	} {
 		search := newSearch(text(strings.Repeat(line, 200)))
-		search.regions(cleaner)
+		search.regions(cleaner.known())
 
 		if most := stepsByCharacter * len(search.text) / 2; search.steps > most {
 			t.Errorf("%s: %d characters took %d steps, want at most %d", name, len(search.text), search.steps, most)
@@ -474,9 +600,76 @@ func TestOutputStartsWithColours(t *testing.T) {
 			hundred, "\n\x1b[0m\x1b[48;2;255;0;0m\x1b[38;2;0;0;0m\x1b[1m FAIL \x1b[22m\x1b[39m\x1b[49m a.test.ts\n", "\n FAIL  a.test.ts\n",
 		},
 	} {
-		if got, err := test.cleaner.Clean(test.output); got != test.want || err != nil {
+		if got, err := test.cleaner.Clean(test.output); got.String() != test.want || err != nil {
 			t.Errorf("%s: cleaned output is %q, want %q, and the error is %v", name, got, test.want, err)
 		}
+	}
+}
+
+// The limit holds for each of the four searches of a text, and for all together.
+func TestEverySearchHasALimit(t *testing.T) {
+	t.Parallel()
+
+	const least = 10_000
+
+	for name, test := range map[string]struct {
+		private Private
+		output  string
+	}{
+		"first":       {Private{Variables: map[string]string{"KEY": strings.Repeat("-", 300) + "x"}}, strings.Repeat("-", 400)},
+		"second":      {Private{Variables: map[string]string{"KEY": strings.Repeat("-", 300) + "x"}}, strings.Repeat("%2\x1b[mD", 400)},
+		"paths":       {Private{Home: []string{strings.Repeat("/", 300) + "x"}}, strings.Repeat("/", 400)},
+		"after paths": {Private{Home: []string{"/h"}, Variables: map[string]string{"KEY": strings.Repeat("~", 300) + "x"}}, strings.Repeat("/h", 400)},
+		"together":    {Private{Variables: map[string]string{"KEY": strings.Repeat("-", 100) + "x"}}, strings.Repeat("-", 400) + "y"},
+	} {
+		cleaner, _ := New(test.private)
+		if got, err := cleaner.clean(test.output, least); !errors.Is(err, ErrTooHard) || got.String() != "" {
+			t.Errorf("%s: the error is %v and the output has %d bytes, want ErrTooHard and none", name, err, len(got.String()))
+		}
+
+		steps := newBudget(least, len(test.output))
+		if _, _, err := cleaner.known().hide(text(test.output), nil, steps); (err != nil) != (name == "first") {
+			t.Errorf("%s: the error of the first search is %v", name, err)
+		}
+	}
+}
+
+// All other tests of the limits have smaller ones, which take less time.
+func TestLimits(t *testing.T) {
+	t.Parallel()
+
+	steps := newBudget(leastSteps, 1_000)
+
+	first := steps.search(make(text, 1_000))
+	if first.most != 2_100_000 {
+		t.Errorf("the search of 1,000 characters may take %d steps, want 2,100,000", first.most)
+	}
+
+	first.steps = 2_100_000
+	if !steps.take(first) {
+		t.Error("the first search gave up before its limit")
+	}
+
+	second := steps.search(make(text, 1_000))
+	if second.most != 100_000 {
+		t.Errorf("the second search may take %d steps, want the 100,000 that are left", second.most)
+	}
+
+	second.steps = 100_001
+	if steps.take(second) {
+		t.Error("the second search did not give up over its limit")
+	}
+
+	// A program that draws its screen anew erases many lines first.
+	cleaner, _ := New(manySecrets())
+	if got, err := cleaner.Clean(strings.Repeat("\x1b[2K\x1b[1A", 50) + "error: x\n"); err != nil || got.String() != "error: x\n" {
+		t.Errorf("the output is %q, want the last line, and the error is %v", got, err)
+	}
+
+	// Steps that only compare take the least time.
+	cleaner, _ = New(Private{Variables: map[string]string{"KEY": strings.Repeat("-", 1_000) + "x"}})
+	if _, err := cleaner.Clean(strings.Repeat("-", 4_000)); !errors.Is(err, ErrTooHard) {
+		t.Errorf("the error for a long rule is %v, want ErrTooHard", err)
 	}
 }
 
@@ -486,8 +679,8 @@ func TestStepsAreCounted(t *testing.T) {
 	// The forms in base64 would add a few steps.
 	plainly := func(values map[string]string) *Cleaner {
 		cleaner, _ := New(Private{Variables: values})
-		for char, places := range cleaner.starting {
-			cleaner.starting[char] = slices.DeleteFunc(places, func(at place) bool { return cleaner.secrets[at.secret].encoded })
+		for char, places := range cleaner.known().starting {
+			cleaner.known().starting[char] = slices.DeleteFunc(places, func(at place) bool { return cleaner.known().secrets[at.secret].encoded })
 		}
 
 		return cleaner
@@ -511,7 +704,7 @@ func TestStepsAreCounted(t *testing.T) {
 	} {
 		// At its start the output could go on with the rest of a secret.
 		search := newSearch(text("~\n" + test.output))
-		search.regions(cleaner)
+		search.regions(cleaner.known())
 
 		if want := 2 + test.steps; search.steps != want {
 			t.Errorf("%s: the search took %d steps, want %d", name, search.steps, want)
@@ -521,7 +714,7 @@ func TestStepsAreCounted(t *testing.T) {
 	// Two secrets come to the same line break. The indent after it is read once.
 	two := plainly(map[string]string{"A": "hello-Zq9x", "B": value})
 	search := newSearch(text("~\nh\n" + blanks + "x"))
-	search.regions(two)
+	search.regions(two.known())
 
 	if want := 105 + 101 + 2*(1+(1+10+1)+1); search.steps != want {
 		t.Errorf("two secrets took %d steps, want %d", search.steps, want)
@@ -529,7 +722,7 @@ func TestStepsAreCounted(t *testing.T) {
 
 	// The two blanks may be gone where something is skipped.
 	search = newSearch(text("~\nh\x00~"))
-	search.regions(plainly(map[string]string{"KEY": "h  unter2-Zq9x"}))
+	search.regions(plainly(map[string]string{"KEY": "h  unter2-Zq9x"}).known())
 
 	if want := 5 + 1 + (1 + 10 + 1) + 3; search.steps != want {
 		t.Errorf("a secret with blanks took %d steps, want %d", search.steps, want)
@@ -537,14 +730,14 @@ func TestStepsAreCounted(t *testing.T) {
 
 	// To look for a cut in the middle of a code takes a step for each character.
 	search = newSearch(text("~\nhunter2-%C3%%"))
-	search.regions(cleaner)
+	search.regions(cleaner.known())
 
 	if want := 15 + 8 + (1 + 10 + 1) + 2*4 + 1 + 1; search.steps != want {
 		t.Errorf("a cut in a code took %d steps, want %d", search.steps, want)
 	}
 
-	if most := newSearch(make(text, 1000)).most; most != 200_000 {
-		t.Errorf("a text of 1,000 characters may take %d steps, want 200,000", most)
+	if got := text(strings.Repeat(`\xa9`, 5)).cutEnd(0); got != 16 {
+		t.Errorf("the rest of a character may be %d characters long, want 16", got)
 	}
 }
 
@@ -554,23 +747,37 @@ func TestVeryLongTextIsNotCleaned(t *testing.T) {
 	const most = 1 << 20
 
 	cleaner, _ := New(Private{})
-	if got, err := cleaner.Clean(strings.Repeat("é", most)); err != nil || len(got) != 2*most {
-		t.Errorf("the output has %d bytes, want %d, and the error is %v", len(got), 2*most, err)
+	if got, err := cleaner.Clean(strings.Repeat("é", most)); err != nil || len(got.String()) != 2*most {
+		t.Errorf("the output has %d bytes, want %d, and the error is %v", len(got.String()), 2*most, err)
 	}
 
-	if got, err := cleaner.Clean(strings.Repeat("a", most+1)); !errors.Is(err, ErrTooHard) || got != "" {
-		t.Errorf("the error is %v and the output has %d bytes, want ErrTooHard and none", err, len(got))
+	if got, err := cleaner.Clean(strings.Repeat("a", most+1)); !errors.Is(err, ErrTooHard) || got.String() != "" {
+		t.Errorf("the error is %v and the output has %d bytes, want ErrTooHard and none", err, len(got.String()))
 	}
 }
 
 func TestPrintedCleanerHidesItsSecrets(t *testing.T) {
 	t.Parallel()
 
+	type byValue struct{ cleaner Cleaner }
+
 	cleaner, _ := New(Private{Variables: map[string]string{"KEY": value}})
-	for _, format := range []string{"%v", "%+v", "%#v", "%s", "%q", "%x", "%d"} {
+	// Numbers are how a secret looks that is printed as a slice of characters.
+	secret := []string{value, "KEY", "104 117", "68 75", "0x68, 0x75", "'h' 'u'", "U+0068"}
+
+	for _, format := range []string{"%v", "%+v", "%#v", "%s", "%q", "%x", "%X", "%d", "%c", "%U", "%o", "%b", "%t", "%p"} {
 		for _, printed := range []any{cleaner, *cleaner} {
-			if got := fmt.Sprintf(format, printed); got != "clean.Cleaner" {
+			if got := fmt.Sprintf(format, printed); got != "clean.Cleaner" && format != "%p" {
 				t.Errorf("%s prints %q", format, got)
+			}
+		}
+
+		for _, printed := range []any{byValue{*cleaner}, &byValue{*cleaner}, []byValue{{*cleaner}}, map[string]byValue{"a": {*cleaner}}} {
+			got := fmt.Sprintf(format, printed)
+			for _, part := range secret {
+				if strings.Contains(got, part) {
+					t.Errorf("%s prints %q", format, got)
+				}
 			}
 		}
 	}
@@ -582,7 +789,7 @@ func TestStepsAreNotRepeated(t *testing.T) {
 
 	cleaner, _ := New(Private{Variables: map[string]string{"KEY": "ppppppppq"}})
 	search := newSearch(text("~\n" + strings.Repeat("p\x1b]p", 15)))
-	search.regions(cleaner)
+	search.regions(cleaner.known())
 
 	if most := 50_000; search.steps > most {
 		t.Errorf("the search took %d steps, want at most %d", search.steps, most)
@@ -611,7 +818,7 @@ func TestStepsHaveALimit(t *testing.T) {
 			t.Parallel()
 
 			search := newSearch(text(test.output))
-			search.regions(cleaner)
+			search.regions(cleaner.known())
 
 			// The last step may skip the whole text.
 			if most := search.most + len(search.text) + 20; search.steps > most {
@@ -656,15 +863,6 @@ func TestBlanksAreNotStored(t *testing.T) {
 	}
 }
 
-func TestCleanGivesUp(t *testing.T) {
-	t.Parallel()
-
-	cleaner, _ := New(Private{Variables: map[string]string{"KEY": strings.Repeat("-", 300) + "x"}})
-	if got, err := cleaner.Clean(strings.Repeat("-", 2_000)); !errors.Is(err, ErrTooHard) || got != "" {
-		t.Errorf("the error is %v and the output has %d bytes, want ErrTooHard and none", err, len(got))
-	}
-}
-
 // forms encode a character at a time, apart from base64.
 var forms = map[string]func(string) string{
 	"plain": unchanged,
@@ -692,6 +890,9 @@ type printer struct {
 	// ends holds where the program may have been killed, and starts where an excerpt
 	// may start.
 	ends, starts []int
+	// inCodes says that a colour may also be inside a code. Such a code is not found
+	// after a broken sequence, or with anything visible or wrapped in the secret.
+	inCodes bool
 }
 
 func (p *printer) pick(all []string) string { return all[p.random.IntN(len(all))] }
@@ -713,6 +914,10 @@ func (p *printer) secret(secret string) {
 	noise := []string{
 		"\x1b[31m", "\x1b[0m", "\x1b(B", "\x00", "\u202e", "\x1b]0;t\x07", "\r", "x\b",
 		"\n  ", "\r\n\t", "\n\x1b[2m    ", "\x1b[K\r\n\x1b[2K", "\nxxx\r", "\n 10%\r 20%\r", "  \n", " \x1b[0m \t\r\n ", "x\b \b", "\n  \x1b[1;2\x1b[m  ",
+	}
+
+	if p.inCodes {
+		noise = noise[:6]
 	}
 
 	name := p.pick([]string{"plain", "plain", "JSON", "Go", "query", "path", "HTML", "shell", "base64"})
@@ -741,7 +946,11 @@ func (p *printer) secret(secret string) {
 		whole = len(p.starts) + 1
 
 		// Also between two bytes of one character, and in the middle of a code.
-		for _, part := range []byte(form(string(char))) {
+		for i, part := range []byte(form(string(char))) {
+			if p.inCodes && i > 0 && char < utf8.RuneSelf && p.random.IntN(4) == 0 {
+				p.text.WriteString("\x1b[0m")
+			}
+
 			p.starts = append(p.starts, p.text.Len())
 			p.text.WriteByte(part)
 			p.ends = append(p.ends, p.text.Len())
@@ -768,16 +977,16 @@ func (p *printer) secret(secret string) {
 
 var halfCode = regexp.MustCompile(`[&%\\][#\w]*$`)
 
-// requireNothingLeft fails if a part of a secret is in the text in any form. What
-// is left may be wrapped.
-func requireNothingLeft(t *testing.T, secret, got, output string) {
-	t.Helper()
-
+// whatIsLeft returns the parts of a secret that are in the text in any form. They may
+// be wrapped.
+func whatIsLeft(secret, got string) []string {
 	const part = 8
 
 	joined := func(text string) string { return strings.Join(strings.Fields(text), "") }
 	// The start of a code at the end does not count towards the half that is too much.
 	shown := joined(halfCode.ReplaceAllString(got, ""))
+
+	var left []string
 
 	for name, form := range forms {
 		secret := []rune(joined(secret))
@@ -787,15 +996,40 @@ func requireNothingLeft(t *testing.T, secret, got, output string) {
 		}
 
 		for i := range len(secret) - part + 1 {
-			if left := form(string(secret[i : i+part])); strings.Contains(shown, left) {
-				t.Fatalf("%s form %q of %q is in %q, from %q", name, left, string(secret), got, output)
+			if shape := form(string(secret[i : i+part])); strings.Contains(shown, shape) {
+				left = append(left, shape)
 			}
 		}
 	}
+
+	return left
 }
 
-// Secrets are printed in every form, after broken sequences, and the output is cut
-// at both ends, also in the middle of a character.
+// output writes some of the secrets in every form, after broken sequences, and cuts
+// that at both ends, also in the middle of a character.
+func (p *printer) output(secrets map[string]string) string {
+	for range 1 + p.random.IntN(8) {
+		p.text.WriteString(p.word(0, 12))
+
+		if !p.inCodes {
+			p.text.WriteString(p.pick([]string{"", "", "\x1b", "\x1b[", "\x1b[1;2", "\x1b]0;", "\x1b(", "\u009b3", "\u202e", "\r"}))
+		}
+
+		p.secret(secrets[fmt.Sprintf("K%d", p.random.IntN(len(secrets)))])
+	}
+
+	text := p.text.String()
+	if p.random.IntN(2) == 0 {
+		text = text[:p.ends[len(p.ends)-1-p.random.IntN(min(20, len(p.ends)))]]
+	}
+
+	if start := p.starts[p.random.IntN(min(40, len(p.starts)))]; p.random.IntN(2) == 0 && start < len(text) {
+		text = text[start:]
+	}
+
+	return text
+}
+
 func TestNoSecretIsEverLeft(t *testing.T) {
 	t.Parallel()
 
@@ -809,24 +1043,61 @@ func TestNoSecretIsEverLeft(t *testing.T) {
 			secrets[fmt.Sprintf("K%d", i)] = "s" + output.word(7, 30) + "e"
 		}
 
-		for range 1 + random.IntN(8) {
-			output.text.WriteString(output.word(0, 12))
-			output.text.WriteString(output.pick([]string{"", "", "\x1b", "\x1b[", "\x1b[1;2", "\x1b]0;", "\x1b(", "\u009b3", "\u202e", "\r"}))
-			output.secret(secrets[fmt.Sprintf("K%d", random.IntN(len(secrets)))])
-		}
-
-		text := output.text.String()
-		if random.IntN(2) == 0 {
-			text = text[:output.ends[len(output.ends)-1-random.IntN(min(20, len(output.ends)))]]
-		}
-
-		if start := output.starts[random.IntN(min(40, len(output.starts)))]; random.IntN(2) == 0 && start < len(text) {
-			text = text[start:]
-		}
+		text := output.output(secrets)
 
 		got := cleaned(t, secrets, text)
 		for _, secret := range secrets {
-			requireNothingLeft(t, secret, got, text)
+			if left := whatIsLeft(secret, got.String()); left != nil {
+				t.Fatalf("%q of %q is in %q, from %q", left, secret, got, text)
+			}
 		}
+	}
+}
+
+// What is removed without paths is removed with them too, also if a path is a part
+// of it.
+func TestPathsHideNoSecret(t *testing.T) {
+	t.Parallel()
+
+	const rounds = 300
+
+	random := rand.New(rand.NewPCG(20261231, 1)) //nolint:gosec // The test has to repeat itself.
+	shorter := strings.NewReplacer("/tmp/womm/copy", ".", "/home/al", "~")
+	compared := 0
+
+	for range rounds {
+		output := printer{random: random, inCodes: true}
+
+		secrets := map[string]string{}
+		for i := range 1 + random.IntN(3) {
+			secrets[fmt.Sprintf("K%d", i)] = output.word(0, 6) + output.pick([]string{"/tmp/womm/copy", "/home/al"}) + "/" + output.word(7, 20) + "e"
+		}
+
+		text := output.output(secrets)
+		without := cleaned(t, secrets, text)
+
+		cleaner, _ := New(Private{CleanCopy: []string{"/tmp/womm/copy"}, Home: []string{"/home/al"}, Variables: secrets})
+
+		got, err := cleaner.Clean(text)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		for _, secret := range secrets {
+			// Not every secret with a colour inside a code is found.
+			if whatIsLeft(secret, without.String()) != nil {
+				continue
+			}
+
+			compared++
+
+			if left := append(whatIsLeft(secret, got.String()), whatIsLeft(shorter.Replace(secret), got.String())...); left != nil {
+				t.Fatalf("%q of %q is in %q and not in %q, from %q", left, secret, got, without, text)
+			}
+		}
+	}
+
+	if compared < rounds {
+		t.Errorf("only %d secrets were compared, want at least %d", compared, rounds)
 	}
 }
