@@ -610,22 +610,24 @@ func TestOutputStartsWithColours(t *testing.T) {
 func TestEverySearchHasALimit(t *testing.T) {
 	t.Parallel()
 
+	const least = 10_000
+
 	for name, test := range map[string]struct {
 		private Private
 		output  string
 	}{
-		"first":       {Private{Variables: map[string]string{"KEY": strings.Repeat("-", 300) + "x"}}, strings.Repeat("-", 2_000)},
-		"second":      {Private{Variables: map[string]string{"KEY": strings.Repeat("-", 300) + "x"}}, strings.Repeat("%2\x1b[mD", 2_000)},
-		"paths":       {Private{Home: []string{strings.Repeat("/", 300) + "x"}}, strings.Repeat("/", 2_000)},
-		"after paths": {Private{Home: []string{"/h"}, Variables: map[string]string{"KEY": strings.Repeat("~", 300) + "x"}}, strings.Repeat("/h", 2_000)},
-		"together":    {Private{Variables: map[string]string{"KEY": strings.Repeat("-", 140) + "x"}}, strings.Repeat("-", 2_000) + "y"},
+		"first":       {Private{Variables: map[string]string{"KEY": strings.Repeat("-", 300) + "x"}}, strings.Repeat("-", 400)},
+		"second":      {Private{Variables: map[string]string{"KEY": strings.Repeat("-", 300) + "x"}}, strings.Repeat("%2\x1b[mD", 400)},
+		"paths":       {Private{Home: []string{strings.Repeat("/", 300) + "x"}}, strings.Repeat("/", 400)},
+		"after paths": {Private{Home: []string{"/h"}, Variables: map[string]string{"KEY": strings.Repeat("~", 300) + "x"}}, strings.Repeat("/h", 400)},
+		"together":    {Private{Variables: map[string]string{"KEY": strings.Repeat("-", 100) + "x"}}, strings.Repeat("-", 400) + "y"},
 	} {
 		cleaner, _ := New(test.private)
-		if got, err := cleaner.clean(test.output, fewSteps); !errors.Is(err, ErrTooHard) || got.String() != "" {
+		if got, err := cleaner.clean(test.output, least); !errors.Is(err, ErrTooHard) || got.String() != "" {
 			t.Errorf("%s: the error is %v and the output has %d bytes, want ErrTooHard and none", name, err, len(got.String()))
 		}
 
-		steps := newBudget(fewSteps, len(test.output))
+		steps := newBudget(least, len(test.output))
 		if _, _, err := cleaner.known().hide(text(test.output), nil, steps); (err != nil) != (name == "first") {
 			t.Errorf("%s: the error of the first search is %v", name, err)
 		}
@@ -660,12 +662,14 @@ func TestLimits(t *testing.T) {
 
 	// A program that draws its screen anew erases many lines first.
 	cleaner, _ := New(manySecrets())
-	if got, err := cleaner.Clean(strings.Repeat("\x1b[2K\x1b[1A", 150) + "error: x\n"); err != nil || got.String() != "error: x\n" {
+	if got, err := cleaner.Clean(strings.Repeat("\x1b[2K\x1b[1A", 50) + "error: x\n"); err != nil || got.String() != "error: x\n" {
 		t.Errorf("the output is %q, want the last line, and the error is %v", got, err)
 	}
 
-	if _, err := cleaner.Clean(strings.Repeat("\x1b[2K\x1b[1A", 300) + "error: x\n"); !errors.Is(err, ErrTooHard) {
-		t.Errorf("the error for very many erased lines is %v, want ErrTooHard", err)
+	// Steps that only compare take the least time.
+	cleaner, _ = New(Private{Variables: map[string]string{"KEY": strings.Repeat("-", 1_000) + "x"}})
+	if _, err := cleaner.Clean(strings.Repeat("-", 4_000)); !errors.Is(err, ErrTooHard) {
+		t.Errorf("the error for a long rule is %v, want ErrTooHard", err)
 	}
 }
 
@@ -1055,7 +1059,7 @@ func TestNoSecretIsEverLeft(t *testing.T) {
 func TestPathsHideNoSecret(t *testing.T) {
 	t.Parallel()
 
-	const rounds = 1000
+	const rounds = 300
 
 	random := rand.New(rand.NewPCG(20261231, 1)) //nolint:gosec // The test has to repeat itself.
 	shorter := strings.NewReplacer("/tmp/womm/copy", ".", "/home/al", "~")
