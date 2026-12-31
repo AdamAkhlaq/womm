@@ -583,6 +583,7 @@ func TestLayout(t *testing.T) {
 	}{
 		{"CopyPath", "copies/" + folder, storage.CopyPath, false},
 		{"LockPath", "locks/" + folder, storage.LockPath, false},
+		{"RunsPath", "runs/" + folder, storage.RunsPath, false},
 		{"PortsDir", "ports", storage.PortsDir, true},
 		{"SnapshotsPath", "v1/projects/" + project + "/git", storage.SnapshotsPath, false},
 		{"PassesDir", "v1/projects/" + project + "/passes", storage.PassesDir, true},
@@ -654,15 +655,15 @@ func TestWorktreesShareTheProjectOnly(t *testing.T) {
 
 	var own []string
 	for _, method := range []func() (string, error){
-		first.CopyPath, first.LockPath, first.LogsDir, first.SetupCachesDir,
-		second.CopyPath, second.LockPath, second.LogsDir, second.SetupCachesDir,
+		first.CopyPath, first.LockPath, first.RunsPath, first.LogsDir, first.SetupCachesDir,
+		second.CopyPath, second.LockPath, second.RunsPath, second.LogsDir, second.SetupCachesDir,
 	} {
 		own = append(own, must(t)(method()))
 	}
 
 	slices.Sort(own)
 
-	if len(slices.Compact(own)) != 8 {
+	if len(slices.Compact(own)) != 10 {
 		t.Errorf("two worktrees share a place that belongs to one: %q", own)
 	}
 }

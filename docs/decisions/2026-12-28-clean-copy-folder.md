@@ -73,7 +73,7 @@ After a hard kill of womm its commands live on, each in its own session. One was
 2. **A small supervisor for each command,** which holds a pipe from womm and stops the group when the pipe closes. There is nothing to clean up later and no number to mistake, but there is one more process for each command, and it can be killed too.
 3. **A second lock that the commands inherit.** The next run cannot take it while one of them lives, and can only say so. A program meant to stay, such as a build daemon, would hold it for ever.
 
-The first is recommended. None of them reaches a process that has left its group.
+The first was recommended here. On 31 December 2026 the third was chosen, with a file for each run, so that a program that a finished run left does not matter: see [commands of a killed run](2026-12-31-commands-of-a-killed-run.md). None of them reaches a process that has left its group.
 
 womm's own git commands are among the survivors, and the answer must cover them too. One that was still checking out the old copy made a later `Create` fail, as the note on [making the clean copy](2026-12-28-clean-copy.md) says.
 
