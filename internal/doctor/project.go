@@ -85,13 +85,16 @@ func (e *examination) readConfig(ctx context.Context) (string, error) {
 		return "", &noteError{fmt.Sprintf("not at HEAD, but %s, has one: %s. A run tests the merge result, and so uses that one", where, text)}
 	}
 
-	const orUpdate = "If its base has one, update the branch from the base"
-
+	text := fmt.Sprintf("commit %s has no womm.yml. Write one at the top of the repository and commit it", e.commit())
 	if e.inWorkingFiles(configFile) {
-		return "", &problemError{fmt.Errorf("commit %s has no womm.yml, but your working files do. Commit it: womm reads it from the commit. "+orUpdate+" instead", e.commit())}
+		text = fmt.Sprintf("commit %s has no womm.yml, but your working files do. Commit it: womm reads it from the commit", e.commit())
 	}
 
-	return "", &problemError{fmt.Errorf("commit %s has no womm.yml. Write one at the top of the repository and commit it. "+orUpdate+" instead", e.commit())}
+	if name != "" {
+		text += fmt.Sprintf(". womm found none to merge from the base %q either, as far as this project has fetched it. If the base has one by now, run `git fetch origin` and try again, or update the branch from the base", name)
+	}
+
+	return "", &problemError{errors.New(text)}
 }
 
 // parse takes the content of womm.yml, or the error from reading it. The advice is for a
@@ -124,8 +127,8 @@ func (e *examination) parse(content []byte, err error, where, valid, advice stri
 	return text, nil
 }
 
-// addedOnBase returns the base and its commit as last fetched, if a merge with it would add
-// the womm.yml that HEAD lacks. If the branch itself removed the file, a merge does not
+// addedOnBase returns the base that a run would merge, if any, and its commit as last
+// fetched if that adds the womm.yml that HEAD lacks. If the branch itself removed the file, a merge does not
 // bring it back.
 func (e *examination) addedOnBase(ctx context.Context) (name, commit string, err error) {
 	decision, err := e.resolve(ctx)
@@ -139,12 +142,12 @@ func (e *examination) addedOnBase(ctx context.Context) (name, commit string, err
 
 	commit, err = e.fetched(ctx, decision.Base)
 	if err != nil || commit == "" {
-		return "", "", err
+		return decision.Base, "", err
 	}
 
 	common, err := e.ask(ctx, "merge-base", e.head.Commit, commit)
 	if err != nil || common == "" {
-		return "", "", err
+		return decision.Base, "", err
 	}
 
 	for _, each := range []struct {
@@ -159,7 +162,7 @@ func (e *examination) addedOnBase(ctx context.Context) (name, commit string, err
 		}
 
 		if missing == each.has {
-			return "", "", nil
+			return decision.Base, "", nil
 		}
 	}
 

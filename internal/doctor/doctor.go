@@ -217,11 +217,12 @@ func (e *examination) openStorage(context.Context) (string, error) {
 		return "", &problemError{err}
 	}
 
-	return e.storage.Root() + ". womm looked at the folders that a run needs there, but not at what earlier runs left in them", nil
+	return e.storage.Root() + ". womm looked at the folders that every run needs there, but not at what earlier runs left in them. It did not check that it may write in those for passes, ports and snapshots, which only some runs need", nil
 }
 
-// tryFolders looks at the folders in womm's storage that no run can do without. A run only
-// warns if it cannot write in any other, so that is no problem here.
+// tryFolders looks at the folders in womm's storage that every run needs. Whether a run also
+// writes in those for passes, ports and snapshots depends on the run, so not being able to is
+// no problem here. If womm cannot write what it keeps of setup and of each check, it only warns.
 func (e *examination) tryFolders() error {
 	const (
 		readEnter      = 5
@@ -248,7 +249,7 @@ func (e *examination) tryFolders() error {
 		return fmt.Errorf("%q is not a real folder, but womm keeps the project's snapshots here. When no womm is running, remove it, and womm will make a new one", snapshots)
 	}
 
-	needed := map[string]uint32{logs: readWriteEnter, copies: readWriteEnter, snapshots: readEnter}
+	needed := map[string]uint32{logs: readWriteEnter, copies: readWriteEnter, snapshots: readEnter, runs: readWriteEnter}
 
 	// What is there already need not be made.
 	for _, path := range []string{snapshots, runs} {

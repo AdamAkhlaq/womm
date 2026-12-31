@@ -132,7 +132,7 @@ func TestHealthy(t *testing.T) {
 		assert(t, found, "", Fine, "")
 
 		for name, want := range map[string]string{
-			"project": p.repo.Dir(), "storage": filepath.Join(p.cache, "womm") + ". womm looked at the folders that a run needs there, but not at what earlier runs left in them", "leftovers": "nothing was found that a killed run left",
+			"project": p.repo.Dir(), "storage": filepath.Join(p.cache, "womm") + ". womm looked at the folders that every run needs there, but not at what earlier runs left in them. It did not check that it may write in those for passes, ports and snapshots, which only some runs need", "leftovers": "nothing was found that a killed run left",
 			"commit": "main @ " + commit, "womm.yml": "valid at HEAD, with 1 check", "base": `"main", from womm.yml, which is the current branch`,
 			"files": "no submodules and no Git LFS files at HEAD", "repository": "octo/app, from origin. womm did not ask GitHub about it",
 		} {
@@ -251,6 +251,7 @@ func TestInsideStorage(t *testing.T) {
 		"snapshots":        {(*storage.Storage).SnapshotsPath, false, "not a real folder"},
 		"linked snapshots": {(*storage.Storage).SnapshotsPath, true, "not a real folder"},
 		"files of runs":    {func(s *storage.Storage) (string, error) { return folder(s.RunsPath()) }, false, "not a directory"},
+		"those of here":    {(*storage.Storage).RunsPath, false, "not a directory"},
 		"passes":           {(*storage.Storage).PassesDir, false, "not a directory"},
 		"reserved ports":   {(*storage.Storage).PortsDir, false, "not a directory"},
 	} {
@@ -309,7 +310,12 @@ func TestStorageThatCannotBeChanged(t *testing.T) {
 
 	must(t, os.Mkdir(snapshots, 0o700), os.Mkdir(runs, 0o700))
 
-	// A run gets by without a change in these.
+	// Every run makes a file here.
+	change(runs, 0o500)
+	assert(t, p.look(t), "storage", Problem, "leftovers", runs, "permission denied")
+	change(runs, 0o700)
+
+	// Not every run changes something in these.
 	for _, folder := range []string{passes, snapshots, filepath.Dir(snapshots), filepath.Dir(runs)} {
 		change(folder, 0o500)
 		assert(t, p.look(t), "", Fine, "")
@@ -414,6 +420,15 @@ func TestConfig(t *testing.T) {
 
 	p.repo.Write("womm.yml", good)
 	assert(t, p.look(t), "womm.yml", Problem, rest, "but your working files do. Commit it")
+
+	p.repo.Git("checkout", "--quiet", "--detach")
+
+	found := p.look(t)
+	assert(t, found, "womm.yml", Problem, rest, "Commit it")
+
+	if text := found["womm.yml"].Text; strings.Contains(text, "branch") {
+		t.Errorf("HEAD is detached, and womm says %q", text)
+	}
 }
 
 // branch goes on with a branch from here, which the project last fetched as main.
@@ -444,7 +459,7 @@ func TestConfigOnlyOnTheBase(t *testing.T) {
 	p.repo.Write("other", "")
 	p.repo.Commit("none")
 	p.branch()
-	assert(t, p.look(t), "womm.yml", Problem, rest, "has no womm.yml. Write one", "update the branch from the base")
+	assert(t, p.look(t), "womm.yml", Problem, rest, "has no womm.yml. Write one", `from the base "main" either, as far as this project has fetched it`, "`git fetch origin`", "update the branch from the base")
 
 	p.changeBase(func() { p.repo.Write("womm.yml", good+"repo: octo/other\n") })
 
