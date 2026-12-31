@@ -8,8 +8,10 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/AdamAkhlaq/womm/internal/clean"
+	"github.com/AdamAkhlaq/womm/internal/comment"
 )
 
 func TestRawEnd(t *testing.T) {
@@ -48,33 +50,54 @@ func TestRawEnd(t *testing.T) {
 	}
 }
 
-// The limit has to be that of the package that cleans the output: with one character
-// more, it leaves out all of it.
-func TestRawEndCanBeCleaned(t *testing.T) {
+// The comment has to take what is returned here as it is meant. Only this test needs that
+// package: the code of this one does not import it.
+func TestRawEndInTheComment(t *testing.T) {
 	t.Parallel()
 
+	cleaner, _ := clean.New(clean.Private{})
+
+	shown := func(output []byte, earlier bool) string {
+		text, err := comment.Text(&comment.Report{
+			Commit: strings.Repeat("a", 40), Mark: comment.Mark{State: comment.MarkedFailed}, Started: time.Unix(1, 0), Excerpts: comment.Auto,
+			Rows: []comment.Row{{Name: "unit", Kind: comment.Check, State: comment.Failed, Output: output, Earlier: earlier}},
+		}, cleaner)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		_, text, _ = strings.Cut(text, "**Output of `unit`**")
+
+		return text
+	}
+
 	run := start(t, t.TempDir())
-	writeLog(t, run, Setup(), "first\n"+strings.Repeat("a", 1<<20-1)+"\n")
+	writeLog(t, run, Setup(), "first\n"+strings.Repeat("a", 1<<20-5)+"\nend\n")
 
 	output, earlier, err := run.RawEnd(Setup())
 	if err != nil || len(output) != 1<<20 || !earlier {
 		t.Fatalf("the end has %d bytes, earlier is %t, %v, want 1048576 and true", len(output), earlier, err)
 	}
 
-	cleaner, _ := clean.New(clean.Private{})
-	if _, err := cleaner.Clean(string(output)); err != nil {
-		t.Errorf("the longest end cannot be cleaned: %v", err)
+	if got := shown(output, earlier); !strings.HasPrefix(got, " (only the end of it was read)") || !strings.Contains(got, "\nend\n```\n") {
+		t.Errorf("the longest end is shown as %.200q", got)
 	}
 
-	if _, err := cleaner.Clean(string(output) + "a"); !errors.Is(err, clean.ErrTooHard) {
-		t.Errorf("one character more could be cleaned: %v", err)
+	// With one character more, all of it would be left out.
+	if got := shown(append(output, 'a'), earlier); !strings.HasPrefix(got, " is left out, because it cannot be searched for secrets.") {
+		t.Errorf("one character more is shown as %.200q", got)
 	}
 
-	// The comment says of this pair that the last line is too long to be read.
+	// Now the last line alone is too long.
 	writeLog(t, run, Setup(), strings.Repeat("a", 1<<20+1))
 
-	if output, earlier, err := run.RawEnd(Setup()); len(output) != 0 || !earlier || err != nil {
+	output, earlier, err = run.RawEnd(Setup())
+	if len(output) != 0 || !earlier || err != nil {
 		t.Errorf("of a last line that is too long, the end has %d bytes, earlier is %t, %v, want 0 and true", len(output), earlier, err)
+	}
+
+	if got := shown(output, earlier); !strings.HasPrefix(got, " is left out, because its last line is too long to be read.") {
+		t.Errorf("a last line that is too long is shown as %.200q", got)
 	}
 }
 

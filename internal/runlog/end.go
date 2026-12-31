@@ -55,7 +55,12 @@ func rawEnd(log io.ReaderAt, size int64, characters int) (output []byte, earlier
 	}
 
 	start := len(text)
-	for start > 0 {
+	// Each line has a character, so there are never more lines than that.
+	for range characters {
+		if start == 0 {
+			break
+		}
+
 		line := bytes.LastIndexByte(text[:start-1], '\n') + 1
 
 		characters -= utf8.RuneCount(text[line:start])

@@ -32,7 +32,7 @@ These choices add to sections 5, 7 and 9 of the [build plan](../plan.md) and to 
 
 Added on 31 December 2026. `RawEnd` gives the comment its output, as the [note on its text](2026-12-31-comment-text.md) asks for.
 
-- **Whole lines from the end,** with at most 1,048,576 characters together. That is as much as `internal/clean` searches for secrets. With one character more, the comment would leave out all of it. A test holds the two limits together. Characters are counted as there: each byte that is not UTF-8 is one.
+- **Whole lines from the end,** with at most 1,048,576 characters together. That is as much as `internal/clean` searches for secrets. With one character more, the comment would leave out all of it. A test holds the two limits together. It gives what is returned here to `comment.Text`, and only that test imports the package, not the code. Characters are counted as there: each byte that is not UTF-8 is one.
 - **It says if the log has more before them.** If the last line alone is longer than the limit, there is no output, but the log has more. The comment can then say that the last line is too long to be read. An empty log has no output either, and nothing before it.
 - **Only `\n` ends a line.** A progress bar that writes nothing but carriage returns is one line, and can be too long.
 - **A log that is not there** gives `NoLogError` or `RemovedError`, as for the other readers. That also holds for a reused check, and for a link, a folder or a named pipe in the place of the log. The caller then tells the comment that there is no output. Every other error means that the log could not be read, and must not be shown as an empty one.
