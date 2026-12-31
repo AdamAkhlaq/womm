@@ -18,10 +18,11 @@ func span(text string, most int) string {
 			return ' '
 		case unicode.IsControl(char) || unicode.Is(unicode.Cf, char):
 			return -1
-		case char == '`':
-			// It would end the span.
+		case char == '`', char == '\u1fef', char == '\uff40':
+			// It would end the span. A program that normalises text makes a backtick of
+			// the other two.
 			return '\''
-		case char == '|':
+		case char == '|', char == '\uff5c':
 			// It would end the cell of a table, also inside a span.
 			return '¦'
 		default:
