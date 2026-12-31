@@ -1,0 +1,123 @@
+package run_test
+
+import (
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+
+	"github.com/AdamAkhlaq/womm/internal/gittest"
+	"github.com/AdamAkhlaq/womm/internal/run"
+)
+
+// TestCleaner has a folder of the user's and womm's own cache folder both known by a link too.
+func TestCleaner(t *testing.T) {
+	t.Parallel()
+
+	repo := gittest.New(t)
+	repo.Write(".gitignore", "*.env\n")
+	repo.Write("one.env", "PASSWORD=in-a-copy-file\n")
+	repo.Write("two.env", "not such lines: in-the-other-file\n")
+	repo.Write("womm.yml", `version: 1
+base: none
+copy: [one.env, two.env]
+env:
+  set: {SET: value-of-the-project}
+  inherit: [TRACKED, MISSING]
+  inherit_untracked: [UNTRACKED]
+checks:
+  - name: unit
+    run: |
+      cat one.env two.env
+      printf '%s\n' "$SET" "$TRACKED" "$UNTRACKED" "made-up-login" "$WOMM_ROOT/a" "$LINKED/womm/${WOMM_ROOT#*/womm/}/b" "$HOME/c"
+      cd "$HOME" && echo "$(pwd -P)/d"
+`)
+	repo.Commit("womm")
+
+	top := gittest.TempDir(t)
+	home, cache := filepath.Join(top, "home"), filepath.Join(top, "cache")
+
+	for _, folder := range []string{home, cache} {
+		if err := os.Mkdir(folder+" itself", 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.Symlink(folder+" itself", folder); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	subject, err := run.Choose(t.Context(), &run.Options{
+		Dir: repo.Dir(), CacheDir: cache, Version: development,
+		Environ: append(repo.Environ(), "HOME="+home, "TRACKED=from-the-shell", "UNTRACKED=not-part-of-a-pass"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assertNone := func(when string) {
+		t.Helper()
+
+		if cleaner, unreadable, problem := subject.Cleaner("made-up-login"); cleaner != nil || unreadable != nil || problem == nil {
+			t.Errorf("%s, Cleaner returned %v, %q and the error %v", when, cleaner, unreadable, problem)
+		}
+	}
+
+	assertNone("before Test")
+
+	// The check cannot know this path, because no variable leads to it.
+	subject.Config.Env.Set["LINKED"] = cache
+
+	outcome := subject.Test(t.Context(), &run.TestOptions{})
+	if outcome.ExitCode() != 0 {
+		t.Fatalf("exit code %d: %v", outcome.ExitCode(), outcome.Err)
+	}
+
+	output, err := os.ReadFile(outcome.Record.Checks[0].Log)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, test := range []struct{ token, shown string }{{"made-up-login", "[GitHub token]"}, {"", "made-up-login"}} {
+		cleaner, unreadable, err := subject.Cleaner(test.token)
+		if err != nil || !slices.Equal(unreadable, []string{"two.env"}) {
+			t.Fatalf("Cleaner returned %q and the error %v", unreadable, err)
+		}
+
+		cleaned, err := cleaner.Clean(string(output))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		want := "PASSWORD=[PASSWORD]\n[two.env]\nvalue-of-the-project\n[TRACKED]\n[UNTRACKED]\n" + test.shown + "\n./a\n./b\n~/c\n~/d\n"
+		if cleaned.String() != want {
+			t.Errorf("with the token %q the output is\n%s\nwant\n%s", test.token, cleaned, want)
+		}
+	}
+
+	// A Test that comes to no commands has nothing to post, also not that of the last one.
+	if err := os.Remove(filepath.Join(repo.Dir(), "one.env")); err != nil {
+		t.Fatal(err)
+	}
+
+	if outcome := subject.Test(t.Context(), &run.TestOptions{}); outcome.Record != nil {
+		t.Errorf("the run without a copy file has the record %v", outcome.Record)
+	}
+
+	assertNone("after a Test without commands")
+	repo.Write("one.env", "PASSWORD=in-a-copy-file\n")
+
+	if outcome := subject.Test(t.Context(), &run.TestOptions{}); outcome.ExitCode() != 0 {
+		t.Fatalf("exit code %d: %v", outcome.ExitCode(), outcome.Err)
+	}
+
+	if _, _, err := subject.Cleaner(""); err != nil {
+		t.Error(err)
+	}
+
+	if err := subject.Release(); err != nil {
+		t.Error(err)
+	}
+
+	assertNone("after Release")
+}
