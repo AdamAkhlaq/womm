@@ -2,6 +2,7 @@ package clean
 
 import (
 	"cmp"
+	"encoding/base64"
 	"net/url"
 	"regexp"
 	"slices"
@@ -41,6 +42,8 @@ var (
 type secret struct {
 	name string
 	want []rune
+	// encoded says that want is a part of a base64 text.
+	encoded bool
 	// mark is a negative character, which stands for the secret in a text.
 	mark rune
 }
@@ -312,6 +315,16 @@ func (s *secrets) addText(name, value string) {
 	}
 
 	*s = append(*s, secret{name: name, want: want})
+
+	// In base64 a value looks different in each of three places. The characters at
+	// both ends that also depend on what is next to the value are not looked for.
+	for shift := range 3 {
+		text := base64.RawStdEncoding.EncodeToString(append(make([]byte, shift), value...))
+		text = text[(shift*8+5)/6 : (shift+len(value))*8/6]
+		*s = append(*s,
+			secret{name: name, want: []rune(text), encoded: true},
+			secret{name: name, want: []rune(strings.NewReplacer("+", "-", "/", "_").Replace(text)), encoded: true})
+	}
 }
 
 // pattern returns what to look for to find a value, without the characters that
