@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/AdamAkhlaq/womm/internal/survivors"
 )
 
 const standIn = "stand-in"
@@ -111,6 +113,14 @@ func actAs(name string, args []string) int {
 		}
 	case "print-files":
 		fmt.Println(inheritedFiles())
+	case "print-alive":
+		err = printAlive(args[0])
+	case "run-with-files":
+		err = runWithFiles(args[0], args[1], args[2])
+	case "run-with-few-files":
+		err = runWithFewFiles(args[0])
+	case "run-as-womm":
+		err = runAsWomm(args[0], args[1])
 	case "finish-when-asked":
 		err = finishWhenAsked(args[0])
 	case "run-from-terminal":
@@ -143,6 +153,71 @@ func inheritedFiles() []int {
 	}
 
 	return files
+}
+
+// printAlive lists the open files too, and says whether Command.Alive is the file at
+// the path.
+func printAlive(path string) error {
+	want, err := os.Stat(path) //nolint:gosec // the test chose the path
+	if err != nil {
+		return err
+	}
+	got, err := os.NewFile(83, "alive").Stat()
+	fmt.Println(inheritedFiles(), err == nil && os.SameFile(got, want))
+
+	return nil
+}
+
+// runWithFiles runs a command without and with the file at the path as Command.Alive.
+func runWithFiles(dir, path, text string) error {
+	alive, err := os.Open(path) //nolint:gosec // the test chose the path
+	if err != nil {
+		return err
+	}
+	defer alive.Close() //nolint:errcheck // it was not written to
+	for _, each := range []*os.File{nil, alive} {
+		if err := runWith(each, dir, text); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func runWithFewFiles(dir string) error {
+	limit := syscall.Rlimit{Cur: 64, Max: 64}
+	if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &limit); err != nil {
+		return err
+	}
+
+	return runWithFiles(dir, os.DevNull, "echo ran")
+}
+
+func runWith(alive *os.File, dir, text string) error {
+	log := filepath.Join(dir, fmt.Sprintf("log-%t", alive != nil))
+	result := Run(context.Background(), Command{
+		Text: text, Dir: dir, Env: []string{"PATH=/usr/bin:/bin", "GORACE=atexit_sleep_ms=0"}, LogPath: log, Alive: alive,
+	})
+	output, err := os.ReadFile(log) //nolint:gosec // the test chose the path
+	if err != nil {
+		return err
+	}
+	fmt.Printf("%s %v\n%s", result.Outcome, result.Err, output)
+
+	return nil
+}
+
+// runAsWomm runs a command as a run of womm does, until the test kills it.
+func runAsWomm(dir, text string) error {
+	run, err := survivors.Begin(filepath.Join(dir, "runs"))
+	if err != nil {
+		return err
+	}
+	result := Run(context.Background(), Command{
+		Text: text, Dir: dir, Env: []string{"PATH=/usr/bin:/bin"}, LogPath: filepath.Join(dir, "log"), Alive: run.File(),
+	})
+
+	return fmt.Errorf("the command ended before womm was killed: %+v", result)
 }
 
 func finishWhenAsked(ready string) error {
