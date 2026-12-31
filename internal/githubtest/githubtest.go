@@ -29,6 +29,7 @@ type Server struct {
 	answers      map[string][]http.HandlerFunc
 	requests     []Request
 	repositories []repository
+	lastID       int64
 }
 
 // New starts a server that knows no path yet. It stops when the test ends.
@@ -82,7 +83,7 @@ func (s *Server) next(request *http.Request, body string) http.HandlerFunc {
 
 	switch len(answers) {
 	case 0:
-		return s.known(request.Method, request.URL.Path)
+		return s.known(request.Method, request.URL)
 	case 1:
 	default:
 		s.answers[key] = answers[1:]
