@@ -164,6 +164,74 @@ func TestReleaseDoesNotDependOnCopiesOfTheDescriptor(t *testing.T) {
 	acquire(t, path)
 }
 
+func TestAProgramWithTheFileKeepsTheLock(t *testing.T) {
+	t.Parallel()
+
+	path := lockPath(t)
+	holder := startHelper(t, roleHandOn, path)
+
+	// The holder and its child print in either order.
+	said := map[string]bool{holder.line(): true, holder.line(): true}
+	if !said[sayAcquired] || !said[sayReady] {
+		t.Fatalf("the holder and its child said %v", said)
+	}
+
+	holder.kill()
+	assertHeld(t, path)
+
+	holder.endInput()
+	holder.expect(sayDone)
+
+	// This waits until the child has ended, which is after it has spoken.
+	file, err := os.OpenFile(path, os.O_RDWR, 0) //nolint:gosec // The test made the path.
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close() //nolint:errcheck // nothing is written to it
+
+	if err := flock(int(file.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFileIsACopy(t *testing.T) {
+	t.Parallel()
+
+	path := lockPath(t)
+
+	held, err := Acquire(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	first, err := held.File()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	second, err := held.File()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close() //nolint:errcheck // nothing is written to it
+
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	assertHeld(t, path)
+
+	// The second copy is still open, and does not keep the lock.
+	release(t, held)
+	acquire(t, path)
+
+	for name, lock := range map[string]*Lock{"a released lock": held, "the zero value": {}} {
+		if file, err := lock.File(); file != nil || err == nil || !strings.Contains(err.Error(), "Call Acquire first") {
+			t.Errorf("the file of %s is %v with the error %v, want an error with advice", name, file, err)
+		}
+	}
+}
+
 func TestLockOutlivesTheLastReferenceToIt(t *testing.T) {
 	t.Parallel()
 
