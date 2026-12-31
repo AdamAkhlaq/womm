@@ -6,6 +6,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -123,6 +124,15 @@ var commitPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
 // Text returns the comment without the hidden line by which womm finds it. It returns
 // an error if the report contradicts itself, so that a mistake never reads as a pass.
 func Text(report *Report, cleaner *clean.Cleaner) (string, error) {
+	if report == nil {
+		return "", errors.New("the comment cannot be written: there is no report")
+	}
+
+	// Only clean.New makes a cleaner that works.
+	if (report.Mark.Detail != "" || len(report.Warnings) > 0) && (cleaner == nil || reflect.ValueOf(*cleaner).IsZero()) {
+		return "", errors.New("the comment cannot be written: there is no cleaner for its reason and warnings")
+	}
+
 	if err := report.check(); err != nil {
 		return "", fmt.Errorf("the comment cannot be written: %w", err)
 	}
@@ -158,7 +168,7 @@ func (r *Report) check() error {
 		return errors.New("the run has no time")
 	}
 
-	passed, checks := true, 0
+	passed, checks, needed, fresh := true, 0, true, false
 
 	for i := range r.Rows {
 		row := &r.Rows[i]
@@ -173,6 +183,13 @@ func (r *Report) check() error {
 		if row.counts() {
 			checks++
 		}
+
+		needed = needed && row.State != NotNeeded
+		fresh = fresh || row.Kind == Check && !row.Reused
+	}
+
+	if !needed && fresh {
+		return errors.New("setup is given as not needed, but a check was not reused")
 	}
 
 	if passed = passed && checks > 0; passed != r.Passed {

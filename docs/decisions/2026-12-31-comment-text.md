@@ -10,8 +10,8 @@ Names of checks, the base branch, the account, the version, reasons and warnings
 
 - **Why a code span:** what is in one is shown as it is, by [section 6.3](https://github.github.com/gfm/#code-spans) of GitHub's specification. Only an HTML tag or an automatic link that begins before it could take its first backtick, and the comment has neither. So no link, image, HTML comment or element works in it. Escapes such as `&#64;` are turned into the character again before GitHub looks for mentions, so they do not protect there.
 - **This was tried** with `cmark-gfm`, the parser that GitHub publishes, on 20,031 hostile and random texts in every field at once. Outside the spans each result was the same as with a harmless word. The parser is no dependency of womm.
-- **A backtick becomes `'`,** so nothing can end the span.
-- **`|` becomes `¦`,** because a table is split into cells before spans count. `\|` would be the usual way, but then a backslash before it matters too.
+- **A backtick becomes `'`,** so nothing can end the span. So do U+1FEF and U+FF40, of which a program that normalises text makes a backtick. `cmark-gfm` does not, and nothing shows that GitHub does, but git accepts both in the name of a branch.
+- **`|` becomes `¦`,** and so does U+FF5C, because a table is split into cells before spans count. `\|` would be the usual way, but then a backslash before it matters too.
 - **Line breaks, tabs and other blanks become one blank,** and control characters and those that change the direction of text go. An empty text is shown as `(none)`.
 - **A text is cut** after 100 bytes, and a reason or a warning after 300, with `…` at the end.
 - **Commits** have to be 40 hexadecimal digits. Numbers, times and all sentences are the package's own.
@@ -21,7 +21,7 @@ Names of checks, the base branch, the account, the version, reasons and warnings
 
 ## What the comment never says
 
-A report that contradicts itself is an error and gives no comment. So a mistake in the caller cannot turn into a comment that says "passed". The run has passed only if there is a blocking check, and each blocking check, setup, `before` command and `versions` command has passed. That has to agree with what the caller says. The mark has to fit too: a merge result is never marked, a run that passed is not marked as failed, and the other way round.
+A report that contradicts itself is an error and gives no comment. So a mistake in the caller cannot turn into a comment that says "passed". The run has passed only if there is a blocking check, and each blocking check, setup, `before` command and `versions` command has passed. That has to agree with what the caller says. The mark has to fit too: a merge result is never marked, a run that passed is not marked as failed, and the other way round. Setup can only be given as not needed if every check was reused.
 
 ## What it shows
 
