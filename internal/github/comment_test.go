@@ -93,6 +93,8 @@ func TestComment(t *testing.T) {
 			{Body: "<!-- womm --> a\nold", User: octo},
 			{Body: "<!-- WOMM -->\nold", User: octo},
 			{Body: "> " + oldText, User: octo},
+			{Body: "<!-- womm --> \nold", User: octo},
+			{Body: "<!-- womm -->\t\nold", User: octo},
 			{Body: "", User: octo},
 		}, []string{"find", "create"}, -1},
 	} {
@@ -166,6 +168,7 @@ func TestCommentAgain(t *testing.T) {
 		}
 	}
 	own := []comment{{Body: oldText, User: octo}}
+	two := slices.Repeat(own, 2)
 
 	for _, test := range []struct {
 		name                   string
@@ -186,12 +189,23 @@ func TestCommentAgain(t *testing.T) {
 			return []http.HandlerFunc{s.Lost(answer(502, ""))}
 		}, asked: []string{"find", "create", "find"}, waits: seconds(1), left: 1},
 		{
-			name: "server errors, then added", creates: then(answer(500, ""), githubtest.Gone),
-			asked: []string{"find", "create", "find", "create", "find", "create"}, waits: seconds(1, 2), left: 1,
+			name: "server errors, then added", creates: then(answer(500, "")),
+			asked: []string{"find", "create", "find", "create"}, waits: seconds(1), left: 1,
 		},
 		{
 			name: "server errors for good", creates: always(answer(500, "")),
-			asked: slices.Repeat([]string{"find", "create"}, 6), waits: seconds(1, 2, 4, 8, 16), reason: Unreachable, says: "(HTTP status 500). " + maybeDone, maybe: true,
+			asked: []string{"find", "create", "find", "create"}, waits: seconds(1), reason: Unreachable, says: "(HTTP status 500). " + maybeDone, maybe: true,
+		},
+		{name: "added each time, but never in the list", creates: func(s *githubtest.Server) []http.HandlerFunc {
+			return []http.HandlerFunc{s.Lost(answer(500, ""))}
+		}, finds: always(answer(200, "[]")), asked: []string{"find", "create", "find", "create"}, waits: seconds(1), left: 2, reason: Unreachable, says: "(HTTP status 500). " + maybeDone, maybe: true},
+		{
+			name: "rate limit after a lost answer", creates: then(githubtest.Gone, answer(429, "", "Retry-After", "1")),
+			asked: []string{"find", "create", "find", "create"}, waits: seconds(1), reason: RateLimited, says: "GitHub takes no more requests", maybe: true,
+		},
+		{
+			name: "lost after rate limits", creates: then(answer(429, "", "Retry-After", "1"), answer(429, "", "Retry-After", "2"), githubtest.Gone),
+			asked: []string{"find", "create", "find", "create", "find", "create", "find", "create"}, waits: seconds(1, 2, 4), left: 1,
 		},
 		{name: "cannot look after a lost answer", creates: always(githubtest.Gone), finds: func(s *githubtest.Server) []http.HandlerFunc {
 			return []http.HandlerFunc{s.Known, answer(403, "")}
@@ -215,23 +229,42 @@ func TestCommentAgain(t *testing.T) {
 		},
 		{name: "deleted meanwhile", before: own, update: func(s *githubtest.Server) []http.HandlerFunc {
 			return []http.HandlerFunc{deleted(s)}
-		}, asked: []string{"find", "update 1", "create"}, left: 1},
-		{name: "deleted meanwhile, with 410", before: own, update: always(answer(410, "")), asked: []string{"find", "update 1", "create"}, left: 1},
+		}, asked: []string{"find", "update 1", "find", "create"}, left: 1},
+		{name: "deleted meanwhile, with 410", before: own, update: always(answer(410, "")), asked: []string{"find", "update 1", "find", "create"}, left: 1},
+		{name: "deleted, and another one is there", before: two, update: always(answer(404, "")), asked: []string{"find", "update 1", "find", "update 2"}, left: 1},
+		{name: "deleted, and cannot look again", before: own, update: always(answer(404, "")), finds: func(s *githubtest.Server) []http.HandlerFunc {
+			return []http.HandlerFunc{s.Known, answer(403, "")}
+		}, asked: []string{"find", "update 1", "find"}, reason: NotAllowed, says: "could not look for an earlier comment"},
 		{
 			name: "deleted, but still in the list after a lost answer", before: own, update: always(answer(404, "")), creates: then(githubtest.Gone),
-			asked: []string{"find", "update 1", "create", "find", "create"}, waits: seconds(1), left: 1,
+			asked: []string{"find", "update 1", "find", "create", "find", "create"}, waits: seconds(1), left: 1,
 		},
 		{
 			name: "deleted, and no other can be added", before: own, update: always(answer(404, "")), creates: always(answer(404, "")),
-			asked: []string{"find", "update 1", "create"}, reason: NotFound, says: "Check that the pull request is still there",
+			asked: []string{"find", "update 1", "find", "create"}, reason: NotFound, says: "Check that the pull request is still there",
 		},
 		{name: "one minute for both, with the update last", creates: func(s *githubtest.Server) []http.HandlerFunc {
 			return []http.HandlerFunc{answer(429, "", "Retry-After", "50"), meanwhile(s)}
 		}, update: always(answer(429, "", "Retry-After", "9")), asked: []string{"find", "create", "find", "create", "find", "update 1"}, waits: seconds(50, 2), reason: RateLimited, says: "GitHub takes no more requests", maybe: true},
 		{
 			name: "one minute for both", before: own, update: then(answer(429, "", "Retry-After", "50"), answer(404, "")), creates: always(answer(429, "", "Retry-After", "10")),
-			asked: []string{"find", "update 1", "update 1", "create"}, waits: seconds(50), reason: RateLimited, says: "GitHub takes no more requests",
+			asked: []string{"find", "update 1", "update 1", "find", "create"}, waits: seconds(50), reason: RateLimited, says: "GitHub takes no more requests",
 		},
+
+		{
+			name: "one minute for the pages of a search", finds: always(answer(429, "", "Retry-After", "50"), answer(200, "[]", "Link", `<a>; rel="next"`), answer(429, "", "Retry-After", "10")),
+			asked: []string{"find", "find", "find"}, waits: seconds(50), reason: RateLimited, says: "could not look for an earlier comment",
+		},
+		{
+			name: "another minute for all that writes", finds: then(answer(429, "", "Retry-After", "50")), creates: then(answer(429, "", "Retry-After", "50")),
+			asked: []string{"find", "find", "create", "find", "create"}, waits: seconds(50, 50), left: 1,
+		},
+		{name: "a look has no minute of its own", creates: always(answer(429, "", "Retry-After", "50")), finds: func(s *githubtest.Server) []http.HandlerFunc {
+			return []http.HandlerFunc{s.Known, answer(429, "", "Retry-After", "10")}
+		}, asked: []string{"find", "create", "find"}, waits: seconds(50), reason: RateLimited, says: "could not look for an earlier comment"},
+		{name: "a second search has no minute of its own", before: own, update: always(answer(429, "", "Retry-After", "50"), answer(404, "")), finds: func(s *githubtest.Server) []http.HandlerFunc {
+			return []http.HandlerFunc{s.Known, answer(429, "", "Retry-After", "10")}
+		}, asked: []string{"find", "update 1", "update 1", "find"}, waits: seconds(50), reason: RateLimited, says: "could not look for an earlier comment"},
 
 		{name: "rate limit, then added", creates: then(answer(429, "", "Retry-After", "7")), asked: []string{"find", "create", "find", "create"}, waits: seconds(7), left: 1},
 		{name: "another run was faster during a rate limit", creates: func(s *githubtest.Server) []http.HandlerFunc {
@@ -260,6 +293,7 @@ func TestCommentAgain(t *testing.T) {
 		{name: "a list that is null", finds: always(answer(200, "null")), asked: []string{"find"}, reason: BadAnswer, says: "not a list of comments"},
 		{name: "a comment that is null", finds: always(answer(200, "[null]")), asked: []string{"find"}, reason: BadAnswer, says: "not a list of comments"},
 		{name: "a comment without an id", finds: always(answer(200, `[{"body": "a", "user": null}]`)), asked: []string{"find"}, reason: BadAnswer, says: "not a list of comments"},
+		{name: "a comment with a negative id", finds: always(answer(200, `[{"id": -1, "body": "a", "user": null}]`)), asked: []string{"find"}, reason: BadAnswer, says: "not a list of comments"},
 		{name: "own without a text", finds: always(answer(200, `[{"id": 1, "user": {"id": 1}}]`)), asked: []string{"find"}, reason: BadAnswer, says: "not a list of comments"},
 		{name: "another without a text", finds: always(answer(200, `[{"id": 1, "user": {"id": 2}}]`)), asked: []string{"find", "create"}, left: 1},
 
@@ -269,6 +303,11 @@ func TestCommentAgain(t *testing.T) {
 		{name: "added for another account", creates: always(answer(201, written(5, 2, newText))), asked: []string{"find", "create"}, reason: BadAnswer, says: "does not say", maybe: true},
 		{name: "added for nobody", creates: always(answer(201, `{"id": 5, "user": null}`)), asked: []string{"find", "create"}, reason: BadAnswer, says: "does not say", maybe: true},
 		{name: "added without a text", creates: always(answer(201, `{"id": 5, "user": {"id": 1}}`)), asked: []string{"find", "create"}, reason: BadAnswer, says: "does not say", maybe: true},
+		{name: "added in capitals", creates: always(answer(201, written(5, 1, strings.ToUpper(newText)))), asked: []string{"find", "create"}, reason: BadAnswer, says: "does not say", maybe: true},
+		{name: "added with more after it", creates: always(answer(201, written(5, 1, newText+"\nmore"))), asked: []string{"find", "create"}, reason: BadAnswer, says: "does not say", maybe: true},
+		{name: "added with fewer blanks inside", creates: always(answer(201, written(5, 1, strings.ReplaceAll(newText, "- a", "-a")))), asked: []string{"find", "create"}, reason: BadAnswer, says: "does not say", maybe: true},
+		{name: "added with a blank line before it", creates: always(answer(201, written(5, 1, "\n"+newText))), asked: []string{"find", "create"}, reason: BadAnswer, says: "does not say", maybe: true},
+		{name: "added with a negative id", creates: always(answer(201, written(-5, 1, newText))), asked: []string{"find", "create"}, reason: BadAnswer, says: "does not say", maybe: true},
 		{name: "added with another text", creates: always(answer(201, written(5, 1, oldText))), asked: []string{"find", "create"}, reason: BadAnswer, says: "does not say", maybe: true},
 		{name: "added, and no JSON", creates: always(answer(201, written(5, 1, newText)+"x")), asked: []string{"find", "create"}, reason: BadAnswer, says: "does not say", maybe: true},
 		{name: "another one updated", before: own, update: always(answer(200, written(5, 1, newText))), asked: []string{"find", "update 1"}, reason: BadAnswer, says: "does not say", maybe: true},
@@ -344,23 +383,24 @@ func TestCommentLength(t *testing.T) {
 	for _, test := range []struct {
 		number int64
 		text   string
-		fault  bool
+		fault  string
 	}{
-		{12, longest, false},
-		{12, longest + "a", true},
-		{12, strings.Repeat("é", 30_000), true},
-		{12, "", true},
-		{12, " \n", true},
-		{0, "a", true},
+		{12, longest, ""},
+		{12, longest + "a", "post a comment of 60000 bytes, its first line included, and one has to stay under 60000"},
+		{12, strings.Repeat("é", 30_000), "post a comment of 60014 bytes"},
+		{12, "", "post a comment without a text"},
+		{12, " \n", "post a comment without a text"},
+		{0, "a", "comment on the pull request 0, and no pull request has that number"},
+		{-1, "a", "comment on the pull request -1"},
 	} {
 		server, client, _ := commenting(t)
 
 		err := client.Comment(t.Context(), testRepository, test.number, test.text)
-		if (err != nil) != test.fault || err != nil && !strings.Contains(err.Error(), "This is a fault in womm") {
+		if (err == nil) != (test.fault == "") || err != nil && (!strings.HasPrefix(err.Error(), "womm was to "+test.fault) || !strings.Contains(err.Error(), ". This is a fault in womm")) {
 			t.Errorf("%d bytes on %d: %v", len(test.text), test.number, err)
 		}
 
-		if test.fault && len(server.Requests()) != 0 {
+		if test.fault != "" && len(server.Requests()) != 0 {
 			t.Errorf("%d bytes on %d: %d requests", len(test.text), test.number, len(server.Requests()))
 		}
 	}
@@ -401,4 +441,54 @@ func TestCommentWhenStopped(t *testing.T) {
 	server, client, _ := commenting(t)
 	server.Handle(http.MethodGet, "/user", githubtest.Answer(401, ""))
 	assertFailure(t, client.Comment(t.Context(), testRepository, 12, "new"), BadToken, commentProblem+"could not find out which GitHub account")
+}
+
+func TestCommentWithoutAccount(t *testing.T) {
+	t.Parallel()
+
+	server, client, _ := commenting(t)
+	server.Handle(http.MethodGet, "/user", githubtest.Answer(403, ""))
+
+	err := client.Comment(t.Context(), testRepository, 12, "new")
+	assertFailure(t, err, NotAllowed, "It has to be the token of a person")
+
+	if strings.Contains(err.Error(), "Check that") {
+		t.Errorf("%v gives advice for a comment", err)
+	}
+}
+
+// The header Link says whether there is another page, and not the number of comments.
+func TestCommentAfterShortPage(t *testing.T) {
+	t.Parallel()
+
+	server, client, _ := commenting(t, githubtest.Comment{Body: "a"}, githubtest.Comment{Body: oldText, User: octo})
+	first := githubtest.Answer(200, `[{"id": 1, "body": "a", "user": null}]`, "Link", `<a>; rel="next"`)
+	second := githubtest.Answer(200, `[{"id": 2, "body": "<!-- womm -->", "user": {"id": 1}}]`)
+	server.Handle(http.MethodGet, commentsPath, first, second)
+
+	if err := client.Comment(t.Context(), testRepository, 12, "new"); err != nil {
+		t.Error(err)
+	}
+
+	if got := askedAbout(t, server); !slices.Equal(got, []string{"find", "find", "update 2"}) {
+		t.Errorf("asked %q", got)
+	}
+}
+
+// A deleted comment that stays in the list must not lead to a new one in each run.
+func TestCommentFourTimes(t *testing.T) {
+	t.Parallel()
+
+	server, client, _ := commenting(t, githubtest.Comment{Body: oldText, User: octo})
+	server.Handle(http.MethodPatch, oneCommentPath+"1", githubtest.Answer(404, ""))
+
+	for range 4 {
+		if err := client.Comment(t.Context(), testRepository, 12, "new"); err != nil {
+			t.Error(err)
+		}
+	}
+
+	if got := server.Comments(7, 12); len(got) != 2 || got[1].Body != "<!-- womm -->\nnew" {
+		t.Errorf("GitHub has %+v, want the deleted one and one more", got)
+	}
 }

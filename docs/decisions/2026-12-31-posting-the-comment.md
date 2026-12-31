@@ -22,16 +22,17 @@ Three things stay possible. If somebody deletes an earlier comment while womm go
 
 ## When it counts as posted
 
-GitHub answers 201 for a new comment and 200 for a changed one, and the answer has an `id`, the account of the token and the text that womm sent. For a change the `id` has to be that of the comment. Line ends of `\r\n` and blanks at the start and the end of the text do not count, because GitHub does not say that it keeps them. Any other answer of 2xx is an `ErrMaybeDone`, and womm does not send it again.
+GitHub answers 201 for a new comment and 200 for a changed one, and the answer has an `id`, the account of the token and the text that womm sent. For a change the `id` has to be that of the comment. Line ends of `\r\n` and blanks at the end of the text do not count, because GitHub does not say that it keeps them. Blanks at the start do, because womm would not find the marker after them. Any other answer of 2xx is an `ErrMaybeDone`, and womm does not send it again.
 
 ## Trying again
 
-The rules are those of a status, with one minute for all that writes, and another one before that for the search.
+The rules are those of a status, apart from what follows.
 
-- **Before womm sends a new comment again,** after a lost answer, a server error or a rate limit, it waits and looks for its comment. If it finds the text that it sent, that is all. For a status that would not be enough, and womm posts it again. But a second status changes nothing, while a second comment stays on the pull request for good, and the text of a comment shows whether it is the one. The look says so with an error of its own, `errFound`, which only `createComment` takes for success. `write` itself still ends without an error only after an answer that is a proof, so a look can never confirm a status. `TestOnlyPassPostsSuccess` holds that nothing else uses `errFound`. If it finds one with another text, another run of the same developer was faster, and womm updates that one. So one run never knowingly adds two.
-- **A look that finds nothing** is no proof, because GitHub can be late to list a comment. If womm then sends it again, there can be two after all, and later runs update the older. For the same reason every later error is an `ErrMaybeDone`.
+- **Before womm sends a new comment again,** after a lost answer, a server error or a rate limit, it waits and looks for its comment. If it finds the text that it sent, that is all. For a status that would not be enough, and womm posts it again. But a second status changes nothing, while a second comment stays on the pull request for good, and the text of a comment shows whether it is the one. The look says so with an error of its own, `errFound`, which only `createComment` takes for success. `write` itself still ends without an error only after an answer that is a proof, so a look can never confirm a status. `TestOnlyPassPostsSuccess` holds that `errFound` stands only in its own declaration and in `createComment`, and that no other declaration gives it a second name. If it finds one with another text, another run of the same developer was faster, and womm updates that one. So one run never knowingly adds two.
+- **After a lost answer, womm tries to add the comment only once more.** That the look finds nothing is no proof, because GitHub can be late to list a comment. So one run leaves two comments at most, and later runs update the older. For the same reason every later error is an `ErrMaybeDone`.
 - **After a lost answer to a change,** womm sends it again without looking. To write the same text twice does no harm.
-- **If the comment is gone when womm wants to change it** (404 or 410), womm adds a new one, once. The old one is passed over from then on, also if GitHub still lists it.
+- **If the comment is gone when womm wants to change it** (404 or 410), womm looks again and passes over that one, which GitHub can still list for a while. If there is another one of womm's, it updates that one, and only otherwise does it add a new one. If that other one is gone too, womm ends with an error.
+- **The search has a minute, and all that follows has another one together,** the looks included. A try to write may begin until that one is over and then take its whole 15 seconds. The first call of `Account` can take a minute before that, and the token one more.
 - **No redirect is followed,** as for a status.
 
 ## What GitHub's own sources say
@@ -70,6 +71,7 @@ As long as the answers are not known, the advice after 403 and 422 names a locke
 - **A comment that could not be posted never takes a mark away.** Section 9 of the plan gives no exit code for it. A run whose commit was marked should end with 0 and a warning that names the pull request. Otherwise the exit code is the one that the run has anyway.
 - **Nothing is posted** for the exit codes 2, 4 and 130, nor with `--wip`, `--no-mark`, `--only` or `--dry-run`. `Comment` does not know about any of them, so the caller has to hold that.
 - **After a bad token, a rate limit or a GitHub that cannot be reached,** when the status was posted, a comment has no better chance. Do not try it.
+- **Bound the time.** One pull request can take more than three minutes if GitHub hardly answers: a minute for the account, one for the search, and a minute and 15 seconds for the rest. With several pull requests that adds up, apart from the account.
 
 ## The stand-in
 

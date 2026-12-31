@@ -91,7 +91,7 @@ func TestOnlyPassPostsSuccess(t *testing.T) {
 	t.Parallel()
 
 	root := filepath.Join("..", "..")
-	found := map[use]bool{}
+	found := map[use]int{}
 
 	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 		switch {
@@ -140,8 +140,11 @@ func TestOnlyPassPostsSuccess(t *testing.T) {
 	}
 
 	for _, one := range allowed {
-		if !found[one] {
+		switch times := found[one]; {
+		case times == 0:
 			t.Errorf("%s is not used in %s any more", one.what, one.where)
+		case times > 1 && (one.where == "const" || one.where == "var"):
+			t.Errorf("%s is used in %d declarations, so it can have a second name", one.what, times)
 		}
 	}
 }
@@ -173,7 +176,7 @@ func canSend(one *ast.ImportSpec, ours bool) string {
 	}
 }
 
-func noteUses(declaration ast.Decl, found map[use]bool) {
+func noteUses(declaration ast.Decl, found map[use]int) {
 	where := ""
 
 	switch declaration := declaration.(type) {
@@ -198,7 +201,7 @@ func noteUses(declaration ast.Decl, found map[use]bool) {
 		switch node := node.(type) {
 		case *ast.Ident:
 			if slices.Contains(watched, node.Name) {
-				found[use{node.Name, where}] = true
+				found[use{node.Name, where}]++
 			}
 		case *ast.SelectorExpr:
 			from, _ := node.X.(*ast.Ident)
@@ -208,7 +211,7 @@ func noteUses(declaration ast.Decl, found map[use]bool) {
 
 			// The methods are watched by their names.
 			if name := from.Name + "." + node.Sel.Name; !harmless.MatchString(name) && !strings.HasPrefix(name, "http.Method") {
-				found[use{name, where}] = true
+				found[use{name, where}]++
 			}
 		case *ast.BasicLit:
 			if node.Kind == token.STRING {
@@ -220,20 +223,20 @@ func noteUses(declaration ast.Decl, found map[use]bool) {
 	})
 }
 
-func noteText(quoted, where string, found map[use]bool) {
+func noteText(quoted, where string, found map[use]int) {
 	text, _ := strconv.Unquote(quoted)
 
 	for _, state := range []string{"success", "pending"} {
 		if strings.Contains(strings.ToLower(text), state) {
-			found[use{"text " + state, where}] = true
+			found[use{"text " + state, where}]++
 		}
 	}
 
 	if keyState.MatchString(text) {
-		found[use{"text state", where}] = true
+		found[use{"text state", where}]++
 	}
 
 	if writingMethod.MatchString(text) {
-		found[use{"text of a method that writes", where}] = true
+		found[use{"text of a method that writes", where}]++
 	}
 }

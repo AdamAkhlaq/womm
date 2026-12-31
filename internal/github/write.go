@@ -28,6 +28,9 @@ type write struct {
 	look func(ctx context.Context, end time.Time) error
 	// end is when it does not begin another try, or zero for a minute after the first.
 	end time.Time
+	// onceMore ends it with the first try after a lost answer, because each of them can
+	// leave something behind.
+	onceMore bool
 }
 
 // write sends a request that writes, until its end, and returns no error only with
@@ -82,10 +85,11 @@ func (c *Client) write(ctx context.Context, what *write) error {
 			failure = &APIError{Reason: BadAnswer, Status: what.status, detail: "the answer does not say that it was done"}
 		}
 
+		last := lost && what.onceMore
 		lost = lost || failure.again && failure.Reason == Unreachable || failure.Status/100 == http.StatusOK/100
 
 		next := max(pause, failure.Until.Sub(c.now()))
-		if !failure.again || !c.now().Add(next).Before(end) {
+		if last || !failure.again || !c.now().Add(next).Before(end) {
 			return fail(failure)
 		}
 

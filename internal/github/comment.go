@@ -37,16 +37,33 @@ type postedComment struct {
 func (c *Client) Comment(ctx context.Context, repository KnownRepository, number int64, text string) error {
 	body := marker + "\n" + strings.ToValidUTF8(text, "?")
 
-	if number <= 0 || strings.TrimSpace(text) == "" || len(body) >= commentLimit {
-		return fmt.Errorf("womm was to post a comment of %d bytes on the pull request %d, and it can neither be empty nor have %d bytes or more. This is a fault in womm, so please report it at https://github.com/AdamAkhlaq/womm/issues", len(text), number, commentLimit)
+	fault := ""
+
+	switch {
+	case number <= 0:
+		fault = fmt.Sprintf("comment on the pull request %d, and no pull request has that number", number)
+	case strings.TrimSpace(text) == "":
+		fault = "post a comment without a text"
+	case len(body) >= commentLimit:
+		fault = fmt.Sprintf("post a comment of %d bytes, its first line included, and one has to stay under %d", len(body), commentLimit)
 	}
 
-	err := c.comment(ctx, repository, number, body)
+	if fault != "" {
+		return fmt.Errorf("womm was to %s. This is a fault in womm, so please report it at https://github.com/AdamAkhlaq/womm/issues", fault)
+	}
+
+	problem := fmt.Sprintf("could not post the comment on the pull request %d of %s", number, repository)
+
+	own, err := c.ownAccount(ctx)
+	if err != nil {
+		return fmt.Errorf("%s: %w", problem, err)
+	}
+
+	err = c.comment(ctx, repository, number, own.ID, body)
 	if err == nil {
 		return nil
 	}
 
-	problem := fmt.Sprintf("could not post the comment on the pull request %d of %s", number, repository)
 	failure, _ := errors.AsType[*APIError](err)
 
 	switch {
@@ -62,13 +79,8 @@ func (c *Client) Comment(ctx context.Context, repository KnownRepository, number
 	return fmt.Errorf("%s: %w", problem, err)
 }
 
-func (c *Client) comment(ctx context.Context, repository KnownRepository, number int64, body string) error {
-	own, err := c.ownAccount(ctx)
-	if err != nil {
-		return err
-	}
-
-	found, err := c.findComment(ctx, repository, number, own.ID, 0, c.now().Add(retryLimit))
+func (c *Client) comment(ctx context.Context, repository KnownRepository, number, own int64, body string) error {
+	found, err := c.findComment(ctx, repository, number, own, 0, c.now().Add(retryLimit))
 	if err != nil {
 		return err
 	}
@@ -79,22 +91,32 @@ func (c *Client) comment(ctx context.Context, repository KnownRepository, number
 	var gone int64
 
 	if found != nil {
-		err = c.updateComment(ctx, repository, found.ID, own.ID, body, end)
+		err = c.updateComment(ctx, repository, found.ID, own, body, end)
 		if failure, ok := errors.AsType[*APIError](err); !ok || failure.Reason != NotFound {
 			return err
 		}
 
-		// It was deleted meanwhile, and the list can still have it for a while.
+		// It was deleted meanwhile, and the list can still have it for a while, before
+		// another one of womm.
 		gone = found.ID
+
+		found, err = c.findComment(ctx, repository, number, own, gone, end)
+		if err != nil {
+			return err
+		}
+
+		if found != nil {
+			return c.updateComment(ctx, repository, found.ID, own, body, end)
+		}
 	}
 
-	found, err = c.createComment(ctx, repository, number, own.ID, gone, body, end)
+	found, err = c.createComment(ctx, repository, number, own, gone, body, end)
 	if err != nil || found == nil {
 		return err
 	}
 
 	// Its own can still arrive beside that one.
-	err = c.updateComment(ctx, repository, found.ID, own.ID, body, end)
+	err = c.updateComment(ctx, repository, found.ID, own, body, end)
 	if err == nil || errors.Is(err, ErrMaybeDone) {
 		return err
 	}
@@ -151,7 +173,7 @@ var errFound = errors.New("womm has a comment there by now")
 // with another text by then, it returns that one, and has added none that it knows of.
 func (c *Client) createComment(ctx context.Context, repository KnownRepository, number, own, gone int64, body string, end time.Time) (other *postedComment, err error) {
 	err = c.write(ctx, &write{
-		method: http.MethodPost, path: fmt.Sprintf("/repos/%s/issues/%d/comments", repository, number), status: http.StatusCreated, end: end,
+		method: http.MethodPost, path: fmt.Sprintf("/repos/%s/issues/%d/comments", repository, number), status: http.StatusCreated, end: end, onceMore: true,
 		content: map[string]string{"body": body},
 		before:  func(context.Context) error { return nil },
 		proof:   func(answer []byte) bool { return provesComment(answer, 0, own, body) },
@@ -209,9 +231,10 @@ func isMarked(body string) bool {
 }
 
 // sameText compares what GitHub has with what womm sent. GitHub does not say that it
-// keeps line ends and the blanks at the end as they are.
+// keeps line ends and the blanks at the end as they are. At the start there can be none,
+// or womm would not find the marker again.
 func sameText(one, other string) bool {
-	plain := func(text string) string { return strings.TrimSpace(strings.ReplaceAll(text, "\r\n", "\n")) }
+	plain := func(text string) string { return strings.TrimRight(strings.ReplaceAll(text, "\r\n", "\n"), " \t\n") }
 
 	return plain(one) == plain(other)
 }
