@@ -271,6 +271,7 @@ func TestValidateChecks(t *testing.T) {
 		{"underscore", check("unit_tests", ""), []string{`2:12: ` + badName + `"unit_tests". Did you mean "unit-tests"?`}},
 		{"space", check("unit tests", ""), []string{`2:12: ` + badName + `"unit tests". Did you mean "unit-tests"?`}},
 		{"dash at the start", check("-a", ""), []string{`2:12: ` + badName + `"-a". Did you mean "a"?`}},
+		{"slash", check("Unit/One", ""), []string{`2:12: ` + badName + `"Unit/One". Did you mean "unit-one"?`}},
 		{"dash at the end", check("a-", ""), []string{`2:12: ` + badName + `"a-". Did you mean "a"?`}},
 		{"only a dash", check(`"-"`, ""), []string{`2:12: ` + badName + `"-". Choose another name`}},
 		{"other alphabet", check("é", ""), []string{`2:12: ` + badName + `"é". Choose another name`}},
@@ -348,6 +349,7 @@ func TestValidateChecks(t *testing.T) {
 
 		{"files of the wrong type", check("a", ", files: b"), []string{`2:30: "files" must be a list`}},
 		{"dir in the git folder", check("a", ", dir: .git/hooks"), []string{`2:28: "dir" is inside the .git folder`}},
+		{"dir with a colon and a slash at the end", check("a", ", dir: 'a:b/'"), []string{`2:28: "dir" has a "." or an extra "/" that is not needed. Write it as "a:b"`}},
 		{"dir with a slash at the end", check("a", ", dir: packages/api/"), []string{`2:28: "dir" has a "." or an extra "/" that is not needed. Write it as "packages/api"`}},
 		{"empty files", check("a", ", files: []"), []string{`2:30: "files" is empty, so this check's pass would fit every commit. List the files the check depends on, or remove "files" to depend on every file`}},
 		{"files that only exclude", check("a", ", files: ['!docs/**', '!*.md']"), []string{`2:30: "files" only excludes files, so this check's pass would fit every commit. To depend on every other file, put "**" first in the list`}},
@@ -608,6 +610,7 @@ func TestRepoHidesPassword(t *testing.T) {
 		"octo/app?x":                                            hidden,
 		"ext::" + secret:                                        hidden,
 		secret + " https://github.com/octo/app":                 hidden,
+		"https://a@host/ https://x:" + secret + "/rest":         hidden,
 		"https://x:" + secret:                                   hidden,
 		"https://x:" + secret + "/octo/app":                     hidden,
 		"https://x:12" + secret + "/octo/app":                   hidden,
@@ -622,6 +625,67 @@ func TestRepoHidesPassword(t *testing.T) {
 
 			assertProblems(t, fmt.Sprintf("repo: %q", input)+restOfFile, []string{problem + shown})
 		})
+	}
+}
+
+// An address can stand in any other place by mistake.
+func TestAddressInTheWrongPlaceHidesPassword(t *testing.T) {
+	t.Parallel()
+
+	const (
+		secret = "made-up-secret"
+		noText = "a text that womm does not show, because it can hold a password"
+	)
+
+	for input, want := range map[string]string{
+		"base: %q":             `"base" must be a branch name or none, and git does not accept %s as`,
+		"requires: %q":         `not %s. Write the oldest`,
+		"parallel: %q":         `not the text %s`,
+		"comment: %q":          `not the text %s`,
+		"comment: {%q: 1}":     `unknown setting %s in "comment"`,
+		"%q: 1":                `unknown setting %s in womm.yml`,
+		"%q: 1\n%[1]q: 2":      `%s is already set on line 1`,
+		"copy: [%q]":           `an extra "/" that is not needed. Remove it`,
+		"copy: [%q, %[1]q]":    `%s names a file that is already in this list`,
+		"env: {set: {%q: x}}":  `%s is not a valid variable name`,
+		"env: {set: {%q: 1}}":  `%s must be text`,
+		"env: {inherit: [%q]}": `%s is not a valid variable name`,
+		"ports: [%q]":          `Choose another name`,
+		"setup: {run: x, files: [a], cache: [%q]}":            `an extra "/" that is not needed. Remove it`,
+		"checks: [{name: %q, run: x}]":                        `with a letter or digit, not %s. Choose another name`,
+		"checks: [{name: %q, run: x}, {name: %[1]q, run: x}]": `is already named %s`,
+		"checks: [{name: a, run: x, needs: [%q]}]":            `there is no check named %s`,
+		"checks: [{name: a, run: x, dir: %q}]":                `an extra "/" that is not needed. Remove it`,
+		"checks: [{name: a, run: x, files: [%q]}]":            `nothing between two slashes`,
+		"checks: [{name: a, run: x, timeout: %q}]":            `not the text %s`,
+	} {
+		for address, shown := range map[string]string{
+			"https://x:" + secret + "@host/a": `"https://***@host/a"`,
+			"https://x:" + secret:             noText,
+			"ssh://x:" + secret + "@host/a":   `"ssh://***@host/a"`,
+		} {
+			_, err := Parse(fmt.Appendf(nil, input+"\n", address), runningVersion)
+			if err == nil {
+				t.Errorf("%s: no error", input)
+
+				continue
+			}
+
+			got := strings.ReplaceAll(err.Error(), "the text "+noText, "WRONG")
+
+			want := want
+			if shown == noText {
+				want = strings.Replace(want, "the text ", "", 1)
+			}
+
+			if strings.Contains(want, "%s") {
+				want = fmt.Sprintf(want, shown)
+			}
+
+			if !strings.Contains(got, want) || strings.Contains(got, secret) {
+				t.Errorf("%s: %v, want %s", input, err, want)
+			}
+		}
 	}
 }
 

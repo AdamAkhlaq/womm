@@ -59,7 +59,7 @@ func (e *StillRunningError) message(system string) string {
 		files.WriteString(" '" + strings.ReplaceAll(file, "'", `'\''`) + "'")
 	}
 
-	text.WriteString(". It could write into the new clean copy, so womm ran nothing. Stop it, or wait until it has ended, then run womm again. To see all that is running, run: lsof" + files.String())
+	text.WriteString(". It could write into a new clean copy, so womm runs nothing here until it has ended. Stop it or wait for it, then run womm again. To see all that is running, run: lsof" + files.String())
 
 	if system == "linux" {
 		text.WriteString("\nor, if lsof is not installed: fuser -v" + files.String())

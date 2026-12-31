@@ -2,6 +2,7 @@ package run
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/AdamAkhlaq/womm/internal/config"
@@ -149,7 +150,7 @@ func (f *fingerprinter) setup(versions []engine.Result) (fingerprint.CheckSetup,
 // needs.
 func (f *fingerprinter) ofCheck(ctx context.Context, check *config.Check, common *fingerprint.CheckInput, err error, found map[string]engine.CheckFingerprint) engine.CheckFingerprint {
 	switch {
-	case ctx.Err() != nil:
+	case ctx.Err() != nil && !errors.Is(err, git.ErrStillRunning):
 		return engine.NotFingerprinted(fmt.Errorf("womm was stopped before it had made the fingerprint: %w", context.Cause(ctx)))
 	case err != nil:
 		return engine.NotFingerprinted(err)

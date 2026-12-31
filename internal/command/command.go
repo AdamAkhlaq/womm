@@ -48,7 +48,9 @@ type Command struct {
 	// running: see internal/survivors. The command gets it as descriptor 83, and so
 	// does whatever it starts, unless a program closes it. Files that womm itself was
 	// handed as 3 to 82 do not reach the command then. Nil means that the command gets
-	// no such file. A file that has been closed is an error, and nothing starts.
+	// no such file. A file that has been closed is an error, and nothing starts. It
+	// must stay open until Run has returned: one that is closed while the command is
+	// being started can be missing there, or be another file, without an error.
 	Alive *os.File
 }
 
