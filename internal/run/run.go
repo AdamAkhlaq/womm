@@ -6,12 +6,14 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"time"
 
 	"github.com/AdamAkhlaq/womm/internal/base"
 	"github.com/AdamAkhlaq/womm/internal/config"
 	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/lock"
 	"github.com/AdamAkhlaq/womm/internal/passes"
+	"github.com/AdamAkhlaq/womm/internal/runlog"
 	"github.com/AdamAkhlaq/womm/internal/snapshot"
 	"github.com/AdamAkhlaq/womm/internal/storage"
 	"github.com/AdamAkhlaq/womm/internal/unsupported"
@@ -77,6 +79,7 @@ type Subject struct {
 	entries  []git.TreeEntry
 	lock     *lock.Lock
 	released bool
+	attempt  runlog.Attempt
 
 	// These are those of the Options.
 	only    []string
@@ -108,6 +111,10 @@ func chooseFetching(ctx context.Context, options *Options, fetch fetcher) (*Subj
 	if err == nil {
 		return subject, nil
 	}
+
+	// If this cannot be written down, nothing is left that womm logs could take for the
+	// last run, and there is an error already.
+	_ = subject.end(ExitCode(err))
 
 	return nil, errors.Join(err, subject.Release())
 }
@@ -199,9 +206,34 @@ func (s *Subject) open(ctx context.Context, options *Options) error {
 		return err
 	}
 
-	s.lock, err = lock.Acquire(path)
+	if s.lock, err = lock.Acquire(path); err != nil {
+		return err
+	}
 
-	return err
+	s.attempt.Began = time.Now()
+
+	return s.writeAttempt()
+}
+
+// writeAttempt writes down how far this run has come, for whoever asks for its logs.
+func (s *Subject) writeAttempt() error {
+	folder, err := s.Storage.LogsDir()
+	if err != nil {
+		return err
+	}
+
+	return s.attempt.Write(folder)
+}
+
+// end writes down that the run is over. Without the lock there is no run.
+func (s *Subject) end(code int) error {
+	if s.lock == nil || s.released {
+		return nil
+	}
+
+	s.attempt.Ended, s.attempt.ExitCode = time.Now(), code
+
+	return s.writeAttempt()
 }
 
 // take reads HEAD, decides between the commit there and its merge result, unless
