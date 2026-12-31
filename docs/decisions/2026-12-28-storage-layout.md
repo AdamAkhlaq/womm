@@ -33,6 +33,7 @@ These choices add to section 7 of the [build plan](../plan.md). None of them cha
 | `tmp/` | Files being written |
 | `v1/projects/<project id>/passes/` | Passes |
 | `v1/projects/<project id>/last-seen/` | [What the most recent run saw of each check](2026-12-30-last-seen.md) |
+| `v1/projects/<project id>/last-seen-files/` | [The lists of files that those records name](2026-12-30-last-seen.md#the-lists-of-files) |
 | `v1/projects/<project id>/git` | The bare repository for snapshots |
 | `v1/folders/<folder id>/logs/` | Logs of recent runs |
 | `v1/folders/<folder id>/setup/` | Setup caches |

@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 type repository struct {
@@ -109,10 +110,24 @@ func (s *Server) find(id int64) *repository {
 	return &s.repositories[at]
 }
 
+// SetAccount sets the account that every token belongs to.
+func (s *Server) SetAccount(account User) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	s.account = &account
+}
+
 // known answers from what the server was given. The caller holds the mutex.
-func (s *Server) known(method string, asked *url.URL) http.HandlerFunc {
+func (s *Server) known(method string, asked *url.URL, body string) http.HandlerFunc {
 	missing := Answer(http.StatusNotFound, `{"message": "Not Found"}`)
-	if method != http.MethodGet {
+
+	switch {
+	case s.account != nil && method == http.MethodGet && asked.Path == "/user":
+		return inJSON(http.StatusOK, s.account)
+	case s.account != nil && method == http.MethodPost:
+		return s.post(asked.Path, body, missing)
+	case method != http.MethodGet:
 		return missing
 	}
 
@@ -146,6 +161,61 @@ func (s *Server) known(method string, asked *url.URL) http.HandlerFunc {
 	}
 
 	return missing
+}
+
+// post adds a status. That a commit that is not there is answered with 422 and an old
+// name with 404, and the words of every refusal, are guesses.
+func (s *Server) post(path, body string, missing http.HandlerFunc) http.HandlerFunc {
+	refuse := func(why string) http.HandlerFunc {
+		return inJSON(http.StatusUnprocessableEntity, map[string]any{"message": "Validation Failed", "errors": []any{map[string]string{"code": "custom", "message": why}}})
+	}
+
+	for at := range s.repositories {
+		in := &s.repositories[at]
+
+		rest, _ := within(path, "/repos/"+in.name)
+
+		commit, ok := strings.CutPrefix(rest, "/statuses/")
+		if !ok {
+			continue
+		}
+
+		var posted Status
+
+		decoder := json.NewDecoder(strings.NewReader(body))
+		decoder.DisallowUnknownFields()
+
+		all, found := in.commits[commit]
+		same := func(one Status) bool { return strings.EqualFold(one.Context, posted.Context) }
+
+		switch err := decoder.Decode(&posted); {
+		case err != nil || !slices.Contains([]string{"error", "failure", "pending", "success"}, posted.State):
+			return refuse("this is no status")
+		case !found:
+			return refuse("No commit found for SHA: " + commit)
+		case utf8.RuneCountInString(posted.Description) > 140:
+			return refuse("description is too long (maximum is 140 characters)")
+		case len(slices.DeleteFunc(slices.Clone(all), func(one Status) bool { return !same(one) })) >= 1000:
+			return refuse("This SHA and context has reached the maximum number of statuses.")
+		}
+
+		s.lastID++
+		posted.ID, posted.Creator = s.lastID, s.account
+		in.commits[commit] = slices.Insert(all, 0, posted)
+
+		return inJSON(http.StatusCreated, posted)
+	}
+
+	return missing
+}
+
+func inJSON(status int, content any) http.HandlerFunc {
+	text, err := json.Marshal(content)
+	if err != nil {
+		panic(err)
+	}
+
+	return Answer(status, string(text))
 }
 
 // within returns what follows the start of a path, whose letter case does not count.

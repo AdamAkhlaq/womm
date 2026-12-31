@@ -23,6 +23,7 @@ import (
 // because names and logs come from the project.
 type summary struct {
 	out     *output
+	screen  *screen
 	subject *run.Subject
 	// now is when the run began, from which the age of a pass is told.
 	now time.Time

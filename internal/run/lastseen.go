@@ -16,7 +16,9 @@ import (
 // notes keep what the checks of a run see, for womm to explain later what has changed.
 // They have no part in any result.
 type notes struct {
-	save   func(check string, sight *lastseen.Sight) error
+	save func(check string, sight *lastseen.Sight) error
+	// finish is called after the last save.
+	finish func()
 	checks []noted
 	saving sync.WaitGroup
 	// failed is the first error of save. Only wait may read it.
@@ -47,18 +49,32 @@ func (s *Subject) noting(ctx context.Context, maker *fingerprinter, kept *notes)
 	}
 }
 
-// saveSight needs the lock of the working folder, as whatever writes into the storage.
-func (s *Subject) saveSight(check string, sight *lastseen.Sight) error {
-	store, err := lastseen.New(s.Storage)
-	if err != nil {
-		return err
-	}
+// newNotes returns notes that need the lock of the working folder, as whatever writes into
+// the storage. All checks use one Store, which waits only once for a womm that was stopped.
+func (s *Subject) newNotes() *notes {
+	var store *lastseen.Store
 
-	return store.Save(check, sight)
+	return &notes{
+		save: func(check string, sight *lastseen.Sight) (err error) {
+			if store == nil {
+				if store, err = lastseen.New(s.Storage); err != nil {
+					return err
+				}
+			}
+
+			return store.Save(check, sight)
+		},
+		finish: func() {
+			if store != nil {
+				store.Finish()
+			}
+		},
+	}
 }
 
 // start saves one after the other, beside the checks, because each takes a moment in a
-// large project. It begins with no other once the context has ended.
+// large project. It begins with no other once the context has ended,
+// and does not finish then either.
 func (n *notes) start(ctx context.Context) {
 	n.saving.Go(func() {
 		for i := range n.checks {
@@ -66,21 +82,28 @@ func (n *notes) start(ctx context.Context) {
 				return
 			}
 
-			n.failed = cmp.Or(n.failed, n.saveOne(&n.checks[i]))
+			each := &n.checks[i]
+			n.failed = cmp.Or(n.failed, guarded(func() error { return n.save(each.check, each.sight) }))
 			// The list of files can be long.
-			n.checks[i].sight = nil
+			each.sight = nil
 		}
+
+		n.failed = cmp.Or(n.failed, guarded(func() error {
+			n.finish()
+
+			return nil
+		}))
 	})
 }
 
-func (n *notes) saveOne(each *noted) (err error) {
+func guarded(do func() error) (err error) {
 	defer func() {
 		if value := recover(); value != nil {
 			err = &schedule.PanicError{Task: "the saving of what a check saw", Value: value, Stack: debug.Stack()}
 		}
 	}()
 
-	return n.save(each.check, each.sight)
+	return do()
 }
 
 // wait returns when nothing is being saved any more, with a warning if something could not

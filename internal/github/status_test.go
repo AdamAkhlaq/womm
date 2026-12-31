@@ -104,7 +104,7 @@ func TestStatusFailures(t *testing.T) {
 		{"a new state", []http.HandlerFunc{githubtest.Answer(200, `[{"id": 1, "context": "womm", "state": "Success"}]`)}, BadAnswer, no},
 		{"no id", []http.HandlerFunc{githubtest.Answer(200, `[{"context": "womm", "state": "success"}]`)}, BadAnswer, no},
 		{"an id below zero", []http.HandlerFunc{githubtest.Answer(200, `[{"id": -1, "context": "womm", "state": "success"}]`)}, BadAnswer, no},
-		{"second page refused", []http.HandlerFunc{next, githubtest.Answer(422, "")}, BadAnswer, "(HTTP status 422)"},
+		{"second page refused", []http.HandlerFunc{next, githubtest.Answer(422, "")}, Refused, "(HTTP status 422)"},
 		{"no list on the second page", []http.HandlerFunc{next, githubtest.Answer(200, "{}")}, BadAnswer, "not what womm expects"},
 		{"second page", []http.HandlerFunc{next, githubtest.Answer(403, "")}, NotAllowed, "(HTTP status 403). Check that the token may read the commit statuses of this repository, and whether its organisation has to approve the token first"},
 	} {
@@ -118,7 +118,7 @@ func TestStatusFailures(t *testing.T) {
 			got, err := client.Status(t.Context(), testRepository, testCommit)
 			assertFailure(t, err, test.reason, test.says)
 
-			if advice := strings.Contains(err.Error(), ". Check that"); advice != (test.reason != BadAnswer) {
+			if advice := strings.Contains(err.Error(), ". Check that"); advice != (test.reason != BadAnswer && test.reason != Refused) {
 				t.Errorf("%v: advice: %t", err, advice)
 			}
 

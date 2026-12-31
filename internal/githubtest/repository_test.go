@@ -188,3 +188,65 @@ func TestPullRequests(t *testing.T) {
 	server.IgnoreState()
 	assert("/repos/octo/app/pulls?state=open", "["+third+","+second+","+first+"]")
 }
+
+func TestPostStatus(t *testing.T) {
+	t.Parallel()
+
+	server := New(t)
+	server.AddRepository(6, "octo/other", "octo/app")
+	server.AddRepository(7, "octo/app")
+	server.AddCommit(7, "full", slices.Repeat([]Status{{State: "success", Context: "full"}}, 999)...)
+
+	post := func(path, body string) string {
+		t.Helper()
+
+		request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.Address+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			return "gone"
+		}
+
+		answer, err := io.ReadAll(response.Body)
+		_ = response.Body.Close()
+
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return response.Status[:4] + string(answer)
+	}
+
+	assert := func(path, body, want string) {
+		t.Helper()
+
+		if got := post(path, body); !strings.Contains(got, want) {
+			t.Errorf("%s with %.200s: %s, want %s", path, body, got, want)
+		}
+	}
+
+	const (
+		path = "/repos/octo/app/statuses/full"
+		good = `{"state": "failure", "context": "FULL", "description": "d"}`
+	)
+
+	assert(path, good, "404 ")
+	server.SetAccount(User{"octocat", 1})
+	assert("/user", "", "404 ")
+	assert("/repos/octo/app/statuses/other", good, "No commit found")
+	assert("/repos/octo/other/statuses/full", good, "No commit found")
+	assert("/repos/octo/app/status/full", good, "404 ")
+	assert(path, `{"state": "passed"}`, "this is no status")
+	assert(path, `{"state": "success", "target": "a"}`, "this is no status")
+	assert(path, `{"state": "success", "description": "`+strings.Repeat("é", 141)+`"}`, "too long")
+	assert(path, `{"state": "success", "context": "a", "description": "`+strings.Repeat("é", 140)+`"}`, "201 ")
+	assert(path, good, `201 {"id":1001,"state":"failure","context":"FULL","description":"d","creator":{"login":"octocat","id":1}}`)
+	assert(path, good, "maximum number of statuses")
+
+	server.Handle(http.MethodPost, path, server.Lost(Gone), server.Known)
+	assert(path, `{"state": "success", "context": "b"}`, "gone")
+	assert(path, `{"state": "success", "context": "b"}`, `201 {"id":1003,`)
+}

@@ -121,9 +121,14 @@ func conduct(ctx context.Context, flags *runFlags, process *Process, text io.Wri
 	// terminal that takes nothing must not keep womm from stopping.
 	var printing sync.WaitGroup
 
-	printing.Go(func() { sayStopping(ctx, stopNow, ended, process.Stderr) })
+	screen, endScreen := newScreen(process, text, flags.json)
+	defer endScreen()
 
-	summary := &summary{out: &output{to: text}, now: time.Now()}
+	stdout, stderr := screen.above(text), screen.aboveToo(process.Stderr)
+
+	printing.Go(func() { sayStopping(ctx, stopNow, ended, stderr) })
+
+	summary := &summary{out: &output{to: stdout}, screen: screen, now: time.Now()}
 
 	subject, err := run.Choose(ctx, &run.Options{
 		Dir: process.Dir, Environ: process.Environ, CacheDir: cacheDir, Base: flags.base, WorkInProgress: flags.wip, Only: flags.only,
@@ -140,9 +145,10 @@ func conduct(ctx context.Context, flags *runFlags, process *Process, text io.Wri
 		printing.Go(func() {
 			summary.header()
 
-			for result := range progress {
-				summary.progress(&result)
-			}
+			ticks, endTicks := screen.ticks()
+			defer endTicks()
+
+			summary.follow(progress, ticks)
 		})
 
 		outcome = test(ctx, subject, &run.TestOptions{Keep: flags.keep, Progress: progress})

@@ -1,0 +1,221 @@
+package github
+
+import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+// use is a name or a text in the source of this package, and the function that it stands
+// in, or the kind of the declaration outside of one.
+type use struct {
+	what, where string
+}
+
+// allowed holds every use of what can post to GitHub or name a state. Section 9 of the
+// plan allows one place in the code that can produce a success status, which is Pass.
+var allowed = []use{
+	// The state that womm posts. The status that it reads may have any.
+	{"StateSuccess", "const"},
+	{"StateSuccess", "Client.status"},
+	{"StateSuccess", "Client.Pass"},
+	{"StateFailure", "const"},
+	{"StateFailure", "Client.status"},
+	{"StateFailure", "Client.Fail"},
+	{"StatePending", "const"},
+	{"StatePending", "Client.status"},
+	{"StateError", "const"},
+	{"StateError", "Client.status"},
+	{"text success", "const"},
+	{"text pending", "const"},
+	{"text state", "type"},
+	{"text state", "Client.PullRequests"},
+	{"text state", "Client.postStatus"},
+	{"postStatus", "Client.postStatus"},
+	{"postStatus", "Client.Pass"},
+	{"postStatus", "Client.Fail"},
+
+	// Who writes to GitHub, one line for each. A new one must not send a state.
+	{"write", "type"},
+	{"write", "Client.write"},
+	{"write", "Client.postStatus"},
+	{"MethodPost", "Client.postStatus"},
+
+	// The one way to GitHub.
+	{"try", "Client.try"},
+	{"try", "Client.getPage"},
+	{"try", "Client.write"},
+	{"http.NewRequestWithContext", "Client.try"},
+	{"http.Client", "type"},
+	{"http.Client", "NewClient"},
+	{"http.Transport", "NewClient"},
+	{"net.OpError", "unreachable"},
+	{"tls.CertificateVerificationError", "unreachable"},
+	{"Do", "Client.try"},
+	// These two are of a sync.Once.
+	{"Do", "Client.Account"},
+	{"Do", "Login.Token"},
+}
+
+var (
+	watched = []string{
+		"StateSuccess", "StateFailure", "StatePending", "StateError", "postStatus", "write", "try",
+		"MethodPost", "MethodPut", "MethodPatch", "MethodDelete",
+		"Do", "RoundTrip", "Post", "PostForm",
+	}
+
+	// harmless is what the package uses of net/http that sends nothing.
+	harmless = regexp.MustCompile(`^http\.(Status\w+|MethodGet|Header|Request|Response|Protocols|ProxyFromEnvironment|ErrUseLastResponse)$`)
+
+	writingMethod = regexp.MustCompile(`(?i:^(POST|PUT|PATCH|DELETE)$)|\b(POST|PUT|PATCH|DELETE)\b`)
+	keyState      = regexp.MustCompile(`(?i)^state$|"state"`)
+)
+
+// It cannot notice a program that sends something, such as gh, or a text that was put
+// together on purpose. See docs/decisions/2026-12-31-posting-a-status.md.
+func TestOnlyPassPostsSuccess(t *testing.T) {
+	t.Parallel()
+
+	root := filepath.Join("..", "..")
+	found := map[use]bool{}
+
+	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		switch {
+		case err != nil:
+			return err
+		case entry.IsDir() && path != root && strings.HasPrefix(entry.Name(), "."):
+			return filepath.SkipDir
+		case entry.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go"):
+			return nil
+		}
+
+		file, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+		if err != nil {
+			return err
+		}
+
+		folder, err := filepath.Rel(root, filepath.Dir(path))
+		if err != nil || filepath.ToSlash(folder) == "internal/githubtest" {
+			return err
+		}
+
+		ours := filepath.ToSlash(folder) == "internal/github"
+
+		for _, one := range file.Imports {
+			if problem := canSend(one, ours); problem != "" {
+				t.Errorf("%s imports %s%s", path, one.Path.Value, problem)
+			}
+		}
+
+		if ours {
+			for _, declaration := range file.Decls {
+				noteUses(declaration, found)
+			}
+		}
+
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for one := range found {
+		if !slices.Contains(allowed, one) {
+			t.Errorf("%s is used in %s, which is not allowed", one.what, one.where)
+		}
+	}
+
+	for _, one := range allowed {
+		if !found[one] {
+			t.Errorf("%s is not used in %s any more", one.what, one.where)
+		}
+	}
+}
+
+// canSend returns what is wrong if a file imports a package that can make a connection.
+func canSend(one *ast.ImportSpec, ours bool) string {
+	path, _ := strconv.Unquote(one.Path.Value)
+
+	switch {
+	case path != "net" && path != "crypto/tls" && !strings.HasPrefix(path, "net/"), path == "net/url", path == "net/netip":
+		return ""
+	case !ours:
+		return ", and only internal/github may talk to GitHub"
+	case one.Name != nil || !slices.Contains([]string{"net", "net/http", "crypto/tls"}, path):
+		return ", which this test does not watch"
+	default:
+		return ""
+	}
+}
+
+func noteUses(declaration ast.Decl, found map[use]bool) {
+	where := ""
+
+	switch declaration := declaration.(type) {
+	case *ast.GenDecl:
+		where = declaration.Tok.String()
+	case *ast.FuncDecl:
+		where = declaration.Name.Name
+
+		if declaration.Recv != nil {
+			receiver := declaration.Recv.List[0].Type
+			if pointer, ok := receiver.(*ast.StarExpr); ok {
+				receiver = pointer.X
+			}
+
+			if name, ok := receiver.(*ast.Ident); ok {
+				where = name.Name + "." + where
+			}
+		}
+	}
+
+	ast.Inspect(declaration, func(node ast.Node) bool {
+		switch node := node.(type) {
+		case *ast.Ident:
+			if slices.Contains(watched, node.Name) {
+				found[use{node.Name, where}] = true
+			}
+		case *ast.SelectorExpr:
+			from, _ := node.X.(*ast.Ident)
+			if from == nil || !slices.Contains([]string{"http", "net", "tls"}, from.Name) {
+				break
+			}
+
+			// The methods are watched by their names.
+			if name := from.Name + "." + node.Sel.Name; !harmless.MatchString(name) && !strings.HasPrefix(name, "http.Method") {
+				found[use{name, where}] = true
+			}
+		case *ast.BasicLit:
+			if node.Kind == token.STRING {
+				noteText(node.Value, where, found)
+			}
+		}
+
+		return true
+	})
+}
+
+func noteText(quoted, where string, found map[use]bool) {
+	text, _ := strconv.Unquote(quoted)
+
+	for _, state := range []string{"success", "pending"} {
+		if strings.Contains(strings.ToLower(text), state) {
+			found[use{"text " + state, where}] = true
+		}
+	}
+
+	if keyState.MatchString(text) {
+		found[use{"text state", where}] = true
+	}
+
+	if writingMethod.MatchString(text) {
+		found[use{"text of a method that writes", where}] = true
+	}
+}
