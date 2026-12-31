@@ -34,6 +34,17 @@ The comparison at the end of the run would be the other choice. It is not made a
 - **The tree and the commit are those of the snapshot,** which is what was tested. For a merge result that is the merge that womm made, with the base commit beside it. With `--wip` it is the commit that womm made of the working files, which is not in the project, without a base.
 - **`Started`** is taken from the system clock just before the command starts, and the duration is the command's own.
 
+## Old passes
+
+At its end a run removes the passes of the project that are [too old](2026-12-30-pass-expiry.md#expired-passes) for every check. `Subject.RemoveExpired` does it, and `internal/cli` calls it.
+
+- **When:** after the result is known and before `Subject.Release`, so while the run still holds its own passes and the lock on the folder. Only then is anything printed, since a reader that takes nothing would otherwise keep the lock from the next run. Marking a commit will come before it.
+- **The limit is the longest `max_age` that stands anywhere in `womm.yml`,** at the top or at a check, also at one that `--only` left out. So a run with `--only` takes no pass away that the next whole run could use. A value at the top counts even if every check has its own.
+- **With `max_age: 0` everywhere,** the passes of this run stay until the next one, because this run is using them.
+- **Every run does it that came to its checks,** whatever became of them. After a stop it does nothing, and a stop in the middle ends it. The exit code is then 130, as for any stop before womm has let go of the folder.
+- **An error is a warning,** in `warnings` of `--json` too. No pass that is too old is reused because it is still there.
+- **The summary comes later by the time that this takes:** 0.04 seconds with 10,000 passes of which none is old, and 2.3 seconds if all 10,000 go at once, as measured for the note on pass expiry.
+
 ## What a user sees
 
 - **Checks that cannot have a pass** because of a leftover are named in one warning after the run, also in `warnings` of `--json`: "womm cannot save the result of these checks for a later run, so they always run:", and a line for each reason with the checks that it is about. A project whose `versions` commands always leave something gets it in every run. After a stop it is not shown.
@@ -50,6 +61,6 @@ A run of 100 checks that do nothing took 0.24 seconds without the passes and 0.3
 
 ## For the pull requests that follow
 
-- **`Subject.Release` closes the store.** Marking a commit comes between `Test` and `Release`, while the passes are still held.
+- **`Subject.Release` closes the store.** Marking a commit comes between `Test` and `RemoveExpired`, while the passes are still held.
 - **Commands of a killed run** can still be alive when the next run makes its clean copy at the same path, as the note on [what a run tests](2026-12-29-what-a-run-tests.md#for-the-pull-requests-that-follow) says. They could change files there that no comparison covers. That has to be settled before any check is skipped because of a pass.
-- **Old passes** are not removed yet. The note on [pass expiry](2026-12-30-pass-expiry.md) says who calls what.
+- **`womm --dry-run`** removes no old passes.

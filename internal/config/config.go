@@ -89,3 +89,17 @@ type Check struct {
 	MaxAge  *time.Duration
 	UsesGit bool
 }
+
+// LongestMaxAge returns the longest max_age that stands anywhere in the config. No pass that
+// is as old as that is reused.
+func (c *Config) LongestMaxAge() time.Duration {
+	longest := c.MaxAge
+
+	for i := range c.Checks {
+		if age := c.Checks[i].MaxAge; age != nil {
+			longest = max(longest, *age)
+		}
+	}
+
+	return longest
+}

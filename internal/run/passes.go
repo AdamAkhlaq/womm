@@ -1,6 +1,10 @@
 package run
 
 import (
+	"context"
+	"fmt"
+	"time"
+
 	"github.com/AdamAkhlaq/womm/internal/engine"
 	"github.com/AdamAkhlaq/womm/internal/fingerprint"
 	"github.com/AdamAkhlaq/womm/internal/passes"
@@ -13,6 +17,26 @@ type attempt struct {
 	subject *Subject
 	check   string
 	made    fingerprint.Check
+}
+
+// RemoveExpired removes the passes of the project that are too old for every check of the
+// config, but none that a run is using, this one included. Call it when the result is known
+// and nothing needs the run's own passes any more, before Release. It does nothing if Test
+// never came to the passes, or once womm was told to stop.
+//
+// An error is no more than a warning: no pass that is too old is reused because of it, and
+// the next run tries again.
+func (s *Subject) RemoveExpired(ctx context.Context) error {
+	if s.passes == nil || s.released {
+		return nil
+	}
+
+	err := s.passes.RemoveExpired(ctx, time.Now(), s.Config.LongestMaxAge())
+	if err == nil || ctx.Err() != nil {
+		return nil //nolint:nilerr // The next run does the rest.
+	}
+
+	return fmt.Errorf("womm could not remove all old results of checks, which takes nothing away from this run: %w", err)
 }
 
 func (s *Subject) begin(check string, made *fingerprint.Check) (engine.Attempt, error) {

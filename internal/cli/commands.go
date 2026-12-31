@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/AdamAkhlaq/womm/internal/base"
 	"github.com/AdamAkhlaq/womm/internal/cleancopy"
@@ -59,7 +60,7 @@ func (s *summary) progress(result *engine.Result) {
 	case engine.SetupRestored:
 		what = " reused"
 	default:
-		what = ": " + describe(result)
+		what = ": " + describe(result, s.now)
 		if !result.Started.IsZero() {
 			what = " ended" + what
 		}
@@ -93,7 +94,7 @@ func (s *summary) commands(outcome *run.Outcome) {
 
 	for i := range results {
 		result := &results[i]
-		s.print("  %s %-*s   %s\n", mark(result, i >= len(results)-len(record.After)), width, label(result.Command), describe(result))
+		s.print("  %s %-*s   %s\n", mark(result, i >= len(results)-len(record.After)), width, label(result.Command), describe(result, s.now))
 	}
 
 	if len(record.Changed) > 0 {
@@ -231,11 +232,11 @@ func countCommands(settings *config.Config) int {
 
 func mark(result *engine.Result, after bool) string {
 	switch {
-	case result.Started.IsZero() && !failed(result):
+	case result.Started.IsZero() && !failed(result) && result.Reused == nil:
 		return "-"
 	case result.Advisory, after && failed(result):
 		return "~"
-	case result.State == engine.Passed, result.State == engine.SetupRestored:
+	case result.State == engine.Passed, result.State == engine.SetupRestored, result.State == engine.Reused:
 		return "✓"
 	default:
 		return "✗"
@@ -243,7 +244,7 @@ func mark(result *engine.Result, after bool) string {
 }
 
 // describe says what happened to a command, after its duration if it counts.
-func describe(result *engine.Result) string {
+func describe(result *engine.Result, now time.Time) string {
 	what := string(result.State)
 
 	switch {
@@ -251,6 +252,8 @@ func describe(result *engine.Result) string {
 		return "reused"
 	case result.State == engine.NotSelected:
 		return string(result.State)
+	case result.Reused != nil:
+		what = "reused, same files as " + ago(now.Sub(result.Reused.Started))
 	case result.State == engine.Blocked:
 		what = "not started, because " + label(result.By) + " did not pass"
 	case result.Started.IsZero() && result.State == engine.Failed:
@@ -278,6 +281,22 @@ func describe(result *engine.Result) string {
 		return duration(result.Duration)
 	default:
 		return duration(result.Duration) + ", " + what
+	}
+}
+
+// ago says how long ago something was. The clock can have been set back since.
+func ago(age time.Duration) string {
+	const day = 24 * time.Hour
+
+	switch {
+	case age < time.Minute:
+		return "less than a minute ago"
+	case age < time.Hour:
+		return count(int(age/time.Minute), "minute") + " ago"
+	case age < 2*day:
+		return count(int(age/time.Hour), "hour") + " ago"
+	default:
+		return count(int(age/day), "day") + " ago"
 	}
 }
 

@@ -9,7 +9,11 @@ import (
 	"strings"
 )
 
-const suffix = ".log"
+const (
+	suffix = ".log"
+	// reusedSuffix is for the note that a check has no log because its result was reused.
+	reusedSuffix = ".reused"
+)
 
 // checkName is looser than the rule for womm.yml, but still allows nothing that
 // a file system could read as a path, or as the same name as another. The limit

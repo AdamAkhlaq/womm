@@ -510,7 +510,7 @@ func TestWorkInProgressRunsFilters(t *testing.T) {
 	repo, _ := committed(t)
 	repo.Write(".gitattributes", "*.need filter=need\n")
 	set(repo, "filter.need.required", "true")
-	set(repo, "filter.need.clean", "echo cleaned by \"$NAME$GH_TOKEN$GITHUB_TOKEN$WOMM_GITHUB_TOKEN\"; printf 'no \\033[31mkey\n' >&2; exit $CODE")
+	set(repo, "filter.need.clean", "echo cleaned by \"$NAME${GH_TOKEN+1}${GITHUB_TOKEN+2}${WOMM_GITHUB_TOKEN+3}\"; printf 'no \\033[31mkey\n' >&2; exit $CODE")
 
 	for _, code := range []string{"0", "3"} {
 		run := prepared(t, repo, t.TempDir(), "NAME=me", "CODE="+code,

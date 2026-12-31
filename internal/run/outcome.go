@@ -7,8 +7,10 @@ import (
 	"strings"
 
 	"github.com/AdamAkhlaq/womm/internal/cleancopy"
+	"github.com/AdamAkhlaq/womm/internal/command"
 	"github.com/AdamAkhlaq/womm/internal/engine"
 	"github.com/AdamAkhlaq/womm/internal/git"
+	"github.com/AdamAkhlaq/womm/internal/schedule"
 )
 
 // Outcome is what came of testing a Subject. ExitCode judges it, and Record alone
@@ -96,21 +98,42 @@ func (o *Outcome) warnOfPrinted(text string) {
 	o.warn(&PrintedError{text})
 }
 
+// all has every error that the outcome tells of besides Err.
+func (o *Outcome) all() error {
+	all := slices.Clone(o.Warnings)
+
+	if o.Record != nil {
+		all = append(all, o.Record.Err, o.Record.Warning)
+		all = append(all, o.Record.Cache.Warnings...)
+
+		for _, results := range [][]engine.Result{o.Record.Versions, o.Record.Setup, o.Record.Before, o.Record.Checks, o.Record.After} {
+			for i := range results {
+				all = append(all, results[i].Err)
+			}
+		}
+	}
+
+	return errors.Join(all...)
+}
+
+// leftRunning reports whether something that the run started may still be running.
+func (o *Outcome) leftRunning() bool { return stillRuns(errors.Join(o.Err, o.all())) }
+
+// stillRuns reports whether an error says that something may still be running. After a
+// panic nobody knows.
+func stillRuns(err error) bool {
+	_, panicked := errors.AsType[*schedule.PanicError](err)
+
+	return panicked || errors.Is(err, git.ErrStillRunning) || errors.Is(err, command.ErrStillRunning)
+}
+
 // conclude sets Err. No result counts if a git command may still be running,
 // wherever that is said, because it can write into the copy at any time.
 func (o *Outcome) conclude(err error) {
 	o.Err = err
 
-	all := errors.Join(o.Warnings...)
-	if o.Record != nil {
-		all = errors.Join(all, o.Record.Err, o.Record.Warning, errors.Join(o.Record.Cache.Warnings...))
-		for i := range o.Record.Setup {
-			all = errors.Join(all, o.Record.Setup[i].Err)
-		}
-	}
-
 	if !errors.Is(err, git.ErrStillRunning) {
-		if !errors.Is(all, git.ErrStillRunning) {
+		if !errors.Is(o.all(), git.ErrStillRunning) {
 			return
 		}
 

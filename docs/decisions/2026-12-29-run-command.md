@@ -31,6 +31,7 @@ These choices add to sections 5 and 7 of the [build plan](../plan.md) and to the
 - **A failure says how many checks did not pass,** and not how many failed as in the plan's example, because it also counts and names those that never started. When a `versions`, `setup` or `before` command stopped the run, the verdict names that instead.
 - **A run with `--only` cannot be read as a pass of the project.** The verdict speaks of "selected checks", which are those that were named and those they need, and says how many checks were not selected, also if that is 0. It never has `LGTM`, which is for a run where every blocking check passed. Every check that was left out has its line, "not selected".
 - **`womm logs` with the name of a check that was left out** says that the last run has no log of it and that `--only` may be why. It does not show the log of an earlier run.
+- **A check whose result was reused** has the line `reused, same files as 2 hours ago`, as in the plan, and an advisory one `advisory, reused, same files as 2 hours ago`. The age is counted from when the check really ran up to when this run began, rounded down, in minutes, in hours up to two days, and then in days. A clock that was set back gives "less than a minute ago". The verdict says how many of the blocking checks were reused: `LGTM  4 checks passed (1 reused) in 9m 32s`. Nothing is reused yet: this is what will be shown.
 - **A failed `after` command** is a warning.
 - **Checks whose pass cannot be saved** are named in one warning, with the reason. The note on [saving passes](2026-12-31-saving-passes.md#what-a-user-sees) has the rest.
 - **While a run goes on,** there is one line when a command starts and one when it is over, whatever standard output is. The terminal's live lines will replace `summary.progress`. At the end every command has its line again, in the order of the config, because checks that run side by side end in any order.
@@ -96,7 +97,7 @@ git can report success while a filter failed that is not required, and then a fi
 | `warnings` | What standard error warns of |
 | `kept_copy` | With `--keep`, the path of the clean copy, and only if the folder that womm made is there. Otherwise `null`: if nothing is there, something else is, or womm cannot find out. In the last two cases `warnings` says so, with the path |
 
-A command has the `name` that `womm logs` takes, if `has_log` is true. Its `state` is `passed`, `failed`, `timed_out`, `blocked` (`blocked_by` names the command), `interrupted`, `unverified` (files changed or could not be compared), `not_started`, `not_selected` for a check that `--only` left out, or `restored` for a setup that came from the cache. `exit_code` is `null` if the command did not run or did not end by itself. `signal` is the number of the signal that ended it, and `signal_name` its name, such as `SIGKILL`, because some numbers differ between Linux and macOS. The name is `null` for a signal that not every system has.
+A command has the `name` that `womm logs` takes, if `has_log` is true. Its `state` is `passed`, `failed`, `timed_out`, `blocked` (`blocked_by` names the command), `interrupted`, `unverified` (files changed or could not be compared), `not_started`, `not_selected` for a check that `--only` left out, `restored` for a setup that came from the cache, or `reused` for a check that did not run because the pass of an earlier run counts. A reused check has `null` in `started`, `duration_ms` and `exit_code`, because it did not run in this run. Its `reused` says when it really ran (`started`), for how long (`duration_ms`) and the `commit` that was tested then, and is `null` for every other command. `exit_code` is `null` if the command did not run or did not end by itself. `signal` is the number of the signal that ended it, and `signal_name` its name, such as `SIGKILL`, because some numbers differ between Linux and macOS. The name is `null` for a signal that not every system has.
 
 A change has these fields:
 
@@ -119,8 +120,8 @@ An example, with line breaks added:
     "base": "main", "base_commit": "77aa01e5b4c3d2e1f00918273645546372819a0b", "base_stale": false, "base_unused_reason": null
   },
   "commands": [
-    {"name": "unit", "kind": "check", "advisory": false, "state": "failed", "exit_code": 1, "signal": null, "signal_name": null, "blocked_by": null, "error": null, "started": "2026-12-29T18:20:31.402Z", "duration_ms": 7003, "has_log": true},
-    {"name": "e2e", "kind": "check", "advisory": false, "state": "blocked", "exit_code": null, "signal": null, "signal_name": null, "blocked_by": "unit", "error": null, "started": null, "duration_ms": null, "has_log": false}
+    {"name": "unit", "kind": "check", "advisory": false, "state": "failed", "exit_code": 1, "signal": null, "signal_name": null, "blocked_by": null, "error": null, "started": "2026-12-29T18:20:31.402Z", "duration_ms": 7003, "has_log": true, "reused": null},
+    {"name": "e2e", "kind": "check", "advisory": false, "state": "blocked", "exit_code": null, "signal": null, "signal_name": null, "blocked_by": "unit", "error": null, "started": null, "duration_ms": null, "has_log": false, "reused": null}
   ],
   "changes": [], "changes_omitted": 0,
   "setup_cache": {"restored": null, "not_restored_reason": null, "saved": null, "not_saved_reason": null}, "warnings": [], "kept_copy": null

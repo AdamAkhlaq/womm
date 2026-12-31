@@ -112,7 +112,7 @@ func (r runner) run(ctx context.Context, c *Command) Result {
 		case e := <-ended:
 			end = &e
 		case <-time.After(r.group.limit):
-			err = errors.Join(err, fmt.Errorf("%w. Process %d did not end when it was killed. Stop it by hand before running womm again", ErrStillRunning, process.Pid))
+			err = notEnded(err, process.Pid)
 		}
 	}
 
@@ -124,6 +124,17 @@ func (r runner) run(ctx context.Context, c *Command) Result {
 	result.Err = errors.Join(result.Err, err)
 
 	return result
+}
+
+// notEnded adds the main process to an error of the group, or to none. The text of
+// ErrStillRunning is there once.
+func notEnded(err error, pid int) error {
+	text := fmt.Sprintf("Process %d did not end when it was killed. Stop it by hand before running womm again", pid)
+	if errors.Is(err, ErrStillRunning) {
+		return fmt.Errorf("%w\n%s", err, text)
+	}
+
+	return errors.Join(err, fmt.Errorf("%w. %s", ErrStillRunning, text))
 }
 
 func (r runner) start(c *Command) (*os.Process, error) {
@@ -156,22 +167,29 @@ func (r runner) start(c *Command) (*os.Process, error) {
 		Files: files,
 		Sys:   &syscall.SysProcAttr{Setsid: true},
 	})
-	switch {
-	case errors.Is(err, syscall.E2BIG):
-		return nil, fmt.Errorf("the command or its environment is too long for the system. Move the command into a script and run that: %w", err)
-	case errors.Is(err, syscall.EAGAIN), errors.Is(err, syscall.ENOMEM):
-		return nil, fmt.Errorf("the system has no room for another process. Close some programs, or run fewer checks at once: %w", err)
-	case c.Alive != nil && errors.Is(err, syscall.EBADF):
-		return nil, fmt.Errorf("the command could not be given its files, because %s. Raise the limit to at least 256, such as with `ulimit -n 256`, and run womm again: %w", openFilesLimit(), err)
-	case err != nil:
-		return nil, fmt.Errorf("could not start the shell %s in %s. Check that the shell exists and that you may open the folder: %w", r.shell, c.Dir, err)
+	if err != nil {
+		return nil, r.startError(c, err)
 	}
 
 	return process, nil
 }
 
+func (r runner) startError(c *Command, err error) error {
+	switch {
+	case errors.Is(err, syscall.E2BIG):
+		return fmt.Errorf("the command or its environment is too long for the system. Move the command into a script and run that: %w", err)
+	case errors.Is(err, syscall.EAGAIN), errors.Is(err, syscall.ENOMEM):
+		return fmt.Errorf("the system has no room for another process. Close some programs, or run fewer checks at once: %w", err)
+	case c.Alive != nil && errors.Is(err, syscall.EBADF):
+		return fmt.Errorf("the command could not be given its files, because %s. The hard limit, which `ulimit -Hn` shows, is too low, and only root can raise it. Open a new shell if it was lowered in this one. Otherwise raise it to at least 256 where it is set, such as with Docker's `--ulimit nofile=256`. Then run womm again: %w", openFilesLimit(), err)
+	default:
+		return fmt.Errorf("could not start the shell %s in %s. Check that the shell exists and that you may open the folder: %w", r.shell, c.Dir, err)
+	}
+}
+
 // openFilesLimit says which limit was too low for a high descriptor. How low is too
-// low depends on Go, which needs a few numbers above it while it starts a program.
+// low depends on Go, which needs a few numbers above it while it starts a program. It is
+// the soft limit that counts, and Go raises that as far as the hard one lets it.
 func openFilesLimit() string {
 	var limit syscall.Rlimit
 	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &limit); err != nil {
