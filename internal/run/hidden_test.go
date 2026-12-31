@@ -6,6 +6,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/AdamAkhlaq/womm/internal/engine"
 	"github.com/AdamAkhlaq/womm/internal/gittest"
 	"github.com/AdamAkhlaq/womm/internal/run"
 )
@@ -120,4 +121,34 @@ checks:
 	}
 
 	assertNone("after Release")
+}
+
+// TestCleanerAfterASecondCopy has a `copy` file that changes before womm makes that copy.
+func TestCleanerAfterASecondCopy(t *testing.T) {
+	t.Parallel()
+
+	c := newCached(t)
+	c.mustRun(t, "first", true)
+	c.put(t, "versions-hook", `echo TOKEN=second-content > "`+filepath.Join(c.repo.Dir(), "config", "secret.env")+`"`)
+
+	ctx := c.spoiling(t, t.Context())
+
+	subject := c.choose(t)
+	defer func() { _ = subject.Release() }()
+
+	outcome := subject.Test(ctx, &run.TestOptions{})
+	if outcome.ExitCode() != 0 {
+		t.Fatalf("exit code %d: %v", outcome.ExitCode(), outcome.Err)
+	}
+
+	assertWarnings(t, outcome, engine.ErrRestoreChanged)
+
+	cleaner, _, err := subject.Cleaner("")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if cleaned, err := cleaner.Clean("it has second-content"); err != nil || cleaned.String() != "it has [TOKEN]" {
+		t.Errorf("the output is %q, %v", cleaned, err)
+	}
 }

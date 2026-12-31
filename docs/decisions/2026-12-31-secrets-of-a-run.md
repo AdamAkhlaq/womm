@@ -11,7 +11,7 @@ These choices add to section 9 of the [build plan](../plan.md), "Before any outp
 - **The paths of the clean copy and of the home folder.** Commands get the path of the clean copy with every link resolved. The path through the user's cache folder as it is set is hidden too, since on macOS a folder such as `/var` is a link. The home folder is `HOME`, as the commands get it, and the same with its links resolved. If `HOME` is empty or not a full path, there is no home folder to shorten.
 - **The token is not kept.** Whoever posts gives it when it asks for the cleaner, and it is shown as `[GitHub token]`. No variable can have that name.
 
-If womm has to begin again in a second clean copy, what counts is what belongs to that copy.
+If womm has to begin again in a second clean copy, because a saved setup could not be used, what counts is what belongs to that copy. That is enough. The second attempt has a run id and logs of its own, and only its results are in the record, so no output of the first can reach a comment. The second copy also has the same path. But a `copy` file may have changed between the two, so the contents are those of the second.
 
 ## Who can get at it
 
