@@ -2,7 +2,7 @@
 
 31 December 2026
 
-These choices add to section 9 of the [build plan](../plan.md), "The pull request comment", and follow the notes on [the client](2026-12-31-github-client.md), [posting a status](2026-12-31-posting-a-status.md) and [the text of the comment](2026-12-31-comment-text.md). None of them changes a decision in the plan. `Client.Comment` puts a finished text into womm's own comment on one pull request, or adds that comment. Nothing calls it yet.
+These choices add to section 9 of the [build plan](../plan.md), "The pull request comment", and follow the notes on [the client](2026-12-31-github-client.md), [posting a status](2026-12-31-posting-a-status.md) and [the text of the comment](2026-12-31-comment-text.md). One of them is an exception to a sentence of the plan: [a new comment is tried only once more](#trying-again) after a lost answer. No other changes a decision in it. `Client.Comment` puts a finished text into womm's own comment on one pull request, or adds that comment. Nothing calls it yet.
 
 ## The marker
 
@@ -28,8 +28,9 @@ GitHub answers 201 for a new comment and 200 for a changed one, and the answer h
 
 The rules are those of a status, apart from what follows.
 
-- **Before womm sends a new comment again,** after a lost answer, a server error or a rate limit, it waits and looks for its comment. If it finds the text that it sent, that is all. For a status that would not be enough, and womm posts it again. But a second status changes nothing, while a second comment stays on the pull request for good, and the text of a comment shows whether it is the one. The look says so with an error of its own, `errFound`, which only `createComment` takes for success. `write` itself still ends without an error only after an answer that is a proof, so a look can never confirm a status. `TestOnlyPassPostsSuccess` holds that `errFound` stands only in its own declaration and in `createComment`, and that no other declaration gives it a second name. If it finds one with another text, another run of the same developer was faster, and womm updates that one. So one run never knowingly adds two.
+- **Before womm sends a new comment again,** after a lost answer, a server error or a rate limit, it waits and looks for its comment. If it finds the text that it sent, that is all. For a status that would not be enough, and womm posts it again. But a second status changes nothing, while a second comment stays on the pull request for good, and the text of a comment shows whether it is the one. The look says so with an error of its own, `errFound`, which only `createComment` takes for success. `write` itself still ends without an error only after an answer that is a proof, so a look can never confirm a status. `TestOnlyPassPostsSuccess` holds that the name `errFound` stands only in one declaration and in `createComment`. The [note on posting a status](2026-12-31-posting-a-status.md) says what it cannot hold. If it finds one with another text, another run of the same developer was faster, and womm updates that one. So one run never knowingly adds two.
 - **After a lost answer, womm tries to add the comment only once more.** That the look finds nothing is no proof, because GitHub can be late to list a comment. So one run leaves two comments at most, and later runs update the older. For the same reason every later error is an `ErrMaybeDone`.
+- **That is an exception to section 9 of the plan,** which says: "GitHub calls are retried for up to a minute on network errors, server errors and rate limits." A new comment is given up after about a second of server errors or lost connections, also where the connection was refused and nothing can have been sent. The reason is what each mistake costs: a second comment stays for good, while a missing one is only a warning, and the next run repairs it. This was decided in review, and the maintainer was told.
 - **After a lost answer to a change,** womm sends it again without looking. To write the same text twice does no harm.
 - **If the comment is gone when womm wants to change it** (404 or 410), womm looks again and passes over that one, which GitHub can still list for a while. If there is another one of womm's, it updates that one, and only otherwise does it add a new one. If that other one is gone too, womm ends with an error.
 - **The search has a minute, and all that follows has another one together,** the looks included. A try to write may begin until that one is over and then take its whole 15 seconds. The first call of `Account` can take a minute before that, and the token one more.
@@ -59,7 +60,8 @@ They were read on 31 December 2026, in the same places as for the repository.
 - that GitHub returns the text as womm sent it, apart from line ends and blanks at its ends
 - that the `user` of a new comment has the `id` that `GET /user` gives
 - that a comment of nearly 60,000 bytes is taken
-- how GitHub answers for a locked conversation, and for a change to a comment that was deleted
+- how GitHub answers for a locked conversation, for a change to a comment that was deleted, and for a change by an account that may not make it
+- for how long a comment that was deleted stays in the list
 - that a comment that was just added is in the list when womm looks for it
 - that a token with only the permission for pull requests, and not the one for issues, may do all of this
 
