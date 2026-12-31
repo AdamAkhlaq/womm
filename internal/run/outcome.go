@@ -111,6 +111,12 @@ func (o *Outcome) all() error {
 				all = append(all, results[i].Err)
 			}
 		}
+
+		for name := range o.Record.Fingerprints {
+			each := o.Record.Fingerprints[name]
+			_, err := each.Get()
+			all = append(all, err)
+		}
 	}
 
 	return errors.Join(all...)
