@@ -2,11 +2,14 @@ package github
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -103,7 +106,7 @@ func TestFailures(t *testing.T) {
 		{"not found", []http.HandlerFunc{answer(404, "")}, NotFound, "or the token may not see it (HTTP status 404)", nil},
 		{"another status", []http.HandlerFunc{answer(418, "")}, BadAnswer, "cannot use", nil},
 		{"no content", []http.HandlerFunc{answer(204, "")}, BadAnswer, "status 204", nil},
-		{"token in a message", []http.HandlerFunc{answer(401, message("no "+madeUp+" here"))}, BadToken, `"no *** here"`, nil},
+		{"not found, with the limit used up", []http.HandlerFunc{answer(404, "", "X-RateLimit-Remaining", "0")}, NotFound, "", nil},
 		{"control characters in a message", []http.HandlerFunc{answer(401, `{"message": "a\u001b[1m\nb"}`)}, BadToken, `"a\x1b[1m\nb"`, nil},
 		{"a long message", []http.HandlerFunc{answer(401, message(strings.Repeat("a", 300)))}, BadToken, `"` + strings.Repeat("a", 200) + `"`, nil},
 
@@ -117,17 +120,23 @@ func TestFailures(t *testing.T) {
 
 		{"asked to wait", []http.HandlerFunc{answer(429, "", "Retry-After", "7"), answer(200, octocat)}, "", "", seconds(7)},
 		{"asked to wait less than womm would", []http.HandlerFunc{answer(403, "", "Retry-After", "0"), answer(200, octocat)}, "", "", seconds(1)},
+		{"asked not to wait, for good", []http.HandlerFunc{answer(429, "", "Retry-After", "0")}, RateLimited, "for a while", seconds(1, 2, 4, 8, 16)},
 		{"asked to wait too long", []http.HandlerFunc{answer(403, message("Slow down"), "Retry-After", "60")}, RateLimited, "until 03:05:05 on 2 January 2027 UTC. Run womm again after that", nil},
 		{"asked to wait in all too long", []http.HandlerFunc{answer(429, "", "Retry-After", "59"), answer(429, "", "Retry-After", "1")}, RateLimited, "until 03:05:05", seconds(59)},
 		{"limit is used up", []http.HandlerFunc{answer(403, "", "X-RateLimit-Remaining", "0", "X-RateLimit-Reset", strconv.Itoa(reset-30)), answer(200, octocat)}, "", "", seconds(30)},
 		{"limit is used up for long", []http.HandlerFunc{answer(403, "", "X-RateLimit-Remaining", "0", "X-RateLimit-Reset", strconv.Itoa(reset))}, RateLimited, "until ", nil},
 		{"limit is not used up", []http.HandlerFunc{answer(403, "", "X-RateLimit-Remaining", "9", "X-RateLimit-Reset", strconv.Itoa(reset-30))}, NotAllowed, "", nil},
+		{"limit until a time that has passed", []http.HandlerFunc{answer(403, "", "X-RateLimit-Remaining", "0", "X-RateLimit-Reset", "1")}, RateLimited, "from this account for a while. Run womm again later (", seconds(1, 2, 4, 8, 16)},
+		{"limit for a day", []http.HandlerFunc{answer(429, "", "Retry-After", "86400")}, RateLimited, "until 03:04:05 on 3 January 2027 UTC", nil},
+		{"limit for more than a day", []http.HandlerFunc{answer(429, "", "Retry-After", "86401")}, RateLimited, "for a while", nil},
 		{"limit without a time", []http.HandlerFunc{answer(429, "", "X-RateLimit-Remaining", "9", "X-RateLimit-Reset", strconv.Itoa(reset-30))}, RateLimited, "until 03:05:05", nil},
 		{"limit only in the message", []http.HandlerFunc{answer(403, message("You have exceeded a secondary Rate Limit"))}, RateLimited, "until 03:05:05", nil},
 
 		{"no JSON", []http.HandlerFunc{answer(200, "<html>")}, BadAnswer, "not what womm expects", nil},
 		{"no name", []http.HandlerFunc{answer(200, "{}")}, BadAnswer, "no name of an account", nil},
 		{"a strange name", []http.HandlerFunc{answer(200, `{"login": "a\u001bb"}`)}, BadAnswer, "no name of an account", nil},
+		{"a space in the name", []http.HandlerFunc{answer(200, `{"login": "a b"}`)}, BadAnswer, "no name of an account", nil},
+		{"a name that is too long", []http.HandlerFunc{answer(200, `{"login": "`+strings.Repeat("a", 101)+`"}`)}, BadAnswer, "no name of an account", nil},
 		{"endless", []http.HandlerFunc{githubtest.Endless(strings.Repeat(" ", 1<<16))}, BadAnswer, "too long", nil},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -156,6 +165,114 @@ func TestFailures(t *testing.T) {
 
 			if _, again := client.Account(t.Context()); again != err { //nolint:errorlint // It has to be the very same.
 				t.Errorf("the second answer is %v", again)
+			}
+		})
+	}
+}
+
+func TestMessageWithToken(t *testing.T) {
+	t.Parallel()
+
+	const (
+		// mixed has no piece that an ordinary word holds.
+		mixed = "Zq7-Xv9_Kw3.Jb5"
+		word  = "MADEUP"
+	)
+
+	type row struct {
+		name, token, message string
+		kept                 bool
+	}
+
+	rows := []row{
+		{"no piece", mixed, "Bad credentials", true},
+		{"all of it", mixed, "no " + mixed + " here", false},
+		{"its first piece", mixed, "no Zq7- here", false},
+		{"a piece from the middle", mixed, "no v9_K here", false},
+		{"its last piece", mixed, "no .Jb5 here", false},
+		{"in other capitals", mixed, "no zQ7-x here", false},
+		{"three characters", mixed, "no Zq7 and no Jb5 here", true},
+		{"a short token", "Zq7", "no zq7 here", false},
+		{"a part of a short token", "Zq7", "no Zq here", true},
+		{"at the end of what is kept", mixed, strings.Repeat("a", 996) + "Zq7-", false},
+		{"across the end of what is kept", mixed, strings.Repeat("a", 997) + "Zq7-", true},
+		{"a prefix that the token does not begin with", "x-ghp_" + word, "Use one with ghp_", false},
+		{"what stands before such a prefix", "x-ghp_" + word, "no x-gh here", false},
+		{"a prefix in other capitals", "GHP_" + word, "Use one with ghp_", false},
+	}
+
+	for _, prefix := range []string{"github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_"} {
+		rows = append(rows,
+			row{prefix, prefix + word, "Use one that begins with " + prefix, true},
+			row{prefix + " and one character more", prefix + word, "Use one that begins with " + prefix + word[:1], false},
+			row{prefix + " and the word after it", prefix + word, "no " + word + " here", false},
+		)
+	}
+
+	ask := func(t *testing.T, status int, token, message string) *APIError {
+		t.Helper()
+
+		body, err := json.Marshal(map[string]string{"message": message})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		server := githubtest.New(t)
+		server.Handle(http.MethodGet, "/user", githubtest.Answer(status, string(body)))
+		client, _ := testClient(t, server.Address)
+		client.login = NewLogin([]string{"WOMM_GITHUB_TOKEN=" + token})
+
+		_, err = client.Account(t.Context())
+
+		failure, ok := errors.AsType[*APIError](err)
+		if !ok || failure.Status != status {
+			t.Fatalf("%v, want the status %d", err, status)
+		}
+
+		return failure
+	}
+
+	for _, test := range rows {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			want := ""
+			if test.kept {
+				want = test.message[:min(len(test.message), 1000)]
+			}
+
+			if failure := ask(t, http.StatusUnauthorized, test.token, test.message); failure.Message != want {
+				t.Errorf("the message is %q, want %q", failure.Message, want)
+			}
+		})
+	}
+
+	for _, status := range []int{201, 302, 401, 403, 404, 422, 429, 500} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			t.Parallel()
+
+			failure := ask(t, status, mixed, "no "+mixed[:6]+" here")
+
+			encoded, err := json.Marshal(failure)
+			if err != nil {
+				t.Error(err)
+			}
+
+			if all := failure.Error() + fmt.Sprintf("%+v %#v", *failure, *failure) + string(encoded); strings.Contains(all, mixed[:4]) {
+				t.Errorf("a piece of the token is in %s", all)
+			}
+		})
+	}
+
+	for name, message := range map[string]string{
+		"rate limit beside a piece":     "Rate limit of " + mixed,
+		"rate limit after what is kept": strings.Repeat("a", 1000) + " rate limit",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			if failure := ask(t, http.StatusForbidden, mixed, message); failure.Reason != RateLimited {
+				t.Errorf("the reason is %q", failure.Reason)
 			}
 		})
 	}
@@ -264,6 +381,7 @@ func TestRedirects(t *testing.T) {
 		{"another server later", "/a", []string{other.Address + "/user"}, false},
 		{"another scheme", "https://HOST/a", nil, false},
 		{"with a user", "http://user@HOST/a", nil, false},
+		{"no address at all", "http://[" + hidden, nil, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -292,6 +410,10 @@ func TestRedirects(t *testing.T) {
 			}
 
 			assertFailure(t, err, BadAnswer, "sent womm on to another place")
+
+			if strings.Contains(err.Error(), hidden) {
+				t.Error("the error holds a header of the answer")
+			}
 
 			if len(fake.waits) != 0 {
 				t.Errorf("womm tried again: %v", fake.waits)
@@ -566,6 +688,89 @@ func TestUnknownCertificate(t *testing.T) {
 
 	if len(fake.waits) != 0 {
 		t.Errorf("womm tried again: %v", fake.waits)
+	}
+}
+
+func TestTextOfACertificate(t *testing.T) {
+	t.Parallel()
+
+	failure := unreachable(&tls.CertificateVerificationError{Err: errors.New("made for \x1b[1m")})
+	assertFailure(t, failure, Unreachable, `made for \x1b[1m"`)
+}
+
+// Go prints the headers of HTTP/2 when GODEBUG asks for it.
+func TestOnlyHTTP1(t *testing.T) {
+	t.Parallel()
+
+	protocol := make(chan string, 1)
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		protocol <- request.Proto
+
+		_, _ = io.WriteString(writer, octocat)
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	t.Cleanup(server.Close)
+
+	client, _ := testClient(t, "http://127.0.0.1:1")
+	client.address = server.URL
+
+	transport, _ := client.http.Transport.(*http.Transport)
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	transport.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+	// A TLSClientConfig alone turns HTTP/2 off.
+	transport.ForceAttemptHTTP2 = true
+
+	if _, err := client.Account(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := <-protocol; got != "HTTP/1.1" {
+		t.Errorf("the request came as %s", got)
+	}
+}
+
+func TestNoConnectionStaysOpen(t *testing.T) {
+	t.Parallel()
+
+	after := make(chan http.ConnState, 10)
+	server := httptest.NewUnstartedServer(githubtest.Answer(http.StatusOK, octocat))
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateIdle || state == http.StateClosed {
+			after <- state
+		}
+	}
+	server.Start()
+	t.Cleanup(server.Close)
+
+	client, _ := testClient(t, server.URL)
+	if _, err := client.Account(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	if state := <-after; state != http.StateClosed {
+		t.Errorf("after the answer the connection is %s", state)
+	}
+}
+
+// TestRealGitHubIsOutOfReach asks only which way a request would go, and sends none.
+func TestRealGitHubIsOutOfReach(t *testing.T) {
+	t.Parallel()
+
+	client, err := NewClient(NewLogin(nil), nil, development)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, client.address+"/user", http.NoBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	transport, _ := client.http.Transport.(*http.Transport)
+	if proxy, err := transport.Proxy(request); err != nil || proxy == nil || proxy.String() != deadProxy {
+		t.Error("a request to the real GitHub would not end at the proxy of TestMain")
 	}
 }
 

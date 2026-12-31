@@ -32,6 +32,11 @@ const (
 
 	mostRedirects = 3
 	longestAnswer = 10 << 20
+
+	// longestMessage is how many bytes womm keeps of what GitHub says about a refusal.
+	longestMessage = 1000
+	// pieceLength is how many characters of the token in a row are too many to show.
+	pieceLength = 4
 )
 
 // OverrideError means that WOMM_TEST_API_URL is set where it may not be, or to
@@ -82,8 +87,14 @@ func NewClient(login *Login, environ []string, version string) (*Client, error) 
 		client.address, client.override, proxy = address, true, nil
 	}
 
+	// With GODEBUG=http2debug=2, Go prints the headers of HTTP/2, the token among them.
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+
 	client.http = &http.Client{
-		Transport:     &http.Transport{Proxy: quietProxy(proxy)},
+		// The checks can take minutes between two requests, and nobody would notice
+		// that a connection from before them is dead.
+		Transport:     &http.Transport{Proxy: quietProxy(proxy), Protocols: protocols, DisableKeepAlives: true},
 		CheckRedirect: client.checkRedirect,
 	}
 
@@ -277,11 +288,11 @@ func (c *Client) refusal(response *http.Response, content []byte, token Token) *
 	_ = json.Unmarshal(content, &said)
 
 	status, header := response.StatusCode, response.Header
-	failure := &APIError{
-		Status: status,
-		Source: token.Source(),
-		// GitHub has no reason to repeat a token, and it must never be shown.
-		Message: strings.ReplaceAll(said.Message, token.Reveal(), "***"),
+	failure := &APIError{Status: status, Source: token.Source()}
+
+	// GitHub has no reason to repeat a token, and no part of it may be shown.
+	if message := said.Message[:min(len(said.Message), longestMessage)]; !holdsPiece(message, token.Reveal()) {
+		failure.Message = message
 	}
 
 	limited := status == http.StatusTooManyRequests ||
@@ -289,7 +300,8 @@ func (c *Client) refusal(response *http.Response, content []byte, token Token) *
 
 	switch {
 	case limited:
-		failure.Reason, failure.again, failure.Until = RateLimited, true, c.allowedAgain(header)
+		failure.Reason = RateLimited
+		failure.Until, failure.again = c.allowedAgain(header)
 	case status == http.StatusUnauthorized:
 		failure.Reason = BadToken
 	case status == http.StatusForbidden:
@@ -305,16 +317,53 @@ func (c *Client) refusal(response *http.Response, content []byte, token Token) *
 	return failure
 }
 
-// allowedAgain returns when GitHub takes requests again. Its documentation asks for
-// a minute when it does not say.
-func (c *Client) allowedAgain(header http.Header) time.Time {
+// publicPrefixes are how GitHub's tokens begin, which is no secret.
+var publicPrefixes = []string{"github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_"}
+
+// holdsPiece reports whether a text holds a piece of the token, in capitals or not. A
+// piece that lies wholly within a public prefix of the token does not count.
+func holdsPiece(text, token string) bool {
+	first := 0
+
+	for _, prefix := range publicPrefixes {
+		if strings.HasPrefix(token, prefix) {
+			first = len(prefix) - pieceLength + 1
+		}
+	}
+
+	text, token = strings.ToLower(text), strings.ToLower(token)
+	if len(token) < pieceLength {
+		return strings.Contains(text, token)
+	}
+
+	for end := first + pieceLength; end <= len(token); end++ {
+		if strings.Contains(text, token[end-pieceLength:end]) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// allowedAgain returns when GitHub takes requests again, and whether waiting for that
+// can help. Its documentation asks for a minute when it does not say. A time that has
+// passed or is more than a day away is not worth showing, so it returns none.
+func (c *Client) allowedAgain(header http.Header) (until time.Time, soon bool) {
+	now := c.now()
+	until = now.Add(time.Minute)
+
 	if seconds, err := strconv.ParseUint(header.Get("Retry-After"), 10, 31); err == nil {
-		return c.now().Add(time.Duration(seconds) * time.Second)
+		until = now.Add(time.Duration(seconds) * time.Second)
+	} else if seconds, err := strconv.ParseUint(header.Get("X-Ratelimit-Reset"), 10, 40); err == nil && header.Get("X-Ratelimit-Remaining") == "0" {
+		until = time.Unix(int64(seconds), 0)
 	}
 
-	if seconds, err := strconv.ParseUint(header.Get("X-Ratelimit-Reset"), 10, 40); err == nil && header.Get("X-Ratelimit-Remaining") == "0" {
-		return time.Unix(int64(seconds), 0)
+	switch {
+	case until.After(now.Add(24 * time.Hour)):
+		return time.Time{}, false
+	case !until.After(now):
+		return time.Time{}, true
+	default:
+		return until, true
 	}
-
-	return c.now().Add(time.Minute)
 }

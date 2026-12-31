@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/url"
+	"strings"
 	"time"
 )
 
@@ -29,16 +31,18 @@ const (
 )
 
 // APIError means that a request to GitHub failed, after trying again where that
-// could help. It never holds the token or a header of the answer.
+// could help. It never holds a piece of the token or a header of the answer.
 type APIError struct {
 	Reason Reason
 	// Status is the HTTP status, or zero without an answer.
 	Status int
-	// Message is what GitHub said, as it said it. Error makes it safe to print.
+	// Message is the start of what GitHub said, as it said it, or nothing if that held
+	// a piece of the token. Error makes it safe to print.
 	Message string
 	// Source is where the token came from, if GitHub answered.
 	Source TokenSource
-	// Until is when GitHub takes requests again, for RateLimited.
+	// Until is when GitHub takes requests again, for RateLimited. It is zero when
+	// GitHub gave no time that can be right.
 	Until time.Time
 
 	// detail is womm's own word on what went wrong.
@@ -63,7 +67,12 @@ func (e *APIError) Error() string {
 	case NotFound:
 		text = "GitHub cannot find this, or the token may not see it"
 	case RateLimited:
-		text = "GitHub takes no more requests from this account until " + e.Until.Format("15:04:05 on 2 January 2006 MST") + ". Run womm again after that"
+		text = "GitHub takes no more requests from this account "
+		if e.Until.IsZero() {
+			text += "for a while. Run womm again later"
+		} else {
+			text += "until " + e.Until.Format("15:04:05 on 2 January 2006 MST") + ". Run womm again after that"
+		}
 	case Unreachable:
 		text = "GitHub could not be reached"
 		if e.Status != 0 {
@@ -92,7 +101,7 @@ func (e *APIError) Error() string {
 }
 
 // unreachable explains an error from Go's HTTP client. It shows only the kinds that
-// cannot hold a part of the answer or the address of a proxy.
+// cannot hold a part of the answer or the password of a proxy.
 func unreachable(err error) *APIError {
 	failure := &APIError{Reason: Unreachable, again: true, detail: "the answer could not be read"}
 
@@ -100,12 +109,12 @@ func unreachable(err error) *APIError {
 	network, failed := errors.AsType[*net.OpError](err)
 
 	switch {
-	case errors.Is(err, errRedirect):
+	case errors.Is(err, errRedirect), badLocation(err):
 		return &APIError{Reason: BadAnswer, detail: errRedirect.Error()}
 	case errors.Is(err, errProxy):
 		failure.again, failure.detail = false, errProxy.Error()
 	case untrusted:
-		failure.again, failure.detail = false, certificate.Error()
+		failure.again, failure.detail = false, fmt.Sprintf("%q", certificate.Error())
 	case errors.Is(err, context.DeadlineExceeded):
 		failure.detail = "it took too long to answer"
 	case failed:
@@ -115,4 +124,12 @@ func unreachable(err error) *APIError {
 	}
 
 	return failure
+}
+
+// badLocation reports whether Go could not read where GitHub sent womm on to. Go has
+// no type for this error, and never asks checkRedirect about it.
+func badLocation(err error) bool {
+	failure, ok := errors.AsType[*url.Error](err)
+
+	return ok && strings.HasPrefix(failure.Err.Error(), "failed to parse Location header")
 }
