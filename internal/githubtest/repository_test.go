@@ -1,8 +1,11 @@
 package githubtest
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -36,6 +39,8 @@ func TestRepositories(t *testing.T) {
 		{http.MethodGet, "/repos/Cat/App", http.StatusMovedPermanently, moved},
 		{http.MethodGet, "/repos/octo/broken", http.StatusBadGateway, "chosen"},
 		{http.MethodGet, "/repos/octo/missing", http.StatusNotFound, missing},
+		{http.MethodGet, "/repos/octo/app/other", http.StatusNotFound, missing},
+		{http.MethodGet, "/repos/octo/apps", http.StatusNotFound, missing},
 		{http.MethodGet, "/repositories/70", http.StatusNotFound, missing},
 		{http.MethodGet, "/octo/app", http.StatusNotFound, missing},
 		{http.MethodPost, "/repos/octo/app", http.StatusNotFound, missing},
@@ -65,6 +70,75 @@ func TestRepositories(t *testing.T) {
 
 		if got := response.Header.Get("Location"); got != want {
 			t.Errorf("%s %s leads to %q, want %q", test.method, test.path, got, want)
+		}
+	}
+}
+
+func TestStatuses(t *testing.T) {
+	t.Parallel()
+
+	const commit = "3f9c2ab0123456789abcdef0123456789abcdef0"
+
+	server := New(t)
+	server.AddRepository(7, "octo/app", "octo/old")
+	server.AddCommit(7, commit, Status{Context: "a"}, Status{Context: "b", ID: 50, Creator: &User{"octocat", 1}})
+	server.AddCommit(7, commit, slices.Repeat([]Status{{Context: "c"}}, 33)...)
+	server.AddCommit(7, "many", slices.Repeat([]Status{{Context: "d"}}, 101)...)
+
+	link := func(name, number string) string {
+		return "<" + server.Address + "/repositories/7/commits/" + commit + "/statuses?per_page=" + number + `>; rel="` + name + `"`
+	}
+
+	for _, test := range []struct {
+		path        string
+		status      int
+		first, size int
+		link        string
+	}{
+		{"/repos/octo/app/commits/" + commit + "/statuses", 200, 34, 30, link("next", "30&page=2") + ", " + link("last", "30&page=2")},
+		{"/repos/Octo/App/commits/" + commit + "/statuses?page=2", 200, 4, 5, link("prev", "30&page=1") + ", " + link("first", "30&page=1")},
+		{"/repos/octo/old/commits/" + commit + "/statuses?per_page=2&page=2", 200, 32, 2, link("prev", "2&page=1") + ", " + link("first", "2&page=1") + ", " + link("next", "2&page=3") + ", " + link("last", "2&page=18")},
+		{"/repositories/7/commits/" + commit + "/statuses?per_page=1000", 200, 34, 35, ""},
+		{"/repositories/7/commits/many/statuses?per_page=1000", 200, 135, 100, strings.ReplaceAll(link("next", "100&page=2")+", "+link("last", "100&page=2"), commit, "many")},
+		{"/repos/octo/app/commits/" + commit + "/statuses?per_page=35", 200, 34, 35, ""},
+		{"/repos/octo/app/commits/" + commit + "/statuses?per_page=100&page=9", 200, 0, 0, link("prev", "100&page=8") + ", " + link("first", "100&page=1")},
+		{"/repos/octo/app/commits/" + commit[1:] + "/statuses", 404, 0, 0, ""},
+		{"/repos/octo/app/commits/" + commit, 404, 0, 0, ""},
+		{"/repos/octo/app/" + commit + "/statuses", 404, 0, 0, ""},
+	} {
+		request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.Address+test.path, http.NoBody)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		body, err := io.ReadAll(response.Body)
+		_ = response.Body.Close()
+
+		if err != nil || response.StatusCode != test.status || response.Header.Get("Link") != test.link {
+			t.Errorf("%s: %d, link %q, %v, want %q", test.path, response.StatusCode, response.Header.Get("Link"), err, test.link)
+		}
+
+		if _, sent := response.Header["Link"]; sent && test.link == "" {
+			t.Errorf("%s: the header Link is there, and empty", test.path)
+		}
+
+		if test.status != http.StatusOK {
+			continue
+		}
+
+		var got []Status
+		if err := json.Unmarshal(body, &got); err != nil || got == nil || len(got) != test.size || len(got) > 0 && got[0].ID != int64(test.first) {
+			t.Errorf("%s: %s, %v", test.path, body, err)
+		}
+
+		// The one that was given an ID stands where it was posted.
+		if test.size == 35 && (got[33].ID != 50 || got[33].Creator.Login != "octocat" || got[34].ID != 1 || got[34].Creator != nil) {
+			t.Errorf("%s: the oldest are %+v", test.path, got[33:])
 		}
 	}
 }
