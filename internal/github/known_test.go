@@ -54,7 +54,7 @@ func TestRepository(t *testing.T) {
 func TestRepositoryFailures(t *testing.T) {
 	t.Parallel()
 
-	const noName = "the answer has no id and name of a repository"
+	const noName = "the answer has no id and name of a repository) (HTTP status 200)"
 
 	for _, test := range []struct {
 		name   string
@@ -63,7 +63,7 @@ func TestRepositoryFailures(t *testing.T) {
 		says   string
 	}{
 		{"not found", githubtest.Answer(404, ""), NotFound, `could not look up the repository octo/app, named by WOMM_REPO, on GitHub: GitHub cannot find this, or the token may not see it (HTTP status 404). Check the name, and that the account of the token from WOMM_GITHUB_TOKEN may see the repository`},
-		{"not allowed", githubtest.Answer(403, ""), NotAllowed, "could not look up the repository octo/app, named by WOMM_REPO, on GitHub: GitHub does not allow this"},
+		{"not allowed", githubtest.Answer(403, ""), NotAllowed, "could not look up the repository octo/app, named by WOMM_REPO, on GitHub: GitHub does not allow this with the token from WOMM_GITHUB_TOKEN (HTTP status 403). Check that the token may read the metadata of this repository, and whether its organisation has to approve the token first"},
 		{"redirect to another server", githubtest.Answer(301, "", "Location", "http://127.0.0.1:1/repositories/1"), BadAnswer, "sent womm on to another place"},
 		{"an id that is a text", githubtest.Answer(200, `{"id": "1", "full_name": "octo/app"}`), BadAnswer, "not what womm expects"},
 		{"no id", githubtest.Answer(200, `{"full_name": "octo/app"}`), BadAnswer, noName},

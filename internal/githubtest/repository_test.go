@@ -10,7 +10,7 @@ func TestRepositories(t *testing.T) {
 	t.Parallel()
 
 	server := New(t)
-	server.AddRepository(7, "octo/app", "octo/old", "cat/app")
+	server.AddRepository(7, "octo/app", "octo/old", "cat/app", "octo/other")
 	server.AddRepository(8, "octo/other")
 	server.AddRepository(9, "octo/broken")
 	server.Handle(http.MethodGet, "/repos/octo/broken", Answer(http.StatusBadGateway, "chosen"))

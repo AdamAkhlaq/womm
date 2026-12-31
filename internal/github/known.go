@@ -35,11 +35,15 @@ func (c *Client) Repository(ctx context.Context, named Repository) (KnownReposit
 	problem := fmt.Sprintf("could not look up the repository %s, named by %s, on GitHub", named, named.Source)
 
 	err := c.get(ctx, "/repos/"+named.String(), &answer)
-	if failure, ok := errors.AsType[*APIError](err); ok && failure.Reason == NotFound {
-		return KnownRepository{}, fmt.Errorf("%s: %w. Check the name, and that the account of the token from %s may see the repository", problem, err, failure.Source)
-	}
+	failure, _ := errors.AsType[*APIError](err)
 
-	if err != nil {
+	switch {
+	case err == nil:
+	case failure != nil && failure.Reason == NotFound:
+		return KnownRepository{}, fmt.Errorf("%s: %w. Check the name, and that the account of the token from %s may see the repository", problem, err, failure.Source)
+	case failure != nil && failure.Reason == NotAllowed:
+		return KnownRepository{}, fmt.Errorf("%s: %w. Check that the token may read the metadata of this repository, and whether its organisation has to approve the token first", problem, err)
+	default:
 		return KnownRepository{}, fmt.Errorf("%s: %w", problem, err)
 	}
 

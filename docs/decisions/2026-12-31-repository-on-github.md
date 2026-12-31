@@ -17,7 +17,7 @@ These choices add to section 9 of the [build plan](../plan.md), "Login and repos
 - **The `id`,** which stays the same when the name changes. The lookup of pull requests compares it. It has to be above zero.
 - **The source** is the one that the name came from. A caller that wants to tell the user about a new name compares the two without regard to letter case.
 - **Nothing else of the answer is kept.** It can hold `temp_clone_token`, which GitHub's description calls sensitive.
-- **"Not found" also means "may not be seen",** so the error advises both to check the name and to check what the account of the token may see.
+- **"Not found" also means "may not be seen",** so the error advises both to check the name and to check what the account of the token may see. A 403 advises to check that the token may read the metadata of the repository, and whether its organisation has to approve the token first.
 - **A name that is none** is refused before a request is made. Only a fault in womm can bring that about.
 
 ## What GitHub's own sources say
@@ -41,4 +41,4 @@ If someone makes a new repository under the old name, GitHub no longer redirects
 
 ## The stand-in
 
-`githubtest.Server.AddRepository` adds a repository with an id, a name and its old names. It answers a `GET` for the name in any letter case, and sends one for an old name on with 301 to `/repositories/{id}`. That address is an assumption, taken from the examples in GitHub's page on pagination, and womm does not depend on its form. Answers that a test sets with `Handle` come first. Requests that write are not answered from this yet: what GitHub does with an old name there is not in the description.
+`githubtest.Server.AddRepository` adds a repository with an id, a name and its old names. It answers a `GET` for the name in any letter case, and sends one for an old name on with 301 to `/repositories/{id}`, unless another repository has that name by now. That address is an assumption, taken from the examples in GitHub's page on pagination, and womm does not depend on its form. Answers that a test sets with `Handle` come first. Requests that write are not answered from this yet: what GitHub does with an old name there is not in the description.
