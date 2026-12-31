@@ -201,13 +201,16 @@ func TestFingerprintWithoutFiles(t *testing.T) {
 
 	f := someFingerprinter(t)
 	f.subject.entries = slices.DeleteFunc(f.subject.entries, func(entry git.TreeEntry) bool { return entry.Path != configFile })
-	f.subject.Config = &config.Config{Setup: &config.Setup{Run: "true"}, Checks: []config.Check{{Name: "a", Run: "true", Timeout: 1}}}
+	f.subject.Config = &config.Config{Setup: &config.Setup{Run: "true"}, Checks: []config.Check{{Name: "a", Run: "true", Timeout: 1}, {Name: "b", Run: "true", Timeout: 1, UsesGit: true}}}
+	f.subject.Snapshot.Commit = strings.Repeat("1", 40)
 
 	found := f.ofChecks(t.Context(), f.subject.Config.Checks, nil)
 
-	each := found["a"]
-	if _, err := each.Get(); err != nil {
-		t.Error(err)
+	for _, name := range []string{"a", "b"} {
+		each := found[name]
+		if _, err := each.Get(); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
 }
 
