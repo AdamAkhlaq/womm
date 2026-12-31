@@ -28,6 +28,18 @@ These choices add to sections 5, 7 and 9 of the [build plan](../plan.md) and to 
 - **Bytes that are not UTF-8** become U+FFFD, one for each byte.
 - **A line longer than 1,000 characters** keeps its start and is shown with ` [N more characters]`. A line of the log can end in the same words. Code can tell the two apart by `Omitted`, but a reader cannot, so whatever prints an excerpt should set the mark apart in a way of its own.
 
+## The raw end, for the pull request comment
+
+Added on 31 December 2026. `RawEnd` gives the comment its output, as the [note on its text](2026-12-31-comment-text.md) asks for.
+
+- **Whole lines from the end,** with at most 1,048,576 characters together. That is as much as `internal/clean` searches for secrets. With one character more, the comment would leave out all of it. A test holds the two limits together. It gives what is returned here to `comment.Text`, and only that test imports the package, not the code. Characters are counted as there: each byte that is not UTF-8 is one.
+- **It says if the log has more before them.** If the last line alone is longer than the limit, there is no output, but the log has more. The comment can then say that the last line is too long to be read. An empty log has no output either, and nothing before it.
+- **Only `\n` ends a line.** A progress bar that writes nothing but carriage returns is one line, and can be too long.
+- **A log that is not there** gives `NoLogError` or `RemovedError`, as for the other readers. That also holds for a reused check, and for a link, a folder or a named pipe in the place of the log. The caller then tells the comment that there is no output. Every other error means that the log could not be read, and must not be shown as an empty one.
+- **A log that gets shorter while it is read is an error.** `Tail` shows what is left of it, but here a part could pass for the end. What is added meanwhile is not looked at. A log that is emptied and written again to at least its old size in that short time is not noticed.
+- **It never reads more than 4 MiB and one byte,** however long the log is, and keeps only what it returns.
+- **Nothing is cleaned.** The bytes may hold secrets and escape sequences. They may only be shown or saved through `comment.Text`, which cleans them as a whole. `womm logs` keeps its own way.
+
 ## For the pull requests that follow
 
 - **An excerpt may hold secrets,** and neither view of a log is enough to find them. In the raw bytes an escape sequence can split a value. In the cleaned lines a sequence that is broken or unended, just before a value, takes the start of the value with it: `\x1bsupersecret1` and `\x1b[1;2supersecret1` both leave `upersecret1`, which a search for the value misses. Output of several programs at once, or a program killed in the middle of a sequence, can cause that.
