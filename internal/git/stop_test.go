@@ -81,6 +81,9 @@ type standIn struct {
 	// letGo ends the waiting of every process of the script.
 	letGo func()
 	pids  *bufio.Reader
+	// untilGone waits until no process of the script is left. All of them hold the
+	// pipe for the ids open for as long as they live.
+	untilGone func()
 }
 
 // newStandIn makes a git from a shell script. The script can use forever, which
@@ -90,7 +93,7 @@ func newStandIn(t *testing.T, body string, options ...Option) *standIn {
 	t.Helper()
 
 	release, releaseWriter := fifo(t, "release")
-	started, _, reader := scriptOutput(t, "started")
+	started, startedWriter, reader := scriptOutput(t, "started")
 	marker := filepath.Join(t.TempDir(), "marker")
 
 	program := script(t, "git", `case "$*" in *" version") echo "git version 2.99.0"; exit;; esac
@@ -110,9 +113,15 @@ forever() { read -r line <&4; echo written >"$marker"; }
 	git.stopDelay = endless
 	git.group.kill = group.kill
 
+	pids := bufio.NewReader(reader)
+
 	return &standIn{
 		Git: git, group: group, marker: marker, letGo: func() { _ = releaseWriter.Close() },
-		pids: bufio.NewReader(reader),
+		pids: pids,
+		untilGone: func() {
+			_ = startedWriter.Close()
+			_, _ = io.Copy(io.Discard, pids)
+		},
 	}
 }
 
@@ -124,7 +133,8 @@ type answer struct {
 }
 
 // background runs the script while the test goes on, and returns the ids of the
-// processes it said it has. However the test ends, the script is let go.
+// processes it said it has. However the test ends, the script is let go. It then
+// writes the marker, so it has to be gone before the test's folders are removed.
 func (s *standIn) background(ctx context.Context, t *testing.T, network bool) (got *answer, pids []int) {
 	t.Helper()
 
@@ -143,6 +153,7 @@ func (s *standIn) background(ctx context.Context, t *testing.T, network bool) (g
 		s.letGo()
 		cancel()
 		<-got.done
+		s.untilGone()
 	})
 
 	return got, s.started(t)

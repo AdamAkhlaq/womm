@@ -494,11 +494,12 @@ func TestEndWithoutAPassThatFails(t *testing.T) {
 }
 
 // After a failure that could not be saved, the attempt cannot save a pass either, whichever
-// of the two syncs fails.
+// of the syncs fails.
 func TestNoPassAfterAFailureThatWasNotSaved(t *testing.T) {
 	t.Parallel()
 
-	for fails := range 2 {
+	// Two are of the deletion, and two of the new beginning.
+	for fails := range 4 {
 		store := New(t.TempDir())
 		attempt := begin(t, store, hash(t, "f"))
 		failure := result(t, hash(t, "f"))
@@ -817,7 +818,7 @@ func TestMarksGoBeforeThePass(t *testing.T) {
 		return err == nil
 	}
 
-	want := map[string][2]bool{"folder looked at": {true, true}, "own mark made": {true, true}, "marks listed": {true, true}, "marks removed": {false, true}, "pass removed": {false, false}}
+	want := map[string][2]bool{"folder looked at": {true, true}, "folder locked": {true, true}, "own mark made": {true, true}, "marks listed": {true, true}, "marks removed": {false, true}, "pass removed": {false, false}}
 	store.reached = func(point string) {
 		if got := [2]bool{there(another), there(path)}; got != want[point] {
 			t.Errorf("at %q, another mark and the pass are there: %v, want %v", point, got, want[point])
@@ -839,7 +840,7 @@ func TestEveryMeetingOfTwoAttempts(t *testing.T) {
 	beginning := points(probe, func() { first = begin(t, probe, of) })
 	saving := points(probe, func() { save(t, first) })
 
-	if !slices.Equal(beginning, []string{"folder looked at", "own mark made", "marks listed", "marks removed", "pass removed"}) || !slices.Equal(saving, []string{"folder looked at", "mark opened", "record written"}) {
+	if !slices.Equal(beginning, []string{"folder looked at", "folder locked", "own mark made", "marks listed", "marks removed", "pass removed"}) || !slices.Equal(saving, []string{"folder looked at", "mark opened", "record written"}) {
 		t.Fatalf("the points are %q and %q", beginning, saving)
 	}
 
