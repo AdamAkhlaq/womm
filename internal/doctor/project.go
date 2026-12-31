@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/AdamAkhlaq/womm/internal/base"
 	"github.com/AdamAkhlaq/womm/internal/config"
@@ -59,12 +60,44 @@ func (e *examination) lookForLeftovers(context.Context) (string, error) {
 
 func (e *examination) readConfig(ctx context.Context) (string, error) {
 	content, err := e.project.ReadFileUpTo(ctx, e.head.Commit, configFile, longestRead)
+	if !errors.Is(err, git.ErrFileNotInCommit) {
+		return e.parse(content, err, "commit "+e.commit(), "valid at HEAD", fromCommit)
+	}
 
+	name, commit, err := e.addedOnBase(ctx)
+	if err != nil {
+		return "", err
+	}
+
+	if commit != "" {
+		content, err := e.project.ReadFileUpTo(ctx, commit, configFile, longestRead)
+		where := fmt.Sprintf("the base %q, as last fetched", name)
+
+		text, err := e.parse(content, err, where, "valid", "HEAD has none, so a run uses that of the base. Correct it there, run `git fetch origin` and try again")
+		if note, ok := errors.AsType[*noteError](err); ok {
+			text, err = note.text, nil
+		}
+
+		if err != nil {
+			return "", err
+		}
+
+		return "", &noteError{fmt.Sprintf("not at HEAD, but %s, has one: %s. A run tests the merge result, and so uses that one", where, text)}
+	}
+
+	const orUpdate = "If its base has one, update the branch from the base"
+
+	if e.inWorkingFiles(configFile) {
+		return "", &problemError{fmt.Errorf("commit %s has no womm.yml, but your working files do. Commit it: womm reads it from the commit. "+orUpdate+" instead", e.commit())}
+	}
+
+	return "", &problemError{fmt.Errorf("commit %s has no womm.yml. Write one at the top of the repository and commit it. "+orUpdate+" instead", e.commit())}
+}
+
+// parse takes the content of womm.yml, or the error from reading it. The advice is for a
+// file that womm cannot use.
+func (e *examination) parse(content []byte, err error, where, valid, advice string) (string, error) {
 	switch {
-	case errors.Is(err, git.ErrFileNotInCommit) && e.inWorkingFiles(configFile):
-		return "", &problemError{fmt.Errorf("commit %s has no womm.yml, but your working files do. Commit it: womm reads it from the commit", e.commit())}
-	case errors.Is(err, git.ErrFileNotInCommit):
-		return "", &problemError{fmt.Errorf("commit %s has no womm.yml. Write one at the top of the repository and commit it", e.commit())}
 	case errors.Is(err, git.ErrFileTooLarge):
 		return "", &problemError{errHuge}
 	case err != nil:
@@ -73,16 +106,16 @@ func (e *examination) readConfig(ctx context.Context) (string, error) {
 
 	settings, err := config.Parse(content, e.Version)
 	if err != nil {
-		text := "\n" + fromCommit
+		text := "\n" + advice
 		if problem, ok := errors.AsType[*config.ParseError](err); ok && problem.RequiresUnchecked {
 			text += ".\n" + unchecked
 		}
 
-		return "", &problemError{fmt.Errorf("womm cannot use it as it is in commit %s:\n%w%s", e.commit(), err, text)}
+		return "", &problemError{fmt.Errorf("womm cannot use it as it is in %s:\n%w%s", where, err, text)}
 	}
 
 	e.config = settings
-	text := "valid at HEAD, with " + count(len(settings.Checks), "check")
+	text := valid + ", with " + count(len(settings.Checks), "check")
 
 	if settings.RequiresUnchecked {
 		return "", &noteError{text + ". " + unchecked}
@@ -91,20 +124,85 @@ func (e *examination) readConfig(ctx context.Context) (string, error) {
 	return text, nil
 }
 
-// findBase asks nobody whether the base is still there, because that needs the network.
-func (e *examination) findBase(ctx context.Context) (string, error) {
+// addedOnBase returns the base and its commit as last fetched, if a merge with it would add
+// the womm.yml that HEAD lacks. If the branch itself removed the file, a merge does not
+// bring it back.
+func (e *examination) addedOnBase(ctx context.Context) (name, commit string, err error) {
+	decision, err := e.resolve(ctx)
+	if _, ok := errors.AsType[*problemError](err); ok || (err == nil && decision.Exact()) {
+		return "", "", nil
+	}
+
+	if err != nil {
+		return "", "", err
+	}
+
+	commit, err = e.fetched(ctx, decision.Base)
+	if err != nil || commit == "" {
+		return "", "", err
+	}
+
+	common, err := e.ask(ctx, "merge-base", e.head.Commit, commit)
+	if err != nil || common == "" {
+		return "", "", err
+	}
+
+	for _, each := range []struct {
+		commit string
+		has    bool
+	}{{commit, true}, {common, false}} {
+		_, err := e.project.ReadFileUpTo(ctx, each.commit, configFile, longestRead)
+		missing := errors.Is(err, git.ErrFileNotInCommit)
+
+		if err != nil && !missing && !errors.Is(err, git.ErrFileTooLarge) && !errors.Is(err, git.ErrNotRegularFile) {
+			return "", "", err
+		}
+
+		if missing == each.has {
+			return "", "", nil
+		}
+	}
+
+	return decision.Base, commit, nil
+}
+
+// fetched returns the commit of a branch of origin as the project last fetched it, or
+// nothing if it has none.
+func (e *examination) fetched(ctx context.Context, branch string) (string, error) {
+	return e.ask(ctx, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/"+branch+"^{commit}")
+}
+
+// ask returns the commit that git prints, or nothing if git answers that there is none.
+func (e *examination) ask(ctx context.Context, args ...string) (string, error) {
+	output, err := e.project.Run(ctx, &git.Command{Args: args})
+	if failure, ok := errors.AsType[*git.CommandError](err); ok && failure.ExitCode == 1 {
+		return "", nil
+	}
+
+	return strings.TrimSpace(string(output)), err
+}
+
+func (e *examination) resolve(ctx context.Context) (*base.Decision, error) {
 	decision, err := base.Resolve(ctx, e.project, nil, e.Version)
 
 	_, badName := errors.AsType[*base.NameError](err)
 	_, badRecord := errors.AsType[*base.RecordError](err)
 
 	if badName || badRecord {
-		return "", &problemError{err}
+		return nil, &problemError{err}
 	}
 
+	return decision, problemIf(err, base.ErrNoBase)
+}
+
+// findBase asks nobody whether the base is still there, because that needs the network.
+func (e *examination) findBase(ctx context.Context) (string, error) {
+	decision, err := e.resolve(ctx)
 	if err != nil {
-		return "", problemIf(err, base.ErrNoBase)
+		return "", err
 	}
+
+	e.exact = decision.Exact()
 
 	switch decision.Reason {
 	case base.ReasonDetached:
@@ -115,22 +213,64 @@ func (e *examination) findBase(ctx context.Context) (string, error) {
 		return fmt.Sprintf("%q, from %s, which is the current branch", decision.Base, decision.Source), nil
 	}
 
-	return fmt.Sprintf("%q, from %s. womm did not ask origin whether it is still there", decision.Base, decision.Source), nil
+	return e.canGetBase(ctx, decision)
+}
+
+// canGetBase says whether a run could get the base from anywhere.
+func (e *examination) canGetBase(ctx context.Context, decision *base.Decision) (string, error) {
+	const (
+		noOrigin = "the project has no remote called origin with an address"
+		noMerge  = "womm did not try to merge it either"
+	)
+
+	named := fmt.Sprintf("%q, from %s", decision.Base, decision.Source)
+
+	// The address is not kept, because it can hold a password.
+	_, hasOrigin, err := e.project.OriginURL(ctx)
+	if err != nil {
+		return "", err
+	}
+
+	if hasOrigin {
+		return named + ". womm did not ask origin whether it is still there, and did not try to merge it", nil
+	}
+
+	commit, err := e.fetched(ctx, decision.Base)
+	if err != nil {
+		return "", err
+	}
+
+	if commit == "" {
+		return "", &problemError{fmt.Errorf("%s, cannot be fetched, because %s, and there is no copy of it from an earlier fetch. A run needs it, also with --no-mark. Add the remote with `git remote add origin` and the address, or give the one you have that name with `git remote rename`. Or use --base none to test the commit exactly as it is", named, noOrigin)}
+	}
+
+	return "", &noteError{fmt.Sprintf("%s. Since %s, a run uses the base as it was last fetched. %s", named, noOrigin, noMerge)}
 }
 
 func (e *examination) lookAtFiles(ctx context.Context) (string, error) {
+	const (
+		fine   = "no submodules and no Git LFS files at HEAD"
+		merged = "If a run merges the base, the merge result decides, and womm did not try the merge"
+	)
+
 	err := unsupported.Check(ctx, e.project, e.head.Commit)
-	if _, ok := errors.AsType[*unsupported.ContentError](err); ok {
+
+	switch _, found := errors.AsType[*unsupported.ContentError](err); {
+	case found && !e.exact:
+		return "", &problemError{fmt.Errorf("%w.\nThis is about HEAD. %s. So a run can still pass if the base has removed what is listed", err, merged)}
+	case found:
 		return "", &problemError{err}
+	case !e.exact:
+		return fine + ". " + merged, err
 	}
 
-	return "no submodules and no Git LFS files", err
+	return fine, err
 }
 
 func (e *examination) findRepository(ctx context.Context) (string, error) {
 	found, err := github.FindRepository(ctx, e.config.Repo, e.Environ, e.project)
 	if _, ok := errors.AsType[*github.RepositoryError](err); ok {
-		return "", &problemError{fmt.Errorf("%w.\nwomm needs it to mark a commit. Nothing is marked with --no-mark, --wip or --only, so those need none", err)}
+		return "", &problemError{fmt.Errorf("%w.\nwomm needs it to mark a commit. With --no-mark, --wip or --only nothing is marked, so they can do without this, but not without what else a run needs", err)}
 	}
 
 	if err != nil {

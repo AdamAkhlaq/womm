@@ -3,12 +3,18 @@
 package doctor
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
+	"syscall"
 
+	"github.com/AdamAkhlaq/womm/internal/cleancopy"
 	"github.com/AdamAkhlaq/womm/internal/config"
 	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/storage"
@@ -59,6 +65,8 @@ type examination struct {
 	storage *storage.Storage
 	head    git.Head
 	config  *config.Config
+	// exact is set once it is known that a run tests the commit and no merge result.
+	exact bool
 }
 
 type step struct {
@@ -144,11 +152,16 @@ func judge(name, text string, err error) Finding {
 
 // stopped returns why womm was told to stop, or nil if it was not.
 func stopped(ctx context.Context, err error) error {
-	if err != nil && (ctx.Err() != nil || errors.Is(err, git.ErrStopped)) {
-		return err
-	}
+	cause := context.Cause(ctx)
 
-	return context.Cause(ctx)
+	switch {
+	case cause == nil && !errors.Is(err, git.ErrStopped):
+		return nil
+	case cause == nil || errors.Is(err, cause):
+		return err
+	default:
+		return errors.Join(err, cause)
+	}
 }
 
 // problemIf says that an error is a problem if it is one of those given. Any other only
@@ -200,7 +213,59 @@ func (e *examination) openStorage(context.Context) (string, error) {
 		return "", &problemError{err}
 	}
 
-	return e.storage.Root(), nil
+	if err := e.tryFolders(); err != nil {
+		return "", &problemError{err}
+	}
+
+	return e.storage.Root() + ". womm looked at the folders that a run needs there, but not at what earlier runs left in them", nil
+}
+
+// tryFolders looks at the folders in womm's storage that no run can do without. A run only
+// warns if it cannot write in any other, so that is no problem here.
+func (e *examination) tryFolders() error {
+	const (
+		readEnter      = 5
+		readWriteEnter = 7
+	)
+
+	logs, logsErr := e.storage.LogsDir()
+	copyPath, copyErr := e.storage.CopyPath()
+	snapshots, snapshotsErr := e.storage.SnapshotsPath()
+	runs, runsErr := e.storage.RunsPath()
+	_, passesErr := e.storage.PassesDir()
+	_, portsErr := e.storage.PortsDir()
+
+	if err := cmp.Or(logsErr, copyErr, snapshotsErr, runsErr, passesErr, portsErr); err != nil {
+		return err
+	}
+
+	copies := filepath.Dir(copyPath)
+	if info, err := os.Lstat(copies); err == nil && !info.IsDir() {
+		return fmt.Errorf("%q: %w", copies, cleancopy.ErrLinkedFolder)
+	}
+
+	if info, err := os.Lstat(snapshots); err == nil && !info.IsDir() {
+		return fmt.Errorf("%q is not a real folder, but womm keeps the project's snapshots here. When no womm is running, remove it, and womm will make a new one", snapshots)
+	}
+
+	needed := map[string]uint32{logs: readWriteEnter, copies: readWriteEnter, snapshots: readEnter}
+
+	// What is there already need not be made.
+	for _, path := range []string{snapshots, runs} {
+		if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
+			delete(needed, path)
+			needed[filepath.Dir(path)] = readWriteEnter
+		}
+	}
+
+	for _, folder := range slices.Sorted(maps.Keys(needed)) {
+		// With the dot this fails for whatever is not a folder.
+		if err := syscall.Access(folder+"/.", needed[folder]); err != nil {
+			return fmt.Errorf("womm cannot use %q for its files: %w. Make sure that it is a folder and that you may read and change it, then try again", folder, err)
+		}
+	}
+
+	return nil
 }
 
 func (e *examination) readHead(ctx context.Context) (string, error) {

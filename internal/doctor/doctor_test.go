@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/AdamAkhlaq/womm/internal/git"
@@ -131,9 +132,9 @@ func TestHealthy(t *testing.T) {
 		assert(t, found, "", Fine, "")
 
 		for name, want := range map[string]string{
-			"project": p.repo.Dir(), "storage": filepath.Join(p.cache, "womm"), "leftovers": "nothing was found that a killed run left",
+			"project": p.repo.Dir(), "storage": filepath.Join(p.cache, "womm") + ". womm looked at the folders that a run needs there, but not at what earlier runs left in them", "leftovers": "nothing was found that a killed run left",
 			"commit": "main @ " + commit, "womm.yml": "valid at HEAD, with 1 check", "base": `"main", from womm.yml, which is the current branch`,
-			"files": "no submodules and no Git LFS files", "repository": "octo/app, from origin. womm did not ask GitHub about it",
+			"files": "no submodules and no Git LFS files at HEAD", "repository": "octo/app, from origin. womm did not ask GitHub about it",
 		} {
 			if found[name].Text != want {
 				t.Errorf("%s: %q, want %q", name, found[name].Text, want)
@@ -186,6 +187,19 @@ func writeProgram(t *testing.T, path, script string) {
 	must(t, cmd.Run())
 }
 
+// failGitFor puts a git in front of the real one that fails for some arguments.
+func (p *patient) failGitFor(t *testing.T, pattern string) {
+	t.Helper()
+
+	program, err := exec.LookPath("git")
+	must(t, err)
+
+	folder := gittest.TempDir(t)
+	writeProgram(t, filepath.Join(folder, "git"), `case "$*" in `+pattern+`) exit 9 ;; esac; exec '`+program+`' "$@"`)
+
+	p.Environ = append(p.Environ, "PATH="+folder)
+}
+
 func TestProject(t *testing.T) {
 	t.Parallel()
 
@@ -218,6 +232,89 @@ func TestStorage(t *testing.T) {
 
 	p.CacheDir = func() (string, error) { return "", storage.ErrNoCacheDir }
 	assert(t, p.look(t), "storage", Problem, "leftovers", "Set HOME")
+}
+
+// What a run needs in its storage is looked at too, and not only the folder of all of it.
+func TestInsideStorage(t *testing.T) {
+	t.Parallel()
+
+	folder := func(path string, err error) (string, error) { return filepath.Dir(path), err }
+
+	for name, test := range map[string]struct {
+		place func(s *storage.Storage) (string, error)
+		link  bool
+		want  string
+	}{
+		"version":          {func(s *storage.Storage) (string, error) { return filepath.Join(s.Root(), "v1"), nil }, false, "not a directory"},
+		"copies":           {func(s *storage.Storage) (string, error) { return folder(s.CopyPath()) }, false, "not a directory"},
+		"linked copies":    {func(s *storage.Storage) (string, error) { return folder(s.CopyPath()) }, true, "link"},
+		"snapshots":        {(*storage.Storage).SnapshotsPath, false, "not a real folder"},
+		"linked snapshots": {(*storage.Storage).SnapshotsPath, true, "not a real folder"},
+		"files of runs":    {func(s *storage.Storage) (string, error) { return folder(s.RunsPath()) }, false, "not a directory"},
+		"passes":           {(*storage.Storage).PassesDir, false, "not a directory"},
+		"reserved ports":   {(*storage.Storage).PortsDir, false, "not a directory"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			p := newPatient(t)
+			path, err := test.place(p.storage(t))
+			must(t, err, os.RemoveAll(path))
+
+			if test.link {
+				must(t, os.Symlink(gittest.TempDir(t), path))
+			} else {
+				must(t, os.WriteFile(path, nil, 0o600))
+			}
+
+			assert(t, p.look(t), "storage", Problem, "leftovers", path, test.want)
+		})
+	}
+}
+
+func TestStorageThatCannotBeChanged(t *testing.T) {
+	t.Parallel()
+
+	p := newPatient(t)
+	store := p.storage(t)
+	logs, logsErr := store.LogsDir()
+	passes, passesErr := store.PassesDir()
+	copies, copyErr := store.CopyPath()
+	runs, runsErr := store.RunsPath()
+	snapshots, snapshotsErr := store.SnapshotsPath()
+	must(t, logsErr, passesErr, copyErr, runsErr, snapshotsErr)
+
+	change := func(path string, mode os.FileMode) { must(t, os.Chmod(path, mode)) }
+
+	change(logs, 0o500)
+	t.Cleanup(func() { _ = os.Chmod(logs, 0o700) }) //nolint:gosec // It is a folder.
+
+	if syscall.Access(logs, 2) == nil {
+		t.Skip("this user may write everywhere")
+	}
+
+	assert(t, p.look(t), "storage", Problem, "leftovers", logs, "permission denied")
+	change(logs, 0o700)
+
+	// These hold what is only made if it is missing.
+	for made, folder := range map[string]string{filepath.Dir(copies): "", runs: filepath.Dir(runs), snapshots: filepath.Dir(snapshots)} {
+		if folder == "" {
+			folder = made
+		}
+
+		change(folder, 0o500)
+		assert(t, p.look(t), "storage", Problem, "leftovers", folder, "permission denied")
+		change(folder, 0o700)
+	}
+
+	must(t, os.Mkdir(snapshots, 0o700), os.Mkdir(runs, 0o700))
+
+	// A run gets by without a change in these.
+	for _, folder := range []string{passes, snapshots, filepath.Dir(snapshots), filepath.Dir(runs)} {
+		change(folder, 0o500)
+		assert(t, p.look(t), "", Fine, "")
+		change(folder, 0o700)
+	}
 }
 
 func TestLeftovers(t *testing.T) {
@@ -296,6 +393,16 @@ func TestConfig(t *testing.T) {
 	p.commit(strings.Repeat("#", longestRead+1))
 	assert(t, p.look(t), "womm.yml", Problem, rest, "far too large")
 
+	p.Version = "v1.2.3"
+	p.commit(good + strings.Repeat("#", 2048))
+	assert(t, p.look(t), "", Fine, "")
+
+	// The version counts for the base too.
+	p.commit(strings.Replace(asked, "2.0.0", "1.0.0", 1))
+	assert(t, p.look(t), "", Fine, "")
+	p.commit(strings.Replace(strings.Replace(asked, "2.0.0", "1.0.0", 1), "base: main\n", "", 1))
+	assert(t, p.look(t), "base", Problem, "", `Set "base" in womm.yml`)
+
 	must(t, os.Remove(filepath.Join(p.repo.Dir(), "womm.yml")), os.Symlink("other", filepath.Join(p.repo.Dir(), "womm.yml")))
 	p.repo.Commit("link")
 	assert(t, p.look(t), "womm.yml", Problem, rest, "not a regular file")
@@ -307,6 +414,103 @@ func TestConfig(t *testing.T) {
 
 	p.repo.Write("womm.yml", good)
 	assert(t, p.look(t), "womm.yml", Problem, rest, "but your working files do. Commit it")
+}
+
+// branch goes on with a branch from here, which the project last fetched as main.
+func (p *patient) branch() {
+	p.repo.Git("update-ref", "refs/remotes/origin/main", "HEAD")
+	p.repo.Git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+	p.repo.Checkout("feature")
+	p.repo.Write("other", "of the branch\n")
+	p.repo.Commit("branch")
+}
+
+// changeBase changes what the project last fetched of main.
+func (p *patient) changeBase(change func()) {
+	p.repo.Git("checkout", "--quiet", "--detach", "refs/remotes/origin/main")
+	change()
+	p.repo.Commit("on the base")
+	p.repo.Git("update-ref", "refs/remotes/origin/main", "HEAD")
+	p.repo.Git("checkout", "--quiet", "feature")
+}
+
+func TestConfigOnlyOnTheBase(t *testing.T) {
+	t.Parallel()
+
+	const rest = "base repository"
+
+	p := newPatient(t)
+	p.repo.Git("rm", "--quiet", "womm.yml")
+	p.repo.Write("other", "")
+	p.repo.Commit("none")
+	p.branch()
+	assert(t, p.look(t), "womm.yml", Problem, rest, "has no womm.yml. Write one", "update the branch from the base")
+
+	p.changeBase(func() { p.repo.Write("womm.yml", good+"repo: octo/other\n") })
+
+	found := p.look(t)
+	assert(t, found, "womm.yml", Note, "", `not at HEAD, but the base "main", as last fetched, has one: valid, with 1 check`)
+
+	if !strings.HasPrefix(found["repository"].Text, "octo/other") || !strings.Contains(found["base"].Text, `"main", from the default branch`) {
+		t.Errorf("womm did not go by the file of the base: %+v", found)
+	}
+
+	// Nothing is merged on the base itself, even if it is behind.
+	p.repo.Git("checkout", "--quiet", "main")
+	assert(t, p.look(t), "womm.yml", Problem, rest, "has no womm.yml. Write one")
+	p.repo.Git("checkout", "--quiet", "feature")
+
+	fetched := p.repo.Git("rev-parse", "refs/remotes/origin/main")
+	p.repo.Git("update-ref", "-d", "refs/remotes/origin/main")
+	assert(t, p.look(t), "womm.yml", Problem, rest, "has no womm.yml. Write one")
+	p.repo.Git("update-ref", "refs/remotes/origin/main", fetched)
+
+	p.changeBase(func() {
+		p.repo.Write("womm.yml", "version: 1\nrequires: \">=1.0.0\"\nchecks: [{name: unit, run: 'true'}]\n")
+	})
+
+	p.Version = "(devel)"
+	assert(t, p.look(t), "womm.yml", Note, "", "not at HEAD", "This development build")
+
+	p.changeBase(func() { p.repo.Write("womm.yml", good+"odd: 1\n") })
+	assert(t, p.look(t), "womm.yml", Problem, rest, "odd", `the base "main"`, "Correct it there")
+
+	// A merge does not bring back what the branch removed.
+	p = newPatient(t)
+	p.branch()
+	p.repo.Git("rm", "--quiet", "womm.yml")
+	p.repo.Commit("removed")
+	assert(t, p.look(t), "womm.yml", Problem, rest, "has no womm.yml. Write one")
+
+	// Nor is there a merge result without a common commit.
+	p.repo.Git("checkout", "--quiet", "--orphan", "alone")
+	p.repo.Commit("alone")
+	assert(t, p.look(t), "womm.yml", Problem, rest, "has no womm.yml. Write one")
+}
+
+func TestBaseThatNoRunCanGet(t *testing.T) {
+	t.Parallel()
+
+	p := newPatient(t)
+	p.commit(good + "repo: octo/app\n")
+	p.branch()
+
+	if text := p.look(t)["base"].Text; text != `"main", from womm.yml. womm did not ask origin whether it is still there, and did not try to merge it` {
+		t.Errorf("base: %q", text)
+	}
+
+	p.repo.Git("update-ref", "-d", "refs/remotes/origin/main")
+	assert(t, p.look(t), "", Fine, "")
+
+	p.repo.Git("config", "--unset", "remote.origin.url")
+	p.repo.Git("remote", "add", "upstream", "git@github.com:octo/app.git")
+	assert(t, p.look(t), "base", Problem, "", `"main", from womm.yml, cannot be fetched`, "git remote rename", "--base none")
+
+	p.repo.Git("update-ref", "refs/remotes/origin/main", "main")
+	assert(t, p.look(t), "base", Note, "", "a run uses the base as it was last fetched", "did not try to merge")
+
+	p.failGitFor(t, "*refs/remotes/origin/main^*")
+	assert(t, p.look(t), "base", Unknown, "", "exit code 9")
 }
 
 func TestBase(t *testing.T) {
@@ -339,8 +543,25 @@ func TestFiles(t *testing.T) {
 	p := newPatient(t)
 	p.repo.Write("image", "version https://git-lfs.github.com/spec/v1\noid sha256:"+strings.Repeat("0", 64)+"\nsize 1\n")
 	p.repo.Commit("pointer")
-	assert(t, p.look(t), "files", Problem, "", "Git LFS files (1)", `"image"`)
+	found := p.look(t)
+	assert(t, found, "files", Problem, "", "Git LFS files (1)", `"image"`)
 
+	if text := found["files"].Text; strings.Contains(text, "This is about HEAD") {
+		t.Errorf("nothing is merged on the base itself, and womm says %q", text)
+	}
+
+	p.branch()
+	assert(t, p.look(t), "files", Problem, "", "This is about HEAD. If a run merges the base", "can still pass")
+
+	p.repo.Write("image", "whole on the branch\n")
+	p.repo.Commit("whole")
+
+	const want = "no submodules and no Git LFS files at HEAD. If a run merges the base, the merge result decides, and womm did not try the merge"
+	if text := p.look(t)["files"].Text; text != want {
+		t.Errorf("files: %q, want %q", text, want)
+	}
+
+	p.repo.Git("checkout", "--quiet", "main")
 	p.repo.Write("image", "whole\n")
 	p.repo.Commit("whole")
 
@@ -361,7 +582,15 @@ func TestRepository(t *testing.T) {
 
 	p = newPatient(t)
 	p.repo.Git("remote", "remove", "origin")
-	assert(t, p.look(t), "repository", Problem, "", "no remote called origin", "--no-mark")
+	assert(t, p.look(t), "repository", Problem, "", "no remote called origin", "--no-mark", "but not without what else a run needs")
+
+	// If git fails, that is no answer, and so never fine.
+	p.failGitFor(t, "*remote.origin.url* | *get-url*")
+	assert(t, p.look(t), "repository", Unknown, "", "exit code 9")
+
+	p.commit(good + "repo: octo/app\n")
+	p.branch()
+	assert(t, p.look(t), "base", Unknown, "", "exit code 9")
 }
 
 // Neither a token nor a password in an address is ever shown.
@@ -428,5 +657,23 @@ func TestStopped(t *testing.T) {
 		if !errors.Is(err, reason) || found != want {
 			t.Errorf("after %d findings Look = %v, want %d and %v", found, err, want, reason)
 		}
+	}
+}
+
+// A stop between two git commands leaves its reason only in the context.
+func TestStoppedKeepsBoth(t *testing.T) {
+	t.Parallel()
+
+	ctx, stop := context.WithCancelCause(t.Context())
+	reason, failure := errors.New("test signal"), errors.New("test failure")
+
+	if err := stopped(ctx, failure); err != nil {
+		t.Errorf("without a stop: %v", err)
+	}
+
+	stop(reason)
+
+	if err := stopped(ctx, failure); !errors.Is(err, reason) || !errors.Is(err, failure) {
+		t.Errorf("after a stop: %v", err)
 	}
 }
