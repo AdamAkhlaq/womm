@@ -5,10 +5,7 @@ package run
 import (
 	"context"
 	"errors"
-	"fmt"
 	"slices"
-	"strconv"
-	"strings"
 
 	"github.com/AdamAkhlaq/womm/internal/base"
 	"github.com/AdamAkhlaq/womm/internal/config"
@@ -247,22 +244,10 @@ func (s *Subject) take(ctx context.Context, options *Options, fetch fetcher) err
 
 // readConfig loads womm.yml from the snapshot.
 func (s *Subject) readConfig(ctx context.Context, running string) (*config.Config, error) {
-	commit := s.Snapshot.Commit
-
-	size, err := s.Store.Run(ctx, &git.Command{
-		Args: []string{"cat-file", "--batch-check=%(objectsize)"}, Stdin: fmt.Appendf(nil, "%s:%s\n", commit, configFile),
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	// Git prints no number when there is no such file, which gives 0 here and an
-	// error from ReadFile.
-	if bytes, _ := strconv.ParseInt(strings.TrimSpace(string(size)), 10, 64); bytes > longestRead {
+	content, err := s.Store.ReadFileUpTo(ctx, s.Snapshot.Commit, configFile, longestRead)
+	if errors.Is(err, git.ErrFileTooLarge) {
 		return nil, s.refused(errHuge)
 	}
-
-	content, err := s.Store.ReadFile(ctx, commit, configFile)
 
 	for _, reason := range []error{git.ErrFileNotInCommit, git.ErrNotRegularFile} {
 		if errors.Is(err, reason) {
