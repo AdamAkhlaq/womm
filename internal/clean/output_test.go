@@ -1,6 +1,7 @@
 package clean
 
 import (
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -43,6 +44,14 @@ func TestFirstAndLast(t *testing.T) {
 			if got := output.Last(test.lines, test.characters).String(); got != test.last {
 				t.Errorf("the last lines are %q, want %q", got, test.last)
 			}
+
+			// What Tail keeps for higher limits is enough, also if it is used twice.
+			tail := output.Tail(max(test.lines, test.lines+2), max(test.characters, test.characters+2))
+			tail = tail.Tail(max(test.lines, test.lines+1), max(test.characters, test.characters+1))
+
+			if got := tail.Last(test.lines, test.characters).String(); got != test.last {
+				t.Errorf("the last lines of the tail are %q, want %q", got, test.last)
+			}
 		})
 	}
 }
@@ -80,6 +89,29 @@ func TestFence(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// GitHub's parser would close the block at a very long run, however long the fence is.
+func TestFenceLeavesOutLongRuns(t *testing.T) {
+	t.Parallel()
+
+	for _, chars := range []string{"`", "\u1fef", "\uff40", "`\u1fef\uff40"} {
+		for _, length := range []int{59, 60, 61, 254, 255, 256, 300} {
+			run := string([]rune(strings.Repeat(chars, length))[:length])
+			shown, fence := run, strings.Repeat("`", length+1)
+
+			if length > 60 {
+				shown, fence = fmt.Sprintf("[%d backquotes left out]", length), "```"
+			}
+
+			for _, around := range []string{"%s\nb", "a\n   %s\nb", "a\n%s", "a%sb", "%[1]s\n%[1]s", "`` %s ``"} {
+				want := "\n\n" + fence + "text\n" + fmt.Sprintf(around, shown) + "\n" + fence + "\n\n"
+				if got := cleaned(t, nil, fmt.Sprintf(around, run)).Fence(); got != want {
+					t.Errorf("%d of %q in %q: the block is %q, want %q", length, chars, around, got, want)
+				}
+			}
+		}
 	}
 }
 

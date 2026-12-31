@@ -129,11 +129,20 @@ const (
 	longestText  = 300
 )
 
+// mostSteps is how long all outputs and other texts together may be searched for
+// secrets. One of full length takes at most 212 million steps, and an ordinary log a
+// tenth of that.
+const mostSteps = 1_000_000_000
+
 var commitPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
 // Text returns the comment without the hidden line by which womm finds it. It returns
 // an error if the report contradicts itself, so that a mistake never reads as a pass.
 func Text(report *Report, cleaner *clean.Cleaner) (string, error) {
+	return text(report, cleaner, mostSteps)
+}
+
+func text(report *Report, cleaner *clean.Cleaner, steps int) (string, error) {
 	if report == nil {
 		return "", errors.New("the comment cannot be written: there is no report")
 	}
@@ -141,6 +150,10 @@ func Text(report *Report, cleaner *clean.Cleaner) (string, error) {
 	// Only clean.New makes a cleaner that works.
 	if report.needsCleaner() && (cleaner == nil || reflect.ValueOf(*cleaner).IsZero()) {
 		return "", errors.New("the comment cannot be written: there is no cleaner for its reason, warnings and output")
+	}
+
+	if cleaner != nil {
+		cleaner = cleaner.Within(steps)
 	}
 
 	if err := report.check(); err != nil {
@@ -161,12 +174,12 @@ func Text(report *Report, cleaner *clean.Cleaner) (string, error) {
 	last := []string{report.facts(), "This result is self-reported from a developer's machine. GitHub did not run these checks."}
 
 	room := mostBytes - len(join(paragraphs, last))
-	text := join(paragraphs, report.outputs(cleaner, room), last)
-	if len(text) > mostBytes {
-		return "", fmt.Errorf("the comment has %d bytes, and %d are allowed", len(text), mostBytes)
+	whole := join(paragraphs, report.outputs(cleaner, room), last)
+	if len(whole) > mostBytes {
+		return "", fmt.Errorf("the comment has %d bytes, and %d are allowed", len(whole), mostBytes)
 	}
 
-	return text, nil
+	return whole, nil
 }
 
 func join(paragraphs ...[]string) string {

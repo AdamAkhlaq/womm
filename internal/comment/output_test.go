@@ -141,6 +141,13 @@ func TestWhichOutputIsShown(t *testing.T) {
 	}
 
 	report := passed()
+	report.Rows[4].Earlier, report.Rows[4].Output = true, nil
+
+	if got := section(t, written(t, report), "review"); got != " is left out, because its last line is too long to be read." {
+		t.Errorf("a log that ends in a huge line is shown as %q", got)
+	}
+
+	report = passed()
 	report.Rows[4].Earlier = true
 
 	if got := section(t, written(t, report), "review"); got != " (only the end of it was read)\n\n```text\nLooks fine.\n```" {
@@ -166,16 +173,71 @@ func TestOutputEndsNoBlock(t *testing.T) {
 	t.Parallel()
 
 	for output, fence := range map[string]string{
-		"```\n@name #123\n```\n<!--":       "````",
-		"\u1fef\u1fef\uff40`\n<b>x</b>":    "`````",
-		"~~~\n    ```\n| a |\n|---|\n- x":  "````",
-		strings.Repeat("`", 200) + "\n# x": strings.Repeat("`", 201),
+		"```\n@name #123\n```\n<!--":      "````",
+		"\u1fef\u1fef\uff40`\n<b>x</b>":   "`````",
+		"~~~\n    ```\n| a |\n|---|\n- x": "````",
+		strings.Repeat("`", 60) + "\n# x": strings.Repeat("`", 61),
 	} {
 		report := failed()
 		report.Rows[2].Output = []byte(output)
 
 		if got, want := section(t, written(t, report), "unit"), "\n\n"+fence+"text\n"+output+"\n"+fence; got != want {
 			t.Errorf("the output is shown as %q, want %q", got, want)
+		}
+	}
+}
+
+// GitHub's parser closes any block at 255 backquotes.
+func TestLongRunEndsNoBlock(t *testing.T) {
+	t.Parallel()
+
+	const rest = "\n@octocat #123 <b>x</b> [a](http://b.c) ![i](http://b.c/d.png)\n# head\n<!--\n"
+
+	report := failed()
+	report.Rows[2].Output = []byte("a\n" + strings.Repeat("`", 255) + rest)
+
+	if got, want := section(t, written(t, report), "unit"), "\n\n```text\na\n[255 backquotes left out]"+rest+"```"; got != want {
+		t.Errorf("the output is shown as %q, want %q", got, want)
+	}
+}
+
+// Once the steps for all outputs are taken, the checks that failed were searched first.
+func TestOutputsShareTheSteps(t *testing.T) {
+	t.Parallel()
+
+	report := failed()
+	report.Rows = []Row{
+		{Name: "review", Kind: Check, Advisory: true, State: Failed, Output: numbered("a", 100, 0)},
+		{Name: "unit", Kind: Check, State: Failed, Output: numbered("a", 100, 0)},
+	}
+
+	cleaner, _ := clean.New(clean.Private{})
+
+	// Find the fewest steps with which the output of the failed check is shown.
+	enough := 400 * len(report.Rows[0].Output)
+
+	low, high := 0, enough
+	for low+1 < high {
+		middle := (low + high) / 2
+
+		got, err := text(report, cleaner, middle)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if strings.HasSuffix(section(t, got, "unit"), "\na 100\n```") {
+			high = middle
+		} else {
+			low = middle
+		}
+	}
+
+	for steps, want := range map[int]string{
+		high:   " is left out, because it cannot be searched for secrets.",
+		enough: "\n\n```text\n" + string(numbered("a", 100, 0)) + "```",
+	} {
+		if got, err := text(report, cleaner, steps); err != nil || section(t, got, "review") != want {
+			t.Errorf("with %d steps, the second output is shown as %q, want %q", steps, section(t, got, "review"), want)
 		}
 	}
 }
@@ -336,6 +398,56 @@ func TestNoRoomForASentence(t *testing.T) {
 
 	if kept == 0 || left == 0 {
 		t.Errorf("the sentence was kept %d times and left out %d times", kept, left)
+	}
+}
+
+// The first output leaves exactly as much room as each case needs.
+func TestRoomToTheLastByte(t *testing.T) {
+	t.Parallel()
+
+	// All other rows look the same in the table, whatever output they have.
+	with := func(size int, output string) string {
+		other := Row{Name: "n", Kind: Check, Advisory: true, State: Failed, NoOutput: output == "", Output: []byte(output)}
+		report := failed()
+		report.Rows = []Row{{Name: "unit", Kind: Check, State: Failed, Output: []byte(strings.Repeat("a", size))}, other, other, other}
+
+		return written(t, report)
+	}
+
+	// Find the longest first output that is not cut.
+	most := mostBytes - len(with(1, "ß")) + 500
+
+	low := most - 1000
+	for low+1 < most {
+		if middle := (low + most) / 2; strings.HasPrefix(section(t, with(middle, ""), "unit"), " (cut") {
+			most = middle
+		} else {
+			low = middle
+		}
+	}
+
+	// The sentence about the three others takes all of its own room.
+	if got := with(low, ""); len(got) != mostBytes {
+		t.Errorf("the comment has %d bytes, want exactly %d", len(got), mostBytes)
+	}
+
+	// With less room than 100 bytes, no output is looked at any more.
+	if section(t, with(low-100, "ß"), "n") == "" || section(t, with(low-99, "ß"), "n") != "" {
+		t.Error("output is not left out exactly if fewer than 100 bytes are left")
+	}
+
+	// Each of the three gets a third of the room, with two bytes for a character.
+	long := strings.Repeat("ß", 5000)
+	size := low - 1500
+	size += (strings.Count(with(size, long), "ß") - 300) * 2
+
+	if got := strings.Count(with(size, long), "ß"); got != 300 {
+		t.Errorf("%d characters of three outputs are shown, want 300", got)
+	}
+
+	// If 100 characters of each do not fit, one of them gives its room to the others.
+	if got := strings.Count(with(size+6, long), "**Output of `n`"); got != 2 {
+		t.Errorf("with a little less room, %d outputs are shown, want 2", got)
 	}
 }
 

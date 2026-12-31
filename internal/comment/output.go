@@ -1,6 +1,7 @@
 package comment
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"slices"
@@ -108,7 +109,7 @@ func (r *Report) outputs(cleaner *clean.Cleaner, room int) []string {
 
 		for _, row := range rows {
 			if row.group() == group {
-				excerpts = append(excerpts, newExcerpt(row, cleaner))
+				excerpts = append(excerpts, newExcerpt(row, cleaner, room))
 			}
 		}
 
@@ -132,32 +133,48 @@ func (r *Report) outputs(cleaner *clean.Cleaner, room int) []string {
 
 // excerpt is the part of the comment about the output of one row.
 type excerpt struct {
-	row    *Row
+	row *Row
+	// output is only the end that may be shown, because the whole takes much memory.
 	output clean.Output
 	// whole is the text with as many lines as are allowed, and text the one that fits.
 	whole, text string
+	// size is the length of whole, which is empty if it cannot fit.
+	size int
 	// fixed is set if there is no output that could be cut.
 	fixed bool
 }
 
-func newExcerpt(row *Row, cleaner *clean.Cleaner) *excerpt {
+// newExcerpt cleans the output of a row. What cannot fit into room bytes is not kept.
+func newExcerpt(row *Row, cleaner *clean.Cleaner, room int) *excerpt {
 	title := "**Output of " + span(row.Name, longestName) + "**"
 
-	if row.NoOutput {
-		return &excerpt{fixed: true, whole: title + " is left out, because womm did not keep it."}
+	fixed := func(says string) *excerpt {
+		return &excerpt{fixed: true, whole: title + says, size: len(title + says)}
 	}
 
-	if len(row.Output) == 0 {
-		return &excerpt{fixed: true, whole: title + " is empty."}
+	switch {
+	case row.NoOutput:
+		return fixed(" is left out, because womm did not keep it.")
+	case len(row.Output) == 0 && row.Earlier:
+		return fixed(" is left out, because its last line is too long to be read.")
+	case len(row.Output) == 0:
+		return fixed(" is empty.")
+	case room < fewestCharacters:
+		// To clean it takes time, and hardly anything of it could be shown.
+		return &excerpt{fixed: true, size: math.MaxInt}
 	}
 
 	output, err := cleaner.Clean(string(row.Output))
 	if err != nil {
-		return &excerpt{fixed: true, whole: title + " is left out, because it cannot be searched for secrets."}
+		return fixed(" is left out, because it cannot be searched for secrets.")
 	}
 
-	each := &excerpt{row: row, output: output}
-	each.whole = each.with(math.MaxInt)
+	whole := (&excerpt{row: row, output: output}).with(math.MaxInt)
+	each := &excerpt{row: row, output: output.Tail(row.lines(), room), size: len(whole)}
+
+	if each.size <= room {
+		each.whole = whole
+	}
 
 	return each
 }
@@ -180,7 +197,7 @@ func (e *excerpt) with(characters int) string {
 // bytes they take. Each gets the same room, and what one does not need goes to those
 // that need more.
 func share(excerpts []*excerpt, room int) (used int) {
-	bySize := slices.SortedStableFunc(slices.Values(excerpts), func(a, b *excerpt) int { return len(a.whole) - len(b.whole) })
+	bySize := slices.SortedStableFunc(slices.Values(excerpts), func(a, b *excerpt) int { return cmp.Compare(a.size, b.size) })
 
 	for i, each := range bySize {
 		each.text = each.fit((room-used)/(len(bySize)-i) - 2)
@@ -194,7 +211,7 @@ func share(excerpts []*excerpt, room int) (used int) {
 
 // fit returns the text with as much of the output as there is room for.
 func (e *excerpt) fit(room int) string {
-	if len(e.whole) <= room {
+	if e.size <= room {
 		return e.whole
 	}
 
