@@ -90,7 +90,12 @@ func (p *parser) repo(label string, node *yaml.Node) string {
 		advice = " " + advice
 	}
 
-	p.report(node, `%s must be the owner and name of a GitHub repository, such as "octo/app", not %s.%s`, label, quote(repo), advice)
+	shown := notShown
+	if text, ok := visible(repo); ok {
+		shown = quote(text)
+	}
+
+	p.report(node, `%s must be the owner and name of a GitHub repository, such as "octo/app", not %s.%s`, label, shown, advice)
 
 	return repo
 }

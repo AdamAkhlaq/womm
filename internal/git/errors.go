@@ -25,6 +25,9 @@ var (
 	// errUnreadableHead means that git found HEAD, or the branch it names, and
 	// could not make sense of it.
 	errUnreadableHead = errors.New("git could not read what HEAD points at. Run `git fsck` to find what is damaged, correct it and try again")
+	// errNotHandedOn means that git was not started, because it could not have the
+	// file that Alive gives.
+	errNotHandedOn = errors.New("git could not be given its files")
 	// ErrFileNotInCommit means that a commit holds nothing at the path.
 	ErrFileNotInCommit = errors.New("the file is not in the commit. Add it, commit it and try again")
 	// ErrUncleanPath means that a path is not written the way git stores paths.

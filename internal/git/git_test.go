@@ -516,8 +516,18 @@ func TestRunNeverAsksForPassword(t *testing.T) {
 
 const sessionFileVariable = "WOMM_TEST_SESSION_FILE"
 
-// TestMain lets the test binary stand in for ssh and say which session it is in.
+// TestMain lets the test binary stand in for ssh and say which session it is in, or
+// take a role in the tests of Alive.
 func TestMain(m *testing.M) {
+	if role := os.Getenv(roleVariable); role != "" {
+		if err := act(role); err != nil {
+			fmt.Println(err)
+			os.Exit(1)
+		}
+
+		os.Exit(0)
+	}
+
 	path := os.Getenv(sessionFileVariable)
 	if path == "" {
 		os.Exit(m.Run())

@@ -9,6 +9,11 @@ import (
 	"time"
 )
 
+// aliveDescriptor is the number of Command.Alive in the command. Scripts use low numbers
+// for files of their own, and node keeps those up to about 16 from what it starts. The
+// decision note on commands of a killed run has what was tried.
+const aliveDescriptor = 83
+
 type runner struct {
 	shell string
 	// wall reads the clock on the wall, in nanoseconds since 1970. It is not a
@@ -107,7 +112,7 @@ func (r runner) run(ctx context.Context, c *Command) Result {
 		case e := <-ended:
 			end = &e
 		case <-time.After(r.group.limit):
-			err = errors.Join(err, fmt.Errorf("process %d did not end when it was killed. Stop it by hand before running womm again", process.Pid))
+			err = errors.Join(err, fmt.Errorf("%w. Process %d did not end when it was killed. Stop it by hand before running womm again", ErrStillRunning, process.Pid))
 		}
 	}
 
@@ -137,11 +142,18 @@ func (r runner) start(c *Command) (*os.Process, error) {
 	}
 	defer log.Close() //nolint:errcheck // womm writes nothing to it
 
+	files := []*os.File{input, log, log}
+	if c.Alive != nil {
+		// The command gets nothing under the numbers in between.
+		files = append(files, make([]*os.File, aliveDescriptor-len(files))...)
+		files = append(files, c.Alive)
+	}
+
 	process, err := os.StartProcess(r.shell, []string{"sh", "-e", "-c", "--", c.Text}, &os.ProcAttr{
 		Dir: c.Dir,
 		// A nil list would make the command inherit womm's own environment.
 		Env:   append([]string{}, c.Env...),
-		Files: []*os.File{input, log, log},
+		Files: files,
 		Sys:   &syscall.SysProcAttr{Setsid: true},
 	})
 	switch {
@@ -149,11 +161,24 @@ func (r runner) start(c *Command) (*os.Process, error) {
 		return nil, fmt.Errorf("the command or its environment is too long for the system. Move the command into a script and run that: %w", err)
 	case errors.Is(err, syscall.EAGAIN), errors.Is(err, syscall.ENOMEM):
 		return nil, fmt.Errorf("the system has no room for another process. Close some programs, or run fewer checks at once: %w", err)
+	case c.Alive != nil && errors.Is(err, syscall.EBADF):
+		return nil, fmt.Errorf("the command could not be given its files, because %s. Raise the limit to at least 256, such as with `ulimit -n 256`, and run womm again: %w", openFilesLimit(), err)
 	case err != nil:
 		return nil, fmt.Errorf("could not start the shell %s in %s. Check that the shell exists and that you may open the folder: %w", r.shell, c.Dir, err)
 	}
 
 	return process, nil
+}
+
+// openFilesLimit says which limit was too low for a high descriptor. How low is too
+// low depends on Go, which needs a few numbers above it while it starts a program.
+func openFilesLimit() string {
+	var limit syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &limit); err != nil {
+		return "too few files may be open at once"
+	}
+
+	return fmt.Sprintf("at most %d files may be open at once", limit.Cur)
 }
 
 // stopwatch returns a function that says how much time has passed. Go's own
