@@ -1,8 +1,10 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"syscall"
@@ -44,6 +46,14 @@ func (s *summary) header() {
 	}
 
 	s.print("womm  %s\n\n", name)
+}
+
+// watch follows the commands with the time of the screen.
+func (s *summary) watch(progress <-chan engine.Result) {
+	ticks, end := s.screen.ticks()
+	defer end()
+
+	s.follow(progress, ticks)
 }
 
 // follow shows how the commands go on, until the channel is closed.
@@ -111,6 +121,28 @@ func (s *summary) progress(result *engine.Result) {
 
 	s.screen.finish(name)
 	s.print("%s", line)
+}
+
+// results prints what commands does in one piece, because a message can come at any time
+// until the run has ended. Only if both streams lead to one pipe that is full can the message
+// still come in the middle. After a stop, this waits until the run has ended, so that all that
+// womm says about stopping comes first.
+func (s *summary) results(ctx context.Context, outcome *run.Outcome, said <-chan struct{}) {
+	if outcome.Record == nil {
+		return
+	}
+
+	if ctx.Err() != nil {
+		<-said
+	}
+
+	var text strings.Builder
+
+	whole := *s
+	whole.out = &output{to: &text}
+	whole.commands(outcome)
+
+	_, _ = io.WriteString(s.out, text.String())
 }
 
 // commands prints a line for every command, in the order of the config, and then
