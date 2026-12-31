@@ -170,9 +170,9 @@ func assertUsable(t *testing.T, subject *run.Subject, p *project) {
 func (p *project) assertHeldUntilReleased(t *testing.T, subject *run.Subject) {
 	t.Helper()
 
-	second, err := run.Choose(t.Context(), &p.options)
-	if held, ok := errors.AsType[*lock.HeldError](err); !ok || second != nil || run.ExitCode(err) != 4 || held.Path != p.lockPath(t) {
-		t.Errorf("a second run gives %v, %v, want that the lock is held", second, err)
+	// What a second Choose makes of that is in TestAttemptBesideAnother.
+	if _, err := lock.Acquire(p.lockPath(t)); !isA[*lock.HeldError](err) {
+		t.Errorf("the lock is not held: %v", err)
 	}
 
 	for range 2 {
@@ -273,12 +273,10 @@ func workingFiles(t *testing.T) {
 		branch string
 		change func(p *project, t *testing.T)
 	}{
-		"on a branch":           {branch: "feature"},
-		"on a detached HEAD":    {branch: "conflict", change: (*project).detach},
-		"a broken file at HEAD": {branch: "broken"},
-		"no file at HEAD":       {branch: "early"},
-		"origin is gone":        {branch: "feature", change: (*project).withoutOrigin},
-		"HEAD moves":            {branch: "feature", change: (*project).moveHead},
+		"on a branch":                           {branch: "feature"},
+		"on a detached HEAD":                    {branch: "conflict", change: (*project).detach},
+		"a broken file at HEAD, origin is gone": {branch: "broken", change: (*project).withoutOrigin},
+		"no file at HEAD, HEAD moves":           {branch: "early", change: (*project).moveHead},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -527,14 +525,25 @@ func stopped(t *testing.T) {
 	p.assertUnchanged(t, func() {
 		for _, step := range []string{
 			" version ", " --is-bare-repository ", " worktree list ", " --show-object-format ", " init ", " fetch ",
-			" merge-tree ", " commit-tree ", " cat-file -s ", " cat-file blob ", " --quiet --no-walk ",
+			" merge-tree ", " commit-tree ",
 		} {
 			p.stopAt(t, started, step, true)
 		}
 
+		// What comes after the snapshot is the same without a base, and starts less git.
+		p.options.Base = new("none")
+
+		for _, step := range []string{" cat-file -s ", " cat-file blob ", " --quiet --no-walk "} {
+			p.stopAt(t, started, step, true)
+		}
+
+		p.stopAt(t, started, " cat-file blob ", false) // As the two below.
+
+		p.options.Base = new(gittest.Branch)
+
 		// These are the steps in which the context is passed on by different code. The
 		// linter does not see one that is cut off from its cancellation.
-		for _, step := range []string{" worktree list ", " fetch ", " cat-file blob "} {
+		for _, step := range []string{" worktree list ", " fetch "} {
 			p.stopAt(t, started, step, false)
 		}
 
