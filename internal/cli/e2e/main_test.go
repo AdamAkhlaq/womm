@@ -21,12 +21,14 @@ import (
 	"github.com/AdamAkhlaq/womm/internal/gittest"
 	"github.com/AdamAkhlaq/womm/internal/runlog"
 	"github.com/AdamAkhlaq/womm/internal/storage"
+	"github.com/AdamAkhlaq/womm/internal/terminaltest"
 )
 
 // program is the path of the womm that every test runs.
 var program string
 
 func TestMain(m *testing.M) {
+	terminaltest.Lead()
 	os.Exit(buildAndRun(m))
 }
 

@@ -1,58 +1,66 @@
 package terminal
 
 import (
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"syscall"
 	"testing"
-	"unsafe"
+
+	"github.com/AdamAkhlaq/womm/internal/terminaltest"
 )
 
-// open returns a new terminal, as a program that runs in it has it.
-func open(t *testing.T) *os.File {
-	t.Helper()
+// asksIsBehind makes this program print what IsBehind says of its standard output.
+const asksIsBehind = "asks IsBehind"
 
-	missing := t.Skipf
-	if os.Getenv("CI") != "" {
-		missing = t.Fatalf
+func TestMain(m *testing.M) {
+	terminaltest.Lead()
+
+	if len(os.Args) == 2 && os.Args[1] == asksIsBehind {
+		_, _ = fmt.Println("behind:", IsBehind(os.Stdout))
+
+		os.Exit(0)
 	}
 
-	pair, err := os.OpenFile("/dev/ptmx", os.O_RDWR|syscall.O_NOCTTY, 0)
-	if err != nil {
-		missing("this machine gives no terminal: %v", err)
-	}
-
-	t.Cleanup(func() { _ = pair.Close() })
-
-	path, err := other(pair)
-	if err != nil {
-		missing("this machine gives no terminal: %v", err)
-	}
-
-	terminal, err := os.OpenFile(path, os.O_RDWR|syscall.O_NOCTTY, 0) //nolint:gosec // The kernel made the path.
-	if err != nil {
-		missing("this machine gives no terminal: %v", err)
-	}
-
-	t.Cleanup(func() { _ = terminal.Close() })
-
-	return terminal
+	os.Exit(m.Run())
 }
 
-func TestWidth(t *testing.T) {
+func TestIsBehind(t *testing.T) {
 	t.Parallel()
 
-	terminal := open(t)
+	for job, want := range map[terminaltest.Job]string{
+		terminaltest.Front: "behind: false\r\n", terminaltest.Background: "behind: true\r\n",
+	} {
+		t.Run(string(job), func(t *testing.T) {
+			t.Parallel()
 
-	for _, test := range []struct{ columns, want int }{{132, 132}, {40, 40}, {1, 1}, {65535, 65535}, {0, 80}} {
-		// As the kernel has it: the rows first.
-		wanted := [4]uint16{24, uint16(test.columns)}                                          //nolint:gosec // They all fit.
-		if err := control(terminal, syscall.TIOCSWINSZ, unsafe.Pointer(&wanted)); err != nil { //nolint:gosec // The kernel fills or reads exactly this.
-			t.Fatal(err)
-		}
+			asks := exec.CommandContext(t.Context(), os.Args[0], asksIsBehind) //nolint:gosec // This is the program of the test itself.
+			if got := terminaltest.Run(t, asks, job); got != want {
+				t.Errorf("%q, want %q", got, want)
+			}
+		})
+	}
 
-		if columns, is := Width(terminal); columns != test.want || !is {
-			t.Errorf("with %d columns, Width = %d, %t, want %d", test.columns, columns, is, test.want)
+	// Neither has a job that could be in front.
+	_, elsewhere := terminaltest.Open(t)
+	if IsBehind(elsewhere) || IsBehind(nil) {
+		t.Error("a job is in front of a terminal of no session, or of nothing")
+	}
+}
+
+func TestSize(t *testing.T) {
+	t.Parallel()
+
+	_, terminal := terminaltest.Open(t)
+
+	for _, test := range []struct{ rows, columns, wantRows, wantColumns int }{
+		{50, 132, 50, 132}, {1, 40, 1, 40}, {65535, 1, 65535, 1}, {2, 65535, 2, 65535}, {0, 40, 24, 40}, {50, 0, 50, 80}, {0, 0, 24, 80},
+	} {
+		terminaltest.SetSize(t, terminal, test.columns, test.rows)
+
+		if columns, rows, is := Size(terminal); columns != test.wantColumns || rows != test.wantRows || !is {
+			t.Errorf("with %d columns and %d rows, Size = %d, %d, %t", test.columns, test.rows, columns, rows, is)
 		}
 	}
 
@@ -63,8 +71,8 @@ func TestWidth(t *testing.T) {
 	}
 	defer writes.Close() //nolint:errcheck // Nothing was written.
 
-	if columns, is := Width(writes); columns != 80 || !is {
-		t.Errorf("for writing alone, Width = %d, %t", columns, is)
+	if columns, rows, is := Size(writes); columns != 80 || rows != 24 || !is {
+		t.Errorf("for writing alone, Size = %d, %d, %t", columns, rows, is)
 	}
 
 	if err := terminal.Close(); err != nil {
@@ -77,8 +85,8 @@ func TestWidth(t *testing.T) {
 func assertNone(t *testing.T, name string, file *os.File) {
 	t.Helper()
 
-	if columns, is := Width(file); columns != 0 || is {
-		t.Errorf("%s: Width = %d, %t, want no terminal", name, columns, is)
+	if columns, rows, is := Size(file); columns != 0 || rows != 0 || is {
+		t.Errorf("%s: Size = %d, %d, %t, want no terminal", name, columns, rows, is)
 	}
 }
 
