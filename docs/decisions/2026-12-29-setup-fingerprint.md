@@ -96,6 +96,6 @@ Each of these is a mistake of the caller. No fingerprint is made, and the error 
 - **The values of the variables** must be those that the commands received. `runenv.Environment.Counted` returns them, kept apart as this package needs them.
 - **The content of the `copy` files** is what `copyfiles.Copy` returns. It should be hashed at once with `ContentOf` and then let go.
 
-## Still open
+## A setup without a cache
 
-A project can have `setup.files: ['!a']` when it has no `setup.cache`. The config accepts that, and the list selects nothing, so `Select` returns an error and there is no setup fingerprint. The fingerprint of every check covers that of the setup, so then no check has one. The note on the [fingerprint of a check](2026-12-30-check-fingerprint.md#a-setup-without-setupfiles) says why, and what a project gets that has no `setup.files` at all.
+The fingerprint of every check covers that of the setup, so a setup without `setup.cache` needs one too. The note on the [fingerprint of a check](2026-12-30-check-fingerprint.md#a-setup-without-setupfiles) says what it gets if it has no `setup.files`. One that selects nothing or has an entry that matches no file [ends the run](2026-12-29-what-a-run-tests.md#a-list-that-matches-nothing).

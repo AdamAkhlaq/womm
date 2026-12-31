@@ -28,28 +28,6 @@ type caching struct {
 	tracked []string
 }
 
-// lookAtSetup refuses a setup.files that does not fit the snapshot, so that no command
-// has run by then.
-func (s *Subject) lookAtSetup(ctx context.Context) error {
-	if s.Config.Setup == nil || len(s.Config.Setup.Cache) == 0 {
-		return nil
-	}
-
-	entries, err := s.Store.Tree(ctx, s.Snapshot.Commit)
-	if err != nil {
-		return err
-	}
-
-	s.entries = entries
-
-	found := &caching{tracked: pathsOf(entries)}
-	if found.files, err = s.setupFiles(entries); err == nil {
-		s.caching = found
-	}
-
-	return err
-}
-
 // setupCache is the setup cache for the commands in one clean copy.
 type setupCache struct {
 	subject *Subject

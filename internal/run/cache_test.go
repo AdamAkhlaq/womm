@@ -1029,12 +1029,11 @@ func TestSetupFilesAreAskedFirst(t *testing.T) {
 		t.Errorf("Choose = %v, want that the version was not checked", err)
 	}
 
-	// Without a cache, nothing depends on what the entries select.
+	// Without a cache, the fingerprints of the checks still depend on them.
 	c.commit(t, "womm.yml", "  cache: [modules]\n", "")
 
-	outcome, started := c.run(t, t.Context(), 0)
-	if got := outcome.Record.Cache; !started || fmt.Sprint(got) != fmt.Sprint(engine.CacheRecord{}) {
-		t.Errorf("setup started: %t, Cache = %+v, want nothing", started, got)
+	if _, err = run.Choose(t.Context(), &c.options); run.ExitCode(err) != 2 || !strings.Contains(err.Error(), "lcok") {
+		t.Errorf("Choose = %v without a cache, want that womm.yml is refused", err)
 	}
 }
 

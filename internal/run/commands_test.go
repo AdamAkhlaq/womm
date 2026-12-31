@@ -380,8 +380,10 @@ func (c *commands) assertSources(t *testing.T, subject *run.Subject) {
 	ended, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	if err = run.LookAtSetup(subject, ended); !errors.Is(err, git.ErrStopped) {
-		t.Errorf("LookAtSetup = %v after a stop", err)
+	run.ForgetFiles(subject)
+
+	if err = run.LookAtFiles(subject, ended); !errors.Is(err, git.ErrStopped) {
+		t.Errorf("LookAtFiles = %v after a stop", err)
 	}
 
 	// Setup would read other bytes, though nothing in the commit says so.

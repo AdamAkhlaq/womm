@@ -60,6 +60,10 @@ func TestSetupFiles(t *testing.T) {
 		}
 
 		got, err := s.setupFiles(tree())
+		if err != nil {
+			err = s.refusedFiles([]error{nil, err})
+		}
+
 		if !slices.Equal(got, want) || (err == nil) != (test.err == "") {
 			t.Errorf("%s: setupFiles = %v, %v, want %v", name, got, err, want)
 		}

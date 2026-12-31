@@ -131,6 +131,13 @@ func TestFingerprinter(t *testing.T) {
 		}},
 		"a stop":         {change: func(*fingerprinter) {}, versions: passed, stopped: true, none: "a b c", want: "womm was stopped"},
 		"no list of git": {change: func(f *fingerprinter) { f.subject.entries, f.subject.Store = nil, &snapshot.Store{} }, versions: passed, none: "a b c", want: snapshot.ErrNotFullHash.Error()},
+		// Choose refuses these two. Nobody else may take them for something to rely on.
+		"files that match nothing": {versions: passed, none: "a b", want: `"a.lokc": this matches no file`, change: func(f *fingerprinter) {
+			f.subject.Config.Checks[1].Files = []string{"a.lock", "a.lokc"}
+		}},
+		"a setup.files that only excludes": {versions: passed, none: "a b c", want: "`setup.files` does not say what setup depends on", change: func(f *fingerprinter) {
+			f.subject.Config.Setup = &config.Setup{Run: "true", Files: []string{"!a.lock"}}
+		}},
 		"a need that is not there": {versions: passed, none: "a", want: "womm made no fingerprint", change: func(f *fingerprinter) {
 			f.subject.Config.Checks[0].Needs = []string{"d"}
 		}},
