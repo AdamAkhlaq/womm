@@ -172,8 +172,14 @@ func (s *Subject) runIn(ctx context.Context, options *TestOptions, outcome *Outc
 		return err
 	}
 
-	input.Begin = s.begin
-	input.Fingerprints = (&fingerprinter{subject: s, made: cache.made, env: input.Env}).ofChecks
+	maker := &fingerprinter{subject: s, made: cache.made, env: input.Env}
+	kept := &notes{save: s.saveSight}
+
+	input.Fingerprints = maker.ofChecks
+	input.Begin = s.noting(ctx, maker, kept)
+
+	// Also after a panic, because it needs the lock.
+	defer func() { outcome.warn(kept.wait()) }()
 
 	if s.caching != nil {
 		cache.env, input.Cache = input.Env, cache

@@ -155,7 +155,6 @@ func TestRows(t *testing.T) {
 		row  Row
 		want string
 	}{
-		{Row{Kind: Setup, State: NotNeeded}, "not needed, because every check was reused | - | -"},
 		{Row{Kind: Setup, State: Failed, ExitCode: 2, Took: second}, "failed, exit 2 | 1s | fresh"},
 		{Row{Kind: Before, State: TimedOut, Took: second}, "timed out | 1s | fresh"},
 		{Row{Kind: Versions, State: NotStarted}, "not started | - | -"},
@@ -210,6 +209,60 @@ func TestHeadline(t *testing.T) {
 	}
 }
 
+func TestSetupThatWasNotNeeded(t *testing.T) {
+	t.Parallel()
+
+	report := passed()
+	report.Rows[0] = Row{Name: "setup", Kind: Setup, State: NotNeeded}
+
+	for i := range report.Rows {
+		report.Rows[i].Reused = report.Rows[i].Kind == Check
+	}
+
+	got := written(t, report)
+	for _, want := range []string{"**womm: 2 checks passed (2 reused) in 9m 32s**\n\nMarked `3f9c2ab` as passed.\n", "\n| `setup` | not needed, because every check was reused | - | - |\n"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("the comment has no %q:\n%s", want, got)
+		}
+	}
+
+	// The sentence would not be true, also if only an advisory check ran.
+	for i := range report.Rows {
+		if report.Rows[i].Kind != Check {
+			continue
+		}
+
+		report.Rows[i].Reused = false
+
+		cleaner, _ := clean.New(clean.Private{})
+		if _, err := Text(report, cleaner); err == nil {
+			t.Errorf("there is no error although %s was not reused", report.Rows[i].Name)
+		}
+
+		report.Rows[i].Reused = true
+	}
+}
+
+func TestNothingToWriteFrom(t *testing.T) {
+	t.Parallel()
+
+	reason, warning := passed(), passed()
+	reason.Mark = Mark{State: Refused, Detail: "a"}
+	warning.Warnings = []string{"a"}
+
+	for _, cleaner := range []*clean.Cleaner{nil, {}} {
+		for _, report := range []*Report{nil, reason, warning} {
+			if text, err := Text(report, cleaner); err == nil || text != "" {
+				t.Errorf("the comment is %q, and there is no error", text)
+			}
+		}
+
+		if _, err := Text(passed(), cleaner); err != nil {
+			t.Errorf("nothing has to be cleaned, but the error is %v", err)
+		}
+	}
+}
+
 // A mistake of the caller must never read as a pass.
 func TestReportContradictsItself(t *testing.T) {
 	t.Parallel()
@@ -252,6 +305,7 @@ func TestReportContradictsItself(t *testing.T) {
 		"an advisory state, not known":     func(r *Report) { r.Rows[4].State = "" },
 		"a short commit":                   func(r *Report) { r.Commit = commit[:7] },
 		"a commit with something after it": func(r *Report) { r.Commit = commit + "\n" },
+		"a commit with something before":   func(r *Report) { r.Commit = "a" + commit },
 		"a commit in capitals":             func(r *Report) { r.Commit = strings.ToUpper(commit) },
 		"a short base":                     func(r *Report) { r.Base, r.Mark.State = &Base{"main", base[:7]}, Behind },
 		"no time":                          func(r *Report) { r.Started = time.Time{} },
@@ -314,6 +368,7 @@ func TestSpan(t *testing.T) {
 		{"a`b|c", "`a'b¦c`"},
 		{"a\u202eb\x00c\u00add", "`abcd`"},
 		{" \u200b ", "`(none)`"},
+		{"a\u1fefb\uff40c\uff5cd", "`a'b'c¦d`"},
 		{"\xff", "`\ufffd`"},
 		{"1234567890", "`1234567890`"},
 		{"12345678901", "`1234567890…`"},
