@@ -1601,3 +1601,35 @@ func TestPointerThatGitLFSCouldReplace(t *testing.T) {
 		t.Errorf("%+v, want exit code 4 and the pointer", got)
 	}
 }
+
+// The program script gives womm a real terminal, which does not know its size.
+func TestRunOnATerminal(t *testing.T) {
+	t.Parallel()
+
+	repo := gittest.New(t)
+	repo.Write("womm.yml", "version: 1\nbase: main\nchecks: [{name: unit, run: 'true'}]\n")
+	repo.Commit("checks")
+
+	file := filepath.Join(t.TempDir(), "stdout")
+
+	drawing := regexp.MustCompile(` {2}unit {3}\w+\r\n\r\x1b\[1A\x1b\[J`)
+
+	// One after the other, because they share a working folder.
+	for _, test := range []struct {
+		command string
+		live    bool
+	}{
+		{"TERM=xterm '" + program + "' --no-mark", true},
+		{"TERM=dumb '" + program + "' --no-mark", false},
+		{"TERM=xterm '" + program + "' --no-mark --json", false},
+		// Standard error is still the terminal, but it is not what the lines would go to.
+		{"TERM=xterm '" + program + "' --no-mark >'" + file + "'; code=$?; cat '" + file + "'; exit $code", false},
+	} {
+		output, err := onATerminal(t, repo, test.command)
+		started, drawn := strings.Contains(output, "  unit started\r\n"), drawing.MatchString(output)
+
+		if err != nil || started == test.live || drawn != test.live || strings.Contains(output, "\x1b") != test.live {
+			t.Errorf("%s: %v, with the output %q", test.command, err, output)
+		}
+	}
+}

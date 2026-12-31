@@ -5,6 +5,7 @@ import (
 	"os"
 
 	"github.com/AdamAkhlaq/womm/internal/storage"
+	"github.com/AdamAkhlaq/womm/internal/terminal"
 )
 
 // Process is what a command of womm knows about the process it runs in. No
@@ -20,6 +21,9 @@ type Process struct {
 	Stderr   io.Writer
 	// Terminal is false only if Stdout is certain not to be a terminal.
 	Terminal bool
+	// TerminalSize returns the size of the terminal that Stdout is at this moment, and
+	// false if it is none. Nil is for no terminal.
+	TerminalSize func() (columns, rows int, isTerminal bool)
 	// Stops is how a run is told to stop.
 	Stops Stops
 }
@@ -27,13 +31,14 @@ type Process struct {
 // System returns the process as it really is.
 func System() *Process {
 	return &Process{
-		Dir:      ".",
-		Environ:  os.Environ(),
-		CacheDir: storage.CacheDir,
-		Stdout:   os.Stdout,
-		Stderr:   os.Stderr,
-		Terminal: maybeTerminal(os.Stdout),
-		Stops:    stopsOnSignals,
+		Dir:          ".",
+		Environ:      os.Environ(),
+		CacheDir:     storage.CacheDir,
+		Stdout:       os.Stdout,
+		Stderr:       os.Stderr,
+		Terminal:     maybeTerminal(os.Stdout),
+		TerminalSize: func() (columns, rows int, isTerminal bool) { return terminal.Size(os.Stdout) },
+		Stops:        stopsOnSignals,
 	}
 }
 

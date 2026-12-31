@@ -39,20 +39,22 @@ func open(t *testing.T) *os.File {
 	return terminal
 }
 
-func TestWidth(t *testing.T) {
+func TestSize(t *testing.T) {
 	t.Parallel()
 
 	terminal := open(t)
 
-	for _, test := range []struct{ columns, want int }{{132, 132}, {40, 40}, {1, 1}, {65535, 65535}, {0, 80}} {
+	for _, test := range []struct{ rows, columns, wantRows, wantColumns int }{
+		{50, 132, 50, 132}, {1, 40, 1, 40}, {65535, 1, 65535, 1}, {2, 65535, 2, 65535}, {0, 40, 24, 40}, {50, 0, 50, 80}, {0, 0, 24, 80},
+	} {
 		// As the kernel has it: the rows first.
-		wanted := [4]uint16{24, uint16(test.columns)}                                          //nolint:gosec // They all fit.
+		wanted := [4]uint16{uint16(test.rows), uint16(test.columns)}                           //nolint:gosec // They all fit.
 		if err := control(terminal, syscall.TIOCSWINSZ, unsafe.Pointer(&wanted)); err != nil { //nolint:gosec // The kernel fills or reads exactly this.
 			t.Fatal(err)
 		}
 
-		if columns, is := Width(terminal); columns != test.want || !is {
-			t.Errorf("with %d columns, Width = %d, %t, want %d", test.columns, columns, is, test.want)
+		if columns, rows, is := Size(terminal); columns != test.wantColumns || rows != test.wantRows || !is {
+			t.Errorf("with %d columns and %d rows, Size = %d, %d, %t", test.columns, test.rows, columns, rows, is)
 		}
 	}
 
@@ -63,8 +65,8 @@ func TestWidth(t *testing.T) {
 	}
 	defer writes.Close() //nolint:errcheck // Nothing was written.
 
-	if columns, is := Width(writes); columns != 80 || !is {
-		t.Errorf("for writing alone, Width = %d, %t", columns, is)
+	if columns, rows, is := Size(writes); columns != 80 || rows != 24 || !is {
+		t.Errorf("for writing alone, Size = %d, %d, %t", columns, rows, is)
 	}
 
 	if err := terminal.Close(); err != nil {
@@ -77,8 +79,8 @@ func TestWidth(t *testing.T) {
 func assertNone(t *testing.T, name string, file *os.File) {
 	t.Helper()
 
-	if columns, is := Width(file); columns != 0 || is {
-		t.Errorf("%s: Width = %d, %t, want no terminal", name, columns, is)
+	if columns, rows, is := Size(file); columns != 0 || rows != 0 || is {
+		t.Errorf("%s: Size = %d, %d, %t, want no terminal", name, columns, rows, is)
 	}
 }
 

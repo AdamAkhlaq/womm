@@ -46,17 +46,41 @@ func (s *summary) header() {
 	s.print("womm  %s\n\n", name)
 }
 
-// progress prints a line when a command starts and one when it is over.
+// follow shows how the commands go on, until the channel is closed.
+func (s *summary) follow(progress <-chan engine.Result, ticks <-chan time.Time) {
+	defer s.screen.end()
+
+	for {
+		select {
+		case result, more := <-progress:
+			if !more {
+				return
+			}
+
+			s.progress(&result)
+		case <-ticks:
+			s.screen.tick()
+		}
+	}
+}
+
+// progress prints a line when a command is over. When one starts it draws a live line, or
+// prints a line too if there are none.
 func (s *summary) progress(result *engine.Result) {
-	var what string
+	name := label(result.Command)
+
+	var (
+		what  string
+		going *live
+	)
 
 	switch result.State {
 	case engine.Running:
-		what = " started"
+		what, going = " started", &live{began: result.Started}
 	case engine.Restoring:
-		what = " is being restored from an earlier run"
+		what, going = " is being restored from an earlier run", &live{what: ", being restored from an earlier run"}
 	case engine.Saving:
-		what = " is being saved for later runs"
+		what, going = " is being saved for later runs", &live{what: ", being saved for later runs"}
 	case engine.SetupRestored:
 		what = " reused"
 	default:
@@ -76,7 +100,17 @@ func (s *summary) progress(result *engine.Result) {
 		return
 	}
 
-	s.print("  %s%s\n", label(result.Command), what)
+	line := fmt.Sprintf("  %s%s\n", name, what)
+
+	if going != nil {
+		going.name, going.line = name, line
+		if s.screen.begin(*going) {
+			return
+		}
+	}
+
+	s.screen.finish(name)
+	s.print("%s", line)
 }
 
 // commands prints a line for every command, in the order of the config, and then
