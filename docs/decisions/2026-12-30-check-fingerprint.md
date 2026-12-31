@@ -82,4 +82,4 @@ Added on 30 December 2026. The config asks for `setup.files` only where there is
 - **To make no fingerprint** would be as safe, but such a project could never keep a pass.
 - **Nothing changes for the setup cache,** which has to have `setup.files`. A project without a `setup` has none, as before.
 
-**A list that only excludes, such as `['!a']`, stays a mistake.** The config accepts it when there is no `setup.cache`. It selects nothing, so no check of the project has a fingerprint, and no pass can be saved or used. It does not mean every file but `a`, because the config refuses the same list for a check and asks for `"**"` in front. That the config refuses it here too is for a pull request of its own.
+**A list that only excludes, such as `['!a']`, is a mistake,** also without a `setup.cache`. The config refuses it as it does for a check, and says to put `"**"` in front. To take it for every file but `a` would mean another thing than the same list in a check. An empty list is still accepted without a cache, and counts like none at all, which is every file.

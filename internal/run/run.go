@@ -143,7 +143,7 @@ func (s *Subject) choose(ctx context.Context, options *Options, fetch fetcher) e
 	}
 
 	if err = s.confirmOnly(); err == nil {
-		err = s.lookAtSetup(ctx)
+		err = s.lookAtFiles(ctx)
 	}
 
 	if err == nil {

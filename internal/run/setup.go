@@ -1,7 +1,9 @@
 package run
 
 import (
+	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"runtime"
 	"slices"
@@ -13,6 +15,7 @@ import (
 	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/pattern"
 	"github.com/AdamAkhlaq/womm/internal/runenv"
+	"github.com/AdamAkhlaq/womm/internal/snapshot"
 )
 
 // copiedFile is what womm keeps of a copy file, whose content is usually a secret.
@@ -36,12 +39,75 @@ func hashed(files []copyfiles.File) []copiedFile {
 	return copied
 }
 
+// lookAtFiles refuses every list of files that does not fit the snapshot, so that no
+// command has run by then. Whatever --only names, it looks at every check, so that the
+// same files are never good for one run and refused in the next.
+func (s *Subject) lookAtFiles(ctx context.Context) error {
+	entries, err := s.tree(ctx)
+	if err != nil {
+		return err
+	}
+
+	var (
+		setup  fingerprint.Files
+		faults []error
+	)
+
+	cached := s.Config.Setup != nil && len(s.Config.Setup.Cache) > 0
+
+	if cached || s.Config.Setup != nil && len(s.Config.Setup.Files) > 0 {
+		setup, err = s.setupFiles(entries)
+		faults = append(faults, err)
+	}
+
+	for i := range s.Config.Checks {
+		if s.Config.Checks[i].Files != nil {
+			_, err = s.checkFiles(entries, &s.Config.Checks[i])
+			faults = append(faults, err)
+		}
+	}
+
+	if err := s.refusedFiles(faults); err != nil || !cached {
+		return err
+	}
+
+	s.caching = &caching{files: setup, tracked: pathsOf(entries)}
+
+	return nil
+}
+
+// refusedFiles returns one error for all the lists. Only a *pattern.SelectError is a
+// mistake in womm.yml.
+func (s *Subject) refusedFiles(faults []error) error {
+	for _, err := range faults {
+		if _, mistake := errors.AsType[*pattern.SelectError](err); err != nil && !mistake {
+			return err
+		}
+	}
+
+	err := errors.Join(faults...)
+	if err == nil {
+		return nil
+	}
+
+	if s.Snapshot.Kind != snapshot.WorkInProgress {
+		err = fmt.Errorf("%w\nOnly committed files count, so commit a file that you have just added", err)
+	}
+
+	return s.refused(err)
+}
+
 // setupFiles returns the files that setup.files selects from all those of the
 // snapshot, in their order. If an entry selects none, that is a mistake in womm.yml, and
-// the error is a *ConfigError. So is an empty list, which config refuses when there is a
-// cache.
+// the error holds a *pattern.SelectError. So does that for an empty list, which config
+// refuses if there is a cache.
 func (s *Subject) setupFiles(all []git.TreeEntry) (fingerprint.Files, error) {
 	return s.selectFiles(all, s.Config.Setup.Files, "`setup.files`", "setup")
+}
+
+// checkFiles does so for the files of a check that lists some.
+func (s *Subject) checkFiles(all []git.TreeEntry, check *config.Check) (fingerprint.Files, error) {
+	return s.selectFiles(all, check.Files, fmt.Sprintf("`files` of the check %q", check.Name), "it")
 }
 
 // selectFiles does so for any list of patterns. The setting and who depends on the files
@@ -54,7 +120,7 @@ func (s *Subject) selectFiles(all []git.TreeEntry, patterns []string, setting, w
 
 	selected, err := list.Select(pathsOf(all), pattern.Options{OnlyByName: configFile})
 	if err != nil {
-		return nil, s.refused(fmt.Errorf("%s does not say what %s depends on:\n%w", setting, who, err))
+		return nil, fmt.Errorf("%s does not say what %s depends on:\n%w", setting, who, err)
 	}
 
 	files := make(fingerprint.Files, 0, len(selected))
