@@ -477,6 +477,13 @@ func keptAndPanics(t *testing.T, c *commands) {
 
 	c.assertPortsFree(t, subject)
 	assertCopy(t, subject.Storage, false)
+
+	// Nobody knows what a panic left running.
+	if err := subject.Release(); err != nil {
+		t.Error(err)
+	}
+
+	c.assertRunFiles(t, 1)
 }
 
 // assertKept returns the path of the copy.
