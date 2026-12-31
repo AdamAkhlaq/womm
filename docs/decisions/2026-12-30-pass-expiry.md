@@ -2,7 +2,7 @@
 
 30 December 2026
 
-These choices add to sections 7 and 8 of the [build plan](../plan.md) and to the note on the [pass store](2026-12-30-pass-store.md). None of them changes a decision in the plan. They describe what `internal/passes` has for the end of a run and for `womm clean`: `RemoveExpired`, `RemoveUnused`, `Usage` and `Close`. Nothing calls them yet.
+These choices add to sections 7 and 8 of the [build plan](../plan.md) and to the note on the [pass store](2026-12-30-pass-store.md). None of them changes a decision in the plan. They describe what `internal/passes` has for the end of a run and for `womm clean`: `RemoveExpired`, `RemoveUnused`, `Usage` and `Close`. A run calls the first and the last. Nothing calls the other two yet.
 
 ## What removing can and cannot do
 
@@ -28,6 +28,7 @@ One thing had to change for this. A folder can be removed with its old pass stil
 - **It first looks at when something changed last in the folder of a fingerprint.** That is never before the start of the run that saved the pass, so if the folder is younger than the limit it is left alone without being opened. That makes it cheap. A pass can stay a little longer than it has to, which does no harm.
 - **A clock that was set back:** a pass or a folder from the future stays, because the clock may be wrong now and right later. `Find` does not use such a pass until then. If the clock is never that late again, only `womm clean` removes it. A clock that is far ahead makes every pass look too old, and then they go.
 - **A record that cannot be used** goes too, but only once its folder is as old as the limit. It may be from another version of womm that runs in turn with this one. If it went at once, the two would remove each other's passes in every run. A damaged one does no harm in the meantime, because `Find` refuses it, and `Begin` deletes it.
+- **After about a second it stops,** and the next run does the rest. That is no error and there is no warning. A project that nobody tested for a while can have thousands of old passes, and until they were gone the run would hold the lock on its folder and show nothing. The second is counted from the first folder, so a disk that is slow to list them does not use it up. It does not matter which passes go first, because one that is too old is never used. This was added on 31 December 2026. `RemoveUnused` has no such limit, because `womm clean` is asked to remove everything.
 - **A failed result** of an advisory check expires like a pass.
 - **What killed runs left** goes in the same way, with the folder. So the folders of old fingerprints no longer pile up.
 
@@ -45,7 +46,7 @@ Only this is ever removed: in a real folder whose name is a fingerprint, a file 
 
 ## What it costs
 
-On the Linux machine where this was written, with 10,000 fingerprints: 0.04 seconds for `RemoveExpired` when nothing is old, 2.3 seconds when all 10,000 go at once, and 0.25 seconds for `Usage`. An open file is needed for each check that is running, reused or saved, until `Close`.
+On the Linux machine where this was written, with 10,000 fingerprints: 0.04 seconds for `RemoveExpired` when nothing is old, several seconds when all 10,000 go at once and nothing stops it, and 0.25 seconds for `Usage`. With the limit of a second, a run removed about 4,000 to 5,000 there, so 10,000 were gone after two runs. With 100,000 old ones a run took 1.05 seconds instead of 32, and it would take some 25 runs. An open file is needed for each check that is running, reused or saved, until `Close`.
 
 ## What the callers owe
 

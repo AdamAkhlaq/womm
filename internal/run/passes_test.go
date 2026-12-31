@@ -3,9 +3,12 @@ package run_test
 import (
 	"context"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/AdamAkhlaq/womm/internal/fingerprint"
 	"github.com/AdamAkhlaq/womm/internal/passes"
 	"github.com/AdamAkhlaq/womm/internal/run"
 )
@@ -95,4 +98,58 @@ func TestRemoveExpired(t *testing.T) {
 
 	// Without the lock it leaves alone what is no longer held.
 	remove(t.Context(), 1)
+}
+
+// The longest limit is that of a check, and longer than the one that holds without any.
+func TestRemoveExpiredGoesByAge(t *testing.T) {
+	t.Parallel()
+
+	c := newCached(t)
+	c.repo.Write("womm.yml", strings.Replace(cachedConfig, "{name: unit,", "{name: unit, max_age: 48h,", 1))
+	c.repo.Commit("a limit")
+
+	subject := c.choose(t)
+	c.test(t, t.Context(), subject, &run.TestOptions{}, 0)
+
+	folder := ask(t, subject.Storage.PassesDir)
+	stays := map[string]bool{}
+
+	// An hour is more than this test can take.
+	for char, age := range map[string]time.Duration{"1": 47 * time.Hour, "2": 49 * time.Hour} {
+		of, err := fingerprint.Parse(strings.Repeat(char, 64))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		store, started := passes.New(folder), time.Now().Add(-age)
+
+		attempt, err := store.Begin(of)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		made := fingerprint.Check{Fingerprint: of, Definition: of, Files: of, Setup: of, Versions: of, Machine: of, Environment: of, Copied: of}
+		if saved, saveErr := attempt.Save(&passes.Record{Name: "unit", Check: made, Passed: true, Tree: subject.Snapshot.Tree, Commit: subject.Snapshot.Commit, Started: started, Womm: development}); !saved || saveErr != nil {
+			t.Fatalf("Save = %t, %v", saved, saveErr)
+		}
+
+		store.Close()
+
+		path := filepath.Join(folder, of.String())
+		if err = os.Chtimes(path, started, started); err != nil {
+			t.Fatal(err)
+		}
+
+		stays[path] = age < 48*time.Hour
+	}
+
+	if err := subject.RemoveExpired(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	for path, want := range stays {
+		if _, err := os.Lstat(path); (err == nil) != want {
+			t.Errorf("%q is there: %t, want %t", path, err == nil, want)
+		}
+	}
 }
