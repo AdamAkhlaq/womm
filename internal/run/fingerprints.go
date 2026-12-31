@@ -64,6 +64,11 @@ func (f *fingerprinter) common(ctx context.Context, versions []engine.Result) (*
 		return nil, err
 	}
 
+	err = f.nothingElse(ctx)
+	if err != nil {
+		return nil, err
+	}
+
 	common, err := commonInput(f.subject.Config, versions, f.env, f.made.copied)
 	if err != nil {
 		return nil, err
@@ -72,6 +77,21 @@ func (f *fingerprinter) common(ctx context.Context, versions []engine.Result) (*
 	common.Setup, err = f.setup(versions)
 
 	return common, err
+}
+
+// nothingElse refuses a clean copy in which a versions command left something. A command
+// can read it, and it is in no fingerprint. It makes no difference whether git ignores it.
+func (f *fingerprinter) nothingElse(ctx context.Context) error {
+	found, err := f.made.foreign(ctx, pathsOf(f.entries))
+	if err != nil {
+		return fmt.Errorf("womm could not find out whether anything else was in the clean copy before setup ran (%w). Let no `versions` command leave anything there", err)
+	}
+
+	if found != "" {
+		return fmt.Errorf("something had made %q in the clean copy before setup ran, and no fingerprint covers that. Let no `versions` command leave anything there: it can write outside the project, or remove the file again", found)
+	}
+
+	return nil
 }
 
 func (f *fingerprinter) setup(versions []engine.Result) (fingerprint.CheckSetup, error) {

@@ -58,6 +58,7 @@ func TestFingerprintsAreAskedOnce(t *testing.T) {
 	for name, test := range map[string]struct {
 		only    []string
 		version string
+		touched Touched
 		answer  func(checks []string) map[string]CheckFingerprint
 		// asked has the names of the checks, and calls what ran until setup.
 		asked, calls string
@@ -65,10 +66,11 @@ func TestFingerprintsAreAskedOnce(t *testing.T) {
 		// want is why a has none, or nil if it has one.
 		want error
 	}{
-		"all":              {asked: "a b c", calls: "versions-1 fingerprints restore", verdict: RunPassed},
-		"only some":        {only: []string{"b"}, asked: "a b", calls: "versions-1 fingerprints restore", verdict: SelectedPassed},
+		"all":              {asked: "a b c", calls: "versions-1 untouched fingerprints restore", verdict: RunPassed},
+		"only some":        {only: []string{"b"}, asked: "a b", calls: "versions-1 untouched fingerprints restore", verdict: SelectedPassed},
 		"after a failure":  {version: "exit 1", calls: "versions-1", verdict: CouldNotRun, want: errNoFingerprint},
-		"nothing answered": {answer: func([]string) map[string]CheckFingerprint { return nil }, asked: "a b c", calls: "versions-1 fingerprints restore", verdict: RunPassed, want: errNoFingerprint},
+		"after a change":   {touched: Touched{CopyFile: ".env"}, calls: "versions-1 untouched", verdict: CouldNotRun, want: errNoFingerprint},
+		"nothing answered": {answer: func([]string) map[string]CheckFingerprint { return nil }, asked: "a b c", calls: "versions-1 untouched fingerprints restore", verdict: RunPassed, want: errNoFingerprint},
 	} {
 		f, _, calls := withCache(t, "true")
 		f.Config.Checks = []config.Check{check("a", "true"), check("b", "true", "a"), check("c", "true")}
@@ -76,6 +78,12 @@ func TestFingerprintsAreAskedOnce(t *testing.T) {
 
 		if test.version != "" {
 			f.Config.Versions = []string{test.version}
+		}
+
+		f.Untouched = func(context.Context) (Touched, error) {
+			*calls = append(*calls, "untouched")
+
+			return test.touched, nil
 		}
 
 		asked := ""

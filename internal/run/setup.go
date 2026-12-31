@@ -52,12 +52,7 @@ func (s *Subject) selectFiles(all []git.TreeEntry, patterns []string, setting, w
 		return nil, fmt.Errorf("womm accepted a malformed %s. This is a fault in womm, so please report it at https://github.com/AdamAkhlaq/womm/issues: %w", setting, err)
 	}
 
-	paths := make([]string, len(all))
-	for i, entry := range all {
-		paths[i] = entry.Path
-	}
-
-	selected, err := list.Select(paths, pattern.Options{OnlyByName: configFile})
+	selected, err := list.Select(pathsOf(all), pattern.Options{OnlyByName: configFile})
 	if err != nil {
 		return nil, s.refused(fmt.Errorf("%s does not say what %s depends on:\n%w", setting, who, err))
 	}
@@ -71,7 +66,20 @@ func (s *Subject) selectFiles(all []git.TreeEntry, patterns []string, setting, w
 		}
 	}
 
+	if len(files) != len(selected) {
+		return nil, fmt.Errorf("womm found %d of the %d files that %s selects. This is a fault in womm, so please report it at https://github.com/AdamAkhlaq/womm/issues", len(files), len(selected), setting)
+	}
+
 	return files, nil
+}
+
+func pathsOf(entries []git.TreeEntry) []string {
+	paths := make([]string, len(entries))
+	for i, entry := range entries {
+		paths[i] = entry.Path
+	}
+
+	return paths
 }
 
 // withContent returns the files with the kind of each in the clean copy and the hash of

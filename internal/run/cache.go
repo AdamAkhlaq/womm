@@ -42,11 +42,7 @@ func (s *Subject) lookAtSetup(ctx context.Context) error {
 
 	s.entries = entries
 
-	found := &caching{tracked: make([]string, len(entries))}
-	for i, entry := range entries {
-		found.tracked[i] = entry.Path
-	}
-
+	found := &caching{tracked: pathsOf(entries)}
 	if found.files, err = s.setupFiles(entries); err == nil {
 		s.caching = found
 	}

@@ -2,6 +2,7 @@ package run_test
 
 import (
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
@@ -351,5 +352,85 @@ func TestChecksWithoutFingerprints(t *testing.T) {
 				t.Errorf("%s: %s has none because %v, want %q", name, check, err, text)
 			}
 		}
+	}
+}
+
+// With a setup, its fingerprint covers all of these for the checks too.
+func TestFingerprintsWithoutASetup(t *testing.T) {
+	t.Parallel()
+
+	p := newPrinted(t, printedRepo(t))
+	p.edit(t, "setup:\n  run: \"true\"\n  files: [lock]\n", "")
+	p.repo.Commit("no setup")
+
+	before := p.mustPrint(t)
+
+	for _, change := range []struct {
+		name string
+		make func() error
+	}{
+		{"a copy file", func() error { p.repo.Write("a.env", "two\n"); return nil }},
+		{"env.inherit", func() error { p.region = "us"; return nil }},
+		{"env.set", func() error { p.edit(t, "MODE: fast", "MODE: slow"); p.repo.Commit("env.set"); return nil }},
+		{"a versions output", func() error { return os.WriteFile(filepath.Join(p.seen, "version"), []byte("2"), 0o600) }},
+	} {
+		if err := change.make(); err != nil {
+			t.Fatal(err)
+		}
+
+		after := p.mustPrint(t)
+		if got := changed(before, after); got != everyCheck {
+			t.Errorf("%s: %q have other fingerprints, want all", change.name, got)
+		}
+
+		before = after
+	}
+}
+
+// The check goes by a file that no fingerprint covers.
+func TestVersionsCommandThatLeavesAFile(t *testing.T) {
+	t.Parallel()
+
+	for name, test := range map[string]struct {
+		versions, left string
+	}{
+		"a file":             {`cp "$SEEN/version" tool.cfg; echo v1`, `"tool.cfg"`},
+		"a file git ignores": {`cp "$SEEN/version" ignored; echo v1`, `"ignored"`},
+		"nothing":            {`cp "$SEEN/version" tool.cfg; rm tool.cfg; echo v1`, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			file := strings.Trim(test.left, `"`)
+
+			p := newPrinted(t, printedRepo(t))
+			p.repo.Write(".gitignore", "a.env\nignored\n")
+			p.repo.Write("womm.yml", "version: 1\nenv: {inherit: [SEEN]}\nversions: ['"+test.versions+"']\n"+
+				"checks: [{name: a, files: [src], run: 'test ! -e \""+file+"\" || grep -q 1 \""+file+"\"'}]\n")
+			p.repo.Commit(name)
+			p.options.Environ = append(p.repo.Environ(), "SEEN="+p.seen)
+
+			for content, code := range map[string]int{"1": 0, "2": 1} {
+				if test.left == "" {
+					code = 0
+				}
+
+				if err := os.WriteFile(filepath.Join(p.seen, "version"), []byte(content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				subject := p.choose(t)
+				outcome := p.test(t, t.Context(), subject, &run.TestOptions{}, code)
+
+				if err := subject.Release(); err != nil {
+					t.Error(err)
+				}
+
+				each := outcome.Record.Fingerprints["a"]
+				if _, err := each.Get(); (err == nil) != (test.left == "") || !strings.Contains(fmt.Sprint(err), test.left) {
+					t.Errorf("with %s: the fingerprint has the error %v, want one with %q", content, err, test.left)
+				}
+			}
+		})
 	}
 }

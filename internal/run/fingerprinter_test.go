@@ -2,17 +2,23 @@ package run
 
 import (
 	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/AdamAkhlaq/womm/internal/base"
+	"github.com/AdamAkhlaq/womm/internal/cleancopy"
 	"github.com/AdamAkhlaq/womm/internal/config"
 	"github.com/AdamAkhlaq/womm/internal/engine"
 	"github.com/AdamAkhlaq/womm/internal/fingerprint"
 	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/runenv"
 	"github.com/AdamAkhlaq/womm/internal/snapshot"
+	"github.com/AdamAkhlaq/womm/internal/storage"
 )
 
 // someFingerprinter has two checks. The first needs the second, which alone depends on
@@ -33,9 +39,51 @@ func someFingerprinter(t *testing.T) *fingerprinter {
 
 	entries := slices.DeleteFunc(tree(), func(entry git.TreeEntry) bool { return entry.Type == git.TypeCommit || entry.Mode == "120000" })
 
+	project := t.TempDir()
+	if err = os.Mkdir(filepath.Join(project, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	place, err := storage.Open(t.TempDir(), &git.Repository{Root: project, CommonDir: filepath.Join(project, ".git")})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	folder, err := cleancopy.Claim(t.Context(), place)
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	return &fingerprinter{env: env, subject: &Subject{Config: settings, Decision: &base.Decision{}, entries: entries}, made: &prepared{
+		folder:  folder,
 		written: func(string) (string, string, bool) { return "file", strings.Repeat("1", 40), true },
 	}}
+}
+
+// leave makes a file in the clean copy.
+func (f *fingerprinter) leave(t *testing.T, name string) {
+	t.Helper()
+
+	path := filepath.Join(f.made.folder.Path(), name)
+	if err := errors.Join(os.MkdirAll(filepath.Dir(path), 0o700), os.WriteFile(path, nil, 0o600)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Two runs cannot show this, because a mistake would be in both.
+func TestDefinitionOfACheck(t *testing.T) {
+	t.Parallel()
+
+	f := someFingerprinter(t)
+	f.subject.Config.Before, f.subject.Config.After, f.subject.Config.Ports = []string{"before"}, []string{"after"}, []string{"web"}
+	f.subject.Snapshot.Commit = "commit"
+
+	check := &config.Check{Name: "a", Run: "run", Dir: "dir", Timeout: 3, UsesGit: true, Needs: []string{"b"}, Advisory: true}
+	want := fingerprint.CheckDefinition{Run: "run", Dir: "dir", Timeout: 3, UsesGit: true, Commit: "commit", Before: []string{"before"}, After: []string{"after"}, Ports: []string{"web"}}
+
+	if got := f.definition(check); !reflect.DeepEqual(got, want) {
+		t.Errorf("definition = %+v, want %+v", got, want)
+	}
 }
 
 // Each fault costs the fingerprints that it concerns, and no others.
@@ -67,7 +115,20 @@ func TestFingerprinter(t *testing.T) {
 			f.subject.Config.Setup = &config.Setup{Run: "true", Files: []string{"womm.yml"}}
 			f.made.written = func(path string) (string, string, bool) { return "file", strings.Repeat("1", 40), path != configFile }
 		}},
-		"no output":      {change: func(*fingerprinter) {}, none: "a b c", want: "womm has the output of 0"},
+		"no output": {change: func(*fingerprinter) {}, none: "a b c", want: "womm has the output of 0"},
+		"something else in the copy": {versions: passed, none: "a b c", want: `something had made "bin/new" in the clean copy`, change: func(f *fingerprinter) {
+			f.leave(t, "bin/new")
+		}},
+		"its own files": {versions: passed, change: func(f *fingerprinter) {
+			f.leave(t, "bin/install")
+			f.leave(t, "a.env")
+			f.made.copied = []copiedFile{{Path: "a.env", Content: fingerprint.ContentOf(nil)}}
+		}},
+		"no way to tell": {versions: passed, none: "a b c", want: "womm could not find out whether anything else was", change: func(f *fingerprinter) {
+			if err := os.RemoveAll(f.made.folder.Path()); err != nil {
+				t.Fatal(err)
+			}
+		}},
 		"a stop":         {change: func(*fingerprinter) {}, versions: passed, stopped: true, none: "a b c", want: "womm was stopped"},
 		"no list of git": {change: func(f *fingerprinter) { f.subject.entries, f.subject.Store = nil, &snapshot.Store{} }, versions: passed, none: "a b c", want: snapshot.ErrNotFullHash.Error()},
 		"a need that is not there": {versions: passed, none: "a", want: "womm made no fingerprint", change: func(f *fingerprinter) {
