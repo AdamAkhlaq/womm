@@ -2,7 +2,7 @@
 
 30 December 2026
 
-These choices add to section 8 of the [build plan](../plan.md) and follow the note on the [setup fingerprint](2026-12-29-setup-fingerprint.md). None of them changes a decision in the plan. They describe `OfCheck` in `internal/fingerprint`, which makes the hash by which the pass of a check will be found. Nothing calls it yet.
+These choices add to section 8 of the [build plan](../plan.md) and follow the note on the [setup fingerprint](2026-12-29-setup-fingerprint.md). None of them changes a decision in the plan. They describe `OfCheck` in `internal/fingerprint`, which makes the hash by which the pass of a check will be found. How a run gathers the input is in the note on [what a run tests](2026-12-29-what-a-run-tests.md#the-fingerprints-of-the-checks).
 
 Every doubt is settled by the first principle, never a false pass. Two checks that could end differently must not share a fingerprint. One that changes too often only costs one more run.
 
@@ -64,9 +64,6 @@ It stays 2. The rule is to raise it when the same input gives other bytes, or wh
 - **The store keys a pass by the fingerprint alone.** Two checks with one fingerprint are the same check under two names, because everything that their commands see and that counts is equal. So one may use the pass of the other, and a check that is about to run deletes the pass of its fingerprint, whatever name saved it, as section 8 of the plan says. With the name in the key there would be a false pass: `a` passes, is renamed to `b`, runs and fails, and only the pass of `b` is deleted. Renamed back to `a`, it would find its old pass.
 - **A record must say whether the check passed.** The plan records the result of an advisory check whatever its exit code, and `advisory` is not in the fingerprint. So once a check is no longer advisory, or when a blocking check is equal to an advisory one in everything that counts, the store finds the failed result under the right fingerprint. It must never count as a pass.
 - **A reader refuses a record in which any of the eight fingerprints is zero,** and reads each record into a new variable. The setup note says why.
-- **The caller makes the checks in the order of their needs,** since each needs the fingerprints of the others.
-- **The files of a check** are gathered like those of a setup. For a check without `files` they are all those of the snapshot but `womm.yml`, and `Select` is not called.
-- **The commit** is the one that the commands get as `WOMM_COMMIT`.
 
 ## Still open
 
@@ -76,4 +73,13 @@ These change what a tick means and are for the maintainer to decide. Each is a w
 - **A shallow clone.** The commit of a check with `uses_git` does not fix how much of the history the clean copy shows. In a clone made with `--depth 1`, `git rev-list --count HEAD` gave 1, and after `git fetch --unshallow` it gave 3 at the same commit. A pass of a check that looks at the history is still used after that.
 - **Settings of tools below `HOME`,** such as `~/.npmrc`. The commands get the real `HOME`, and nothing below it counts.
 
-One question is left to the pull request that gathers the input. A project can have `setup.files: ['!a']` without a `setup.cache`. It selects nothing, so there is no setup fingerprint, and then no check has one either. `NoSetup` would be wrong for it. Without a fingerprint no pass can be saved or used, which is safe, but it has to be said to the user.
+## A setup without `setup.files`
+
+Added on 30 December 2026. The config asks for `setup.files` only where there is a `setup.cache`. **Where it is missing, setup counts as if it were `["**"]`,** which is every file but `womm.yml`. This is a reading of the plan, whose trade-off about both lists says "The default (all files) is safe".
+
+- **Without it there could be a false pass.** Say setup runs `npm ci` and a check lists only `src`. After a change of `package-lock.json` alone, neither would have another fingerprint, and the check would not run with the new packages.
+- **The price:** any change of any file runs every check of such a project again, also a check that lists its own `files`, until the project lists `setup.files`. `womm init` should advise that.
+- **To make no fingerprint** would be as safe, but such a project could never keep a pass.
+- **Nothing changes for the setup cache,** which has to have `setup.files`. A project without a `setup` has none, as before.
+
+**A list that only excludes, such as `['!a']`, stays a mistake.** The config accepts it when there is no `setup.cache`. It selects nothing, so no check of the project has a fingerprint, and no pass can be saved or used. It does not mean every file but `a`, because the config refuses the same list for a check and asks for `"**"` in front. That the config refuses it here too is for a pull request of its own.

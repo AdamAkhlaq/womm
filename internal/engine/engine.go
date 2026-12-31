@@ -59,6 +59,12 @@ type Input struct {
 	// or cannot find out, nothing else runs, and Err is an ErrTouched. If it is nil,
 	// nobody asks.
 	Untouched func(ctx context.Context) (Touched, error)
+	// Fingerprints makes the fingerprint of each check that is to run, or says why there
+	// is none, by the name of the check. It gets these checks and the results of the
+	// versions commands, and is called once, after Untouched and before setup. It must
+	// return soon after its context ends. Nothing that it returns stops the run. If it
+	// is nil, no check has a fingerprint.
+	Fingerprints func(ctx context.Context, checks []config.Check, versions []Result) map[string]CheckFingerprint
 	// Cache, if set, is asked for what an earlier setup made, and to keep what this
 	// one makes. The files are then verified once more, straight after either. It
 	// does nothing if the config has no setup.
@@ -86,7 +92,8 @@ type Input struct {
 //
 // When ctx ends, the running commands are stopped, and after still runs if before
 // had begun. The caller must look at ctx again before it acts on the record. Every
-// field of in but Untouched, Cache, Progress and StopNow must be set, or Run can panic.
+// field of in but Untouched, Fingerprints, Cache, Progress and StopNow must be set, or
+// Run can panic.
 // A Verify that panics or is nil is an error in the Record, and so is an Untouched or
 // a Cache that panics.
 func Run(ctx context.Context, in Input) *Record { //nolint:gocritic // a copy cannot change during the run
@@ -190,6 +197,8 @@ func (r *run) prepare(ctx context.Context) bool {
 	if !r.untouched(ctx) {
 		return false
 	}
+
+	r.fingerprints(ctx)
 
 	if r.Config.Setup == nil {
 		return true

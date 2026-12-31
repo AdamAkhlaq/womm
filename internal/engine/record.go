@@ -106,6 +106,9 @@ type Record struct {
 	// Touched is what the versions commands changed. If it holds anything, Err is an
 	// ErrTouched that says the same.
 	Touched Touched
+	// Fingerprints has what Input.Fingerprints returned, by the name of the check. It is
+	// nil if nobody was asked, such as when a versions command did not pass.
+	Fingerprints map[string]CheckFingerprint
 	// Err means that womm itself failed during the checks, or while it verified the
 	// files after setup, so that it cannot say that they pass. An ErrTouched means that
 	// nothing ran after the versions commands.

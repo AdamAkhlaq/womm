@@ -155,6 +155,8 @@ func (s *Subject) runIn(ctx context.Context, options *TestOptions, outcome *Outc
 		return err
 	}
 
+	input.Fingerprints = (&fingerprinter{subject: s, made: cache.made, env: input.Env}).ofChecks
+
 	if s.caching != nil {
 		cache.env, input.Cache = input.Env, cache
 	}
