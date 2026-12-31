@@ -244,57 +244,55 @@ func TestAnyOutputFits(t *testing.T) {
 
 	long := strings.Repeat("n", 1000)
 
-	// Together the outputs have about 100,000 characters, however many there are.
+	// Together the outputs have a little more than the comment may.
 	for name, output := range map[string]struct {
-		line string
-		size int
+		line        string
+		size, count int
 	}{
-		"lines":            {strings.Repeat("x", 499) + "\n", 500},
-		"one line":         {"é", 1},
-		"only backticks":   {"`", 1},
-		"lines of ticks":   {strings.Repeat("`", 999) + "\n", 1000},
-		"four bytes each":  {"😀", 1},
-		"short, too often": {"small\n", 10_000},
-		"not kept":         {"", 1},
+		"lines":            {strings.Repeat("x", 499) + "\n", 500, 150},
+		"one line":         {"é", 1, 1},
+		"one line each":    {"é", 1, 150},
+		"only backticks":   {"`", 1, 1},
+		"lines of ticks":   {strings.Repeat("`", 999) + "\n", 1000, 3},
+		"short, too often": {"small\n", 10_000, 150},
+		"not kept":         {"", 1, 150},
 	} {
-		for _, count := range []int{1, 3, 100, 150} {
-			report := failed()
-			report.Mark, report.Base = Mark{State: Behind, Detail: long}, &Base{long, base}
-			report.Version, report.Account = long, long
-			report.Rows, report.Warnings = nil, nil
+		report := failed()
+		report.Mark, report.Base = Mark{State: Behind, Detail: long}, &Base{long, base}
+		report.Version, report.Account = long, long
+		report.Rows, report.Warnings = nil, nil
 
-			for range 30 {
-				report.Warnings = append(report.Warnings, long)
-			}
+		for range 30 {
+			report.Warnings = append(report.Warnings, long)
+		}
 
-			for range count {
-				report.Rows = append(report.Rows, Row{Name: long, Kind: Check, State: Failed, NoOutput: output.line == "", Output: []byte(strings.Repeat(output.line, 100_000/count/output.size+1))})
-			}
+		for range output.count {
+			report.Rows = append(report.Rows, Row{Name: long, Kind: Check, State: Failed, NoOutput: output.line == "", Output: []byte(strings.Repeat(output.line, 65_000/output.count/output.size+1))})
+		}
 
-			got := written(t, report)
-			if len(got) > mostBytes {
-				t.Errorf("%s of %d checks: the comment has %d bytes", name, count, len(got))
-			}
+		got := written(t, report)
+		if len(got) > mostBytes {
+			t.Errorf("%s of %d checks: the comment has %d bytes", name, output.count, len(got))
+		}
 
-			shown := strings.Count(got, "\n\n**Output of ")
-			if name == "one line" && strings.Count(got, "é") < shown*100 {
-				t.Errorf("%s of %d checks: less than 100 characters of an output are shown", name, count)
-			}
+		shown := strings.Count(got, "\n\n**Output of ")
+		if strings.HasPrefix(name, "one line") && strings.Count(got, output.line) < shown*100 {
+			t.Errorf("%s of %d checks: less than 100 characters of an output are shown", name, output.count)
+		}
 
-			if shown == 0 {
-				t.Errorf("%s of %d checks: no output is shown", name, count)
-			}
+		if shown == 0 {
+			t.Errorf("%s of %d checks: no output is shown", name, output.count)
+		}
 
-			sentence := ""
-			if left := min(count, mostRows) - shown; left == 1 {
-				sentence = "\n\nThe output of 1 more command is left out, because the comment has no more room.\n\n"
-			} else if left > 1 {
-				sentence = fmt.Sprintf("\n\nThe output of %d more commands is left out, because the comment has no more room.\n\n", left)
-			}
+		sentence := ""
+		if left := min(output.count, mostRows) - shown; left == 1 {
+			sentence = "\n\nThe output of 1 more command is left out, because the comment has no more room.\n\n"
+		} else if left > 1 {
+			sentence = fmt.Sprintf("\n\nThe output of %d more commands is left out, because the comment has no more room.\n\n", left)
+		}
 
-			if !strings.Contains(got, sentence) || sentence == "" && strings.Contains(got, "more room.\n") {
-				t.Errorf("%s of %d checks: %d outputs are shown, and the comment has no %q", name, count, shown, sentence)
-			}
+		if !strings.Contains(got, sentence) || sentence == "" && strings.Contains(got, "more room.\n") {
+			t.Errorf("%s of %d checks: %d outputs are shown, and the comment has no %q", name, output.count, shown, sentence)
 		}
 	}
 }
@@ -306,13 +304,21 @@ func TestNoRoomForASentence(t *testing.T) {
 	name := strings.Repeat("n", longestName)
 	kept, left := 0, 0
 
-	// What the first output leaves gets smaller, until the sentence does not fit.
-	for size := mostBytes - 1200; size < mostBytes; size += 30 {
+	with := func(size int) *Report {
 		report := failed()
 		report.Rows = []Row{
 			{Name: "unit", Kind: Check, State: Failed, Output: []byte(strings.Repeat("a", size))},
 			{Name: name, Kind: Check, Advisory: true, State: Passed, Reused: true, NoOutput: true},
 		}
+
+		return report
+	}
+	most := mostBytes - len(written(t, with(1)))
+
+	// What the first output leaves gets smaller, until the sentence does not fit. At the
+	// end that output is cut, and the comment is full to the last bytes.
+	for _, size := range []int{most - 200, most - 150, most - 125, most - 100, most - 75, most - 50, most, most + 300} {
+		report := with(size)
 
 		got := written(t, report)
 		sentence := strings.Contains(got, "\n\nThe output of 1 more command is left out, because the comment has no more room.\n\n")

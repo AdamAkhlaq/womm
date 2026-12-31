@@ -50,7 +50,7 @@ The room for output goes first to the blocking checks that failed, then to setup
 ## For the pull request that calls it
 
 - `Output` is the raw end of the log, from the start of a line on and with at most 1,048,576 characters. It must not be cleaned before: what is cleaned twice can lose more, and what was cut before it was cleaned can show half a secret. The cleaned text is saved nowhere.
-- Each output is cleaned as a whole, which takes about a second for an ordinary log of that length. So many failed checks with long logs take a while.
+- Each output is cleaned as a whole, which takes about a second for an ordinary log of that length. So a run with many failed checks and long logs takes that much longer to post. What bounds it is that at most 100 rows are shown, and that each output has its limit of steps, as the note on cleaning output says.
 - A reused check is given as passed and reused. A reused advisory check can be given as failed too. There is no output of it any more, unless womm still has its log.
 - A check that was not selected is no row.
 - If `Text` returns an error, the caller has to show it: an older comment may still say that the run passed.
