@@ -232,6 +232,11 @@ func TestCommentAgain(t *testing.T) {
 		}, asked: []string{"find", "update 1", "find", "create"}, left: 1},
 		{name: "deleted meanwhile, with 410", before: own, update: always(answer(410, "")), asked: []string{"find", "update 1", "find", "create"}, left: 1},
 		{name: "deleted, and another one is there", before: two, update: always(answer(404, "")), asked: []string{"find", "update 1", "find", "update 2"}, left: 1},
+		{name: "deleted, and the second one gone too", before: two, update: func(s *githubtest.Server) []http.HandlerFunc {
+			s.Handle(http.MethodPatch, oneCommentPath+"2", answer(404, ""))
+
+			return []http.HandlerFunc{answer(404, "")}
+		}, asked: []string{"find", "update 1", "find", "update 2"}, reason: NotFound, says: "Check that the pull request is still there"},
 		{name: "deleted, and cannot look again", before: own, update: always(answer(404, "")), finds: func(s *githubtest.Server) []http.HandlerFunc {
 			return []http.HandlerFunc{s.Known, answer(403, "")}
 		}, asked: []string{"find", "update 1", "find"}, reason: NotAllowed, says: "could not look for an earlier comment"},
@@ -250,7 +255,20 @@ func TestCommentAgain(t *testing.T) {
 			name: "one minute for both", before: own, update: then(answer(429, "", "Retry-After", "50"), answer(404, "")), creates: always(answer(429, "", "Retry-After", "10")),
 			asked: []string{"find", "update 1", "update 1", "find", "create"}, waits: seconds(50), reason: RateLimited, says: "GitHub takes no more requests",
 		},
+		{
+			name: "the whole minute for both", before: own, update: then(answer(429, "", "Retry-After", "50"), answer(404, "")), creates: then(answer(429, "", "Retry-After", "9")),
+			asked: []string{"find", "update 1", "update 1", "find", "create", "find", "create"}, waits: seconds(50, 9), left: 1,
+		},
+		{name: "one minute for both updates", before: two, update: func(s *githubtest.Server) []http.HandlerFunc {
+			s.Handle(http.MethodPatch, oneCommentPath+"2", answer(429, "", "Retry-After", "10"))
 
+			return []http.HandlerFunc{answer(429, "", "Retry-After", "50"), answer(404, "")}
+		}, asked: []string{"find", "update 1", "update 1", "find", "update 2"}, waits: seconds(50), reason: RateLimited, says: "GitHub takes no more requests"},
+
+		{
+			name: "the whole minute for a search", finds: then(answer(429, "", "Retry-After", "50"), answer(200, "[]", "Link", `<a>; rel="next"`), answer(429, "", "Retry-After", "9")),
+			asked: []string{"find", "find", "find", "find", "create"}, waits: seconds(50, 9), left: 1,
+		},
 		{
 			name: "one minute for the pages of a search", finds: always(answer(429, "", "Retry-After", "50"), answer(200, "[]", "Link", `<a>; rel="next"`), answer(429, "", "Retry-After", "10")),
 			asked: []string{"find", "find", "find"}, waits: seconds(50), reason: RateLimited, says: "could not look for an earlier comment",
@@ -305,6 +323,7 @@ func TestCommentAgain(t *testing.T) {
 		{name: "added without a text", creates: always(answer(201, `{"id": 5, "user": {"id": 1}}`)), asked: []string{"find", "create"}, reason: BadAnswer, says: "does not say", maybe: true},
 		{name: "added in capitals", creates: always(answer(201, written(5, 1, strings.ToUpper(newText)))), asked: []string{"find", "create"}, reason: BadAnswer, says: "does not say", maybe: true},
 		{name: "added with more after it", creates: always(answer(201, written(5, 1, newText+"\nmore"))), asked: []string{"find", "create"}, reason: BadAnswer, says: "does not say", maybe: true},
+		{name: "added without its last character", creates: always(answer(201, written(5, 1, newText[:len(newText)-1]))), asked: []string{"find", "create"}, reason: BadAnswer, says: "does not say", maybe: true},
 		{name: "added with fewer blanks inside", creates: always(answer(201, written(5, 1, strings.ReplaceAll(newText, "- a", "-a")))), asked: []string{"find", "create"}, reason: BadAnswer, says: "does not say", maybe: true},
 		{name: "added with a blank line before it", creates: always(answer(201, written(5, 1, "\n"+newText))), asked: []string{"find", "create"}, reason: BadAnswer, says: "does not say", maybe: true},
 		{name: "added with a negative id", creates: always(answer(201, written(-5, 1, newText))), asked: []string{"find", "create"}, reason: BadAnswer, says: "does not say", maybe: true},
