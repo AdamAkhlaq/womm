@@ -121,8 +121,8 @@ func TestStoppedRun(t *testing.T) {
 		got := execute(t, process, "--no-mark")
 		got.assertCode(t, exitInterrupted, tt.stderr)
 
-		if !strings.HasSuffix(got.stdout, tt.stdout) || tt.stdout == "" && got.stdout != "" {
-			t.Errorf("%s: standard output %q, want the end %q", name, got.stdout, tt.stdout)
+		if stdout := durations.ReplaceAllString(got.stdout, "0s"); !strings.HasSuffix(stdout, tt.stdout) || tt.stdout == "" && stdout != "" {
+			t.Errorf("%s: standard output %q, want the end %q", name, stdout, tt.stdout)
 		}
 	}
 }
