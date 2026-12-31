@@ -632,3 +632,17 @@ func TestLongestMaxAge(t *testing.T) {
 		}
 	}
 }
+
+func TestMaxAgeOf(t *testing.T) {
+	t.Parallel()
+
+	config := &Config{MaxAge: 2 * time.Hour}
+	for _, test := range []struct {
+		own  *time.Duration
+		want time.Duration
+	}{{nil, 2 * time.Hour}, {new(time.Duration(0)), 0}, {new(3 * time.Hour), 3 * time.Hour}} {
+		if got := config.MaxAgeOf(&Check{MaxAge: test.own}); got != test.want {
+			t.Errorf("MaxAgeOf = %s, want %s", got, test.want)
+		}
+	}
+}

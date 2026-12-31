@@ -54,7 +54,7 @@ func (s *Subject) Test(ctx context.Context, options *TestOptions) *Outcome {
 
 	// It stays so if this panics.
 	settled := s.settled
-	s.settled = false
+	s.settled, s.outcome = false, nil
 
 	err := s.test(ctx, options, outcome)
 
@@ -73,6 +73,8 @@ func (s *Subject) Test(ctx context.Context, options *TestOptions) *Outcome {
 	if err := s.end(outcome.ExitCode()); outcome.Record != nil {
 		outcome.warn(err)
 	}
+
+	s.outcome = outcome
 
 	return outcome
 }
