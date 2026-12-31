@@ -32,6 +32,15 @@ A read can be repeated at will. For a request that writes:
 - **All of this has one minute,** counted from the first try, and the looks are part of it. The time for the first `confirm` is not. Each try to write may take its whole 15 seconds, even if less than that is left, because breaking it off could lose the answer to a status that is there.
 - **If the run is stopped while a request is under way,** that one is finished, and its outcome returned. womm sends nothing after that. The caller has to look at the run's context itself.
 
+## Without a connection
+
+If the connection was never made, GitHub cannot have done anything. That holds for a status and for a comment: womm tries for the whole minute, and the error is no `ErrMaybeDone` unless an answer was lost in another try. For `Pass` and `Fail` only that mark changes. They look and ask `confirm` before every other try as before, and return no error only after a proven 201.
+
+- **It counts only when Go says that a dial failed:** a `*net.OpError` with the operation `dial`, as when nobody listens or the name is not known. If a proxy is on the way, that error stands directly inside one with the operation `proxyconnect`.
+- **Whatever comes after the dial counts as lost, as before:** a connection that broke, a failure of TLS, and a proxy that does not go on, although Go calls some of these `proxyconnect` too.
+- **A dial that takes up the whole time of a try counts as lost too,** because Go then says only that the time was over.
+- **Go sends no request a second time by itself here,** because womm keeps no connection for a later request and follows no redirect when it writes. So a failed dial is never the second half of a request that was sent.
+
 ## No redirect
 
 A request that writes follows none, and any 3xx is an error. A 304 is no redirect, and the error then does not speak of one. Go sends a `POST` again as a `GET` after 301, 302 and 303, and that can succeed without anything having been posted. GitHub's guide says to repeat the request at the new address. womm asks for the present name of the repository first instead, so a redirect means that it was renamed in between, and the next run finds the new name.

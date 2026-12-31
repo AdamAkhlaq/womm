@@ -64,6 +64,7 @@ var allowed = []use{
 	{"http.Client", "NewClient"},
 	{"http.Transport", "NewClient"},
 	{"net.OpError", "unreachable"},
+	{"net.OpError", "neverConnected"},
 	{"tls.CertificateVerificationError", "unreachable"},
 	{"Do", "Client.try"},
 	// These two are of a sync.Once.
