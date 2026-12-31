@@ -38,6 +38,7 @@ func TestChoose(t *testing.T) {
 	t.Run("stopped", stopped)
 	t.Run("not started", notStarted)
 	t.Run("a merge result is tested", mergeResult)
+	t.Run("git is still running", gitStillRuns)
 }
 
 func chooseSubject(t *testing.T) {

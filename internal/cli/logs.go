@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/runlog"
@@ -27,8 +28,8 @@ Usage:
                              versions, before or after
 
 A run that is still going is shown as far as it has got. Standard error says
-which run it is. A run that ended before its first command has no logs, and the
-run before it is shown.
+which run it is and how it ended. A run that ended before its first command has
+no logs. Standard error then says so, and the run before it is shown.
 
 The output may hold secrets: nothing is removed from it. In a file or a pipe it
 is exactly what the commands wrote, also if the pipe leads to a terminal. On a
@@ -62,12 +63,12 @@ func logs(ctx context.Context, args []string, process *Process) int {
 		return usageError(process.Stderr, "womm logs", fmt.Sprintf("unexpected argument %q after the name %q", names[1], names[0]))
 	}
 
-	run, interrupted, err := lastRun(ctx, process)
+	run, last, interrupted, err := lastRun(ctx, process)
 	if interrupted || err != nil {
 		return notFound(process, interrupted, err)
 	}
 
-	return showLogs(process, run, names, *raw)
+	return showLogs(process, run, last, names, *raw)
 }
 
 // notFound says why there is nothing to show. An interruption needs no message,
@@ -84,8 +85,8 @@ func notFound(process *Process, interrupted bool, err error) int {
 	return exitCouldNotRun
 }
 
-func showLogs(process *Process, run runlog.Run, names []string, raw bool) int {
-	sayWhich(process.Stderr, run)
+func showLogs(process *Process, run runlog.Run, last *runlog.Attempt, names []string, raw bool) int {
+	sayWhich(process.Stderr, run, last)
 
 	out := &output{to: process.Stdout}
 	err := showRun(out, run, names, process.Terminal && !raw)
@@ -102,10 +103,10 @@ func showLogs(process *Process, run runlog.Run, names []string, raw bool) int {
 	return exitOK
 }
 
-// sayWhich names the run whose logs follow. A later run can have ended without any,
-// and nothing records that yet, so it says each time what that would mean. It says nothing if there
-// are no logs or they cannot be read, because an error follows then.
-func sayWhich(stderr io.Writer, run runlog.Run) {
+// sayWhich names the run whose logs follow, and says how it ended or that a later one has
+// no logs. It says nothing if there are no logs or they cannot be read, because an error
+// follows then.
+func sayWhich(stderr io.Writer, run runlog.Run, last *runlog.Attempt) {
 	commands, err := run.Commands()
 	if err != nil || len(commands) == 0 {
 		return
@@ -116,7 +117,7 @@ func sayWhich(stderr io.Writer, run runlog.Run) {
 		return
 	}
 
-	// Nothing records when the run began. The folder changes when a log is made in
+	// Nothing records when an older run began. The folder changes when a log is made in
 	// it, and also when anything else is, so the text says no more than that.
 	folder, err := os.Stat(filepath.Dir(path))
 	if err != nil {
@@ -130,41 +131,77 @@ func sayWhich(stderr io.Writer, run runlog.Run) {
 
 	defer signal.Stop(broken)
 
-	report(stderr, "these logs are from run %s. Its log folder last changed at %s. If a later run ended before its first command, it left no logs.\n",
-		run.ID, folder.ModTime().Format("2006-01-02 15:04:05 -0700"))
+	changed := " Its log folder last changed at " + clock(folder.ModTime()) + "."
+
+	switch {
+	case last == nil, last.RunID != "" && last.RunID != run.ID:
+		// Nobody wrote it down, or another run began a moment ago.
+		report(stderr, "these logs are from run %s.%s If a later run ended before its first command, it left no logs.\n", run.ID, changed)
+	case last.RunID == "":
+		report(stderr, "these logs are from run %s.%s They are not from the last run, which %s.\n", run.ID, changed, withoutLogs(last))
+	case last.Ended.IsZero():
+		report(stderr, "these logs are from run %s, which began at %s. It is still going or was killed, so they may not be all.\n", run.ID, clock(last.Began))
+	default:
+		report(stderr, "these logs are from run %s, which began at %s and ended with exit code %d.\n", run.ID, clock(last.Began), last.ExitCode)
+	}
 }
 
-// lastRun returns the most recent run of the working folder, and whether womm
-// was told to stop meanwhile.
-func lastRun(ctx context.Context, process *Process) (run runlog.Run, interrupted bool, err error) {
+// withoutLogs says what became of a run without logs, for a sentence that goes on.
+func withoutLogs(last *runlog.Attempt) string {
+	if last.Ended.IsZero() {
+		return "began at " + clock(last.Began) + " and has no logs yet, or was killed before it had any"
+	}
+
+	return fmt.Sprintf("began at %s and ended with exit code %d before its first command, so it has no logs", clock(last.Began), last.ExitCode)
+}
+
+func clock(at time.Time) string { return at.Local().Format("2006-01-02 15:04:05 -0700") }
+
+// lastRun returns the most recent run of the working folder that has logs, the last
+// attempt if one was written down, and whether womm was told to stop meanwhile.
+func lastRun(ctx context.Context, process *Process) (run runlog.Run, last *runlog.Attempt, interrupted bool, err error) {
 	interrupted, err = untilSignal(ctx, signal.Stop, func(ctx context.Context) error {
 		var findErr error
 
-		run, findErr = findLastRun(ctx, process)
+		run, last, findErr = findLastRun(ctx, process)
 
 		return findErr
 	})
 
-	return run, interrupted, err
+	return run, last, interrupted, err
 }
 
-func findLastRun(ctx context.Context, process *Process) (runlog.Run, error) {
+func findLastRun(ctx context.Context, process *Process) (runlog.Run, *runlog.Attempt, error) {
 	store, err := openStorage(ctx, process)
 	if err != nil {
-		return runlog.Run{}, err
+		return runlog.Run{}, nil, err
 	}
 
 	folder, err := store.LogsDir()
 	if err != nil {
-		return runlog.Run{}, err
+		return runlog.Run{}, nil, err
 	}
 
 	runs, err := runlog.Runs(folder)
-	if err != nil {
-		return runlog.Run{}, err
+
+	// It only adds to what womm says, so womm does without one that cannot be read. It is
+	// read after the runs, so that it is never older than they are.
+	last, _ := runlog.LastAttempt(folder)
+
+	if _, none := errors.AsType[*runlog.NoRunError](err); none && last != nil && last.RunID == "" {
+		advice := "Look at what it said, then run womm again"
+		if last.Ended.IsZero() {
+			advice = "If it is still going, wait and try again. Otherwise run womm again"
+		}
+
+		err = fmt.Errorf("no run of this working folder has kept any. The last one %s. %s", withoutLogs(last), advice)
 	}
 
-	return runs[0], nil
+	if err != nil {
+		return runlog.Run{}, nil, err
+	}
+
+	return runs[0], last, nil
 }
 
 // untilSignal does work that has to clean up when womm is told to stop, such as
