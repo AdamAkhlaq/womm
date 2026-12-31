@@ -47,6 +47,13 @@ var allowed = []use{
 	{"write", "Client.write"},
 	{"write", "Client.postStatus"},
 	{"MethodPost", "Client.postStatus"},
+	{"write", "Client.createComment"},
+	// It takes a look for success, which must stay impossible for a status.
+	{"errFound", "var"},
+	{"errFound", "Client.createComment"},
+	{"MethodPost", "Client.createComment"},
+	{"write", "Client.updateComment"},
+	{"MethodPatch", "Client.updateComment"},
 
 	// The one way to GitHub.
 	{"try", "Client.try"},
@@ -60,13 +67,13 @@ var allowed = []use{
 	{"tls.CertificateVerificationError", "unreachable"},
 	{"Do", "Client.try"},
 	// These two are of a sync.Once.
-	{"Do", "Client.Account"},
+	{"Do", "Client.ownAccount"},
 	{"Do", "Login.Token"},
 }
 
 var (
 	watched = []string{
-		"StateSuccess", "StateFailure", "StatePending", "StateError", "postStatus", "write", "try",
+		"StateSuccess", "StateFailure", "StatePending", "StateError", "postStatus", "write", "try", "errFound",
 		"MethodPost", "MethodPut", "MethodPatch", "MethodDelete",
 		"Do", "RoundTrip", "Post", "PostForm",
 	}
@@ -139,11 +146,22 @@ func TestOnlyPassPostsSuccess(t *testing.T) {
 	}
 }
 
+// libraries are the packages from outside that womm may import. None of them sends
+// anything.
+var libraries = []string{"go.yaml.in/yaml/v4"}
+
 // canSend returns what is wrong if a file imports a package that can make a connection.
 func canSend(one *ast.ImportSpec, ours bool) string {
 	path, _ := strconv.Unquote(one.Path.Value)
 
+	first, _, _ := strings.Cut(path, "/")
+
 	switch {
+	// Only a package from outside of the standard library has a dot there.
+	case strings.Contains(first, ".") && !strings.HasPrefix(path, "github.com/AdamAkhlaq/womm/") && !slices.Contains(libraries, path):
+		return ", and nobody has looked whether that can make a connection"
+	case path == "log/syslog":
+		return ", which can make a connection"
 	case path != "net" && path != "crypto/tls" && !strings.HasPrefix(path, "net/"), path == "net/url", path == "net/netip":
 		return ""
 	case !ours:

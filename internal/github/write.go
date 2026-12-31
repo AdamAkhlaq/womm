@@ -26,9 +26,11 @@ type write struct {
 	// look is asked before every other try, and its error ends the write. It may go on
 	// until a time.
 	look func(ctx context.Context, end time.Time) error
+	// end is when it does not begin another try, or zero for a minute after the first.
+	end time.Time
 }
 
-// write sends a request that writes, for up to a minute, and returns no error only with
+// write sends a request that writes, until its end, and returns no error only with
 // an answer that is a proof. An error is an *APIError unless there is no token, the
 // context ended, or before or look said no, and also an ErrMaybeDone if GitHub may have
 // done it.
@@ -44,10 +46,7 @@ func (c *Client) write(ctx context.Context, what *write) error {
 	}
 
 	request := call{method: what.method, path: what.path, body: body, status: what.status}
-
-	var end time.Time
-
-	lost := false
+	end, lost := what.end, false
 
 	// Once an answer was lost, no error is sure any more: GitHub can be late to list what
 	// it has carried out.
