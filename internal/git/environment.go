@@ -33,6 +33,9 @@ var keptPrefixes = []string{
 	"GIT_SSL_",
 }
 
+// ownToken is for womm's calls to GitHub. Git uses the developer's own credentials.
+const ownToken = "WOMM_GITHUB_TOKEN" //nolint:gosec // The name of a variable, not a token.
+
 // fixedVariables are given to every command. The decision note on git plumbing
 // explains each one.
 var fixedVariables = []string{
@@ -70,7 +73,7 @@ func baseEnvironment(inherited []string) []string {
 	kept := make([]string, 0, len(inherited)+len(fixedVariables))
 
 	for _, variable := range inherited {
-		if name, _, _ := strings.Cut(variable, "="); !strings.HasPrefix(name, "GIT_") || isKept(name) {
+		if name, _, _ := strings.Cut(variable, "="); name != ownToken && (!strings.HasPrefix(name, "GIT_") || isKept(name)) {
 			kept = append(kept, variable)
 		}
 	}

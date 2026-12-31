@@ -13,6 +13,11 @@ func TestBaseEnvironment(t *testing.T) {
 		"SSH_AUTH_SOCK": true,
 		"https_proxy":   true,
 
+		// A credential helper can need the first two.
+		"GH_TOKEN":          true,
+		"GITHUB_TOKEN":      true,
+		"WOMM_GITHUB_TOKEN": false,
+
 		"GIT_ALLOW_PROTOCOL":              true,
 		"GIT_CONFIG_COUNT":                true,
 		"GIT_CONFIG_GLOBAL":               true,
