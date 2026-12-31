@@ -3,8 +3,10 @@ package cli
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -17,6 +19,7 @@ import (
 
 	"github.com/AdamAkhlaq/womm/internal/engine"
 	"github.com/AdamAkhlaq/womm/internal/runlog"
+	"github.com/AdamAkhlaq/womm/internal/terminaltest"
 )
 
 // display shows what a terminal would, for the few sequences that womm uses.
@@ -446,8 +449,9 @@ func TestStoppedOnATerminal(t *testing.T) {
 		t.Errorf("exit code %d", code)
 	}
 
+	// The message can come after the line for the end of the check.
 	text := durations.ReplaceAllString(shown.String(), "0s")
-	if strings.Contains(text, "\n  unit   0s\n") || !strings.Contains(text, "\n\nwomm: stopping: waiting") || !strings.HasSuffix(text, "Not marked: --no-mark was given\n") {
+	if strings.Contains(text, "\n  unit   0s\n") || !strings.Contains(text, "\nwomm: stopping: waiting") || !strings.HasSuffix(text, "Not marked: --no-mark was given\n") {
 		t.Errorf("the terminal shows %q", text)
 	}
 }
@@ -515,6 +519,11 @@ func TestRealLive(t *testing.T) {
 	continued, end := live.Continued()
 	if continued(false) {
 		t.Error("womm was stopped before there was a signal")
+	}
+
+	// It is never faster than that, however busy the machine is.
+	if started := time.Now(); continued(true) || time.Since(started) < 200*time.Millisecond {
+		t.Errorf("womm waited only %s for a signal", time.Since(started))
 	}
 
 	if err := syscall.Kill(os.Getpid(), syscall.SIGCONT); err != nil {
@@ -634,6 +643,36 @@ func TestStoppingIsSaidWhileNobodyReads(t *testing.T) {
 
 		giveUp.Stop()
 		saying()
+	}
+}
+
+// asksBoth makes this program print whether womm takes standard error for a terminal.
+const asksBoth = "asks Both"
+
+func TestMain(m *testing.M) {
+	terminaltest.Lead()
+
+	if len(os.Args) == 2 && os.Args[1] == asksBoth {
+		_, _ = fmt.Println("both:", System().Live.Both)
+
+		os.Exit(0)
+	}
+
+	os.Exit(m.Run())
+}
+
+func TestBothIsAboutStandardError(t *testing.T) {
+	t.Parallel()
+
+	for command, want := range map[string]string{
+		`"$0" "$1"`:             "both: true\r\n",
+		`"$0" "$1" 2>/dev/null`: "both: false\r\n",
+		`"$0" "$1" | cat`:       "both: true\r\n",
+	} {
+		asks := exec.CommandContext(t.Context(), "sh", "-c", command, os.Args[0], asksBoth) //nolint:gosec // This is the program of the test itself.
+		if got := terminaltest.Run(t, asks, terminaltest.Front); got != want {
+			t.Errorf("%s printed %q, want %q", command, got, want)
+		}
 	}
 }
 
