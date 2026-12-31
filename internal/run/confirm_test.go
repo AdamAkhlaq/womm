@@ -342,6 +342,15 @@ func TestConfirmPassOfRuns(t *testing.T) {
 	c.options.Only = []string{"unit", "lint", "review"}
 	confirm("every check by name", 0, "did not pass as a whole", false)
 
+	const (
+		none = " has none: womm made no fingerprint for this check"
+		left = none + ", because this run left it out. Run womm again with every check, which means without `--only`"
+	)
+
+	// The full run before this one has left a good pass of lint.
+	c.options.Only = []string{"unit"}
+	confirm("without a blocking check", 0, `every blocking check:`+"\n"+`check "lint"`+left, true)
+
 	c.options.Only, c.options.WorkInProgress = nil, true
 	confirm("--wip without changes", 0, "did not test exactly", false)
 
@@ -359,6 +368,14 @@ func TestConfirmPassOfRuns(t *testing.T) {
 	c.repo.Write("womm.yml", confirmedConfig+"versions: ['echo >left']\n")
 	c.repo.Commit("versions leaves something")
 	confirm("a leftover", 0, "no fingerprint covers that", true)
+
+	// Then no check has a fingerprint, whether or not this run left it out.
+	c.repo.Write("womm.yml", confirmedConfig+"versions: ['false']\n")
+	c.repo.Commit("versions fails")
+	confirm("no versions", 4, `check "unit"`+none+"\n"+`check "lint"`+none, true)
+
+	c.options.Only = []string{"unit"}
+	confirm("no versions and --only", 4, `check "unit"`+none+"\n"+`check "lint"`+left, true)
 }
 
 // The merge changes no file, so OwnFiles is true all the same.

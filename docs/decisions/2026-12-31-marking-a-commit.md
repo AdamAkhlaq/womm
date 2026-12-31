@@ -38,7 +38,7 @@ The one about `max_age` follows the plan to the letter, and it is the careful re
 ## Errors
 
 - **Each says what to do next,** so the caller shows it as it is and adds nothing.
-- **"Run womm again" stands only where that can help.** With `max_age: 0` it never does, and neither if this run has already gone on for longer than `max_age` since the check started. Then the advice is a longer `max_age`.
+- **"Run womm again" stands only where that can help.** With `max_age: 0` it never does, and neither if this run has already gone on for longer than `max_age` since the check started. Then the advice is a longer `max_age`. For a check that `--only` left out, it is to run womm without `--only`.
 - **`ErrPassGone`** is in the error if only a pass is missing or cannot be read. The text names each such check, says why its pass does not count, and gives its `max_age`. The run itself has passed or failed as before.
 - **After any other error** there is no mark either. If womm was told to stop, the error is a `git.ErrStopped`.
 

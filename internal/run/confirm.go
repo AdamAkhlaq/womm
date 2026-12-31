@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/AdamAkhlaq/womm/internal/config"
@@ -106,6 +107,10 @@ func (s *Subject) confirmPasses(now time.Time) error {
 
 		made, err := each.Get()
 		if err != nil {
+			if s.leftOut(name) {
+				err = fmt.Errorf("%w, because this run left it out. Run womm again with every check, which means without `--only`", err)
+			}
+
 			gone = append(gone, fmt.Errorf("%s has none: %w", name, err))
 
 			continue
@@ -126,6 +131,14 @@ func (s *Subject) confirmPasses(now time.Time) error {
 	}
 
 	return fmt.Errorf("%w:\n%w", ErrPassGone, errors.Join(gone...))
+}
+
+// leftOut reports whether --only kept a check from running. Without a fingerprint alone
+// that is not known, because a versions command that failed leaves none either.
+func (s *Subject) leftOut(check runlog.Command) bool {
+	return slices.ContainsFunc(s.outcome.Record.Checks, func(result engine.Result) bool {
+		return result.Command == check && result.State == engine.NotSelected
+	})
 }
 
 // passCounts looks for the pass of a check, and says why there is none that counts. It
