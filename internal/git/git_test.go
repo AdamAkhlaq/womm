@@ -514,6 +514,44 @@ func TestRunNeverAsksForPassword(t *testing.T) {
 	assertMissing(t, asked, "git asked for a password")
 }
 
+// As the credential helper of the GitHub CLI does.
+func TestCredentialHelperAnswersWithTokens(t *testing.T) {
+	t.Parallel()
+
+	password := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, given, ok := r.BasicAuth(); ok {
+			select {
+			case password <- given:
+			default:
+			}
+		}
+
+		w.Header().Set("WWW-Authenticate", `Basic realm="test"`)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer server.Close()
+
+	repo := gittest.New(t)
+	repo.Git("config", "credential.helper", `!echo username=me; echo "password=$GH_TOKEN-$GITHUB_TOKEN-$WOMM_GITHUB_TOKEN"; :`)
+
+	git := find(t, append(repo.Environ(), "GH_TOKEN=one", "GITHUB_TOKEN=two", "WOMM_GITHUB_TOKEN=three", "no_proxy=*"))
+
+	_, err := git.Run(t.Context(), &Command{Dir: repo.Dir(), Args: []string{"ls-remote", server.URL}, Network: true})
+	if !exitedWith(err, 128) {
+		t.Errorf("error = %v, want exit code 128", err)
+	}
+
+	select {
+	case got := <-password:
+		if got != "one-two-" {
+			t.Errorf("the helper answered %q", got)
+		}
+	default:
+		t.Error("the server got no password")
+	}
+}
+
 const sessionFileVariable = "WOMM_TEST_SESSION_FILE"
 
 // TestMain lets the test binary stand in for ssh and say which session it is in, or

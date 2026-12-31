@@ -149,8 +149,8 @@ type Command struct {
 	//
 	// What such a command leaves in the background is left alone when it exits by
 	// itself, because it can be the developer's credential cache or part of a
-	// shared ssh connection. So it must not also check out files, which runs
-	// filters.
+	// shared ssh connection. It also gets GH_TOKEN and GITHUB_TOKEN, which other
+	// commands do not. So it must not also check out files, which runs filters.
 	Network bool
 	// Stderr, unless it is nil, receives the end of what git printed on standard
 	// error, also when git succeeds. It is what CommandError.Stderr holds when git
@@ -405,7 +405,7 @@ func (g *Git) prepare(command *Command) *exec.Cmd {
 	cmd.Env = slices.Clone(g.environment)
 
 	if !command.Network {
-		cmd.Env = append(cmd.Env, "GIT_ALLOW_PROTOCOL=none")
+		cmd.Env = append(withoutLoginTokens(cmd.Env), "GIT_ALLOW_PROTOCOL=none")
 	}
 
 	cmd.Env = append(cmd.Env, command.Env...)
