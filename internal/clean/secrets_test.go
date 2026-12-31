@@ -21,6 +21,11 @@ func wants(cleaner *Cleaner) map[string]string {
 	return names
 }
 
+// plain returns the secrets that are not in base64.
+func plain(cleaner *Cleaner) []secret {
+	return slices.DeleteFunc(slices.Clone(cleaner.secrets), func(one secret) bool { return one.encoded })
+}
+
 func requireWants(t *testing.T, cleaner *Cleaner, name string, values ...string) {
 	t.Helper()
 
@@ -268,8 +273,8 @@ func TestNameOfASharedValue(t *testing.T) {
 			cleaner, _ := New(private)
 			requireWants(t, cleaner, name, value)
 
-			if len(cleaner.secrets) != 1 {
-				t.Fatalf("there are %d secrets, want 1", len(cleaner.secrets))
+			if count := len(plain(cleaner)); count != 1 {
+				t.Fatalf("there are %d secrets, want 1", count)
 			}
 		}
 	}
@@ -280,7 +285,7 @@ func TestTextWithAColon(t *testing.T) {
 	t.Parallel()
 
 	cleaner, _ := New(Private{CopyFiles: map[string][]byte{"a": []byte(`KEY="note: ordinary"`)}})
-	if len(cleaner.secrets) != 1 {
+	if len(plain(cleaner)) != 1 {
 		t.Errorf("the secrets are %q, want only the whole value", wants(cleaner))
 	}
 }
@@ -302,7 +307,7 @@ func TestLongComment(t *testing.T) {
 	t.Parallel()
 
 	cleaner, unreadable := New(Private{CopyFiles: map[string][]byte{"a": []byte("#A=" + strings.Repeat("value-#", 1000))}})
-	if len(cleaner.secrets) > 2*mostHashes || len(unreadable) > 0 {
+	if len(cleaner.secrets) > 2*4*mostHashes || len(unreadable) > 0 {
 		t.Errorf("there are %d secrets and the unreadable files %q, want few and none", len(cleaner.secrets), unreadable)
 	}
 }
@@ -315,15 +320,16 @@ func TestLongAddress(t *testing.T) {
 	cleaner, _ := New(Private{Variables: map[string]string{"A": "db://@" + short + "@@@"}})
 	requireWants(t, cleaner, "A", "@"+short)
 
-	if len(cleaner.secrets) != 3 {
-		t.Errorf("there are %d secrets, want 3", len(cleaner.secrets))
+	// Each has three forms in base64 too.
+	if len(cleaner.secrets) != 3*4 {
+		t.Errorf("there are %d secrets, want 12", len(cleaner.secrets))
 	}
 
 	long := strings.Repeat("x", 2*longestAddress)
 	cleaner, _ = New(Private{Variables: map[string]string{"A": "db://" + long + "@" + strings.Repeat("host@", longestAddress)}})
 	requireWants(t, cleaner, "A", long)
 
-	if len(cleaner.secrets) != 2 {
-		t.Errorf("there are %d secrets, want 2", len(cleaner.secrets))
+	if count := len(plain(cleaner)); count != 2 {
+		t.Errorf("there are %d secrets, want 2", count)
 	}
 }
