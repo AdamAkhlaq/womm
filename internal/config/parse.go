@@ -517,15 +517,26 @@ func describe(node *yaml.Node) string {
 	case typeGroup:
 		return "a group of settings"
 	case typeText:
-		return "the text " + quote(node.Value)
+		if shown := quote(node.Value); shown != notShown {
+			return "the text " + shown
+		}
+
+		return notShown
 	default:
 		return shorten(node.Value)
 	}
 }
 
 // quote describes text from the file. It may be shortened, so it is never
-// something to write: see offer.
+// something to write: see offer. An address in the wrong place can hold a password.
 func quote(text string) string {
+	if strings.Contains(text, "://") {
+		var ok bool
+		if text, ok = visible(text); !ok {
+			return notShown
+		}
+	}
+
 	return strconv.Quote(shorten(text))
 }
 

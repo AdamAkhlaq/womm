@@ -204,8 +204,9 @@ func secretsIn(settings []setting) []secret {
 
 		switch {
 		case section == "url" || last == "url":
-			// The user name and password are gone from what git printed.
 			for _, address := range []string{rest, entry.value} {
+				addUser(address, add)
+
 				if start := strings.IndexAny(address, "?#"); start >= 0 {
 					addQuery(strings.TrimSuffix(strings.TrimSuffix(address[start+1:], ".insteadof"), ".pushinsteadof"), add)
 				}
@@ -234,6 +235,28 @@ func secretsIn(settings []setting) []secret {
 
 func isUnusualInPath(char rune) bool {
 	return !unicode.IsLetter(char) && !unicode.IsDigit(char) && !strings.ContainsRune("/._~+-", char)
+}
+
+// addUser adds the user name and password of an address. They are gone from what git
+// printed, unless they hold a line break or a slash. Then only what stands before an @
+// can be gone, so every end after one is added too. A program can also take a piece of
+// it for the host and name that alone.
+func addUser(address string, add func(text string, shortest int)) {
+	_, rest, _ := strings.Cut(address, "://")
+	// The last @, because a password can hold one too.
+	user, _, more := strings.CutLast(rest, "@")
+
+	if more {
+		for _, piece := range strings.FieldsFunc(user, func(char rune) bool { return strings.ContainsRune("/@:\n", char) }) {
+			add(piece, shortestSecret)
+		}
+	}
+
+	for more {
+		addParts(user, add)
+
+		_, user, more = strings.Cut(user, "@")
+	}
 }
 
 // addQuery adds the end of an address and each piece of it.
