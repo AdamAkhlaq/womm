@@ -66,7 +66,7 @@ func (s *Subject) confirm(ctx context.Context, commit string) error {
 func (s *Subject) confirmOwnFiles(ctx context.Context, commit string) error {
 	tested := &s.Snapshot
 	if tested.Kind != snapshot.Exact || tested.Commit != commit || s.Decision.Head.Commit != commit {
-		return fmt.Errorf("womm does not mark commit %s, because this run did not test exactly that commit. Check that commit out and run womm again without `--wip`. If its branch is behind its base, first merge the base into the branch or rebase the branch, because womm marks only a commit that has its base", commit)
+		return fmt.Errorf("womm does not mark commit %s, because this run did not test exactly that commit. Check that commit out and run womm again without `--wip`. If its branch is behind its base, first merge the base into the branch or rebase the branch, because womm marks a commit only if it already contains its base branch", commit)
 	}
 
 	again, err := s.Store.Exact(ctx, commit)
