@@ -105,6 +105,12 @@ func (c *cached) run(t *testing.T, ctx context.Context, wantCode int) (outcome *
 
 	subject := c.choose(t) //nolint:contextcheck // Only the test itself may be stopped.
 	outcome = c.test(t, ctx, subject, &run.TestOptions{Progress: c.progress}, wantCode)
+
+	// Also when the commands ran a second time, in another clean copy.
+	if record := outcome.Record; wantCode == 0 && len(record.Fingerprints) != len(record.Selected()) {
+		t.Errorf("there are %d fingerprints for %d checks", len(record.Fingerprints), len(record.Selected()))
+	}
+
 	assertCopy(t, subject.Storage, false)
 
 	if err := subject.Release(); err != nil {

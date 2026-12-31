@@ -72,7 +72,9 @@ type Subject struct {
 	// Config is the womm.yml of the snapshot.
 	Config *config.Config
 
-	caching  *caching
+	caching *caching
+	// entries are the files of the snapshot, once somebody has asked for them.
+	entries  []git.TreeEntry
 	lock     *lock.Lock
 	released bool
 
