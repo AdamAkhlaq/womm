@@ -1,0 +1,37 @@
+# The text of the pull request comment
+
+31 December 2026
+
+These choices add to section 9 of the [build plan](../plan.md), "The pull request comment". None of them changes a decision in the plan. They describe `internal/comment`, which takes values and returns text: it reads nothing and calls nobody, and nothing calls it yet. Output of checks comes in the next pull request. `internal/github` finds the comment and writes its first line, the hidden marker.
+
+## Text from outside
+
+Names of checks, the base branch, the account, the version, reasons and warnings come from the project or from GitHub. Each of them gets into the comment through one function only, which returns a code span.
+
+- **Why a code span:** what is in one is shown as it is, by [section 6.3](https://github.github.com/gfm/#code-spans) of GitHub's specification. Only an HTML tag or an automatic link that begins before it could take its first backtick, and the comment has neither. So no link, image, HTML comment or element works in it. Escapes such as `&#64;` are turned into the character again before GitHub looks for mentions, so they do not protect there.
+- **This was tried** with `cmark-gfm`, the parser that GitHub publishes, on 20,031 hostile and random texts in every field at once. Outside the spans each result was the same as with a harmless word. The parser is no dependency of womm.
+- **A backtick becomes `'`,** so nothing can end the span.
+- **`|` becomes `¦`,** because a table is split into cells before spans count. `\|` would be the usual way, but then a backslash before it matters too.
+- **Line breaks, tabs and other blanks become one blank,** and control characters and those that change the direction of text go. An empty text is shown as `(none)`.
+- **A text is cut** after 100 bytes, and a reason or a warning after 300, with `…` at the end.
+- **Commits** have to be 40 hexadecimal digits. Numbers, times and all sentences are the package's own.
+- **What stays possible:** a name can say something false, such as `all checks passed`, but only inside its span and its cell. Accents piled on one letter can cover the line above. A text such as `#ff0000` may get a small sample of its colour.
+- **`@name` and `#123` should notify nobody** and not be linked, because GitHub's published [filter for mentions](https://github.com/gjtorikian/html-pipeline/blob/v2.14.3/lib/html/pipeline/%40mention_filter.rb) leaves out what is in a `<code>` element. As for the fence in the [note on cleaning output](2026-12-30-cleaning-output.md), **this could not be proved from here, and is owed:** the first real comment has to be looked at on GitHub, with both in a code span and in a fence.
+- **Secrets** are removed from reasons and warnings before anything else. If one of them cannot be searched, it is left out, and the comment says so. Names of checks and of the base branch are not cleaned: they are in the repository or on GitHub already, and with `MODE=integration` a check of that name would become `[MODE]`.
+
+## What the comment never says
+
+A report that contradicts itself is an error and gives no comment. So a mistake in the caller cannot turn into a comment that says "passed". The run has passed only if there is a blocking check, and each blocking check, setup, `before` command and `versions` command has passed. That has to agree with what the caller says. The mark has to fit too: a merge result is never marked, a run that passed is not marked as failed, and the other way round.
+
+## What it shows
+
+- **Rows** for each check and for setup. `before`, `after` and `versions` commands have one only if they did not pass. One of `after` says that it is only a warning.
+- **A reused result** has the time it took when it really ran, and when that was. Times are in UTC and say so.
+- **If GitHub refused the mark, could not be reached, or its answer was lost,** the comment says so, and that GitHub may still show an earlier result.
+- **Warnings come before the table,** where they are seen. Right before the list with the commit they would become one list with it.
+- **Plain words,** without the "LGTM" of the terminal, since a reader may not know womm.
+- **"From a developer's machine"** is what the plan says. For the fallback in GitHub Actions it is not true. Milestone 6 decides that.
+
+## Its length
+
+The plan allows 60,000 characters, and 100 of them are left for the marker line. The package counts bytes, which are never fewer than characters. There are at most 100 rows and 20 warnings, and then "and N more". If there are more rows, those that did not pass come first, so they are the last to be left out. The counts in the first line are about all of them. That takes less than three quarters of the allowed length, and the rest is for output.
