@@ -412,3 +412,67 @@ func TestChecksWithoutAPass(t *testing.T) {
 
 	assertPasses(t, p.Repo, "")
 }
+
+// Nothing here is old, but with a limit of 0 every pass is, however young.
+func TestOldPassesAreRemoved(t *testing.T) {
+	t.Parallel()
+
+	const checks = "checks:\n  - {name: one, run: 'true'}\n  - {name: two, run: 'exit 0', max_age: %s}\n"
+
+	p := newProject(t, strings.ReplaceAll(checks, "%s", "24h"))
+	set := func(top, ofTwo, content string) {
+		p.Write("womm.yml", "version: 1\nbase: none\nmax_age: "+top+"\n"+strings.ReplaceAll(checks, "%s", ofTwo))
+		p.Write("file", content)
+		p.Commit("other files")
+	}
+	count := func(want int) {
+		t.Helper()
+
+		if got := len(passesOf(t, p.Repo)); got != want {
+			t.Errorf("there are %d passes, want %d", got, want)
+		}
+	}
+
+	p.run(t, 0)
+
+	// The longest one counts, wherever it stands and whatever runs.
+	set("0", "24h", "second\n")
+	p.run(t, 0, "--only", "one")
+	count(3)
+
+	set("24h", "0", "third\n")
+	p.run(t, 0, "--only", "two")
+	count(4)
+
+	// Those of the run itself are in use until it is over.
+	set("0", "0", "fourth\n")
+	p.run(t, 0)
+	assertPasses(t, p.Repo, "one two")
+
+	set("0", "0", "fifth\n")
+	p.run(t, 0, "--json", "--only", "two")
+	assertPasses(t, p.Repo, "two")
+}
+
+func TestOldPassesThatCannotBeRemoved(t *testing.T) {
+	t.Parallel()
+
+	p := newProject(t, "")
+	folder := passesDir(t, p.Repo)
+	p.Write("womm.yml", "version: 1\nbase: none\nchecks: [{name: one, run: 'true'}]\nafter: [\"rm -r '"+folder+"' && touch '"+folder+"'\"]\n")
+	p.Commit("puts a file in the place of the passes")
+
+	const want = "womm could not remove all old results of checks, which takes nothing away from this run: "
+
+	if got := p.run(t, 0); !strings.HasPrefix(got.stderr, "womm: warning: "+want) || strings.Count(got.stderr, "\n") != 1 || !strings.Contains(got.stdout, "\nLGTM  1 check passed in ") {
+		t.Errorf("%+v, want one warning %q", got, want)
+	}
+
+	if err := os.Remove(folder); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := p.run(t, 0, "--json").object(t); len(got.Warnings) != 1 || !strings.HasPrefix(got.Warnings[0], want) {
+		t.Errorf("the warnings are %q, want one %q", got.Warnings, want)
+	}
+}

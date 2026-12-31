@@ -18,6 +18,7 @@ import (
 
 const (
 	folderMode = 0o700
+	fileMode   = 0o600
 	// lastNumber is the highest with 18 digits, all of which fit in an int64.
 	lastNumber = 999_999_999_999_999_999
 )

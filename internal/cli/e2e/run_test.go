@@ -735,7 +735,7 @@ func TestRunOnABranch(t *testing.T) {
 	}
 
 	// That run has no logs, so these are still those of the first.
-	finish(t, womm(t, project, "logs", "unit")).assert(t, 0, "from the base\nfrom the branch\n", "If a later run ended before its first command, it left no logs.")
+	finish(t, womm(t, project, "logs", "unit")).assert(t, 0, "from the base\nfrom the branch\n", " and ended with exit code 4 before its first command, so it has no logs")
 }
 
 // held is a womm whose check has started and goes on.
@@ -930,6 +930,69 @@ func TestStoppedRun(t *testing.T) {
 
 	h.finish(t).assert(t, 0, "", "")
 	assertGone(t, h.folder)
+}
+
+func TestLogsSayHowTheRunEnded(t *testing.T) {
+	t.Parallel()
+
+	repo := gittest.New(t)
+	folder := gittest.TempDir(t)
+	events, release := filepath.Join(folder, "events"), filepath.Join(folder, "release")
+
+	if err := errors.Join(syscall.Mkfifo(events, 0o600), syscall.Mkfifo(release, 0o600)); err != nil {
+		t.Fatal(err)
+	}
+
+	gate := openPipe(t, release)
+	says := func(code int, stdout, want string) {
+		t.Helper()
+
+		if got := finish(t, womm(t, repo, "logs")); got.code != code || got.stdout != stdout || !strings.Contains(got.stderr, want) {
+			t.Errorf("%+v, want %q", got, want)
+		}
+	}
+
+	repo.Write("womm.yml", "version: 1\nchecks: []\n")
+	repo.Commit("nothing to run")
+	finish(t, womm(t, repo, "--no-mark")).assert(t, 2, "", "womm.yml")
+	says(4, "", " and ended with exit code 2 before its first command, so it has no logs. Look at what it said, then run womm again.\n")
+
+	repo.Write("womm.yml", "version: 1\nbase: none\nenv: {set: {EVENTS: '"+events+"', RELEASE: '"+release+"'}}\n"+
+		"checks: [{name: unit, run: 'exec 3< \"$RELEASE\"; echo one; echo \"started $WOMM_ROOT\" > \"$EVENTS\"; read -r line <&3; exit 1'}]\n")
+	repo.Commit("a check")
+
+	const (
+		logs  = "==> check \"unit\" <==\none\n"
+		going = ". It is still going or was killed, so they may not be all.\n"
+	)
+
+	h := hold(t, womm(t, repo, "--no-mark"), events)
+	says(0, logs, going)
+
+	if _, err := gate.WriteString("go on\n"); err != nil {
+		t.Error(err)
+	}
+
+	if got := h.finish(t); got.code != 1 {
+		t.Errorf("%+v, want exit code 1", got)
+	}
+
+	says(0, logs, " and ended with exit code 1.\n")
+
+	h = hold(t, womm(t, repo, "--no-mark"), events)
+	h.signal(t, syscall.SIGKILL)
+	h.next(t, "womm ended")
+
+	if err := <-h.exited; err == nil {
+		t.Error("womm ended as if the check had passed")
+	}
+
+	says(0, logs, going)
+
+	// The check of the womm that was killed still waits for this.
+	if _, err := gate.WriteString("go on\n"); err != nil {
+		t.Error(err)
+	}
 }
 
 // The first run saves what setup made, and the second reuses it. The third
