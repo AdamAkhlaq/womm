@@ -38,6 +38,8 @@ type Cleaner struct {
 	// known is a function, so that nothing that prints a struct with a cleaner in it
 	// shows a secret.
 	known func() *known
+	// left is how many steps are left for all outputs together, or nil without a limit.
+	left *int
 }
 
 // known is what a cleaner knows.
@@ -111,7 +113,7 @@ func New(private Private) (cleaner *Cleaner, unreadable []string) {
 		return cmp.Compare(len(b.path), len(a.path))
 	})
 
-	return &Cleaner{func() *known { return all }}, unreadable
+	return &Cleaner{known: func() *known { return all }}, unreadable
 }
 
 func (k *known) addFolders(paths []string, short rune) {
@@ -140,6 +142,12 @@ func shownName(name string) string {
 	}, name)
 }
 
+// Within returns a cleaner that also takes no more than so many steps for all its
+// outputs together. It is not for use from several goroutines.
+func (c Cleaner) Within(steps int) *Cleaner {
+	return &Cleaner{c.known, &steps}
+}
+
 // Clean replaces every secret in output by its name in brackets, shortens the paths
 // of the folders, and removes what a terminal does not show. The only error is
 // ErrTooHard.
@@ -154,6 +162,13 @@ func (c Cleaner) clean(output string, leastSteps int) (Output, error) {
 
 	known, all := c.known(), []rune(output)
 	steps := newBudget(leastSteps, len(all))
+
+	if c.left != nil {
+		steps.left = min(steps.left, *c.left)
+		before := steps.left
+
+		defer func() { *c.left -= before - steps.left }()
+	}
 
 	hidden, apart, err := known.hide(all, nil, steps)
 	if err != nil {
@@ -190,7 +205,7 @@ func (c Cleaner) clean(output string, leastSteps int) (Output, error) {
 		}
 	}
 
-	return Output{cleaned.String()}, nil
+	return Output{text: cleaned.String()}, nil
 }
 
 // hide replaces every secret by its mark,
