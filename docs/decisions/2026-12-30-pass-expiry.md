@@ -52,7 +52,7 @@ On the Linux machine where this was written, with 10,000 fingerprints: 0.04 seco
 The engine:
 
 - **It uses one `Store` for the whole run,** and calls `Close` after the commit is marked, or when the run ends without that. A process that ends does the same.
-- **It calls `RemoveExpired` at the end of a run,** after the result is shown, with the system clock and the longest `max_age` of the config. It is not for `--dry-run`. With `max_age: 0` for every check, all results go that no run is using.
+- **It calls `RemoveExpired` at the end of a run,** when the result is known, with the system clock and the longest `max_age` of the config. The note on [saving passes](2026-12-31-saving-passes.md#old-passes) says when exactly. It is not for `--dry-run`. With `max_age: 0` at the top and for every check, all results go that no run is using.
 - **An error is a warning,** and changes neither the result nor the exit code. No pass that is too old is used because it was not removed, and the next run tries again.
 
 `womm clean`:

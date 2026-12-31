@@ -42,10 +42,6 @@ var takingSettings = append([]string{
 // was never there or none. It takes any other word as if nothing were set.
 var sharedIndexPath = []string{"-c", "core.splitIndex=keep", "rev-parse", "--shared-index-path"}
 
-// withoutTokens hides the GitHub tokens from clean filters. They are programs of
-// the project, which never get a token from womm.
-var withoutTokens = []string{"GH_TOKEN=", "GITHUB_TOKEN=", "WOMM_GITHUB_TOKEN="}
-
 // requiredVariable holds the value of the settings from requiredFilters.
 const requiredVariable = "WOMM_FILTER_REQUIRED"
 
@@ -467,7 +463,7 @@ func (s *Store) take(ctx context.Context, index string, stdin []byte, args ...st
 
 	// Without the advice, git ls-files prints only what it could not do.
 	output, err = s.project.Run(ctx, &git.Command{
-		Args: append(options, args...), Env: slices.Concat(s.objects(), withoutTokens, []string{"GIT_INDEX_FILE=" + index, requiredVariable + "=true", "GIT_ADVICE=0"}),
+		Args: append(options, args...), Env: append(s.objects(), "GIT_INDEX_FILE="+index, requiredVariable+"=true", "GIT_ADVICE=0"),
 		Stdin: stdin, Stderr: &printed,
 	})
 

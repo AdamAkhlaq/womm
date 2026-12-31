@@ -24,7 +24,7 @@ var (
 	ErrTooDeep = errors.New("womm's clean copy holds too many folders inside each other for womm to remove them. Make sure that nothing is mounted in the copy, remove it with `rm -rf` and try again. Then correct the check that makes them")
 
 	// ErrCheckout means that git could not write the files of the snapshot.
-	ErrCheckout = errors.New("womm could not check out the files to test. Make sure that the disk is not full. If git names a filter, make sure that its program is installed, and that its command holds no path relative to the project, because the filter runs in womm's clean copy")
+	ErrCheckout = errors.New("womm could not check out the files to test. Make sure that the disk is not full. If git names a filter, make sure that its program is installed, and that its command holds no path relative to the project, because the filter runs in womm's clean copy. A filter that needs a GitHub token has to get it in another way, such as from `gh auth token`, because womm does not pass on GH_TOKEN, GITHUB_TOKEN or WOMM_GITHUB_TOKEN")
 	// ErrCrashed means that a signal ended git, which womm did not send.
 	ErrCrashed = errors.New("git itself crashed or was killed, so womm could not make its clean copy. Try again, and make sure that the machine has enough memory. If it happens each time, womm cannot test this commit with this version of git, and a newer one may work")
 	// ErrSnapshot means that the parts of a snapshot do not belong together.

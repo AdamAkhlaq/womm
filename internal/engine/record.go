@@ -7,6 +7,7 @@ import (
 
 	"github.com/AdamAkhlaq/womm/internal/cleancopy"
 	"github.com/AdamAkhlaq/womm/internal/config"
+	"github.com/AdamAkhlaq/womm/internal/passes"
 	"github.com/AdamAkhlaq/womm/internal/runlog"
 )
 
@@ -45,11 +46,10 @@ const (
 	// NotSelected is a check that Input.Only leaves out. Nobody is told about it, and
 	// it says nothing about the project.
 	NotSelected State = "not selected"
-	// Checks that a later part does not run will be "reused".
+	// Reused is a check that did not run, because the pass in Reused counts for it. It
+	// counts like Passed.
+	Reused State = "reused"
 )
-
-// good reports whether what follows the command may run.
-func (s State) good() bool { return s == Passed || s == SetupRestored }
 
 // Result is what happened to one command.
 type Result struct {
@@ -58,6 +58,9 @@ type Result struct {
 	State    State
 	// By is set for a Blocked command only.
 	By runlog.Command
+	// Reused is the pass that counts for a Reused check, and nil for everything else. When
+	// and how long the check really ran is in it, and not in Started and Duration.
+	Reused *passes.Record
 	// ExitCode is -1 if the command did not end by itself.
 	ExitCode int
 	// Signal is the number of the signal that ended the command, or 0.
@@ -77,6 +80,16 @@ type Result struct {
 	// Err says what went wrong beyond an exit code and must be shown, whatever the
 	// state: a process of the command may still be running.
 	Err error
+}
+
+// good reports whether what follows the command may run. A Reused check without a pass is
+// a fault in womm and never good.
+func (r *Result) good() bool {
+	if r.State == Reused {
+		return r.Reused != nil && r.Reused.Passed
+	}
+
+	return r.State == Passed || r.State == SetupRestored
 }
 
 // Record is what happened in a run. Every command of the config has a Result, in
@@ -190,7 +203,7 @@ const (
 
 // Verdict judges the run. An interruption comes before everything else, and a
 // failure that womm saw before something that it could not find out. A record
-// without a blocking check that passed is never RunPassed, and neither is a partial
+// without a blocking check that passed or was reused is never RunPassed, and neither is a partial
 // one. A nil record panics.
 func (r *Record) Verdict() Verdict {
 	if r.Interrupted {
@@ -210,7 +223,7 @@ func (r *Record) Verdict() Verdict {
 				continue
 			}
 
-			unknown = unknown || !results[i].State.good()
+			unknown = unknown || !results[i].good()
 			failed = failed || results[i].State == Failed || results[i].State == TimedOut ||
 				results[i].State == Unverified && len(r.Changed) > 0
 		}

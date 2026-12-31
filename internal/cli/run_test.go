@@ -24,6 +24,7 @@ import (
 	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/gittest"
 	"github.com/AdamAkhlaq/womm/internal/lock"
+	"github.com/AdamAkhlaq/womm/internal/passes"
 	"github.com/AdamAkhlaq/womm/internal/run"
 	"github.com/AdamAkhlaq/womm/internal/runlog"
 	"github.com/AdamAkhlaq/womm/internal/snapshot"
@@ -726,6 +727,14 @@ func ended(command runlog.Command, state engine.State) engine.Result {
 	return result
 }
 
+// reusedCheck is a check that counts because it passed for another commit.
+func reusedCheck(name string, started time.Time) engine.Result {
+	return engine.Result{
+		Command: runlog.Check(name), State: engine.Reused, ExitCode: -1,
+		Reused: &passes.Record{Passed: true, Commit: baseHash, Started: started, Took: 7 * time.Second},
+	}
+}
+
 func TestSummaryCannotDriveATerminal(t *testing.T) {
 	t.Parallel()
 
@@ -744,6 +753,8 @@ func TestVerdict(t *testing.T) {
 	advisory := ended(runlog.Check("review"), engine.Failed)
 	advisory.Advisory = true
 	lint, unit := ended(runlog.Check("lint"), engine.Passed), ended(runlog.Check("unit"), engine.Failed)
+	reused, reusedAdvisory := reusedCheck("build", time.Unix(1, 0)), reusedCheck("notes", time.Unix(1, 0))
+	reusedAdvisory.Advisory = true
 
 	for _, tt := range []struct {
 		record   engine.Record
@@ -757,6 +768,9 @@ func TestVerdict(t *testing.T) {
 			"LGTM  1 check passed in 1m 30s\nAdvisory only: review did not pass\n",
 		},
 		{engine.Record{Checks: []engine.Result{lint, lint}}, 0, false, "LGTM  2 checks passed in 0s, for the merge result\n"},
+		{engine.Record{Checks: []engine.Result{lint, reused, lint, reusedAdvisory}}, 0, true, "LGTM  3 checks passed (1 reused) in 0s\n"},
+		{engine.Record{Checks: []engine.Result{reused, reused}}, 0, false, "LGTM  2 checks passed (2 reused) in 0s, for the merge result\n"},
+		{engine.Record{Checks: []engine.Result{reused, unit}}, 1, true, "1 of 2 checks did not pass, after 0s: unit\n"},
 		{
 			engine.Record{Checks: []engine.Result{lint, unit, {Command: runlog.Check("e2e"), State: engine.Blocked}, advisory}, After: []engine.Result{unit}},
 			1, true,
@@ -814,6 +828,8 @@ func TestVerdictOfAPartialRun(t *testing.T) {
 	const reason = "Not marked: --only was given\n"
 
 	lint, unit := ended(runlog.Check("lint"), engine.Passed), ended(runlog.Check("unit"), engine.Failed)
+	reused, reusedAdvisory := reusedCheck("build", time.Unix(1, 0)), reusedCheck("notes", time.Unix(1, 0))
+	reusedAdvisory.Advisory = true
 	review := ended(runlog.Check("review"), engine.Failed)
 	review.Advisory = true
 	left := engine.Result{Command: runlog.Check("left"), State: engine.NotSelected}
@@ -827,6 +843,8 @@ func TestVerdictOfAPartialRun(t *testing.T) {
 	}{
 		{[]engine.Result{lint, left, alsoLeft}, 0, true, "1 selected check passed in 0s, 2 not selected\n"},
 		{[]engine.Result{lint, lint, review}, 0, false, "2 selected checks passed in 0s, for the merge result, 0 not selected\nAdvisory only: review did not pass\n"},
+		{[]engine.Result{lint, reused, left}, 0, true, "2 selected checks passed (1 reused) in 0s, 1 not selected\n"},
+		{[]engine.Result{reusedAdvisory, left}, 0, true, "Only advisory checks were selected (1 reused), in 0s, 1 not selected\n"},
 		{[]engine.Result{lint, unit, left}, 1, true, "1 of 2 selected checks did not pass, after 0s: unit, 1 not selected\n"},
 		{[]engine.Result{review, left}, 0, true, "Only advisory checks ran, in 0s, 1 not selected\nAdvisory only: review did not pass\n"},
 		{[]engine.Result{review, left}, 1, true, "Files changed in the clean copy, so the selected checks do not count, after 0s, 1 not selected\nAdvisory only: review did not pass\n"},
@@ -904,6 +922,7 @@ func TestVerdictOnWorkInProgress(t *testing.T) {
 			want   string
 		}{
 			{engine.Record{Checks: []engine.Result{lint}}, 0, "LGTM  1 check passed in 0s, for your files as they were\n"},
+			{engine.Record{Checks: []engine.Result{lint, reusedCheck("unit", time.Unix(1, 0))}}, 0, "LGTM  2 checks passed (1 reused) in 0s, for your files as they were\n"},
 			{engine.Record{Only: []string{"lint"}, Checks: []engine.Result{lint}}, 0, "1 selected check passed in 0s, for your files as they were, 0 not selected\n"},
 			{engine.Record{Checks: []engine.Result{lint, unit}}, 1, "1 of 2 checks did not pass, after 0s: unit\n"},
 			{engine.Record{Checks: []engine.Result{lint}}, 130, "Stopped after 0s, so no result counts\n"},

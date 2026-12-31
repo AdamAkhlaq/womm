@@ -95,6 +95,55 @@ func TestVersionsWithoutTheCheckOfThatName(t *testing.T) {
 	run := newRun(t)
 	writeLog(t, run, runlog.Versions(1), "v1\n")
 	show(&Process{}, run, "versions").assertShown(t, "==> versions command 1 <==\nv1\n")
+
+	noteReused(t, run, "versions")
+	show(&Process{}, run, "versions").assertShown(t, "==> versions command 1 <==\nv1\n")
+}
+
+func TestLogsOfReusedChecks(t *testing.T) {
+	t.Parallel()
+
+	run := newRun(t)
+	noteReused(t, run, "unit", "lint")
+
+	const advice = "To run every check again and get its log, run womm with `--fresh`."
+
+	// Nothing else ran.
+	show(&Process{}, run).assertFailed(t, `the last run reused an earlier result, so it has no log of check "lint", check "unit". `+advice)
+
+	writeLog(t, run, runlog.Versions(1), "v1\n")
+	writeLog(t, run, runlog.Check("e2e"), "ran\n")
+
+	for _, name := range []string{"unit", `check "unit"`} {
+		got := show(&Process{}, run, name)
+		got.assertFailed(t, `the last run reused an earlier result, so it has no log of check "unit". `+advice)
+
+		if got.stdout != "" || strings.Contains(got.stderr, "lint") {
+			t.Errorf("%q: womm showed %q and %q", name, got.stdout, got.stderr)
+		}
+	}
+
+	show(&Process{}, run, "nope").assertFailed(t, `the run has no log called "nope"`, `versions command 1, check "e2e".`)
+	show(&Process{}, run, "e2e").assertShown(t, "ran\n")
+
+	got := show(&Process{}, run)
+	if want := "womm: it reused earlier results, which have no log here: check \"lint\", check \"unit\".\n"; got.code != exitOK || which.ReplaceAllString(got.stderr, "") != want {
+		t.Errorf("exit code %d and standard error %q, want 0 and %q", got.code, got.stderr, want)
+	}
+
+	if want := "==> versions command 1 <==\nv1\n==> check \"e2e\" <==\nran\n"; got.stdout != want {
+		t.Errorf("standard output %q, want %q", got.stdout, want)
+	}
+}
+
+func noteReused(t *testing.T, run runlog.Run, names ...string) {
+	t.Helper()
+
+	for _, name := range names {
+		if err := run.NoteReused(runlog.Check(name)); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 func TestUnknownNameHasAShortError(t *testing.T) {
@@ -209,8 +258,29 @@ func TestLogsSayWhen(t *testing.T) {
 		t.Errorf("standard error %q, want %q", got.stderr, want)
 	}
 
+	began := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+
+	for _, tt := range []struct {
+		last runlog.Attempt
+		want string
+	}{
+		{runlog.Attempt{RunID: firstID, Began: began, Ended: at, ExitCode: 1}, ", which began at 2026-12-30 15:30:00 +0530 and ended with exit code 1.\n"},
+		{runlog.Attempt{RunID: firstID, Began: began}, ", which began at 2026-12-30 15:30:00 +0530. It is still going or was killed, so they may not be all.\n"},
+		{runlog.Attempt{Began: began, Ended: at, ExitCode: 2}, ". Its log folder last changed at 2026-12-30 15:41:12 +0530. They are not from the last run, which began at 2026-12-30 15:30:00 +0530 and ended with exit code 2 before its first command, so it has no logs.\n"},
+		{runlog.Attempt{Began: began}, ". Its log folder last changed at 2026-12-30 15:41:12 +0530. They are not from the last run, which began at 2026-12-30 15:30:00 +0530 and has no logs yet, or was killed before it had any.\n"},
+		// This one began after womm had looked for the runs.
+		{runlog.Attempt{RunID: secondID, Began: began}, strings.TrimPrefix(want, "womm: these logs are from run "+firstID)},
+	} {
+		process := &Process{}
+
+		got := capture(process, func() int { return showLogs(process, run, &tt.last, nil, false) })
+		if got.stderr != "womm: these logs are from run "+firstID+tt.want || got.code != exitOK {
+			t.Errorf("standard error %q, want the end %q", got.stderr, tt.want)
+		}
+	}
+
 	help := execute(t, &Process{}, "logs", "--help").stdout
-	if !strings.Contains(help, "Standard error says\nwhich run it is. A run that ended before its first command has no logs, and the\nrun before it is shown.\n") {
+	if !strings.Contains(help, "Standard error says\nwhich run it is and how it ended. A run that ended before its first command has\nno logs. Standard error then says so, and the run before it is shown.\n") {
 		t.Errorf("the help %q", help)
 	}
 }
@@ -224,6 +294,7 @@ func TestLogsSayWhichRun(t *testing.T) {
 	writeLog(t, run, runlog.Check("unit"), "ok\n")
 
 	want := "womm: these logs are from run " + firstID + ". Its log folder last changed at "
+	ended := 0
 
 	p.repo.Write("file", "")
 	p.repo.Commit("no womm.yml")
@@ -248,9 +319,14 @@ func TestLogsSayWhichRun(t *testing.T) {
 		process.Stops = stops
 		execute(t, process, "--no-mark", "--base", "none").assertCode(t, code)
 
+		// Before it has the lock, a run leaves alone what the one before it wrote.
+		if name != "held" && name != "stopped" {
+			ended = code
+		}
+
 		for _, args := range [][]string{{"logs"}, {"logs", "unit"}, {"logs", "nope"}} {
 			got := execute(t, p.process(p.repo.Dir()), args...)
-			if !strings.HasPrefix(got.stderr, want) || strings.Contains(got.stdout, "womm:") {
+			if !strings.HasPrefix(got.stderr, want) || !strings.Contains(got.stderr, fmt.Sprintf(" and ended with exit code %d before its first command, so it has no logs.\n", ended)) || strings.Contains(got.stdout, "womm:") {
 				t.Errorf("%s, %q: standard error %q and standard output %q", name, args, got.stderr, got.stdout)
 			}
 		}
@@ -271,6 +347,44 @@ func TestLogsSayWhichRun(t *testing.T) {
 
 	if err = held.Release(); err != nil {
 		t.Error(err)
+	}
+
+	// A run that cannot write anything down must not leave what the one before it wrote.
+	blocked := filepath.Join(filepath.Dir(filepath.Dir(logPath(t, run, runlog.Check("unit")))), "last-attempt.new", "in it")
+	if err = os.MkdirAll(blocked, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	process := p.process(p.repo.Dir())
+	process.Stops = stops(false, false, false)
+	execute(t, process, "--no-mark", "--base", "none").assertCode(t, exitCouldNotRun, "could not write down")
+
+	if got := execute(t, p.process(p.repo.Dir()), "logs"); !strings.HasPrefix(got.stderr, want) || !strings.HasSuffix(got.stderr, ". If a later run ended before its first command, it left no logs.\n") {
+		t.Errorf("standard error %q", got.stderr)
+	}
+}
+
+func TestNoRunHasLogs(t *testing.T) {
+	t.Parallel()
+
+	p := newProject(t)
+	folder := filepath.Dir(filepath.Dir(logPath(t, p.startRun(t, p.repo.Dir(), firstID), runlog.Check("unit"))))
+	began := time.Now()
+
+	for _, tt := range []struct {
+		last runlog.Attempt
+		want string
+	}{
+		{runlog.Attempt{Began: began, Ended: began, ExitCode: 2}, "before its first command, so it has no logs. Look at what it said, then run womm again."},
+		{runlog.Attempt{Began: began}, "or was killed before it had any. If it is still going, wait and try again. Otherwise run womm again."},
+		// Its folder has gone.
+		{runlog.Attempt{RunID: firstID, Began: began, Ended: began}, "Run womm here first"},
+	} {
+		if err := errors.Join(os.RemoveAll(folder), os.Mkdir(folder, 0o700), tt.last.Write(folder)); err != nil {
+			t.Fatal(err)
+		}
+
+		execute(t, p.process(p.repo.Dir()), "logs").assertFailed(t, tt.want)
 	}
 }
 

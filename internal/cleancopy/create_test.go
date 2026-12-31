@@ -640,6 +640,23 @@ func TestRequiredFilterThatFails(t *testing.T) {
 	}
 }
 
+func TestFilterGetsNoToken(t *testing.T) {
+	t.Parallel()
+
+	repo, commit := committed(t, map[string]string{".gitattributes": "a filter=token\n", "a": "text\n"})
+	source := sourceIn(t, repo, t.TempDir(), "GH_TOKEN=made-up", "GITHUB_TOKEN=made-up", "WOMM_GITHUB_TOKEN=made-up", "OTHER=other")
+
+	configure(t, repo, "[filter \"token\"]\n\tsmudge = echo $OTHER${GH_TOKEN+1}${GITHUB_TOKEN+2}${WOMM_GITHUB_TOKEN+3}\n")
+
+	content, err := os.ReadFile(filepath.Join(created(t, source, commit).Path(), "a"))
+	if err != nil || string(content) != "other\n" {
+		t.Errorf("the filter wrote %q, %v, want that it has no token", content, err)
+	}
+
+	configure(t, repo, "[filter \"token\"]\n\tsmudge = cat && test -n \\\"$GH_TOKEN\\\"\n\trequired = true\n")
+	assertSays(t, refused(t, source, exact(t, source, commit), ErrCheckout), "filter token failed", "`gh auth token`")
+}
+
 // Git reports success for all of these. The filter belongs to the last file, so
 // the others are written by then. TestLookAtGitFolder and TestConfirmFiles have
 // more cases, without git.

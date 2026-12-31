@@ -14,10 +14,12 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 )
 
 const (
 	folderMode = 0o700
+	fileMode   = 0o600
 	// lastNumber is the highest with 18 digits, all of which fit in an int64.
 	lastNumber = 999_999_999_999_999_999
 )
@@ -141,6 +143,21 @@ func (r Run) LogPath(command Command) (string, error) {
 	}
 
 	return filepath.Join(r.path, command.fileName()), nil
+}
+
+// NoteReused writes down that a check has no log because the result of an earlier run was
+// reused, so that a reader can say so.
+func (r Run) NoteReused(command Command) error {
+	if command.kind != check || !command.valid() {
+		return fault("the result of %s cannot be reused", command)
+	}
+
+	path := filepath.Join(r.path, strings.TrimSuffix(command.fileName(), suffix)+reusedSuffix)
+	if err := os.WriteFile(path, nil, fileMode); err != nil {
+		return fmt.Errorf("womm could not write down that the result of %s was reused: %w. Make sure that the disk is not full. Until the next run, `womm logs` cannot say why the check has no log", command, err)
+	}
+
+	return nil
 }
 
 // Prune removes the logs of all but the most recent runs. The number to keep

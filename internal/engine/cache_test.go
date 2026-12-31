@@ -530,7 +530,7 @@ func TestProgressWithACache(t *testing.T) {
 			}
 
 			got = append(got, string(result.State))
-			last := result.State.good()
+			last := result.good()
 
 			if last && result != record.Setup[0] || result.Started.IsZero() || (result.Log == "") != (result.State == Restoring || answer.Done) {
 				t.Errorf("%+v, want it as in the record if it is the last, with a start and a log", result)
