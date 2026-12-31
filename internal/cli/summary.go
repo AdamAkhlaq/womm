@@ -24,6 +24,8 @@ import (
 type summary struct {
 	out     *output
 	subject *run.Subject
+	// now is when the run began, from which the age of a pass is told.
+	now time.Time
 	// restoring is set while setup is being restored.
 	restoring bool
 	// again is set once womm has begun again, after which it restores nothing.
@@ -38,6 +40,8 @@ func (s *summary) print(format string, args ...any) {
 func (s *summary) verdict(record *engine.Record, code int) {
 	took := duration(record.Duration)
 	total, missing, advisory := 0, names{}, names{}
+	// The verdict counts blocking checks only, and so does the first of these.
+	reused, reusedAdvisory := 0, 0
 	selected, partial := record.Selected(), len(record.Only) > 0
 
 	for i := range selected {
@@ -48,6 +52,10 @@ func (s *summary) verdict(record *engine.Record, code int) {
 
 		switch {
 		case result.State == engine.Passed:
+		case result.State == engine.Reused && result.Advisory:
+			reusedAdvisory++
+		case result.State == engine.Reused:
+			reused++
 		case result.Advisory:
 			advisory = append(advisory, label(result.Command))
 		default:
@@ -62,6 +70,11 @@ func (s *summary) verdict(record *engine.Record, code int) {
 		left = fmt.Sprintf(", %d not selected", len(record.Checks)-len(selected))
 	}
 
+	passed := checks + " passed"
+	if reused > 0 {
+		passed += fmt.Sprintf(" (%d reused)", reused)
+	}
+
 	// These run in order, so the first that did not pass is why the rest did not run.
 	first := slices.Concat(record.Versions, record.Setup, record.Before)
 	stopper := slices.IndexFunc(first, func(result engine.Result) bool {
@@ -71,14 +84,16 @@ func (s *summary) verdict(record *engine.Record, code int) {
 	switch {
 	case code == exitInterrupted:
 		s.print("Stopped after %s, so no result counts\n", took)
+	case code == run.ExitPassed && total == 0 && reusedAdvisory > 0:
+		s.print("Only advisory checks were selected (%d reused), in %s%s\n", reusedAdvisory, took, left)
 	case code == run.ExitPassed && total == 0:
 		s.print("Only advisory checks ran, in %s%s\n", took, left)
 	case code == run.ExitPassed && isWIP(s.subject):
-		s.print("%s%s passed in %s, for your files as they were%s\n", praise, checks, took, left)
+		s.print("%s%s in %s, for your files as they were%s\n", praise, passed, took, left)
 	case code == run.ExitPassed && !s.subject.Snapshot.OwnFiles:
-		s.print("%s%s passed in %s, for the merge result%s\n", praise, checks, took, left)
+		s.print("%s%s in %s, for the merge result%s\n", praise, passed, took, left)
 	case code == run.ExitPassed:
-		s.print("%s%s passed in %s%s\n", praise, checks, took, left)
+		s.print("%s%s in %s%s\n", praise, passed, took, left)
 	case errors.Is(record.Err, engine.ErrTouched):
 		s.print("Nothing ran after the `versions` commands, because files changed or could not be compared\n")
 	case errors.Is(record.Err, engine.ErrNotBegun):

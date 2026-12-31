@@ -15,6 +15,7 @@ import (
 
 	"github.com/AdamAkhlaq/womm/internal/command"
 	"github.com/AdamAkhlaq/womm/internal/config"
+	"github.com/AdamAkhlaq/womm/internal/passes"
 	"github.com/AdamAkhlaq/womm/internal/runlog"
 )
 
@@ -720,6 +721,7 @@ func TestVerdict(t *testing.T) {
 
 	one := func(state State) []Result { return []Result{{State: state}} }
 	advisory := []Result{{State: Failed, Advisory: true}}
+	reused := func(passed bool) []Result { return []Result{{State: Reused, Reused: &passes.Record{Passed: passed}}} }
 
 	verdicts := map[State]Verdict{
 		Passed: RunPassed, Failed: RunFailed, TimedOut: RunFailed,
@@ -766,6 +768,11 @@ func TestVerdict(t *testing.T) {
 		"changed files":                 {&Record{Checks: one(Unverified), Changed: missing("x")}, RunFailed},
 		"changed files and an error":    {&Record{Checks: one(Unverified), Changed: missing("x"), Err: errors.New("disk")}, RunFailed},
 		"changed by an advisory check":  {&Record{Checks: slices.Concat(one(Passed), advisory), Changed: missing("x")}, RunPassed},
+		"a reused check":                {&Record{Setup: one(Passed), Checks: slices.Concat(reused(true), one(Passed))}, RunPassed},
+		"nothing but reused checks":     {&Record{Checks: reused(true)}, RunPassed},
+		"a reused check and a failure":  {&Record{Checks: slices.Concat(reused(true), one(Failed))}, RunFailed},
+		"reused without a pass":         {&Record{Checks: slices.Concat(one(Reused), one(Passed))}, CouldNotRun},
+		"reused after a failure":        {&Record{Checks: slices.Concat(reused(false), one(Passed))}, CouldNotRun},
 		"warnings":                      {&Record{Checks: one(Passed), ChangedAtEnd: missing("x"), Warning: errors.New("disk")}, RunPassed},
 		"a failure and an unknown":      {&Record{Checks: slices.Concat(one(Failed), one(NotStarted))}, RunFailed},
 	} {
