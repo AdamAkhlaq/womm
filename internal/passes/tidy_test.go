@@ -117,6 +117,9 @@ func TestRemoveExpired(t *testing.T) {
 // both are the two ways to tidy up, when everything is old.
 var both = map[string]func(ctx context.Context, store *Store) (int, error){
 	"RemoveExpired": func(ctx context.Context, store *Store) (int, error) {
+		// Time stands still, or a slow machine would leave some for the next run.
+		store.clock = func() time.Time { return now }
+
 		return 0, store.RemoveExpired(ctx, now.AddDate(50, 0, 0), day)
 	},
 	"RemoveUnused": func(ctx context.Context, store *Store) (int, error) { return store.RemoveUnused(ctx) },
@@ -723,5 +726,125 @@ func TestFolderThatWasTidiedAwayStaysAway(t *testing.T) {
 
 	if err := attempt.Discard(); !errors.Is(err, errTest) {
 		t.Errorf("error = %v, want that of the sync", err)
+	}
+}
+
+// A run does not wait for a large number of old passes, and those that follow do the rest.
+func TestRemoveExpiredTakesNotTooLong(t *testing.T) {
+	t.Parallel()
+
+	folder := t.TempDir()
+	for _, char := range "123456789b" {
+		ago(t, filepath.Dir(saveAs(t, folder, hash(t, string(char)), now.Add(-day), true)), day)
+	}
+
+	young := saveAs(t, folder, hash(t, "a"), now, true)
+
+	left := func() int {
+		entries, err := os.ReadDir(folder)
+		must(t, err)
+
+		return len(entries)
+	}
+
+	store := New(folder)
+	at, asked := ran, 0
+	store.clock = func() time.Time {
+		at = at.Add(longestRemoval / 4)
+		asked++
+
+		return at
+	}
+
+	// Each folder takes a quarter of the time. The young one can be among the first.
+	for before := left(); before > 1; {
+		asked = 0
+		must(t, store.RemoveExpired(t.Context(), now, day))
+
+		after := left()
+		if removed := before - after; removed > 4 || removed < 3 && after > 1 || asked > 5 {
+			t.Errorf("%d of %d folders went, want 3 or 4, and womm looked at %d", removed, before, asked)
+
+			break
+		}
+
+		before = after
+	}
+
+	if !there(young) {
+		t.Error("the young pass went too")
+	}
+
+	// Whoever is asked to remove everything does so, however long it takes.
+	for _, char := range "123456789b" {
+		saveAs(t, folder, hash(t, string(char)), ran, true)
+	}
+
+	if _, err := store.RemoveUnused(t.Context()); err != nil || left() > 0 {
+		t.Errorf("%d folders are left (%v), want none", left(), err)
+	}
+}
+
+// The user waits no longer than two seconds, also where nothing is old enough to go.
+func TestRemoveExpiredLooksAtTheClock(t *testing.T) {
+	t.Parallel()
+
+	for name, age := range map[string]time.Duration{"old": day, "young": 0} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			store := New(t.TempDir())
+			for _, char := range "1234" {
+				ago(t, filepath.Dir(saveAs(t, store.folder, hash(t, string(char)), now.Add(-age), true)), age)
+			}
+
+			at, asked := ran, 0
+			store.clock = func() time.Time {
+				at = at.Add(2 * time.Second)
+				asked++
+
+				return at
+			}
+
+			must(t, store.RemoveExpired(t.Context(), now, day))
+
+			if asked != 2 {
+				t.Errorf("womm asked for the time %d times, want 2: at the first folder and at the second, where it stops", asked)
+			}
+		})
+	}
+}
+
+// What failed before that is still said.
+func TestRemoveExpiredFailsAndTakesLong(t *testing.T) {
+	t.Parallel()
+
+	store := New(t.TempDir())
+	for _, char := range "123" {
+		saveAs(t, store.folder, hash(t, string(char)), ran, true)
+	}
+
+	at := ran
+	store.clock = func() time.Time {
+		at = at.Add(longestRemoval)
+
+		return at
+	}
+	store.reached = func(point string) {
+		if point != "folder emptied" {
+			return
+		}
+
+		// Not even root removes a folder that is a file by now.
+		for _, char := range "123" {
+			folder := filepath.Join(store.folder, hash(t, string(char)).String())
+			if !there(filepath.Join(folder, passName)) {
+				must(t, os.Remove(folder), os.WriteFile(folder, nil, 0o600))
+			}
+		}
+	}
+
+	if err := store.RemoveExpired(t.Context(), now.AddDate(50, 0, 0), day); err == nil || !strings.Contains(err.Error(), "1 of the folders were not tidied up") {
+		t.Errorf("RemoveExpired = %v, want that one folder is left", err)
 	}
 }
