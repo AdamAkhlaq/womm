@@ -435,12 +435,17 @@ func TestCacheThatCannotBeUsed(t *testing.T) {
 	}
 
 	// The logs that count are those of the last id.
+	attempt := lastAttempt(t, c.logsFolder(t))
 	subject := c.choose(t)
 	defer func() { _ = subject.Release() }()
 
 	runs, err := runlog.Runs(ask(t, subject.Storage.LogsDir))
 	if err != nil || len(runs) != 3 || runs[0].ID != outcome.RunID || !strings.Contains(record.Versions[0].Log, outcome.RunID) {
 		t.Errorf("Runs = %v, %v, and the id is %q", runs, err, outcome.RunID)
+	}
+
+	if attempt.RunID != outcome.RunID || attempt.Ended.IsZero() {
+		t.Errorf("the attempt is %+v, want one with the id %q", attempt, outcome.RunID)
 	}
 
 	// Both times count.

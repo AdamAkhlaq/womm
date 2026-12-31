@@ -63,6 +63,11 @@ func (s *Subject) Test(ctx context.Context, options *TestOptions) *Outcome {
 
 	outcome.conclude(err)
 
+	// Without any command there is an error already, as in Choose.
+	if err := s.end(outcome.ExitCode()); outcome.Record != nil {
+		outcome.warn(err)
+	}
+
 	return outcome
 }
 
@@ -217,12 +222,26 @@ func (s *Subject) startLogs(outcome *Outcome) (runlog.Run, error) {
 		return runlog.Run{}, err
 	}
 
-	logs, err := runlog.Start(dir, outcome.RunID)
-	if err == nil {
-		outcome.warn(logs.Prune(keptRuns))
+	// The id comes before the folder, or womm logs could find the folder and take it for
+	// one of an earlier run.
+	before := s.attempt.RunID
+	s.attempt.RunID = outcome.RunID
+
+	err = s.writeAttempt()
+	if err != nil {
+		return runlog.Run{}, err
 	}
 
-	return logs, err
+	logs, err := runlog.Start(dir, outcome.RunID)
+	if err != nil {
+		s.attempt.RunID = before
+
+		return runlog.Run{}, err
+	}
+
+	outcome.warn(logs.Prune(keptRuns))
+
+	return logs, nil
 }
 
 // claim makes the folder of the copy, and removes what an earlier run left there

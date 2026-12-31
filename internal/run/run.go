@@ -5,15 +5,14 @@ package run
 import (
 	"context"
 	"errors"
-	"fmt"
 	"slices"
-	"strconv"
-	"strings"
+	"time"
 
 	"github.com/AdamAkhlaq/womm/internal/base"
 	"github.com/AdamAkhlaq/womm/internal/config"
 	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/lock"
+	"github.com/AdamAkhlaq/womm/internal/runlog"
 	"github.com/AdamAkhlaq/womm/internal/snapshot"
 	"github.com/AdamAkhlaq/womm/internal/storage"
 	"github.com/AdamAkhlaq/womm/internal/unsupported"
@@ -77,6 +76,7 @@ type Subject struct {
 	entries  []git.TreeEntry
 	lock     *lock.Lock
 	released bool
+	attempt  runlog.Attempt
 
 	// These are those of the Options.
 	only    []string
@@ -107,6 +107,10 @@ func chooseFetching(ctx context.Context, options *Options, fetch fetcher) (*Subj
 	if err == nil {
 		return subject, nil
 	}
+
+	// The attempt that was begun is there in any case, so womm logs still says something
+	// of this run if its end cannot be written down.
+	_ = subject.end(ExitCode(err))
 
 	return nil, errors.Join(err, subject.Release())
 }
@@ -194,9 +198,34 @@ func (s *Subject) open(ctx context.Context, options *Options) error {
 		return err
 	}
 
-	s.lock, err = lock.Acquire(path)
+	if s.lock, err = lock.Acquire(path); err != nil {
+		return err
+	}
 
-	return err
+	s.attempt.Began = time.Now()
+
+	return s.writeAttempt()
+}
+
+// writeAttempt writes down how far this run has come, for whoever asks for its logs.
+func (s *Subject) writeAttempt() error {
+	folder, err := s.Storage.LogsDir()
+	if err != nil {
+		return err
+	}
+
+	return s.attempt.Write(folder)
+}
+
+// end writes down that the run is over. Without the lock there is no run.
+func (s *Subject) end(code int) error {
+	if s.lock == nil || s.released {
+		return nil
+	}
+
+	s.attempt.Ended, s.attempt.ExitCode = time.Now(), code
+
+	return s.writeAttempt()
 }
 
 // take reads HEAD, decides between the commit there and its merge result, unless
@@ -247,22 +276,10 @@ func (s *Subject) take(ctx context.Context, options *Options, fetch fetcher) err
 
 // readConfig loads womm.yml from the snapshot.
 func (s *Subject) readConfig(ctx context.Context, running string) (*config.Config, error) {
-	commit := s.Snapshot.Commit
-
-	size, err := s.Store.Run(ctx, &git.Command{
-		Args: []string{"cat-file", "--batch-check=%(objectsize)"}, Stdin: fmt.Appendf(nil, "%s:%s\n", commit, configFile),
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	// Git prints no number when there is no such file, which gives 0 here and an
-	// error from ReadFile.
-	if bytes, _ := strconv.ParseInt(strings.TrimSpace(string(size)), 10, 64); bytes > longestRead {
+	content, err := s.Store.ReadFileUpTo(ctx, s.Snapshot.Commit, configFile, longestRead)
+	if errors.Is(err, git.ErrFileTooLarge) {
 		return nil, s.refused(errHuge)
 	}
-
-	content, err := s.Store.ReadFile(ctx, commit, configFile)
 
 	for _, reason := range []error{git.ErrFileNotInCommit, git.ErrNotRegularFile} {
 		if errors.Is(err, reason) {
