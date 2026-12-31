@@ -21,8 +21,9 @@ var ErrPassGone = errors.New("womm does not mark a commit without a valid pass o
 // passed at this moment. It holds the conditions of section 9 of the build plan, under
 // "Success", in the order that they have there. Nothing else in womm may decide this.
 //
-// It judges what the last call of Test came to. Call it right before every try to mark the
-// commit, and before Release. It changes nothing.
+// It judges what the last call of Test came to. Ask it only after a run whose exit code is 0,
+// right before every try to mark the commit, and before Release. It changes nothing. Its
+// error says what to do next, so the caller adds nothing to it.
 func (s *Subject) ConfirmPass(ctx context.Context, commit string) error {
 	// Asked last of all, so that nothing is marked once womm was told to stop.
 	return interrupted(ctx, s.stopNow, s.confirm(ctx, commit))
@@ -30,7 +31,7 @@ func (s *Subject) ConfirmPass(ctx context.Context, commit string) error {
 
 func (s *Subject) confirm(ctx context.Context, commit string) error {
 	if s.lock == nil || s.released || s.passes == nil || s.outcome == nil || s.outcome.Record == nil {
-		return errors.New("womm tried to mark a commit for a run that has no result or is over. This is a mistake in womm. Please report it")
+		return errors.New("womm tried to mark a commit for a run that has no result or is over, so it did not mark it. This is a fault in womm, so please report it at https://github.com/AdamAkhlaq/womm/issues")
 	}
 
 	// "The tested snapshot is exactly the commit's own files."
@@ -40,7 +41,7 @@ func (s *Subject) confirm(ctx context.Context, commit string) error {
 
 	// "At least one blocking check exists."
 	if len(s.blocking()) == 0 {
-		return errors.New("womm does not mark a commit without a blocking check")
+		return errors.New("womm does not mark a commit without a blocking check. In womm.yml, take `advisory: true` away from a check that has to pass, commit that and run womm again")
 	}
 
 	// "Every blocking check holds a valid pass for that snapshot", and "each of those passes
@@ -52,7 +53,7 @@ func (s *Subject) confirm(ctx context.Context, commit string) error {
 	// "Nothing blocking failed in this run." Neither may it have been a partial run, or one
 	// that womm cannot judge.
 	if verdict := s.outcome.Record.Verdict(); s.outcome.Err != nil || verdict != engine.RunPassed {
-		return fmt.Errorf("womm does not mark a commit as passed after a run that did not pass as a whole (%s)", verdict)
+		return fmt.Errorf("womm does not mark a commit as passed after a run that did not pass as a whole (%s). Correct what did not pass, then run womm again with every check, which means without `--only`", verdict)
 	}
 
 	return nil
@@ -65,7 +66,7 @@ func (s *Subject) confirm(ctx context.Context, commit string) error {
 func (s *Subject) confirmOwnFiles(ctx context.Context, commit string) error {
 	tested := &s.Snapshot
 	if tested.Kind != snapshot.Exact || tested.Commit != commit || s.Decision.Head.Commit != commit {
-		return fmt.Errorf("womm does not mark commit %s, because this run did not test exactly that commit", commit)
+		return fmt.Errorf("womm does not mark commit %s, because this run did not test exactly that commit. Check that commit out and run womm again without `--wip`. If its branch is behind its base, first merge the base into the branch or rebase the branch, because womm marks only a commit that has its base", commit)
 	}
 
 	again, err := s.Store.Exact(ctx, commit)
@@ -74,7 +75,7 @@ func (s *Subject) confirmOwnFiles(ctx context.Context, commit string) error {
 	}
 
 	if again.Kind != snapshot.Exact || again.Commit != commit || again.Tree != tested.Tree {
-		return fmt.Errorf("womm does not mark commit %s, because its files are not the ones that this run tested", commit)
+		return fmt.Errorf("womm does not mark commit %s, because its files are not the ones that this run tested. Run womm again. If this comes back, it is a fault in womm, so please report it at https://github.com/AdamAkhlaq/womm/issues", commit)
 	}
 
 	return nil
@@ -137,5 +138,22 @@ func (s *Subject) passCounts(check *config.Check, of fingerprint.Fingerprint, no
 		return "", err
 	}
 
-	return fmt.Sprintf("%s (max_age is %s)", why, limit), nil
+	return fmt.Sprintf("%s (max_age is %s). %s", why, limit, s.passAdvice(check, limit, now)), nil
+}
+
+// passAdvice says what to do about a pass that does not count. Running womm again does not
+// help if the pass of this very run would be too old by now.
+func (s *Subject) passAdvice(check *config.Check, limit time.Duration, now time.Time) string {
+	if limit <= 0 {
+		return "With 0 no pass ever counts, so running womm again does not help. For a mark, give this check a `max_age` in womm.yml that is longer than a whole run takes, and commit it"
+	}
+
+	for i := range s.outcome.Record.Checks {
+		result := &s.outcome.Record.Checks[i]
+		if result.Command == runlog.Check(check.Name) && !result.Started.IsZero() && now.Sub(result.Started) >= limit {
+			return "This run has gone on for longer than that since the check started, so running womm again helps only if it is faster. Otherwise give this check a longer `max_age` in womm.yml, and commit it"
+		}
+	}
+
+	return "Run womm again"
 }

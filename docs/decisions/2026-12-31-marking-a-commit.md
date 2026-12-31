@@ -33,15 +33,18 @@ The plan says "every blocking check holds a valid pass" and makes no difference 
 - **Two checks with the same command and files share one pass,** also if one of them is advisory. If another run begins the advisory one, the blocking one has no pass either.
 - **`max_age` holds for a pass of this run too.** So a check with `max_age: 0`, or one that takes longer than its `max_age`, never leads to a mark.
 
-The one about `max_age` follows the plan to the letter, and it is the careful reading: it can only refuse a mark. Whether a pass that the run itself has just saved should count at any age is still open. Only `passCounts` would change, besides remembering what the run saved.
+The one about `max_age` follows the plan to the letter, and it is the careful reading: it can only refuse a mark. Whether a pass that the run itself has just saved should count at any age is still open. Only `passCounts` and its advice would change, and nothing has to be remembered: for a check that has passed in this run, womm would look for the pass at any age and compare when it started with the start in the result. The run holds its passes, so no other womm removes them meanwhile, and once another run has begun the check there is none.
 
 ## Errors
 
+- **Each says what to do next,** so the caller shows it as it is and adds nothing.
+- **"Run womm again" stands only where that can help.** With `max_age: 0` it never does, and neither if this run has already gone on for longer than `max_age` since the check started. Then the advice is a longer `max_age`.
 - **`ErrPassGone`** is in the error if only a pass is missing or cannot be read. The text names each such check, says why its pass does not count, and gives its `max_age`. The run itself has passed or failed as before.
 - **After any other error** there is no mark either. If womm was told to stop, the error is a `git.ErrStopped`.
 
 ## For the pull request that calls it
 
+- **It is asked only after a run whose exit code is 0.** After any other there is nothing to mark, and `Test` can have ended before there was a result, such as when the folder for the logs cannot be used (4) or womm is stopped at once (130). `ConfirmPass` would then report a fault in womm that is none.
 - **It is asked before every try,** as [the plan's words](../plan.md) "just been read again" need, because womm can wait between two tries. It starts git a few times.
 - **It comes before `RemoveExpired` and `Release`.** After `Release` it always refuses.
 - **It still does not look whether the lock file is in its place.** That needs a question in `internal/lock` first, which is a pull request of its own.

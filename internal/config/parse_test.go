@@ -636,7 +636,8 @@ func TestLongestMaxAge(t *testing.T) {
 func TestMaxAgeOf(t *testing.T) {
 	t.Parallel()
 
-	config := &Config{MaxAge: 2 * time.Hour}
+	// The longer one of another check has no say.
+	config := &Config{MaxAge: 2 * time.Hour, Checks: []Check{{Name: "other", MaxAge: new(9 * time.Hour)}}}
 	for _, test := range []struct {
 		own  *time.Duration
 		want time.Duration

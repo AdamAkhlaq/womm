@@ -21,7 +21,7 @@ import (
 
 const (
 	// No two checks are the same, or they would share a pass.
-	confirmedConfig = "version: 1\nbase: main\nmax_age: 3h\nchecks: [{name: unit, run: 'true', max_age: 1h}, {name: lint, run: test ! -e broken}, {name: review, run: ':', advisory: true}]\n"
+	confirmedConfig = "version: 1\nbase: main\nmax_age: 3h\nchecks: [{name: unit, run: 'true', max_age: 1h}, {name: lint, run: test ! -e broken}, {name: review, run: ':', advisory: true, max_age: 48h}]\n"
 
 	otherCommit = "0123456789012345678901234567890123456789"
 )
@@ -201,7 +201,7 @@ func TestConfirmPassReadsThePassesAgain(t *testing.T) {
 
 	for _, check := range []string{"unit", "lint"} {
 		begun := begin(check)
-		assertRefused(t, check+" runs again", confirm(), `that of check "`+check+`" does not count now: there is no pass for it`, true)
+		assertRefused(t, check+" runs again", confirm(), `that of check "`+check+`" does not count now: there is no pass for it (max_age is `, true)
 
 		if err := begun.Discard(); err != nil {
 			t.Fatal(err)
@@ -222,8 +222,35 @@ func TestConfirmPassReadsThePassesAgain(t *testing.T) {
 		t.Errorf("a pass that is not too old: %v", err)
 	}
 
+	// The longest limit is that of review, and counts for no other check.
+	pass("lint", 4*time.Hour)
+	assertRefused(t, "older than the limit of the whole project", confirm(), "its pass is too old (max_age is 3h0m0s). Run womm again", true)
+	pass("lint", 0)
+
 	pass("unit", 2*time.Hour)
-	assertRefused(t, "an old pass", confirm(), "its pass is too old (max_age is 1h0m0s)", true)
+	assertRefused(t, "an old pass", confirm(), "its pass is too old (max_age is 1h0m0s). Run womm again", true)
+
+	// As if the run had taken as long as that.
+	started := &outcome.Record.Checks[0].Started
+	before := *started
+	*started = time.Now().Add(-2 * time.Hour)
+
+	assertRefused(t, "a long run", confirm(), "(max_age is 1h0m0s). This run has gone on for longer than that", true)
+
+	// A check that did not run itself says nothing about how long that takes.
+	*started = time.Time{}
+
+	assertRefused(t, "a check that did not run", confirm(), "(max_age is 1h0m0s). Run womm again", true)
+
+	// Nor does another check.
+	*started = time.Now().Add(-5 * time.Hour)
+
+	pass("lint", 4*time.Hour)
+	assertRefused(t, "a long run of another check", confirm(), "(max_age is 3h0m0s). Run womm again", true)
+	pass("lint", 0)
+
+	*started = before
+
 	pass("unit", -time.Hour)
 	assertRefused(t, "a pass from the future", confirm(), "dated in the future", true)
 	pass("unit", 0)
@@ -241,12 +268,49 @@ func TestConfirmPassReadsThePassesAgain(t *testing.T) {
 	assertRefused(t, "two are gone", confirm(), `check "unit"`, true)
 	assertRefused(t, "two are gone", confirm(), `check "lint"`, true)
 
+	// The stop comes while womm is at the last condition but one, when git is done.
+	ctx, stop := context.WithCancel(t.Context())
+	kept := outcome.Record.Fingerprints["unit"]
+	outcome.Record.Fingerprints["unit"] = engine.NotFingerprinted(stoppingError(stop))
+
+	if err := subject.ConfirmPass(ctx, head); !errors.Is(err, git.ErrStopped) {
+		t.Errorf("a stop meanwhile: %v", err)
+	}
+
+	outcome.Record.Fingerprints["unit"] = kept
+
 	folder := ask(t, subject.Storage.PassesDir)
 	if err := errors.Join(os.Rename(folder, folder+"-old"), os.WriteFile(folder, nil, 0o600)); err != nil {
 		t.Fatal(err)
 	}
 
 	assertRefused(t, "a store that cannot be read", confirm(), "could not look for that of", true)
+}
+
+// stoppingError stops womm when it is put into a text.
+type stoppingError func()
+
+func (stop stoppingError) Error() string {
+	stop()
+
+	return "none"
+}
+
+// The run passed, and since then the project has lost a file of the commit.
+func TestConfirmPassOfAnIncompleteCommit(t *testing.T) {
+	t.Parallel()
+
+	c := confirmed(t)
+	subject := c.choose(t)
+	c.test(t, t.Context(), subject, &run.TestOptions{}, 0)
+	c.loseFile(t)
+
+	err := subject.ConfirmPass(t.Context(), subject.Snapshot.Commit)
+	assertRefused(t, "without a file", err, "could not make sure that it tested the files", false)
+
+	if !errors.Is(err, snapshot.ErrIncompleteCommit) {
+		t.Errorf("ConfirmPass = %v, want ErrIncompleteCommit", err)
+	}
 }
 
 // These are the limits of the plan's words, also for a pass that the run has just saved.
@@ -290,7 +354,7 @@ func TestConfirmPassOfRuns(t *testing.T) {
 	c.repo.Write("womm.yml", strings.Replace(confirmedConfig, "max_age: 1h", "max_age: 0", 1))
 	c.repo.Git("rm", "--quiet", "broken")
 	c.repo.Commit("never reuse unit")
-	confirm("max_age of 0", 0, "too old (max_age is 0s)", true)
+	confirm("max_age of 0", 0, "too old (max_age is 0s). With 0 no pass ever counts", true)
 
 	c.repo.Write("womm.yml", confirmedConfig+"versions: ['echo >left']\n")
 	c.repo.Commit("versions leaves something")
