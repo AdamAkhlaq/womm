@@ -2,6 +2,7 @@ package run_test
 
 import (
 	"testing"
+	"time"
 
 	"github.com/AdamAkhlaq/womm/internal/passes"
 	"github.com/AdamAkhlaq/womm/internal/run"
@@ -15,9 +16,28 @@ func TestPassesAreHeldUntilRelease(t *testing.T) {
 	p.options.Environ = append(p.repo.Environ(), "SEEN="+p.seen)
 
 	subject := p.choose(t)
-	p.test(t, t.Context(), subject, &run.TestOptions{}, 0)
+	outcome := p.test(t, t.Context(), subject, &run.TestOptions{}, 0)
 
 	other := passes.New(ask(t, subject.Storage.PassesDir))
+
+	for i := range outcome.Record.Checks {
+		check := &outcome.Record.Checks[i]
+		each := outcome.Record.Fingerprints[subject.Config.Checks[i].Name]
+
+		made, err := each.Get()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// How old a pass is goes by when its check started.
+		found, why, err := other.Find(made.Fingerprint, time.Now(), time.Hour)
+		if found == nil || !found.Started.Equal(check.Started) || found.Took != check.Duration {
+			t.Errorf("%s: the pass is %+v, %q, %v, want that of %+v", check.Command, found, why, err, check)
+		}
+	}
+
+	// This one is not to hold any itself.
+	other.Close()
 
 	for _, want := range []int{5, 0} {
 		if left, err := other.RemoveUnused(t.Context()); err != nil || left != want {

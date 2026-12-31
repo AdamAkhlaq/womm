@@ -9,8 +9,8 @@ import (
 	"github.com/AdamAkhlaq/womm/internal/runlog"
 )
 
-// ErrNotBegun is in Record.Err when an old pass of a check could not be deleted, so that
-// neither setup nor anything after it ran.
+// ErrNotBegun is in Record.Err when an old pass of a check could not be deleted, or not be
+// looked for, so that neither setup nor anything after it ran.
 var ErrNotBegun = errors.New("womm started no check")
 
 // Attempt is one run of a check whose old pass was deleted. Exactly one of its methods is
@@ -25,18 +25,21 @@ type Attempt interface {
 }
 
 // begin has the old pass of each check that is to run deleted. It reports false if one
-// could not be, and then nothing more may run. A check without a fingerprint has none.
+// could still be there, and then nothing more may run.
 func (r *run) begin(ctx context.Context) bool {
 	if r.Begin == nil {
 		return true
 	}
 
-	for i := range r.Config.Checks {
-		name := r.Config.Checks[i].Name
-		found := r.record.Fingerprints[name]
+	// Asked before any pass goes, because the others are still true.
+	if err := r.unknown(); err != nil && !r.interrupted(ctx) {
+		r.record.Err = err
 
-		made, err := found.Get()
-		if err != nil {
+		return false
+	}
+
+	for i := range r.Config.Checks {
+		if r.record.Checks[i].State == NotSelected {
 			continue
 		}
 
@@ -44,7 +47,9 @@ func (r *run) begin(ctx context.Context) bool {
 			break
 		}
 
-		attempt, err := r.askToBegin(name, &made)
+		name := r.Config.Checks[i].Name
+
+		attempt, err := r.askToBegin(name, new(r.record.Fingerprints[name].made))
 		if err != nil {
 			r.record.Err = fmt.Errorf("%w. For %s: %w", ErrNotBegun, runlog.Check(name), err)
 
@@ -57,6 +62,23 @@ func (r *run) begin(ctx context.Context) bool {
 	return true
 }
 
+// unknown returns an error if a check that is to run has no fingerprint at all. It could
+// fail while an old pass of it stays, and a later run would find that.
+func (r *run) unknown() error {
+	for i := range r.record.Checks {
+		found := r.record.Fingerprints[r.Config.Checks[i].Name]
+		if r.record.Checks[i].State == NotSelected || !found.made.Fingerprint.IsZero() {
+			continue
+		}
+
+		_, why := found.Get()
+
+		return fmt.Errorf("%w, because it could not tell under which fingerprint an old result of %s may be saved, and so could not delete it:\n%w\nCorrect that if you can, and run womm again", ErrNotBegun, r.record.Checks[i].Command, why)
+	}
+
+	return nil
+}
+
 func (r *run) askToBegin(name string, made *fingerprint.Check) (attempt Attempt, err error) {
 	defer catch("the deletion of an old pass", &err)
 
@@ -64,7 +86,8 @@ func (r *run) askToBegin(name string, made *fingerprint.Check) (attempt Attempt,
 }
 
 // end ends the attempt of a check, if it has one that is not over. It goes by what the
-// check came to, which nothing changes any more.
+// check came to, which nothing changes any more, and keeps no pass that does not cover
+// everything.
 func (r *run) end(i int, passed bool) {
 	attempt := r.attempts[i]
 	if attempt == nil {
@@ -75,7 +98,8 @@ func (r *run) end(i int, passed bool) {
 
 	var warning, failure error
 
-	if passed {
+	found := r.record.Fingerprints[r.Config.Checks[i].Name]
+	if _, uncovered := found.Get(); passed && uncovered == nil {
 		warning = save(attempt, &r.record.Checks[i])
 	} else {
 		failure = discard(attempt)

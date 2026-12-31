@@ -63,12 +63,12 @@ type Input struct {
 	// Fingerprints makes the fingerprint of each check that is to run, or says why there
 	// is none, by the name of the check. It gets these checks and the results of the
 	// versions commands, and is called once, after Untouched and before setup. It must
-	// return soon after its context ends. Nothing that it returns stops the run. If it
-	// is nil, no check has a fingerprint.
+	// return soon after its context ends. If Begin is set, a check without a fingerprint
+	// stops the run. If this is nil, no check has one.
 	Fingerprints func(ctx context.Context, checks []config.Check, versions []Result) map[string]CheckFingerprint
-	// Begin deletes the old pass of a check that is to run and has a fingerprint. It is
-	// called for one such check after the other, after Fingerprints and before setup. After
-	// an error nothing more runs, and Err is an ErrNotBegun. If it is nil, nothing is
+	// Begin deletes the old pass of a check that is to run. It is called for one after the
+	// other, after Fingerprints and before setup. After an error, or if a check has no
+	// fingerprint, nothing more runs, and Err is an ErrNotBegun. If it is nil, nothing is
 	// deleted or saved.
 	Begin func(check string, made *fingerprint.Check) (Attempt, error)
 	// Cache, if set, is asked for what an earlier setup made, and to keep what this

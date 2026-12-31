@@ -82,7 +82,7 @@ func (s *summary) verdict(record *engine.Record, code int) {
 	case errors.Is(record.Err, engine.ErrTouched):
 		s.print("Nothing ran after the `versions` commands, because files changed or could not be compared\n")
 	case errors.Is(record.Err, engine.ErrNotBegun):
-		s.print("No check was started, because an old result could not be deleted\n")
+		s.print("No check was started, because womm could not make sure that no old result is left\n")
 	case stopper >= 0:
 		s.print("%s did not pass, so no check was started, after %s\n", label(first[stopper].Command), took)
 	case code != run.ExitFailed:
@@ -386,10 +386,10 @@ func notices(subject *run.Subject, outcome *run.Outcome) []notice {
 	return found
 }
 
-// withoutPass says which checks of a run cannot have a pass, and why. After a stop, and
-// when nobody asked for fingerprints, it says nothing.
+// withoutPass says which checks of a run cannot have a pass, and why. After a stop, when
+// no check was started and when nobody asked for fingerprints, it says nothing.
 func withoutPass(record *engine.Record) string {
-	if record.Interrupted || record.Fingerprints == nil {
+	if record.Interrupted || record.Fingerprints == nil || errors.Is(record.Err, engine.ErrNotBegun) {
 		return ""
 	}
 

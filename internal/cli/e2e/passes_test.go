@@ -342,7 +342,7 @@ func TestPassesThatCannotBeKept(t *testing.T) {
 	file := p.block(t)
 	release(t, gate, "pass")
 
-	if got := h.finish(t); got.code != 0 || !strings.HasPrefix(got.stderr, "womm: warning: womm cannot read its folder ") || !strings.Contains(got.stdout, "\nLGTM  1 check passed in ") {
+	if got := h.finish(t); got.code != 0 || !strings.HasPrefix(got.stderr, "womm: warning: womm did not save the result of the check \"two\", so it runs again next time: womm cannot read its folder ") || !strings.Contains(got.stdout, "\nLGTM  1 check passed in ") {
 		t.Errorf("a pass that cannot be saved: %+v", got)
 	}
 
@@ -350,7 +350,7 @@ func TestPassesThatCannotBeKept(t *testing.T) {
 	for _, args := range [][]string{nil, {"--json"}} {
 		got := p.run(t, 4, args...)
 		if text := got.stdout + got.stderr; !strings.Contains(text, "could not make sure that no old pass of it is left") || strings.Contains(text, "two started") ||
-			!strings.Contains(text, "\nNo check was started, because an old result could not be deleted\n") {
+			!strings.Contains(text, "\nNo check was started, because womm could not make sure that no old result is left\n") {
 			t.Errorf("%q: a pass that cannot be deleted at first: %+v", args, got)
 		}
 	}
@@ -366,6 +366,31 @@ func TestPassesThatCannotBeKept(t *testing.T) {
 	if got := h.finish(t); got.code != 1 || !strings.HasPrefix(got.stderr, "womm: check \"two\": the check did not pass, and an old pass of it may still be there: ") {
 		t.Errorf("a pass that cannot be deleted in the end: %+v", got)
 	}
+}
+
+// The failure in between is one of the same check on the same inputs, but for the file that
+// a versions command left.
+func TestPassGoesAlsoWhenNoneCanBeSaved(t *testing.T) {
+	t.Parallel()
+
+	p := newProject(t, `versions: ['test ! -e "$OUT/left" || touch leftover; echo v1']
+checks:
+  - {name: unit, run: 'test ! -e "$OUT/flaky"'}
+  - {name: next, run: 'true', needs: [unit]}
+`)
+
+	p.run(t, 0)
+	assertPasses(t, p.Repo, "next unit")
+
+	tidy := p.tell(t, "left")
+	p.tell(t, "flaky")
+	p.run(t, 1)
+	assertPasses(t, p.Repo, "")
+
+	tidy()
+	assertPasses(t, p.Repo, "")
+	p.run(t, 1)
+	assertPasses(t, p.Repo, "")
 }
 
 func TestChecksWithoutAPass(t *testing.T) {

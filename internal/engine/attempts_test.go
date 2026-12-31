@@ -51,7 +51,8 @@ func (s standInAttempt) Save(result *Result) error {
 
 func (s standInAttempt) Discard() error { return s.all.call("discard " + s.check) }
 
-// withAttempts gives every check a fingerprint but the one named bare.
+// withAttempts gives every check a fingerprint. That of the one named uncovered does not
+// cover everything, and the one named bare has none.
 func withAttempts(t *testing.T, c *config.Config, fails map[string]func() error) (*fixture, *attempts) {
 	t.Helper()
 
@@ -62,8 +63,13 @@ func withAttempts(t *testing.T, c *config.Config, fails map[string]func() error)
 		found := map[string]CheckFingerprint{}
 
 		for i := range checks {
-			if checks[i].Name != "bare" {
-				found[checks[i].Name] = Fingerprinted(someFingerprint(t))
+			switch name := checks[i].Name; name {
+			case "bare":
+				found[name] = NotFingerprinted(errEnd)
+			case "uncovered":
+				found[name] = Uncovered(someFingerprint(t), errEnd)
+			default:
+				found[name] = Fingerprinted(someFingerprint(t))
 			}
 		}
 
@@ -131,8 +137,18 @@ func TestEveryAttemptEnds(t *testing.T) {
 			fails: map[string]func() error{": b": func() error { panic("fault") }},
 			want:  begun + "true, save a, : b, discard b, : after", verdict: CouldNotRun,
 		},
-		"only one":           {change: func(f *fixture) { f.Only = []string{"b"} }, want: "begin b, : b, save b, : after", verdict: SelectedPassed},
-		"without one":        {config: func(c *config.Config) { c.Checks[0].Name = "bare" }, want: "begin b, true, : b, save b, : after"},
+		"only one":          {change: func(f *fixture) { f.Only = []string{"b"} }, want: "begin b, : b, save b, : after", verdict: SelectedPassed},
+		"uncovered":         {config: func(c *config.Config) { c.Checks[0].Name = "uncovered" }, want: "begin uncovered, begin b, true, discard uncovered, : b, save b, : after"},
+		"uncovered, failed": {a: "exit 1", config: func(c *config.Config) { c.Checks[0].Name = "uncovered" }, want: "begin uncovered, begin b, exit 1, discard uncovered, : b, save b, : after", verdict: RunFailed},
+		"none: for a check": {config: func(c *config.Config) { c.Checks[1].Name = "bare" }, verdict: CouldNotRun},
+		"none: for a need":  {needs: []string{"bare"}, config: func(c *config.Config) { c.Checks[0].Name = "bare" }, change: func(f *fixture) { f.Only = []string{"b"} }, verdict: CouldNotRun},
+		"without one":       {config: func(c *config.Config) { c.Checks[0].Name = "bare" }, change: func(f *fixture) { f.Only = []string{"b"} }, want: "begin b, : b, save b, : after", verdict: SelectedPassed},
+		"none: was made": {change: func(f *fixture) {
+			f.Fingerprints = func(context.Context, []config.Check, []Result) map[string]CheckFingerprint { return nil }
+		}, verdict: CouldNotRun},
+		"none: a panic": {change: func(f *fixture) {
+			f.Fingerprints = func(context.Context, []config.Check, []Result) map[string]CheckFingerprint { panic("fault") }
+		}, verdict: CouldNotRun},
 		"cannot begin":       {fails: map[string]func() error{"begin b": fail}, want: begun + "discard a", verdict: CouldNotRun},
 		"beginning panics":   {fails: map[string]func() error{"begin b": func() error { panic("fault") }}, want: begun + "discard a", verdict: CouldNotRun},
 		"cannot save":        {fails: map[string]func() error{"save a": fail}, want: begun + "true, save a, : b, save b, : after"},
@@ -183,7 +199,8 @@ func assertPassErrors(t *testing.T, name string, record *Record) {
 		t.Errorf("%s: the warnings are %v", name, record.PassWarnings)
 	}
 
-	if wrong := strings.Contains(name, "begin"); wrong != errors.Is(record.Err, ErrNotBegun) || wrong && (record.Checks[0].State != NotStarted || !strings.Contains(record.Err.Error(), `check "b"`)) {
+	begins := strings.Contains(name, "begin")
+	if wrong := begins || strings.HasPrefix(name, "none: "); wrong != errors.Is(record.Err, ErrNotBegun) || wrong && record.Checks[0].State != NotStarted || begins && !strings.Contains(record.Err.Error(), `check "b"`) {
 		t.Errorf("%s: Err = %v and the checks are %+v", name, record.Err, record.Checks)
 	}
 
@@ -218,6 +235,32 @@ func TestAttemptsOfAStoppedRun(t *testing.T) {
 		if got := strings.Join(ends, ", "); got != "save a, discard b, discard c" || record.Verdict() != RunInterrupted {
 			t.Errorf("at once: %t: %s, and the verdict is %q", atOnce, got, record.Verdict())
 		}
+	}
+}
+
+// Without a fingerprint nothing runs, setup neither, and the error says which check it is
+// about and why.
+func TestCheckWithoutAFingerprint(t *testing.T) {
+	t.Parallel()
+
+	f, all := withAttempts(t, &config.Config{Setup: &config.Setup{Run: "true", Timeout: shortTimeout}, Checks: []config.Check{check("a", "true"), check("bare", "true")}}, nil)
+	record := f.run(t.Context())
+
+	if len(all.calls) > 0 || !errors.Is(record.Err, ErrNotBegun) || !errors.Is(record.Err, errEnd) || !strings.Contains(record.Err.Error(), `an old result of check "bare" may be saved`) ||
+		record.Setup[0].State != NotStarted || record.Checks[0].State != NotStarted {
+		t.Errorf("%q ran, and the record is %+v", all.calls, record)
+	}
+
+	// A stop can be why there is none, and is what the run then ends with.
+	ctx, cancel := context.WithCancel(t.Context())
+	f.Fingerprints = func(context.Context, []config.Check, []Result) map[string]CheckFingerprint {
+		cancel()
+
+		return nil
+	}
+
+	if record = f.run(ctx); record.Err != nil || record.Verdict() != RunInterrupted {
+		t.Errorf("after a stop the record is %+v", record)
 	}
 }
 

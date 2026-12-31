@@ -791,7 +791,7 @@ func TestVerdict(t *testing.T) {
 		{
 			engine.Record{Versions: []engine.Result{lint}, Setup: []engine.Result{ended(runlog.Setup(), engine.NotStarted)}, Err: fmt.Errorf("%w: x", engine.ErrNotBegun)},
 			4, true,
-			"No check was started, because an old result could not be deleted\n",
+			"No check was started, because womm could not make sure that no old result is left\n",
 		},
 		{engine.Record{Versions: []engine.Result{lint}, Checks: []engine.Result{lint}, Err: errors.New("disk full")}, 4, true, "womm could not find out whether the checks pass\n"},
 		{engine.Record{Versions: []engine.Result{lint}, Err: engine.ErrTouched}, 130, true, "Stopped after 0s, so no result counts\n"},
@@ -987,6 +987,14 @@ func TestWithoutPass(t *testing.T) {
 
 	stopped, never := record, record
 	stopped.Interrupted, never.Fingerprints = true, nil
+
+	// Then the error says it, and nothing ran.
+	closed := record
+	closed.Err = fmt.Errorf("%w: odd", engine.ErrNotBegun)
+
+	if found := notices(nil, &run.Outcome{Record: &closed}); len(found) != 1 || found[0] != (notice{problem, "womm started no check: odd."}) {
+		t.Errorf("%+v, want only the error", found)
+	}
 
 	for _, record := range []*engine.Record{&stopped, &never} {
 		if found := notices(nil, &run.Outcome{Record: record}); len(found) > 0 {

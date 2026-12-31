@@ -8,7 +8,10 @@ These choices add to section 8 of the [build plan](../plan.md) and follow the no
 
 - **Every check that a run is to run loses its old pass before setup,** as soon as the fingerprints are made. Today that is every selected check. So the pass is also gone when setup or `before` fails, when a check that it needs fails, and when womm is stopped or killed before it comes to the check.
 - **If one cannot be deleted, nothing more runs,** `after` included, and the exit code is 4. Otherwise a check could fail while its old pass stays. The checks whose pass was already deleted have none then.
-- **A check without a fingerprint** has no pass to delete, and gets none.
+- **If a `versions` command left something in the clean copy,** no fingerprint covers what the checks can depend on, so nothing may be saved. A pass from an earlier run, in which nothing was left, can still be there. If the check failed now and that pass stayed, a later run would find it. So womm makes the fingerprint that the check would have without the leftover, deletes the pass under it at the start and at the end, and saves none. Such a project runs as before and never has a pass.
+- **If womm could not make a fingerprint at all,** it does not know which pass to delete. Then nothing more runs, `after` included, and the exit code is 4, as when a pass cannot be deleted. That is a decision of 31 December 2026 and replaces the earlier one, that nothing about fingerprints stops a run. The reason is the first principle, never a false pass: the check could fail, and its old pass would still be found. It happens when womm cannot look through the clean copy, for example with too many open files, and after a fault in womm. No pass has been deleted by then.
+- **A check that needs such a check** is covered by the same two rules, because its fingerprint has that of the other in it.
+- **After a stop between two deletions** the checks that come later keep their passes. They did not run.
 - **If womm begins again** in a second clean copy, because a saved setup could not be used, the attempts of the first time end without a pass and new ones begin.
 
 ## When a pass is saved
@@ -24,6 +27,8 @@ The comparison at the end of the run would be the other choice. It is not made a
 
 **No kind of run is kept from saving.** `--no-mark`, `--keep` and `--only` make no difference to what a check depends on, and `--only` touches only the checks that it runs.
 
+**Two checks with the same fingerprint,** such as two that have the same command and files, share one pass. If womm is stopped while one of them still runs, the pass of the other, which had finished, goes too.
+
 ## What is in it
 
 - **The tree and the commit are those of the snapshot,** which is what was tested. For a merge result that is the merge that womm made, with the base commit beside it. With `--wip` it is the commit that womm made of the working files, which is not in the project, without a base.
@@ -31,14 +36,17 @@ The comparison at the end of the run would be the other choice. It is not made a
 
 ## What a user sees
 
-- **Checks that cannot have a pass** are named in one warning after the run, also in `warnings` of `--json`: "womm cannot save the result of these checks for a later run, so they always run:", and a line for each reason with the checks that it is about. A project whose `versions` commands leave something in the clean copy gets it in every run. After a stop it is not shown.
-- **A pass that could not be saved** is a warning. The result of the run stands.
+- **Checks that cannot have a pass** because of a leftover are named in one warning after the run, also in `warnings` of `--json`: "womm cannot save the result of these checks for a later run, so they always run:", and a line for each reason with the checks that it is about. A project whose `versions` commands always leave something gets it in every run. After a stop it is not shown.
+- **A run that could not make a fingerprint** ends with an error that names the first such check and says why there is none.
+- **A pass that could not be saved** is a warning that names the check. The result of the run stands.
 - **An old pass that could not be deleted when its check had not passed** is an error, because another run may have saved one meanwhile. The exit code is 1 if something failed anyway, 130 after a stop and otherwise 4.
 - **A pass that another run took away** is not mentioned. The result of this run stands, and the check runs again the next time.
 
 ## What it costs
 
 A run of 100 checks that do nothing took 0.24 seconds without the passes and 0.31 seconds with them, on the Linux machine where this was written. Each check waits for the disk three times: twice when its old pass goes and once when the new one is saved. On a disk that is slow to confirm that, it takes longer. It was not measured on macOS.
+
+**Each check holds one open file** from the deletion of its pass until it is over. So a run of 600 checks needs a hard limit on open files above 600, which `ulimit -Hn` shows. With a lower one no check is started, and the exit code is 4.
 
 ## For the pull requests that follow
 
