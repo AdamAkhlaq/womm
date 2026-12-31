@@ -12,9 +12,8 @@ import (
 // process is a child of womm, so nothing announces the end of the others.
 const groupPoll = 5 * time.Millisecond
 
-// errNotSignalled means that womm refused to send a signal, so the command may
-// still be running.
-var errNotSignalled = errors.New("womm did not stop what the command started, so it may still be running")
+// errNotSignalled means that womm refused to send a signal. It is an ErrStillRunning.
+var errNotSignalled = fmt.Errorf("womm did not stop the command: %w", ErrStillRunning)
 
 type grouper struct {
 	kill func(pid int, signal syscall.Signal) error
@@ -26,9 +25,8 @@ type grouper struct {
 
 // stop asks a process group to end and kills it after the grace period, or as
 // soon as now is closed. It returns at once when the group is already empty. An
-// error means that the group was never seen empty, so a process may still be
-// running. It is errNotSignalled if the number cannot be right, and then nothing
-// was sent.
+// ErrStillRunning means that the group was never seen empty. It is errNotSignalled if
+// the number cannot be right, and then nothing was sent.
 func (g grouper) stop(id int, grace time.Duration, now <-chan struct{}) error {
 	if err := g.check(id); err != nil {
 		return err
@@ -53,7 +51,7 @@ func (g grouper) stop(id int, grace time.Duration, now <-chan struct{}) error {
 	// A process that has ended but was never waited for still counts as a member.
 	// Linux accepts signals for it and macOS answers EPERM, so neither answer
 	// tells it from one that is running.
-	problem := fmt.Errorf(`process group %d was not empty after womm tried to kill it, so something the command started may still be running, perhaps as another user. Find it with "ps -A -o pgid,pid,stat,user,command" and stop it by hand. If its state there is Z, it has ended and nothing has cleared it away. This happens in a container whose first process does not do so: start the container with one that does, such as with Docker's --init, or change the command so that it leaves no process behind`, id)
+	problem := fmt.Errorf(`%w. Process group %d was not empty after womm tried to kill it. What is in it may belong to another user. Find it with "ps -A -o pgid,pid,stat,user,command" and stop it by hand. If its state there is Z, it has ended and nothing has cleared it away. This happens in a container whose first process does not do so: start the container with one that does, such as with Docker's --init, or change the command so that it leaves no process behind`, ErrStillRunning, id)
 	if err != nil {
 		return fmt.Errorf("%w: %w", problem, err)
 	}

@@ -44,7 +44,20 @@ type Command struct {
 	// the run's own context ends with it, so the first signal would already stop
 	// everything at once.
 	StopNow <-chan struct{}
+	// Alive is the open file by which the next run finds what a killed womm left
+	// running: see internal/survivors. The command gets it as descriptor 83, and so
+	// does whatever it starts, unless a program closes it. Files that womm itself was
+	// handed as 3 to 82 do not reach the command then. Nil means that the command gets
+	// no such file. A file that has been closed is an error, and nothing starts.
+	Alive *os.File
 }
+
+// ErrStillRunning means that something the command started may still be running and
+// changing files: womm refused to signal its process group because the number could
+// not be right, the group was not seen empty after womm had killed it, or the main
+// process did not end when it was killed. Whatever the outcome and the exit code,
+// such a result is no pass, and the caller must not call End on the survivors.Run.
+var ErrStillRunning = errors.New("something that the command started may still be running and changing files")
 
 // Outcome is the way a command ended.
 type Outcome string
@@ -79,8 +92,8 @@ type Result struct {
 	// stop it. Time the machine spent asleep counts.
 	Duration time.Duration
 	// Err says what went wrong and what to do. It is always set for NotStarted and
-	// Unknown. With any other outcome it means that a process of the command may
-	// still be running, because womm did not see it go.
+	// Unknown. With any other outcome it is an ErrStillRunning. It can be one with
+	// Unknown too.
 	Err error
 }
 
@@ -106,6 +119,11 @@ func (c *Command) check() error {
 	}
 	if !filepath.IsAbs(c.LogPath) {
 		return fmt.Errorf("the log file %q is not an absolute path. Give its full path", c.LogPath)
+	}
+
+	// Starting a program with a closed file would leave it out without a word.
+	if c.Alive != nil && c.Alive.Fd() == ^uintptr(0) {
+		return errors.New("the file that shows whether the command still runs was closed before the command started. This is a fault in womm, so please report it at https://github.com/AdamAkhlaq/womm/issues")
 	}
 
 	info, err := os.Stat(c.Dir)
