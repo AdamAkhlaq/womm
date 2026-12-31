@@ -448,7 +448,7 @@ func TestWorkInProgressSeesHiddenChange(t *testing.T) {
 			store := opened(t, repo)
 			snapshot := takeWorkInProgress(t, store, repo)
 
-			if got, err := store.ReadFile(t.Context(), snapshot.Commit, "womm.yml"); err != nil || string(got) != "version: 2\n" {
+			if got, err := store.ReadFileUpTo(t.Context(), snapshot.Commit, "womm.yml", 100); err != nil || string(got) != "version: 2\n" {
 				t.Errorf("the snapshot holds %q, %v", got, err)
 			}
 		})
