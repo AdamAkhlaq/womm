@@ -23,19 +23,25 @@ func TestDoctorUsage(t *testing.T) {
 	execute(t, p.process(p.repo.Dir()), "doctor", "unit").assertCode(t, exitUsage, `unexpected argument "unit"`, "`womm doctor --help`")
 	execute(t, p.process(p.repo.Dir()), "doctor", "--json").assertCode(t, exitUsage, `there is no flag "--json"`)
 
+	process := p.process(p.repo.Dir())
+	process.Stops = stops(false, false, false)
+
 	// Without an origin it is not known which repository this is.
-	got := execute(t, p.process(p.repo.Dir()), "doctor")
+	got := execute(t, process, "doctor")
 	got.assertCode(t, exitProblem)
 
 	if !strings.Contains(got.stdout, "\n  ok   base         \"main\", from womm.yml, which is the current branch\n") || !strings.HasSuffix(got.stdout, "\n\n1 problem\n") || got.stderr != "" {
 		t.Errorf("womm doctor gives %+v", got)
 	}
 
-	ctx, stop := context.WithCancel(t.Context())
-	stop()
+	stopNow := make(chan struct{})
+	close(stopNow)
 
-	process := p.process(p.repo.Dir())
-	if got := capture(process, func() int { return Main(ctx, []string{"doctor"}, process) }); got != (result{code: exitInterrupted}) {
+	process.Stops = func(ctx context.Context) (context.Context, <-chan struct{}, func()) { return ctx, stopNow, func() {} }
+	execute(t, process, "doctor").assertCode(t, exitInterrupted)
+
+	process.Stops = stops(true, false, false)
+	if got := execute(t, process, "doctor"); got != (result{code: exitInterrupted}) {
 		t.Errorf("after an interruption womm doctor gives %+v", got)
 	}
 }
@@ -73,6 +79,15 @@ func TestDiagnosis(t *testing.T) {
 		if code := shown.end(&stderr); code != test.code || stdout.String() != test.want || stderr.String() != "" {
 			t.Errorf("%s: %d, %q and %q, want %d and %q", name, code, stdout.String(), stderr.String(), test.code, test.want)
 		}
+	}
+
+	// A path can hold anything, and none of it may look like a line of its own.
+	var text strings.Builder
+
+	(&diagnosis{out: &output{to: &text}}).add(doctor.Finding{Name: "project", Text: "/a\n  ✓ files\x1b[2J\u202eb"})
+
+	if want := "  ✓ project      /a\n        ✓ files^[[2J"; !strings.HasPrefix(text.String(), want) || strings.ContainsAny(text.String(), "\x1b\u202e") {
+		t.Errorf("womm prints %q, want %q and no character that changes the order", text.String(), want)
 	}
 
 	var stderr strings.Builder

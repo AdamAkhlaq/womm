@@ -6,7 +6,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"os/signal"
 	"strings"
 	"sync"
 
@@ -62,17 +61,18 @@ func examine(ctx context.Context, args []string, process *Process) int {
 		}
 	})
 
-	interrupted, err := untilSignal(ctx, signal.Stop, func(ctx context.Context) error {
-		return doctor.Look(ctx, &doctor.Options{
-			Dir: process.Dir, Environ: process.Environ, CacheDir: process.CacheDir, Version: currentVersion(),
-		}, func(finding doctor.Finding) { findings <- finding })
-	})
+	ctx, stopNow, end := process.Stops(ctx)
+
+	err = doctor.Look(ctx, &doctor.Options{
+		Dir: process.Dir, Environ: process.Environ, CacheDir: process.CacheDir, Version: currentVersion(), StopNow: stopNow,
+	}, func(finding doctor.Finding) { findings <- finding })
 
 	// From here on a signal ends womm, also while it waits for a slow reader.
+	end()
 	close(findings)
 	printing.Wait()
 
-	if interrupted || err != nil {
+	if ctx.Err() != nil || err != nil {
 		// The interruption itself needs no message.
 		if errors.Is(err, git.ErrStillRunning) {
 			report(process.Stderr, "%v.\n", err)
