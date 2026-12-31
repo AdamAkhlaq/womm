@@ -53,9 +53,8 @@ func TestAliveIsTheOnlyFileAdded(t *testing.T) {
 	if err != nil {
 		t.Fatalf("%v: %s", err, output)
 	}
-	// Whatever started the tests can have handed them files too, as CI does. Those up to 90
-	// are not passed on here.
-	others := slices.DeleteFunc(inheritedFiles(), func(file int) bool { return file <= 90 })
+	// Those up to 90 are not passed on here.
+	others := slices.DeleteFunc(slices.Clone(handedToTests), func(file int) bool { return file <= 90 })
 	want := fmt.Sprintf("exited <nil>\n%v false\nexited <nil>\n%v true\n",
 		slices.Concat([]int{0, 1, 2, 5, 83, 90}, others), slices.Concat([]int{0, 1, 2, 83, 90}, others))
 	if string(output) != want {

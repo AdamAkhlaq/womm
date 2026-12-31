@@ -477,6 +477,13 @@ func keptAndPanics(t *testing.T, c *commands) {
 
 	c.assertPortsFree(t, subject)
 	assertCopy(t, subject.Storage, false)
+
+	// Nobody knows what a panic left running.
+	if err := subject.Release(); err != nil {
+		t.Error(err)
+	}
+
+	c.assertRunFiles(t, 1)
 }
 
 // assertKept returns the path of the copy.
@@ -518,11 +525,11 @@ func checkEdits(t *testing.T, c *commands) {
 	}
 }
 
-// spoil puts a file in the place of an empty folder.
+// spoil puts a file in the place of a folder.
 func (c *commands) spoil(t *testing.T, folder string) {
 	t.Helper()
 
-	if err := errors.Join(os.Remove(folder), os.WriteFile(folder, nil, 0o600)); err != nil {
+	if err := errors.Join(os.RemoveAll(folder), os.WriteFile(folder, nil, 0o600)); err != nil {
 		t.Fatal(err)
 	}
 }

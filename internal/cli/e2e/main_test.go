@@ -134,6 +134,18 @@ func addLog(t *testing.T, repo *gittest.Repo, content string) {
 func cacheDir(t *testing.T, environ []string) string {
 	t.Helper()
 
+	home := homeOf(t, environ)
+
+	if runtime.GOOS == "darwin" {
+		return filepath.Join(home, "Library", "Caches")
+	}
+
+	return filepath.Join(home, ".cache")
+}
+
+func homeOf(t *testing.T, environ []string) string {
+	t.Helper()
+
 	var home string
 
 	for _, variable := range environ {
@@ -146,9 +158,5 @@ func cacheDir(t *testing.T, environ []string) string {
 		t.Fatal("the environment has no HOME")
 	}
 
-	if runtime.GOOS == "darwin" {
-		return filepath.Join(home, "Library", "Caches")
-	}
-
-	return filepath.Join(home, ".cache")
+	return home
 }
