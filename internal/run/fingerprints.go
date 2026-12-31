@@ -20,11 +20,30 @@ type fingerprinter struct {
 	entries []git.TreeEntry
 	// everything has every file but womm.yml, once a check has asked for them.
 	everything fingerprint.Files
+	// uncovered says what no fingerprint covers, if there is anything.
+	uncovered error
 }
 
 // ofChecks returns the fingerprint of each check, or why it has none. The checks have
 // all that they need among them, and the versions commands have all passed.
 func (f *fingerprinter) ofChecks(ctx context.Context, checks []config.Check, versions []engine.Result) map[string]engine.CheckFingerprint {
+	found := f.make(ctx, checks, versions)
+	if f.uncovered == nil {
+		return found
+	}
+
+	for name := range found {
+		each := found[name]
+		if made, err := each.Get(); err == nil {
+			found[name] = engine.Uncovered(&made, f.uncovered)
+		}
+	}
+
+	return found
+}
+
+// make leaves it to ofChecks to say what the fingerprints do not cover.
+func (f *fingerprinter) make(ctx context.Context, checks []config.Check, versions []engine.Result) map[string]engine.CheckFingerprint {
 	found := make(map[string]engine.CheckFingerprint, len(checks))
 	common, err := f.common(ctx, versions)
 
@@ -64,7 +83,7 @@ func (f *fingerprinter) common(ctx context.Context, versions []engine.Result) (*
 		return nil, err
 	}
 
-	err = f.nothingElse(ctx)
+	err = f.lookForMore(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -79,16 +98,16 @@ func (f *fingerprinter) common(ctx context.Context, versions []engine.Result) (*
 	return common, err
 }
 
-// nothingElse refuses a clean copy in which a versions command left something. A command
+// lookForMore notes it if a versions command left something in the clean copy. A command
 // can read it, and it is in no fingerprint. It makes no difference whether git ignores it.
-func (f *fingerprinter) nothingElse(ctx context.Context) error {
+func (f *fingerprinter) lookForMore(ctx context.Context) error {
 	found, err := f.made.foreign(ctx, pathsOf(f.entries))
 	if err != nil {
-		return fmt.Errorf("womm could not find out whether anything else was in the clean copy before setup ran (%w). Let no `versions` command leave anything there", err)
+		return fmt.Errorf("womm could not find out whether anything else was in the clean copy before setup ran: %w. Make sure that every folder there can be read and that enough files may be open at once, which `ulimit -n` shows", err)
 	}
 
 	if found != "" {
-		return fmt.Errorf("something had made %q in the clean copy before setup ran, and no fingerprint covers that. Let no `versions` command leave anything there: it can write outside the project, or remove the file again", found)
+		f.uncovered = fmt.Errorf("something had made %q in the clean copy before setup ran, and no fingerprint covers that. Let no `versions` command leave anything there: it can write outside the project, or remove the file again", found)
 	}
 
 	return nil
