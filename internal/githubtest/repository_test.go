@@ -40,6 +40,7 @@ func TestRepositories(t *testing.T) {
 		{http.MethodGet, "/repos/octo/broken", http.StatusBadGateway, "chosen"},
 		{http.MethodGet, "/repos/octo/missing", http.StatusNotFound, missing},
 		{http.MethodGet, "/repos/octo/app/other", http.StatusNotFound, missing},
+		{http.MethodGet, "/repos/octo/app/pulls/1", http.StatusNotFound, missing},
 		{http.MethodGet, "/repos/octo/apps", http.StatusNotFound, missing},
 		{http.MethodGet, "/repositories/70", http.StatusNotFound, missing},
 		{http.MethodGet, "/octo/app", http.StatusNotFound, missing},
@@ -141,4 +142,111 @@ func TestStatuses(t *testing.T) {
 			t.Errorf("%s: the oldest are %+v", test.path, got[33:])
 		}
 	}
+}
+
+func TestPullRequests(t *testing.T) {
+	t.Parallel()
+
+	server := New(t)
+	server.AddRepository(7, "octo/app", "octo/old")
+	server.AddPullRequests(7, PullRequest{Number: 1, Commit: "a", Fork: 7}, PullRequest{Number: 2, Commit: "b", Closed: true})
+	server.AddPullRequests(7, PullRequest{Number: 3, Commit: "c"})
+
+	const (
+		first  = `{"base":{"repo":{"id":7}},"head":{"repo":{"id":7},"sha":"a"},"number":1,"state":"open"}`
+		second = `{"base":{"repo":{"id":7}},"head":{"repo":null,"sha":"b"},"number":2,"state":"closed"}`
+		third  = `{"base":{"repo":{"id":7}},"head":{"repo":null,"sha":"c"},"number":3,"state":"open"}`
+	)
+
+	assert := func(path, want string) {
+		t.Helper()
+
+		request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.Address+path, http.NoBody)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		body, err := io.ReadAll(response.Body)
+		_ = response.Body.Close()
+
+		if err != nil || response.StatusCode != http.StatusOK || string(body) != want {
+			t.Errorf("%s: %d %s, %v, want %s", path, response.StatusCode, body, err, want)
+		}
+	}
+
+	assert("/repos/octo/app/pulls", "["+third+","+first+"]")
+	assert("/repos/octo/old/pulls?state=open", "["+third+","+first+"]")
+	assert("/repos/octo/app/pulls?state=closed", "["+second+"]")
+	assert("/repos/octo/app/pulls?state=all", "["+third+","+second+","+first+"]")
+	assert("/repos/octo/app/pulls?state=all&per_page=2&page=2", "["+first+"]")
+
+	server.IgnoreState()
+	assert("/repos/octo/app/pulls?state=open", "["+third+","+second+","+first+"]")
+}
+
+func TestPostStatus(t *testing.T) {
+	t.Parallel()
+
+	server := New(t)
+	server.AddRepository(6, "octo/other", "octo/app")
+	server.AddRepository(7, "octo/app")
+	server.AddCommit(7, "full", slices.Repeat([]Status{{State: "success", Context: "full"}}, 999)...)
+
+	post := func(path, body string) string {
+		t.Helper()
+
+		request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.Address+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			return "gone"
+		}
+
+		answer, err := io.ReadAll(response.Body)
+		_ = response.Body.Close()
+
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return response.Status[:4] + string(answer)
+	}
+
+	assert := func(path, body, want string) {
+		t.Helper()
+
+		if got := post(path, body); !strings.Contains(got, want) {
+			t.Errorf("%s with %.200s: %s, want %s", path, body, got, want)
+		}
+	}
+
+	const (
+		path = "/repos/octo/app/statuses/full"
+		good = `{"state": "failure", "context": "FULL", "description": "d"}`
+	)
+
+	assert(path, good, "404 ")
+	server.SetAccount(User{"octocat", 1})
+	assert("/user", "", "404 ")
+	assert("/repos/octo/app/statuses/other", good, "No commit found")
+	assert("/repos/octo/other/statuses/full", good, "No commit found")
+	assert("/repos/octo/app/status/full", good, "404 ")
+	assert(path, `{"state": "passed"}`, "this is no status")
+	assert(path, `{"state": "success", "target": "a"}`, "this is no status")
+	assert(path, `{"state": "success", "description": "`+strings.Repeat("é", 141)+`"}`, "too long")
+	assert(path, `{"state": "success", "context": "a", "description": "`+strings.Repeat("é", 140)+`"}`, "201 ")
+	assert(path, good, `201 {"id":1001,"state":"failure","context":"FULL","description":"d","creator":{"login":"octocat","id":1}}`)
+	assert(path, good, "maximum number of statuses")
+
+	server.Handle(http.MethodPost, path, server.Lost(Gone), server.Known)
+	assert(path, `{"state": "success", "context": "b"}`, "gone")
+	assert(path, `{"state": "success", "context": "b"}`, `201 {"id":1003,`)
 }

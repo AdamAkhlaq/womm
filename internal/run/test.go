@@ -175,7 +175,7 @@ func (s *Subject) runIn(ctx context.Context, options *TestOptions, outcome *Outc
 	}
 
 	maker := &fingerprinter{subject: s, made: cache.made, env: input.Env}
-	kept := &notes{save: s.saveSight}
+	kept := s.newNotes()
 
 	input.Fingerprints = maker.ofChecks
 	input.Begin = s.noting(ctx, maker, kept)

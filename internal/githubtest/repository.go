@@ -1,6 +1,7 @@
 package githubtest
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -8,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 type repository struct {
@@ -16,6 +18,18 @@ type repository struct {
 	old  []string
 	// commits holds the statuses of each commit, the newest first.
 	commits map[string][]Status
+	// pulls has the newest first.
+	pulls []PullRequest
+}
+
+// PullRequest is a pull request into the repository to which it is added.
+type PullRequest struct {
+	Number int64
+	// Commit is its head, and Fork the id of the repository that the head is in, or zero
+	// if that is gone.
+	Commit string
+	Fork   int64
+	Closed bool
 }
 
 // Status is a commit status. The server gives the next ID to one that has none.
@@ -41,7 +55,7 @@ func (s *Server) AddRepository(id int64, name string, old ...string) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
-	s.repositories = append(s.repositories, repository{id, name, old, map[string][]Status{}})
+	s.repositories = append(s.repositories, repository{id, name, old, map[string][]Status{}, nil})
 }
 
 // AddCommit adds a commit, by its full hash, to the repository with an id. Its statuses
@@ -51,12 +65,8 @@ func (s *Server) AddCommit(id int64, commit string, statuses ...Status) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
-	at := slices.IndexFunc(s.repositories, func(each repository) bool { return each.id == id })
-	if at < 0 {
-		panic(fmt.Sprintf("there is no repository with the id %d", id))
-	}
-
-	all := s.repositories[at].commits[commit]
+	in := s.find(id)
+	all := in.commits[commit]
 
 	for _, status := range statuses {
 		if status.ID == 0 {
@@ -67,25 +77,74 @@ func (s *Server) AddCommit(id int64, commit string, statuses ...Status) {
 		all = slices.Insert(all, 0, status)
 	}
 
-	s.repositories[at].commits[commit] = all
+	in.commits[commit] = all
+}
+
+// AddPullRequests adds pull requests to the repository with an id, in the order in which
+// they were opened.
+func (s *Server) AddPullRequests(id int64, pulls ...PullRequest) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	in := s.find(id)
+	for _, pull := range pulls {
+		in.pulls = slices.Insert(in.pulls, 0, pull)
+	}
+}
+
+// IgnoreState makes the server list pull requests of every state, whatever the request
+// asks for.
+func (s *Server) IgnoreState() {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	s.ignoreState = true
+}
+
+func (s *Server) find(id int64) *repository {
+	at := slices.IndexFunc(s.repositories, func(each repository) bool { return each.id == id })
+	if at < 0 {
+		panic(fmt.Sprintf("there is no repository with the id %d", id))
+	}
+
+	return &s.repositories[at]
+}
+
+// SetAccount sets the account that every token belongs to.
+func (s *Server) SetAccount(account User) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	s.account = &account
 }
 
 // known answers from what the server was given. The caller holds the mutex.
-func (s *Server) known(method string, asked *url.URL) http.HandlerFunc {
+func (s *Server) known(method string, asked *url.URL, body string) http.HandlerFunc {
 	missing := Answer(http.StatusNotFound, `{"message": "Not Found"}`)
-	if method != http.MethodGet {
+
+	switch {
+	case s.account != nil && method == http.MethodGet && asked.Path == "/user":
+		return inJSON(http.StatusOK, s.account)
+	case s.account != nil && method == http.MethodPost:
+		return s.post(asked.Path, body, missing)
+	case method != http.MethodGet:
 		return missing
+	}
+
+	query := asked.Query()
+	if s.ignoreState {
+		query.Set("state", "all")
 	}
 
 	for _, each := range s.repositories {
 		address := fmt.Sprintf("/repositories/%d", each.id)
 
 		if rest, ok := within(asked.Path, address); ok {
-			return each.answer(rest, asked.Query(), s.Address+address, missing)
+			return each.answer(rest, query, s.Address+address, missing)
 		}
 
 		if rest, ok := within(asked.Path, "/repos/"+each.name); ok {
-			return each.answer(rest, asked.Query(), s.Address+address, missing)
+			return each.answer(rest, query, s.Address+address, missing)
 		}
 	}
 
@@ -104,6 +163,61 @@ func (s *Server) known(method string, asked *url.URL) http.HandlerFunc {
 	return missing
 }
 
+// post adds a status. That a commit that is not there is answered with 422 and an old
+// name with 404, and the words of every refusal, are guesses.
+func (s *Server) post(path, body string, missing http.HandlerFunc) http.HandlerFunc {
+	refuse := func(why string) http.HandlerFunc {
+		return inJSON(http.StatusUnprocessableEntity, map[string]any{"message": "Validation Failed", "errors": []any{map[string]string{"code": "custom", "message": why}}})
+	}
+
+	for at := range s.repositories {
+		in := &s.repositories[at]
+
+		rest, _ := within(path, "/repos/"+in.name)
+
+		commit, ok := strings.CutPrefix(rest, "/statuses/")
+		if !ok {
+			continue
+		}
+
+		var posted Status
+
+		decoder := json.NewDecoder(strings.NewReader(body))
+		decoder.DisallowUnknownFields()
+
+		all, found := in.commits[commit]
+		same := func(one Status) bool { return strings.EqualFold(one.Context, posted.Context) }
+
+		switch err := decoder.Decode(&posted); {
+		case err != nil || !slices.Contains([]string{"error", "failure", "pending", "success"}, posted.State):
+			return refuse("this is no status")
+		case !found:
+			return refuse("No commit found for SHA: " + commit)
+		case utf8.RuneCountInString(posted.Description) > 140:
+			return refuse("description is too long (maximum is 140 characters)")
+		case len(slices.DeleteFunc(slices.Clone(all), func(one Status) bool { return !same(one) })) >= 1000:
+			return refuse("This SHA and context has reached the maximum number of statuses.")
+		}
+
+		s.lastID++
+		posted.ID, posted.Creator = s.lastID, s.account
+		in.commits[commit] = slices.Insert(all, 0, posted)
+
+		return inJSON(http.StatusCreated, posted)
+	}
+
+	return missing
+}
+
+func inJSON(status int, content any) http.HandlerFunc {
+	text, err := json.Marshal(content)
+	if err != nil {
+		panic(err)
+	}
+
+	return Answer(status, string(text))
+}
+
 // within returns what follows the start of a path, whose letter case does not count.
 func within(path, start string) (rest string, ok bool) {
 	if len(path) < len(start) || !strings.EqualFold(path[:len(start)], start) {
@@ -120,6 +234,10 @@ func (r *repository) answer(path string, query url.Values, address string, missi
 		return Answer(http.StatusOK, fmt.Sprintf(`{"id": %d, "name": "another field", "full_name": %q}`, r.id, r.name))
 	}
 
+	if path == "/pulls" {
+		return page(r.list(query.Get("state")), query, address+path)
+	}
+
 	commit, isStatuses := strings.CutSuffix(strings.TrimPrefix(path, "/commits/"), "/statuses")
 
 	if statuses, found := r.commits[commit]; found && isStatuses {
@@ -127,6 +245,37 @@ func (r *repository) answer(path string, query url.Values, address string, missi
 	}
 
 	return missing
+}
+
+// list returns the pull requests with a state as in an answer. As on GitHub, only the
+// open ones are listed unless the request asks for others.
+func (r *repository) list(state string) []any {
+	type object = map[string]any
+
+	var listed []any
+
+	for _, pull := range r.pulls {
+		is := "open"
+		if pull.Closed {
+			is = "closed"
+		}
+
+		if state != "all" && is != cmp.Or(state, "open") {
+			continue
+		}
+
+		var fork any
+		if pull.Fork != 0 {
+			fork = object{"id": pull.Fork}
+		}
+
+		listed = append(listed, object{
+			"number": pull.Number, "state": is,
+			"head": object{"sha": pull.Commit, "repo": fork}, "base": object{"repo": object{"id": r.id}},
+		})
+	}
+
+	return listed
 }
 
 // page answers with one page of a list. As on GitHub, a page has 30 items, or up to 100

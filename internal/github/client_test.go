@@ -38,6 +38,10 @@ type clock struct {
 func (c *clock) wait(_ context.Context, duration time.Duration) {
 	c.waits = append(c.waits, duration)
 	c.time = c.time.Add(duration)
+
+	if len(c.waits) > 100 {
+		panic("womm goes on for ever")
+	}
 }
 
 func testClient(t *testing.T, address string) (*Client, *clock) {
@@ -105,6 +109,7 @@ func TestFailures(t *testing.T) {
 		{"not allowed", []http.HandlerFunc{answer(403, message("Resource not accessible"))}, NotAllowed, `(HTTP status 403, and GitHub said "Resource not accessible"). It has to be the token of a person`, nil},
 		{"not found", []http.HandlerFunc{answer(404, "")}, NotFound, "or the token may not see it (HTTP status 404)", nil},
 		{"another status", []http.HandlerFunc{answer(418, "")}, BadAnswer, "cannot use", nil},
+		{"not modified", []http.HandlerFunc{answer(304, "")}, BadAnswer, "if it stays like this (HTTP status 304)", nil},
 		{"no content", []http.HandlerFunc{answer(204, "")}, BadAnswer, "status 204", nil},
 		{"not found, with the limit used up", []http.HandlerFunc{answer(404, "", "X-RateLimit-Remaining", "0")}, NotFound, "", nil},
 		{"control characters in a message", []http.HandlerFunc{answer(401, `{"message": "a\u001b[1m\nb"}`)}, BadToken, `"a\x1b[1m\nb"`, nil},
@@ -456,7 +461,7 @@ func TestSlowAnswer(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, _, failure := client.try(t.Context(), token, "/user", 20*time.Millisecond)
+	_, _, failure := client.try(t.Context(), token, call{method: http.MethodGet, path: "/user", status: http.StatusOK}, 20*time.Millisecond)
 	if failure == nil || !failure.again {
 		t.Fatalf("%v, want that another try can help", failure)
 	}
@@ -822,6 +827,11 @@ func TestSlowToken(t *testing.T) {
 		}},
 		"Status": {"/repos/octo/app/commits/" + testCommit + "/statuses", "[]", func(ctx context.Context, client *Client) error {
 			_, err := client.Status(ctx, testRepository, testCommit)
+
+			return err
+		}},
+		"PullRequests": {"/repos/octo/app/pulls", "[]", func(ctx context.Context, client *Client) error {
+			_, _, err := client.PullRequests(ctx, testRepository, testCommit)
 
 			return err
 		}},
