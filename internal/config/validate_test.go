@@ -271,6 +271,7 @@ func TestValidateChecks(t *testing.T) {
 		{"underscore", check("unit_tests", ""), []string{`2:12: ` + badName + `"unit_tests". Did you mean "unit-tests"?`}},
 		{"space", check("unit tests", ""), []string{`2:12: ` + badName + `"unit tests". Did you mean "unit-tests"?`}},
 		{"dash at the start", check("-a", ""), []string{`2:12: ` + badName + `"-a". Did you mean "a"?`}},
+		{"slash", check("Unit/One", ""), []string{`2:12: ` + badName + `"Unit/One". Did you mean "unit-one"?`}},
 		{"dash at the end", check("a-", ""), []string{`2:12: ` + badName + `"a-". Did you mean "a"?`}},
 		{"only a dash", check(`"-"`, ""), []string{`2:12: ` + badName + `"-". Choose another name`}},
 		{"other alphabet", check("é", ""), []string{`2:12: ` + badName + `"é". Choose another name`}},
@@ -348,6 +349,7 @@ func TestValidateChecks(t *testing.T) {
 
 		{"files of the wrong type", check("a", ", files: b"), []string{`2:30: "files" must be a list`}},
 		{"dir in the git folder", check("a", ", dir: .git/hooks"), []string{`2:28: "dir" is inside the .git folder`}},
+		{"dir with a colon and a slash at the end", check("a", ", dir: 'a:b/'"), []string{`2:28: "dir" has a "." or an extra "/" that is not needed. Write it as "a:b"`}},
 		{"dir with a slash at the end", check("a", ", dir: packages/api/"), []string{`2:28: "dir" has a "." or an extra "/" that is not needed. Write it as "packages/api"`}},
 		{"empty files", check("a", ", files: []"), []string{`2:30: "files" is empty, so this check's pass would fit every commit. List the files the check depends on, or remove "files" to depend on every file`}},
 		{"files that only exclude", check("a", ", files: ['!docs/**', '!*.md']"), []string{`2:30: "files" only excludes files, so this check's pass would fit every commit. To depend on every other file, put "**" first in the list`}},
@@ -608,6 +610,7 @@ func TestRepoHidesPassword(t *testing.T) {
 		"octo/app?x":                                            hidden,
 		"ext::" + secret:                                        hidden,
 		secret + " https://github.com/octo/app":                 hidden,
+		"https://a@host/ https://x:" + secret + "/rest":         hidden,
 		"https://x:" + secret:                                   hidden,
 		"https://x:" + secret + "/octo/app":                     hidden,
 		"https://x:12" + secret + "/octo/app":                   hidden,
@@ -659,6 +662,7 @@ func TestAddressInTheWrongPlaceHidesPassword(t *testing.T) {
 		for address, shown := range map[string]string{
 			"https://x:" + secret + "@host/a": `"https://***@host/a"`,
 			"https://x:" + secret:             noText,
+			"ssh://x:" + secret + "@host/a":   `"ssh://***@host/a"`,
 		} {
 			_, err := Parse(fmt.Appendf(nil, input+"\n", address), runningVersion)
 			if err == nil {

@@ -202,10 +202,16 @@ func secretsIn(settings []setting) []secret {
 			}
 		}
 
+		addName := func(name string) {
+			if len(name) >= shortestSecret {
+				hidden = append(hidden, secret{text: name + "@", name: shown + "@"})
+			}
+		}
+
 		switch {
 		case section == "url" || last == "url":
 			for _, address := range []string{rest, entry.value} {
-				addUser(address, add)
+				addUser(address, addName, add)
 
 				if start := strings.IndexAny(address, "?#"); start >= 0 {
 					addQuery(strings.TrimSuffix(strings.TrimSuffix(address[start+1:], ".insteadof"), ".pushinsteadof"), add)
@@ -238,24 +244,55 @@ func isUnusualInPath(char rune) bool {
 }
 
 // addUser adds the user name and password of an address. They are gone from what git
-// printed, unless they hold a line break or a slash. Then only what stands before an @
-// can be gone, so every end after one is added too. A program can also take a piece of
-// it for the host and name that alone.
-func addUser(address string, add func(text string, shortest int)) {
+// printed, unless one of them holds a character that ends the user or the host for git
+// or for the program that it runs. Such a program can then take any piece for the host,
+// or name it alone.
+func addUser(address string, addName func(name string), add func(text string, shortest int)) {
 	_, rest, _ := strings.Cut(address, "://")
 	// The last @, because a password can hold one too.
-	user, _, more := strings.CutLast(rest, "@")
-
-	if more {
-		for _, piece := range strings.FieldsFunc(user, func(char rune) bool { return strings.ContainsRune("/@:\n", char) }) {
-			add(piece, shortestSecret)
-		}
+	user, _, found := strings.CutLast(rest, "@")
+	if !found {
+		return
 	}
 
-	for more {
-		addParts(user, add)
+	name, password, _ := strings.Cut(user, ":")
+	plain, _ := decoded(user)
 
-		_, user, more = strings.Cut(user, "@")
+	if !strings.ContainsFunc(plain, endsUser) && !strings.Contains(name, "@") {
+		// An ordinary name, such as octocat, is often also the owner in the path.
+		addName(name)
+
+		if password != "" {
+			add(user, shortestSecret)
+			addPieces(password, add)
+		}
+
+		return
+	}
+
+	// Git decodes some addresses itself, and an escape sequence can take the start of
+	// a piece with it.
+	for _, text := range []string{user, plain, printable(plain)} {
+		addPieces(text, add)
+	}
+}
+
+// endsUser reports whether a character has a meaning in an address, so that none of
+// them belongs into a user name or password as it is.
+func endsUser(char rune) bool {
+	return strings.ContainsRune(`/?#[]\`, char) || unicode.IsControl(char)
+}
+
+// addPieces adds a user or password, every end of it after an @, and all its pieces.
+func addPieces(text string, add func(text string, shortest int)) {
+	for _, piece := range strings.FieldsFunc(text, func(char rune) bool { return char == '@' || char == ':' || endsUser(char) }) {
+		add(piece, shortestSecret)
+	}
+
+	for more := true; more; {
+		addParts(text, add)
+
+		_, text, more = strings.Cut(text, "@")
 	}
 }
 
