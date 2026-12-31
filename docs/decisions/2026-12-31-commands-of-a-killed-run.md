@@ -4,7 +4,7 @@
 
 These choices add to section 7 of the [build plan](../plan.md). They describe `internal/survivors`, which finds what a killed run left running before the next run makes its clean copy. The problem is in the note on [the folder of the clean copy](2026-12-28-clean-copy-folder.md#commands-that-survive-a-hard-kill): an old command can write into the new copy, because both have the same path, and a check can pass on what it wrote. One sentence of the plan is affected, and [has its own section](#what-the-plan-says-about-before).
 
-Nothing calls the package yet. Until the engine does, and gives the file to every command and to git, nothing is found.
+`internal/run` calls it in every run, and [a section below](#in-a-run) says when.
 
 ## The design
 
@@ -79,7 +79,7 @@ It says that womm runs nothing until what is left has ended, to stop it or wait 
 
 ## What the plan says about `before`
 
-Section 7 of the plan says that the next run after a hard kill removes the leftover copy, and that a project's `before` should be written to clear leftovers. If `before` started a server that left its process group and has the file, the next run now stops before its own `before` could clear that server, and the user has to stop it. Containers are not affected. Whether that is wanted has been asked, and the plan's sentence stays as it is until then. This package does not depend on the answer: a caller that does not want the commands of `before` to count does not give them the file.
+Section 7 of the plan says that the next run after a hard kill removes the leftover copy, and that a project's `before` should be written to clear leftovers. If `before` started a server that left its process group and has the file, the next run now stops before its own `before` could clear that server, and the user has to stop it. Containers are not affected. Whether that is wanted has been asked, and the plan's sentence stays as it is until then. For now the commands of `before` have the file, like all others. This package does not depend on the answer: a caller that does not want the commands of `before` to count does not give them the file.
 
 ## What only CI shows
 
@@ -94,9 +94,17 @@ Nothing was tried by hand on macOS. The tests run there, with real kills of a st
 - **A womm that was started by such a command** has inherited the file, and so has a shell in between. If the first womm is killed, the second one and that shell are among what is still running, and they may be the user's own terminal session. womm does not close the file at its start, because it really was started by that run, and closing it could hide something else that is left.
 - **`ErrStillRunning`** says that something of the command may still run: womm refused to signal the group because its number could not be right, the group was not seen empty after womm had killed it, or the main process did not end when it was killed. The run then does not call `End`. In a container whose first process does not clear away orphans it can also come from processes that have ended. Those hold no file, so the next run is not stopped by them.
 
+## In a run
+
+- **`Begin` comes right after the lock on the working folder,** before anything is made or removed at the path of the clean copy. After an error the run ends with exit code 4, and the old copy stays as it was.
+- **Git gets the file from then on,** through the one `Git` that the run has. What git did before that only read.
+- **The engine gives it to every command** in the one place that starts them, those of `versions`, `before` and `after` included.
+- **`End` comes in `Subject.Release`,** when every command and every git has returned and the clean copy is gone, or stays because of `--keep`. It comes just before the lock is given up. An error is a warning.
+- **`End` is left out** if a `git.ErrStillRunning` or a `command.ErrStillRunning` is anywhere in what the run says: its error, a warning, or the result of any command. One is enough, also in a run that was stopped, and `Choose` goes by the same rule when it fails. It is also left out after a panic, since nobody knows then what is left. If nothing was, the next run finds a free file and removes it.
+- **If womm is started by a check of another run** and both are killed, what the inner womm had started does not count for the outer run. It has the file of the inner run only.
+
 ## For the pull requests that follow
 
-- **The engine** calls `Begin` right after it has locked the working folder, gives `File` to git and to every command, and calls `End` once the copy has been dealt with and before it gives up the lock. It does not call `End` if any error is a `command.ErrStillRunning` or a `git.ErrStillRunning`. An error from `Begin` maps to exit code 4, and one from `End` is a warning.
-- **Passes** must not be reused before that is done.
+- **Whatever starts git or a command in a run** does so before `Subject.Release`, and leaves an error that says that something is still running where `Outcome` has it. After `Release` the file is closed, and git from the run's `Git` does not start.
 - **`womm clean`** takes the lock of the working folder and calls `Begin`. After a `StillRunningError` it leaves that folder's copy and caches alone and says so. Otherwise it calls `End` when it is done. It never removes a file in `runs` itself.
 - **`womm doctor`** takes the lock of the working folder and calls `Look`. `storage.RunsPath` and that lock can still make folders and a lock file in womm's own storage, as for every command.

@@ -11,6 +11,7 @@ import (
 	"github.com/AdamAkhlaq/womm/internal/config"
 	"github.com/AdamAkhlaq/womm/internal/engine"
 	"github.com/AdamAkhlaq/womm/internal/git"
+	"github.com/AdamAkhlaq/womm/internal/passes"
 	"github.com/AdamAkhlaq/womm/internal/run"
 	"github.com/AdamAkhlaq/womm/internal/runlog"
 	"github.com/AdamAkhlaq/womm/internal/snapshot"
@@ -65,6 +66,7 @@ func TestDescribe(t *testing.T) {
 	t.Parallel()
 
 	started := time.Unix(1, 0)
+	now := started.Add(100 * 24 * time.Hour)
 
 	for want, result := range map[string]engine.Result{
 		"✓ 8m 31s":                         {State: engine.Passed, Started: started, Duration: 8*time.Minute + 31*time.Second + 900*time.Millisecond},
@@ -73,6 +75,8 @@ func TestDescribe(t *testing.T) {
 		"✗ 4s, timed out":                  {State: engine.TimedOut, Started: started, Duration: 4 * time.Second},
 		"✗ 4s, interrupted":                {State: engine.Interrupted, Started: started, Duration: 4 * time.Second},
 		"✗ 4s, does not count, because files changed or could not be compared": {State: engine.Unverified, Started: started, Duration: 4 * time.Second},
+		"✓ reused, same files as 2 hours ago":                                  reusedCheck("unit", now.Add(-2*time.Hour)),
+		"~ advisory, reused, same files as 2 hours ago":                        {State: engine.Reused, Advisory: true, Reused: &passes.Record{Started: now.Add(-2 * time.Hour)}},
 		"- not selected":             {State: engine.NotSelected, Advisory: true},
 		"~ advisory, exit 0":         {State: engine.Passed, Advisory: true, Started: started},
 		"~ advisory, timed out":      {State: engine.TimedOut, Advisory: true, Started: started},
@@ -82,8 +86,33 @@ func TestDescribe(t *testing.T) {
 		"- not started, because files changed or could not be compared": {State: engine.Unverified},
 		"- not started, because before command 2 did not pass":          {State: engine.Blocked, By: runlog.Before(2)},
 	} {
-		if got := mark(&result, false) + " " + describe(&result); got != want {
+		if got := mark(&result, false) + " " + describe(&result, now); got != want {
 			t.Errorf("%q, want %q", got, want)
+		}
+	}
+}
+
+func TestAgo(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		age  time.Duration
+		want string
+	}{
+		// The clock was set back.
+		{-time.Hour, "less than a minute ago"},
+		{59 * time.Second, "less than a minute ago"},
+		{time.Minute, "1 minute ago"},
+		{time.Hour - 1, "59 minutes ago"},
+		{time.Hour, "1 hour ago"},
+		{3*time.Hour - 1, "2 hours ago"},
+		{26 * time.Hour, "26 hours ago"},
+		{48*time.Hour - 1, "47 hours ago"},
+		{48 * time.Hour, "2 days ago"},
+		{400 * 24 * time.Hour, "400 days ago"},
+	} {
+		if got := ago(tt.age); got != tt.want {
+			t.Errorf("%s: %q, want %q", tt.age, got, tt.want)
 		}
 	}
 }
@@ -93,7 +122,8 @@ func TestProgress(t *testing.T) {
 
 	var out strings.Builder
 
-	shown := &summary{out: &output{to: &out}}
+	now := time.Unix(100_000, 0)
+	shown := &summary{out: &output{to: &out}, now: now}
 
 	for _, state := range []engine.State{engine.Restoring, engine.SetupRestored, engine.Running, engine.Saving, engine.Passed} {
 		result := ended(runlog.Setup(), state)
@@ -108,9 +138,13 @@ func TestProgress(t *testing.T) {
 		shown.progress(&engine.Result{Command: runlog.Setup(), State: state})
 	}
 
+	unit := reusedCheck("unit", now.Add(-time.Hour))
+	shown.progress(&unit)
+
 	want := "  setup is being restored from an earlier run\n  setup reused\n  setup started\n  setup is being saved for later runs\n  setup ended: 0s\n" +
 		"  after command 1: failed before it started\n  after command 1: not started, interrupted\n" +
-		"  setup: could not be started\n  setup is being restored from an earlier run\n  setup could not be reused, so womm begins again\n  setup started\n"
+		"  setup: could not be started\n  setup is being restored from an earlier run\n  setup could not be reused, so womm begins again\n  setup started\n" +
+		"  unit: reused, same files as 1 hour ago\n"
 	if out.String() != want {
 		t.Errorf("%q, want %q", out.String(), want)
 	}
@@ -136,6 +170,7 @@ func TestCommands(t *testing.T) {
 	advisory := ended(runlog.Check("review"), engine.Failed)
 	advisory.Advisory = true
 	unit := ended(runlog.Check("unit"), engine.Failed)
+	now := time.Unix(100_000, 0)
 	noFolder := engine.Result{Command: runlog.Check("nodir"), State: engine.Failed, Err: errors.New("no folder")}
 
 	for name, tt := range map[string]struct {
@@ -190,6 +225,14 @@ func TestCommands(t *testing.T) {
 			engine.Record{Setup: []engine.Result{ended(runlog.Setup(), engine.SetupRestored)}},
 			"\n  ✓ setup   reused\n\n",
 		},
+		"checks reused": {
+			firstID,
+			engine.Record{
+				Setup:  []engine.Result{ended(runlog.Setup(), engine.SetupRestored)},
+				Checks: []engine.Result{ended(runlog.Check("lint"), engine.Passed), reusedCheck("unit", now.Add(-2*time.Hour))},
+			},
+			"\n  ✓ setup   reused\n  ✓ lint    0s\n  ✓ unit    reused, same files as 2 hours ago\n\n",
+		},
 		"setup not kept": {
 			firstID,
 			engine.Record{Setup: []engine.Result{ended(runlog.Setup(), engine.Passed)}, Cache: engine.CacheRecord{NotRestored: "none fits", NotSaved: "it is empty"}},
@@ -199,7 +242,7 @@ func TestCommands(t *testing.T) {
 	} {
 		var out strings.Builder
 
-		(&summary{out: &output{to: &out}, subject: &run.Subject{Storage: place, Config: &config.Config{Copy: []string{".env"}}}}).commands(&run.Outcome{RunID: tt.runID, Record: &tt.record})
+		(&summary{out: &output{to: &out}, now: now, subject: &run.Subject{Storage: place, Config: &config.Config{Copy: []string{".env"}}}}).commands(&run.Outcome{RunID: tt.runID, Record: &tt.record})
 
 		cut := strings.HasSuffix(tt.want, "shown: ") || strings.HasSuffix(tt.want, "removed ")
 		if got := out.String(); !strings.HasPrefix(got, tt.want) || !cut && got != tt.want {
