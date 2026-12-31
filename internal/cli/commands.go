@@ -71,16 +71,16 @@ func (s *summary) progress(result *engine.Result) {
 
 	var (
 		what  string
-		going *live
+		going *liveLine
 	)
 
 	switch result.State {
 	case engine.Running:
-		what, going = " started", &live{began: result.Started}
+		what, going = " started", &liveLine{began: result.Started}
 	case engine.Restoring:
-		what, going = " is being restored from an earlier run", &live{what: ", being restored from an earlier run"}
+		what, going = " is being restored from an earlier run", &liveLine{what: ", being restored from an earlier run"}
 	case engine.Saving:
-		what, going = " is being saved for later runs", &live{what: ", being saved for later runs"}
+		what, going = " is being saved for later runs", &liveLine{what: ", being saved for later runs"}
 	case engine.SetupRestored:
 		what = " reused"
 	default:

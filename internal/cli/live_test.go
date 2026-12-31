@@ -3,10 +3,15 @@ package cli
 import (
 	"context"
 	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -75,16 +80,42 @@ type window struct {
 	columns, rows int
 	isTerminal    bool
 	time          time.Time
+	behind        bool
+	// continued is whether womm was stopped, and late whether that was asked for with care.
+	continued, late, ended bool
+	ticks                  chan time.Time
+	every                  time.Duration
 }
 
 func newWindow() *window {
-	return &window{columns: 80, rows: 24, isTerminal: true, time: time.Unix(100_000, 0)}
+	return &window{columns: 80, rows: 24, isTerminal: true, time: time.Unix(100_000, 0), ticks: make(chan time.Time, 1)}
 }
 
-func (w *window) size() (columns, rows int, isTerminal bool) { return w.columns, w.rows, w.isTerminal }
+// live has the terminal for standard error too.
+func (w *window) live() *Live {
+	return &Live{
+		Size:      func() (columns, rows int, isTerminal bool) { return w.columns, w.rows, w.isTerminal },
+		Behind:    func() bool { return w.behind },
+		Both:      true,
+		Continued: func() (continued func(bool) bool, end func()) { return w.wasStopped, func() { w.ended = true } },
+		Ticks: func(every time.Duration) (ticks <-chan time.Time, end func()) {
+			w.every = every
+
+			return w.ticks, func() {}
+		},
+		Now: func() time.Time { return w.time },
+	}
+}
 
 func (w *window) screen(to *display) *screen {
-	return &screen{to: to, size: w.size, now: func() time.Time { return w.time }}
+	return &screen{to: to, live: w.live(), both: true, continued: w.wasStopped}
+}
+
+func (w *window) wasStopped(late bool) bool {
+	was := w.continued
+	w.continued, w.late = false, late
+
+	return was
 }
 
 func (w *window) running(command runlog.Command) *engine.Result {
@@ -166,12 +197,15 @@ func TestLiveSetup(t *testing.T) {
 		want  string
 	}{
 		{engine.Restoring, "  setup   0s, being restored from an earlier run\n"},
-		{engine.Running, "  setup   0s\n"},
+		{engine.Running, "  setup   2s\n"},
 		{engine.Saving, "  setup   0s, being saved for later runs\n"},
 	} {
-		window.time = window.time.Add(time.Minute)
+		// The engine says when the command began, which is a little earlier than now. For what
+		// is no command womm goes by its own clock.
+		began := window.time.Add(time.Minute)
+		window.time = began.Add(2 * time.Second)
 
-		summary.progress(&engine.Result{Command: runlog.Setup(), State: step.state, Started: window.time})
+		summary.progress(&engine.Result{Command: runlog.Setup(), State: step.state, Started: began})
 		shown.assert(step.want)
 	}
 }
@@ -187,8 +221,8 @@ func TestLiveLinesEnd(t *testing.T) {
 	}{
 		// What was drawn stays where nothing can be taken away.
 		"no terminal any more": {func(w *window) { w.isTerminal = false }, "  unit   0s\n  lint   0s\n" + whole},
-		"too narrow":           {func(w *window) { w.columns = fewestColumns - 1 }, whole},
-		"too low":              {func(w *window) { w.rows = fewestRows - 1 }, whole},
+		"too narrow":           {func(w *window) { w.columns = 29 }, whole},
+		"too low":              {func(w *window) { w.rows = 2 }, whole},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -206,7 +240,7 @@ func TestLiveLinesEnd(t *testing.T) {
 			shown.assert(test.want)
 
 			// For good, also if the window is large again.
-			*window = *newWindow()
+			window.columns, window.rows, window.isTerminal = 80, 24, true
 			window.time = window.time.Add(time.Minute)
 
 			screen.tick()
@@ -224,7 +258,7 @@ func TestLinesFitTheWindow(t *testing.T) {
 
 	long := strings.Repeat("x", 64)
 	for _, name := range []string{long, "b", "c", "d"} {
-		screen.running = append(screen.running, live{name: name, began: window.time.Add(-(10*time.Hour + 10*time.Minute + 10*time.Second)), what: ", more than fits"})
+		screen.running = append(screen.running, liveLine{name: name, began: window.time.Add(-(10*time.Hour + 10*time.Minute + 10*time.Second)), what: ", more than fits"})
 	}
 
 	// One row is left for the cursor.
@@ -239,16 +273,42 @@ func TestLinesFitTheWindow(t *testing.T) {
 		}
 	}
 
-	for _, columns := range []int{fewestColumns, 40, 80, 200} {
+	for _, columns := range []int{30, 40, 80, 200} {
 		line := screen.lines(columns, 24)[0]
 		if len(line) > columns || !strings.Contains(line, "   10h 10m 10s") || strings.Contains(line, "fits") != (columns == 200) {
 			t.Errorf("in %d columns the line is %q", columns, line)
 		}
 	}
 
+	// The smallest window, in which there is still one.
+	window.columns, window.rows = 30, 3
+	screen.tick()
+
+	if screen.live == nil || len(screen.drawn) != 2 {
+		t.Errorf("in the smallest window there are the lines %q", screen.drawn)
+	}
+
 	if got := cut("é\x1b\t世ab", 80); got != "????ab" {
 		t.Errorf("cut gives %q", got)
 	}
+}
+
+// assertLive checks whether there are live lines, and that the streams and the signals of the
+// process are left alone without them.
+func assertLive(t *testing.T, name string, process *Process, script, want bool) {
+	t.Helper()
+
+	var stdout, stderr strings.Builder
+
+	screen, end := newScreen(process, &stdout, script)
+	ticks, endTicks := screen.ticks()
+
+	if got := []bool{screen.live != nil, screen.continued != nil, ticks != nil, screen.above(&stdout) != io.Writer(&stdout), screen.aboveToo(&stderr) != io.Writer(&stderr)}; slices.Contains(got, !want) {
+		t.Errorf("%s: live lines, signals, ticks and the two writers are %t, want all %t", name, got, want)
+	}
+
+	endTicks()
+	end()
 }
 
 func TestWhereLiveLinesAre(t *testing.T) {
@@ -267,11 +327,24 @@ func TestWhereLiveLinesAre(t *testing.T) {
 		"the last counts":                {[]string{"TERM=xterm", "TERM=dumb"}, false, false},
 		"the last counts, which is good": {[]string{"TERM=dumb", "TERM=xterm"}, false, true},
 	} {
-		process := &Process{Environ: test.environ, TerminalSize: newWindow().size}
-		if screen := newScreen(process, newDisplay(t), test.script); (screen.size != nil) != test.want {
-			t.Errorf("%s: live lines %t, want %t", name, !test.want, test.want)
+		window := newWindow()
+		assertLive(t, name, &Process{Environ: test.environ, Live: window.live()}, test.script, test.want)
+
+		if window.ended != test.want {
+			t.Errorf("%s: womm stopped waiting for signals: %t, want %t", name, window.ended, test.want)
 		}
 	}
+
+	xterm := []string{"TERM=xterm"}
+	assertLive(t, "nothing to ask", &Process{Environ: xterm}, false, false)
+
+	window := newWindow()
+	window.behind = true
+	assertLive(t, "in the background", &Process{Environ: xterm, Live: window.live()}, false, false)
+
+	window = newWindow()
+	window.isTerminal = false
+	assertLive(t, "no terminal", &Process{Environ: xterm, Live: window.live()}, false, false)
 }
 
 func TestFollow(t *testing.T) {
@@ -311,7 +384,7 @@ func TestFollow(t *testing.T) {
 func (p *project) liveProcess(shown *display) *Process {
 	process := p.process(p.repo.Dir())
 	process.Environ = append(process.Environ, "TERM=xterm")
-	process.TerminalSize = newWindow().size
+	process.Live = newWindow().live()
 	process.Stdout, process.Stderr = shown, shown
 	process.Stops = stops(false, false, false)
 
@@ -376,5 +449,238 @@ func TestStoppedOnATerminal(t *testing.T) {
 	text := durations.ReplaceAllString(shown.String(), "0s")
 	if strings.Contains(text, "\n  unit   0s\n") || !strings.Contains(text, "\n\nwomm: stopping: waiting") || !strings.HasSuffix(text, "Not marked: --no-mark was given\n") {
 		t.Errorf("the terminal shows %q", text)
+	}
+}
+
+// What a shell or another program printed meanwhile is below the live lines, so nothing may
+// be taken away any more.
+func TestLiveLinesOfAnotherJob(t *testing.T) {
+	t.Parallel()
+
+	events := map[string]func(*window){
+		"another job in front": func(w *window) { w.behind = true },
+		"stopped and going on": func(w *window) { w.continued = true },
+	}
+	actions := map[string]func(*summary, io.Writer){
+		"a tick":    func(s *summary, _ io.Writer) { s.screen.tick() },
+		"a warning": func(_ *summary, stderr io.Writer) { report(stderr, "careful\n") },
+		"a result":  func(s *summary, _ io.Writer) { s.print("  done\n") },
+		"a start":   func(s *summary, _ io.Writer) { s.screen.begin(liveLine{name: "lint", line: "  lint started\n"}) },
+		"the end":   func(s *summary, _ io.Writer) { s.screen.end() },
+	}
+
+	for event, happens := range events {
+		for action, do := range actions {
+			window, shown := newWindow(), newDisplay(t)
+			screen := window.screen(shown)
+			summary := &summary{out: &output{to: screen.above(shown)}, screen: screen, now: window.time}
+			stderr := screen.aboveToo(shown)
+
+			summary.progress(window.running(runlog.Check("unit")))
+
+			writes := len(shown.raw)
+
+			happens(window)
+			do(summary, stderr)
+
+			// For good, also when womm is in front again.
+			window.behind, window.time = false, window.time.Add(time.Minute)
+
+			screen.tick()
+			report(stderr, "late\n")
+			screen.end()
+
+			after := strings.Join(shown.raw[writes:], "")
+			if strings.Contains(after, "\x1b") || !strings.HasPrefix(after, "  unit started\n") || strings.Count(after, " started\n") > 2 || !strings.HasSuffix(after, "womm: late\n") {
+				t.Errorf("%s, then %s: womm wrote %q", event, action, after)
+			}
+		}
+	}
+
+	// Nothing is lost if nothing was there.
+	window, shown := newWindow(), newDisplay(t)
+	screen := window.screen(shown)
+	window.continued = true
+
+	(&summary{screen: screen}).progress(window.running(runlog.Check("unit")))
+	shown.assert("  unit   0s\n")
+}
+
+// The rest of Live is tried by the tests of the real program.
+func TestRealLive(t *testing.T) {
+	t.Parallel()
+
+	live := System().Live
+
+	continued, end := live.Continued()
+	if continued(false) {
+		t.Error("womm was stopped before there was a signal")
+	}
+
+	if err := syscall.Kill(os.Getpid(), syscall.SIGCONT); err != nil {
+		t.Fatal(err)
+	}
+
+	// However long the signal takes.
+	for !continued(true) {
+		t.Log("the signal is late")
+	}
+
+	end()
+
+	ticks, end := live.Ticks(time.Millisecond)
+	<-ticks
+	end()
+}
+
+// The lines of a real run move with the ticks and the clock.
+func TestRunMovesItsLines(t *testing.T) {
+	t.Parallel()
+
+	release := filepath.Join(t.TempDir(), "release")
+	if err := syscall.Mkfifo(release, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	gate, err := os.OpenFile(release, os.O_RDWR, 0) //nolint:gosec // The path is in the test's own folder.
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gate.Close() //nolint:errcheck // Everything has gone through it.
+
+	p := newProject(t)
+	p.repo.Write("womm.yml", "version: 1\nbase: main\nchecks: [{name: unit, run: read -r line < '"+release+"', timeout: 1m}]\n")
+	p.repo.Commit("checks")
+
+	window, shown := newWindow(), newDisplay(t)
+	window.time = time.Now()
+	process := p.liveProcess(shown)
+	process.Live = window.live()
+
+	first := regexp.MustCompile(`\n {2}unit {3}0s\n$`)
+	// The check began a moment after the clock of the test was set.
+	later := regexp.MustCompile(`\n {2}unit {3}(59m \d+s|1h 0m 0s)\n$`)
+	moved := false
+
+	// All of this is under the lock of the screen, as whatever reads the clock.
+	shown.seen = func(text string) {
+		switch {
+		case first.MatchString(text):
+			window.time = window.time.Add(time.Hour)
+			window.ticks <- time.Time{}
+		case later.MatchString(text) && !moved:
+			moved = true
+
+			if _, err := gate.WriteString("go on\n"); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+
+	if code := Main(t.Context(), []string{"--no-mark"}, process); code != exitOK || !moved || !window.ended || window.every != 250*time.Millisecond {
+		t.Errorf("exit code %d, the line moved: %t, womm stopped waiting for signals: %t, it looks every %s, in %q", code, moved, window.ended, window.every, shown.raw)
+	}
+}
+
+// callingWriter calls a function for each write.
+type callingWriter func(text string)
+
+func (w callingWriter) Write(block []byte) (int, error) {
+	w(string(block))
+
+	return len(block), nil
+}
+
+// Whoever reads standard error learns that womm is stopping, also while nobody takes what
+// it writes on standard output.
+func TestStoppingIsSaidWhileNobodyReads(t *testing.T) {
+	t.Parallel()
+
+	p := newProject(t)
+	p.repo.Write("womm.yml", "version: 1\nbase: main\nchecks: [{name: unit, run: exec sleep 60}]\n")
+	p.repo.Commit("checks")
+
+	// One after the other, because they share a working folder.
+	for name, isTerminal := range map[string]bool{"a pipe": false, "a terminal after Ctrl-S": true} {
+		window := newWindow()
+		window.isTerminal = isTerminal
+
+		ctx, stop := context.WithCancelCause(t.Context())
+		said, saying := context.WithCancel(t.Context())
+
+		// So that the test ends if the message waits for standard output.
+		giveUp := time.AfterFunc(time.Minute, func() {
+			t.Errorf("%s: womm does not say that it is stopping", name)
+			saying()
+		})
+
+		process := p.liveProcess(newDisplay(t))
+		process.Live = window.live()
+		process.Live.Both = false
+		process.Stdout = callingWriter(func(string) {
+			stop(errors.New("test signal"))
+			<-said.Done()
+		})
+		process.Stderr = callingWriter(func(text string) {
+			if strings.HasPrefix(text, "womm: stopping: ") {
+				saying()
+			}
+		})
+		process.Stops = func(context.Context) (context.Context, <-chan struct{}, func()) { return ctx, nil, func() {} }
+
+		if code := Main(t.Context(), []string{"--no-mark"}, process); code != exitInterrupted {
+			t.Errorf("%s: exit code %d", name, code)
+		}
+
+		giveUp.Stop()
+		saying()
+	}
+}
+
+func TestArrives(t *testing.T) {
+	t.Parallel()
+
+	signals := make(chan os.Signal, 1)
+	if arrives(signals, false, time.Hour) || arrives(signals, true, 0) {
+		t.Error("a signal arrived that nobody sent")
+	}
+
+	signals <- syscall.SIGCONT
+
+	if !arrives(signals, false, 0) {
+		t.Error("womm did not see a signal that was there")
+	}
+
+	// One that comes while womm waits for it.
+	go func() { signals <- syscall.SIGCONT }()
+
+	if !arrives(signals, true, time.Minute) {
+		t.Error("womm did not wait for a signal")
+	}
+}
+
+// womm waits for the signal only if a tick is late, since it may have been stopped then.
+func TestLateTick(t *testing.T) {
+	t.Parallel()
+
+	window, shown := newWindow(), newDisplay(t)
+	screen := window.screen(shown)
+
+	(&summary{screen: screen}).progress(window.running(runlog.Check("unit")))
+
+	if window.late {
+		t.Error("womm waited for a signal before it had drawn anything")
+	}
+
+	for _, step := range []struct {
+		after time.Duration
+		late  bool
+	}{{250 * time.Millisecond, false}, {500 * time.Millisecond, false}, {501 * time.Millisecond, true}, {0, false}} {
+		window.time = window.time.Add(step.after)
+		screen.tick()
+
+		if window.late != step.late {
+			t.Errorf("after %s womm waited: %t, want %t", step.after, window.late, step.late)
+		}
 	}
 }

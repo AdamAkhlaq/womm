@@ -1,4 +1,4 @@
-package terminal
+package terminaltest
 
 import (
 	"os"

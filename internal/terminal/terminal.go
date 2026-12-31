@@ -33,6 +33,17 @@ func Size(file *os.File) (columns, rows int, isTerminal bool) {
 	return cmp.Or(int(found.columns), DefaultColumns), cmp.Or(int(found.rows), DefaultRows), true
 }
 
+// IsBehind reports whether another job has the terminal, so that a shell or another program
+// may have printed since this one last did. It is false for a file that is not the terminal
+// of this session, because that has no jobs that could be asked for.
+func IsBehind(file *os.File) bool {
+	var front int32
+
+	err := control(file, syscall.TIOCGPGRP, unsafe.Pointer(&front)) //nolint:gosec // The kernel fills exactly this.
+
+	return err == nil && int(front) != syscall.Getpgrp()
+}
+
 // control does not use Fd, which can change how the file behaves for everybody.
 func control(file *os.File, request uintptr, argument unsafe.Pointer) error {
 	raw, err := file.SyscallConn()

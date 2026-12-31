@@ -19,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/AdamAkhlaq/womm/internal/gittest"
+	"github.com/AdamAkhlaq/womm/internal/terminaltest"
 )
 
 // durations matches what womm prints for the time that something took.
@@ -1630,6 +1631,26 @@ func TestRunOnATerminal(t *testing.T) {
 
 		if err != nil || started == test.live || drawn != test.live || strings.Contains(output, "\x1b") != test.live {
 			t.Errorf("%s: %v, with the output %q", test.command, err, output)
+		}
+	}
+}
+
+// As after "womm --no-mark &" in a shell, which goes on printing.
+func TestRunInTheBackground(t *testing.T) {
+	t.Parallel()
+
+	repo := gittest.New(t)
+	repo.Write("womm.yml", "version: 1\nbase: main\nchecks: [{name: unit, run: 'true'}]\n")
+	repo.Commit("checks")
+
+	// One after the other, because they share a working folder.
+	for _, job := range []terminaltest.Job{terminaltest.Front, terminaltest.Background} {
+		cmd := womm(t, repo, "--no-mark")
+		cmd.Env = append(cmd.Env, "TERM=xterm")
+
+		output, live := terminaltest.Run(t, cmd, job), job == terminaltest.Front
+		if strings.Contains(output, "\x1b") != live || strings.Contains(output, "  unit started\r\n") == live || !strings.Contains(output, "LGTM") || cmd.ProcessState.ExitCode() != 0 {
+			t.Errorf("%s: %s, with the output %q", job, cmd.ProcessState, output)
 		}
 	}
 }
