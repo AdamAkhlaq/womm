@@ -36,6 +36,7 @@ type Git struct {
 	version     string
 	stopDelay   time.Duration
 	stopNow     <-chan struct{}
+	alive       func() *os.File
 	group       grouper
 	feed        feeder
 }
@@ -54,6 +55,20 @@ type Option func(*Git)
 // the first signal would already stop everything at once.
 func StopNow(channel <-chan struct{}) Option {
 	return func(g *Git) { g.stopNow = channel }
+}
+
+// Alive gives the open file by which the next run finds what a killed womm left
+// running: see internal/survivors. Git gets it as descriptor 83, and so do the filters
+// and whatever else git starts. The function is asked each time that git starts, because
+// the file belongs to a folder that git has to find first. Until then it returns nil. A
+// file that has been closed is an error, and git does not start. It holds for everything
+// that comes from the Git, repositories included.
+//
+// A Command with Network does not get the file, because what it leaves behind is meant
+// to stay. Files that womm itself was handed as 3 to 83 do not reach git with this
+// option, so no such command keeps the file of another run either.
+func Alive(file func() *os.File) Option {
+	return func(g *Git) { g.alive = file }
 }
 
 // Find returns the git on the PATH in environ, which is normally os.Environ().
@@ -184,6 +199,8 @@ func (g *Git) Run(ctx context.Context, command *Command) ([]byte, error) {
 	err := ran.err
 	if exit, ok := errors.AsType[*exec.ExitError](err); ok {
 		err = &CommandError{Args: args, ExitCode: exit.ExitCode(), Stderr: ending(ran.stderr)}
+	} else if errors.Is(err, errNotHandedOn) {
+		err = fmt.Errorf("%s: %w", name, err)
 	} else if err != nil {
 		failure := &runError{command: name, err: err}
 
@@ -236,6 +253,10 @@ func (g *Git) start(ctx context.Context, command *Command) (ran outcome) {
 	defer stderr.close()
 
 	cmd := g.prepare(command)
+	if cmd.ExtraFiles, ran.err = g.handedOn(command); ran.err != nil {
+		return ran
+	}
+
 	cmd.Stdout = stdout.writer
 	cmd.Stderr = stderr.writer
 
@@ -247,6 +268,10 @@ func (g *Git) start(ctx context.Context, command *Command) (ran outcome) {
 	}
 
 	if ran.err = cmd.Start(); ran.err != nil {
+		if g.alive != nil && errors.Is(ran.err, syscall.EBADF) {
+			ran.err = fmt.Errorf("%w, because %s. Raise the limit to at least 256, such as with `ulimit -n 256`, and run womm again: %w", errNotHandedOn, openFilesLimit(), ran.err)
+		}
+
 		return ran
 	}
 
