@@ -3,6 +3,7 @@ package cleancopy
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -42,10 +43,18 @@ func withSubmodule(t *testing.T) *Copy {
 	repo.Write(".gitmodules", "[submodule \"module\"]\n\tpath = module\n\turl = ./module\n\tignore = all\n")
 	repo.Write("empty", "")
 	repo.Git("add", "--all")
-	repo.Git("update-index", "--add", "--cacheinfo", "160000,"+repo.Git("rev-parse", "HEAD")+",module")
+	// Its commit is stored in another repository.
+	repo.Git("update-index", "--add", "--cacheinfo", "160000,"+strings.Repeat("1", len(plain.commit))+",module")
 	repo.Git("commit", "--quiet", "--message", "submodule")
 
-	return created(t, sourceOf(t, repo), repo.Git("rev-parse", "HEAD"))
+	made := created(t, sourceOf(t, repo), repo.Git("rev-parse", "HEAD"))
+	assertHolds(t, made.Path()+"/module")
+
+	if got := made.written["module"]; got != (state{mode: fs.ModeDir}) {
+		t.Errorf("the submodule is recorded as %v, want a folder", got)
+	}
+
+	return made
 }
 
 func TestGitChanges(t *testing.T) {
@@ -112,7 +121,7 @@ func TestGitChanges(t *testing.T) {
 		"intent to add a removed path": {commands("rm --quiet --cached a src/deep/b", "add --intent-to-add a src/deep/b"), index("a", "src/deep/b")},
 		"marked and new":               {commands("update-index --add --cacheinfo 100644,"+blob+",new", "update-index --skip-worktree new"), index("new")},
 		"only the intent to add":       {commands("rm --quiet --cached empty", "add --intent-to-add empty"), index("empty")},
-		"submodule in the index":       {commands("update-index --cacheinfo 160000," + strings.Repeat("1", len(head)) + ",module"), index("module")},
+		"submodule in the index":       {commands("update-index --cacheinfo 160000," + strings.Repeat("2", len(head)) + ",module"), index("module")},
 		"no submodule in the index":    {commands("rm --quiet --cached module"), index("module")},
 		"intent to add, and marked":    {commands("rm --quiet --cached empty", "add --intent-to-add empty", "update-index --assume-unchanged empty"), index("empty")},
 		"no index":                     {func() { must(t, os.Remove(inGit("index"))) }, index(".gitmodules", "a", "empty", "link", "module", "run.sh", "src/deep/b")},
@@ -191,15 +200,17 @@ func TestGitChanges(t *testing.T) {
 		test.act()
 		gittest.AssertUnchanged(t, made.Path(), func() { assertGitChanges(t, made, test.want...) })
 
-		// Making a copy for each case would take long.
+		// Making a copy for each case would take long. What this left behind would show
+		// in the next case.
 		must(t, os.RemoveAll(inGit("")), os.Rename(aside, inGit("")))
-		assertGitChanges(t, made)
 		assertVerifies(t, made)
 
 		if t.Failed() {
 			t.Fatalf("the case was %q", name)
 		}
 	}
+
+	assertGitChanges(t, made)
 }
 
 // These come one after the other, so each also has what those before it left.
@@ -213,13 +224,26 @@ func TestGitChangesAfterHarmlessCommands(t *testing.T) {
 	repo.Git("config", "--global", "gc.reflogExpire", "never")
 	repo.Git("config", "--global", "gc.reflogExpireUnreachable", "never")
 
+	// These do not write, so what one of them left would still show after the last.
 	for _, command := range []string{
-		"status", "update-index -q --refresh", "update-index -q --really-refresh", "diff", "diff HEAD~1", "diff --cached", "diff --stat HEAD",
-		"log --oneline", "log -g", "show HEAD:a", "show --stat", "describe --always --dirty", "rev-parse --short HEAD", "rev-list --count HEAD",
+		"diff --cached", "log --oneline", "log -g", "show HEAD:a", "show --stat", "rev-parse --short HEAD", "rev-list --count HEAD",
 		"ls-files --stage", "ls-files --others --exclude-standard", "ls-tree -r HEAD", "cat-file -p HEAD", "grep one", "blame a", "shortlog -s HEAD",
-		"branch --list", "tag --list", "for-each-ref", "stash list", "notes list", "worktree list", "worktree prune", "remote -v", "reflog", "submodule status",
+		"branch --list", "tag --list", "for-each-ref", "stash list", "notes list", "worktree list", "remote -v", "reflog", "submodule status",
 		"config --list", "config --get core.bare", "var GIT_AUTHOR_IDENT", "version", "check-attr --all a",
-		"archive --output=" + os.DevNull + " HEAD", "fsck", "count-objects -v", "name-rev HEAD", "merge-base HEAD HEAD~1", "write-tree", "stash create",
+		"archive --output=" + os.DevNull + " HEAD", "fsck", "count-objects -v", "name-rev HEAD", "merge-base HEAD HEAD~1",
+	} {
+		repo.Git(strings.Fields(command)...)
+	}
+
+	assertGitChanges(t, made)
+
+	if t.Failed() {
+		t.Fatal("this was after the commands that do not write")
+	}
+
+	for _, command := range []string{
+		"status", "update-index -q --refresh", "update-index -q --really-refresh", "diff", "diff HEAD~1", "diff --stat HEAD",
+		"describe --always --dirty", "worktree prune", "write-tree", "stash create",
 		"hash-object -w run.sh", "checkout -- a", "checkout HEAD -- a", "add --all", "add --renormalize a", "read-tree HEAD", "clean --force -d",
 		"update-index --split-index", "update-index --index-version 4", "update-index --force-untracked-cache", "status --short", "update-index --no-split-index",
 		"gc", "gc --prune=now", "gc --auto", "pack-refs --all", "repack -a -d", "prune", "prune-packed", "update-server-info", "rerere gc", "commit-graph write --reachable",
@@ -283,11 +307,32 @@ func TestGitChangesUnderIgnoreStat(t *testing.T) {
 	assertGitChanges(t, made, Change{Path: "a", Kind: IndexMark})
 }
 
-// womm lists the copy files there itself.
-func TestKeepExclude(t *testing.T) {
+// Making a copy for each of these would take long, so they share one. Each leaves
+// it as it was, but for the last two.
+func TestGitChangesOfOneCopy(t *testing.T) { //nolint:tparallel // They share a copy.
 	t.Parallel()
 
 	made := copied(t)
+
+	for _, test := range []struct { //nolint:paralleltest // They share a copy.
+		name string
+		run  func(t *testing.T, made *Copy)
+	}{
+		{"stops", gitChangesStops},
+		{"references as git reads them", referencesAsGitReadsThem},
+		{"unreadable file", gitChangesWithAnUnreadableFile},
+		{"exclude file", keepExclude},
+		{"cannot find out", gitChangesCannotFindOut},
+		{"copy is gone", gitChangesOfACopyThatIsGone},
+	} {
+		t.Run(test.name, func(t *testing.T) { test.run(t, made) })
+	}
+}
+
+// womm lists the copy files there itself.
+func keepExclude(t *testing.T, made *Copy) {
+	t.Helper()
+
 	exclude := filepath.Join(made.Path(), excludeFile)
 
 	must(t, made.KeepExclude(t.Context()))
@@ -313,10 +358,12 @@ func TestKeepExclude(t *testing.T) {
 	if err := made.KeepExclude(t.Context()); !errors.Is(err, errNotRegular) {
 		t.Errorf("KeepExclude = %v for a folder", err)
 	}
+
+	must(t, os.Remove(exclude), made.KeepExclude(t.Context()))
 }
 
-func TestGitChangesOfACopyThatIsGone(t *testing.T) {
-	t.Parallel()
+func gitChangesOfACopyThatIsGone(t *testing.T, made *Copy) {
+	t.Helper()
 
 	claimed := prepared(t)
 	if _, err := claimed.GitChanges(t.Context()); !errors.Is(err, errNoCopy) {
@@ -327,24 +374,17 @@ func TestGitChangesOfACopyThatIsGone(t *testing.T) {
 		t.Errorf("KeepExclude = %v for a copy that Create did not make", err)
 	}
 
-	made := copied(t)
 	must(t, os.Rename(made.Path(), made.Path()+"-moved"))
 	assertGitChanges(t, made, Change{Kind: RemovedOrReplaced})
 }
 
 // An index that git cannot read is no answer, and neither is a folder that changes.
-func TestGitChangesCannotFindOut(t *testing.T) {
-	t.Parallel()
+func gitChangesCannotFindOut(t *testing.T, made *Copy) {
+	t.Helper()
 
-	made := copied(t)
-
-	made.at("git's files compared", func() { must(t, os.RemoveAll(filepath.Join(made.Path(), ".git"))) })
-
-	_, err := made.GitChanges(t.Context())
-	assertSays(t, err, "changed at that moment")
-
-	made = copied(t)
-	write(t, filepath.Join(made.Path(), ".git", "index"), "nonsense")
+	index := filepath.Join(made.Path(), ".git", "index")
+	restore := setAside(t, index)
+	write(t, index, "nonsense")
 
 	changes, err := made.GitChanges(t.Context())
 	assertSays(t, err, "could not compare git's index")
@@ -352,13 +392,18 @@ func TestGitChangesCannotFindOut(t *testing.T) {
 	if changes != nil {
 		t.Errorf("GitChanges = %#v besides its error", changes)
 	}
+
+	restore()
+	made.at("git's files compared", func() { must(t, os.RemoveAll(filepath.Join(made.Path(), ".git"))) })
+
+	_, err = made.GitChanges(t.Context())
+	assertSays(t, err, "changed at that moment")
 }
 
-func TestGitChangesStops(t *testing.T) {
-	t.Parallel()
+func gitChangesStops(t *testing.T, made *Copy) {
+	t.Helper()
 
 	cause := errors.New("the reason")
-	made := copied(t)
 
 	// It is stopped before, while it reads, and when only git is still to come.
 	for _, point := range []string{"copy looked at", "files read", "git's files compared", "git's files listed"} {
@@ -396,10 +441,9 @@ func TestWordsOfGitChanges(t *testing.T) {
 }
 
 // womm has to see a reference wherever git does.
-func TestReferencesAsGitReadsThem(t *testing.T) {
-	t.Parallel()
+func referencesAsGitReadsThem(t *testing.T, made *Copy) {
+	t.Helper()
 
-	made := copied(t)
 	repo := inCopy(t, made)
 	other := repo.Git("rev-parse", "HEAD~1")
 
@@ -456,10 +500,9 @@ func TestReferenceThatIsReplaced(t *testing.T) {
 }
 
 // A file that womm may not read is no reference to anyone. Root may read it.
-func TestGitChangesWithAnUnreadableFile(t *testing.T) {
-	t.Parallel()
+func gitChangesWithAnUnreadableFile(t *testing.T, made *Copy) {
+	t.Helper()
 
-	made := copied(t)
 	name := filepath.Join(made.Path(), ".git", "lfs", "x")
 	write(t, name, "text\n")
 	must(t, chmod(name, 0))
