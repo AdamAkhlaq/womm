@@ -527,8 +527,13 @@ func TestStopped(t *testing.T) {
 		})
 
 		client, fake := testClient(t, server.Address)
-		if _, err := client.Account(ctx); !errors.Is(err, cause) || len(fake.waits) != 0 {
+		_, err := client.Account(ctx)
+		if !errors.Is(err, cause) || len(fake.waits) != 0 {
 			t.Errorf("%v after waiting %v", err, fake.waits)
+		}
+
+		if _, blamed := errors.AsType[*APIError](err); blamed {
+			t.Errorf("%v says that GitHub is to blame", err)
 		}
 	})
 

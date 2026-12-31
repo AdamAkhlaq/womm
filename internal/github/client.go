@@ -228,11 +228,18 @@ func (c *Client) get(ctx context.Context, path string, answer any) error {
 	return err
 }
 
-// retryEnd returns when womm stops trying. The time to get the token does not count.
+// retryEnd returns when womm stops trying: after a minute, without the time to get the
+// token, or when the time of the caller is over. To wait beyond that would only hide why
+// GitHub did not answer.
 func (c *Client) retryEnd(ctx context.Context) (time.Time, error) {
 	_, err := c.login.Token(ctx)
 
-	return c.now().Add(retryLimit), err
+	end := c.now().Add(retryLimit)
+	if deadline, ok := ctx.Deadline(); ok && deadline.Before(end) {
+		end = deadline
+	}
+
+	return end, err
 }
 
 // getPage is get for a list, and says whether GitHub has another page of it. The time
@@ -246,9 +253,18 @@ func (c *Client) getPage(ctx context.Context, path string, end time.Time, answer
 	request := call{method: http.MethodGet, path: path, status: http.StatusOK}
 
 	for pause := time.Second; ; pause *= 2 {
+		if ctx.Err() != nil {
+			return false, stopped(ctx)
+		}
+
 		content, more, failure := c.try(ctx, token, request, min(tryLimit, end.Sub(c.now())))
 
-		if ctx.Err() != nil {
+		switch {
+		case ctx.Err() == nil:
+		case failure != nil && errors.Is(ctx.Err(), context.DeadlineExceeded):
+			// Nobody stopped womm, so what happened to the request matters too.
+			return false, fmt.Errorf("%w. %w", failure, stopped(ctx))
+		default:
 			return false, stopped(ctx)
 		}
 
@@ -269,7 +285,7 @@ func (c *Client) getPage(ctx context.Context, path string, end time.Time, answer
 			return false, failure
 		}
 
-		// If the context ends meanwhile, the next try fails before it sends anything.
+		// If the context ends meanwhile, there is no other try.
 		c.wait(ctx, next)
 	}
 }
