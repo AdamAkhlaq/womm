@@ -627,10 +627,41 @@ func TestEverySearchHasALimit(t *testing.T) {
 			t.Errorf("%s: the error is %v and the output has %d bytes, want ErrTooHard and none", name, err, len(got.String()))
 		}
 
+		// A larger limit for several outputs does not change that of one.
+		if _, err := cleaner.Within(1_000_000_000).clean(test.output, least); !errors.Is(err, ErrTooHard) {
+			t.Errorf("%s: within a larger limit, the error is %v, want ErrTooHard", name, err)
+		}
+
 		steps := newBudget(least, len(test.output))
 		if _, _, err := cleaner.known().hide(text(test.output), nil, steps); (err != nil) != (name == "first") {
 			t.Errorf("%s: the error of the first search is %v", name, err)
 		}
+	}
+}
+
+// Outputs that share a limit take from it one after the other.
+func TestLimitForSeveralOutputs(t *testing.T) {
+	t.Parallel()
+
+	cleaner, _ := New(Private{Variables: map[string]string{"KEY": value}})
+	limited, done := cleaner.Within(1_000), 0
+
+	for ; done < 1_000; done++ {
+		if _, err := limited.Clean("a line\n"); err != nil {
+			break
+		}
+	}
+
+	if done < 2 || done == 1_000 {
+		t.Errorf("%d outputs were cleaned within the limit", done)
+	}
+
+	if got, err := limited.Clean(strings.Repeat("a line\n", 9)); !errors.Is(err, ErrTooHard) || got.String() != "" {
+		t.Errorf("once nothing is left, the error is %v and the output is %q", err, got)
+	}
+
+	if _, err := cleaner.Clean("a line\n"); err != nil {
+		t.Errorf("the cleaner without that limit has it too: %v", err)
 	}
 }
 
