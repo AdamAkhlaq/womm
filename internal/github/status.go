@@ -53,20 +53,23 @@ func (c *Client) Status(ctx context.Context, repository KnownRepository, commit 
 
 	problem := fmt.Sprintf("could not read the statuses of the commit %.7s in %s", commit, repository)
 
+	noNames := &APIError{Reason: BadAnswer, Status: http.StatusOK, detail: "the answer is not a list of statuses that each have a name"}
+	end := c.now().Add(retryLimit)
+
 	// The newest comes first. One that is posted meanwhile moves the others to a later
 	// page, so none is missed.
 	for page := 1; page <= mostPages; page++ {
-		var answer []struct {
-			ID          int64  `json:"id"`
-			State       State  `json:"state"`
-			Context     string `json:"context"`
-			Description string `json:"description"`
+		var answer []*struct {
+			ID          int64   `json:"id"`
+			State       State   `json:"state"`
+			Context     *string `json:"context"`
+			Description string  `json:"description"`
 			Creator     struct {
 				Login string `json:"login"`
 			} `json:"creator"`
 		}
 
-		more, err := c.getPage(ctx, fmt.Sprintf("/repos/%s/commits/%s/statuses?per_page=%d&page=%d", repository, commit, perPage, page), &answer)
+		more, err := c.getPage(ctx, fmt.Sprintf("/repos/%s/commits/%s/statuses?per_page=%d&page=%d", repository, commit, perPage, page), end, &answer)
 		failure, _ := errors.AsType[*APIError](err)
 
 		switch {
@@ -79,8 +82,16 @@ func (c *Client) Status(ctx context.Context, repository KnownRepository, commit 
 			return nil, fmt.Errorf("%s: %w", problem, err)
 		}
 
+		if answer == nil {
+			return nil, fmt.Errorf("%s: %w", problem, noNames)
+		}
+
 		for _, one := range answer {
-			if !strings.EqualFold(one.Context, statusContext) {
+			if one == nil || one.Context == nil {
+				return nil, fmt.Errorf("%s: %w", problem, noNames)
+			}
+
+			if !strings.EqualFold(*one.Context, statusContext) {
 				continue
 			}
 

@@ -207,19 +207,18 @@ func (c *Client) askAccount(ctx context.Context) (string, error) {
 // when that can help. An error is an *APIError unless there is no token or the
 // context ended.
 func (c *Client) get(ctx context.Context, path string, answer any) error {
-	_, err := c.getPage(ctx, path, answer)
+	_, err := c.getPage(ctx, path, c.now().Add(retryLimit), answer)
 
 	return err
 }
 
-// getPage is get for a list, and says whether GitHub has another page of it.
-func (c *Client) getPage(ctx context.Context, path string, answer any) (more bool, err error) {
+// getPage is get for a list, and says whether GitHub has another page of it. The time
+// after which it does not try again is for all pages together.
+func (c *Client) getPage(ctx context.Context, path string, end time.Time, answer any) (more bool, err error) {
 	token, err := c.login.Token(ctx)
 	if err != nil {
 		return false, err
 	}
-
-	end := c.now().Add(retryLimit)
 
 	for pause := time.Second; ; pause *= 2 {
 		content, more, failure := c.try(ctx, token, path, min(tryLimit, end.Sub(c.now())))

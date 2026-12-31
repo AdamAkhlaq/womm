@@ -10,7 +10,8 @@ These choices add to section 9 of the [build plan](../plan.md), and follow the n
 - **The first one named `womm` counts.** GitHub sends the newest first. Letter case does not count, because it does not count for GitHub either: "WOMM" and "womm" are one status there.
 - **It takes 100 at a time, and another page only while the header `Link` names a next one.** womm counts the pages itself and does not use the address in that header, because the token would go there too.
 - **It stops after 100 pages, with an error.** To say that there is no status would be a guess by then.
-- **A status without an id or with an unknown state is an error.** womm does not look further down for an older one, which would no longer be what GitHub shows.
+- **A `womm` status without an id or with an unknown state is an error,** and so is an entry without a name that comes before one, or an answer that is no list. womm does not look further down for an older one, which would no longer be what GitHub shows. An empty name is a name.
+- **All pages together have one minute** in which womm tries again, as the plan says of a call. When it is over, womm stops with an error.
 - **No status is an answer, not an error.**
 - **A 404 and a 403 come with advice:** to check that the commit is pushed and what the account of the token may see, or that the token may read commit statuses and whether the organisation has to approve it first.
 - **The commit has to be a full hash of 40 digits.** GitHub would take the name of a branch as well, and a branch moves. A SHA-256 hash is refused before anything is sent.
