@@ -98,4 +98,4 @@ Each of these is a mistake of the caller. No fingerprint is made, and the error 
 
 ## Still open
 
-A project can have `setup.files: ['!a']` when it has no `setup.cache`. The config accepts that, and the list selects nothing, so `Select` returns an error and there is no setup fingerprint. Without a cache nobody needs one yet. But the fingerprint of every check will cover that of the setup, so the pull request that needs it has to decide what such a project gets.
+A project can have `setup.files: ['!a']` when it has no `setup.cache`. The config accepts that, and the list selects nothing, so `Select` returns an error and there is no setup fingerprint. The fingerprint of every check covers that of the setup, so then no check has one. The note on the [fingerprint of a check](2026-12-30-check-fingerprint.md#a-setup-without-setupfiles) says why, and what a project gets that has no `setup.files` at all.
