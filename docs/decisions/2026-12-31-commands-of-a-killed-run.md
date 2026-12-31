@@ -24,7 +24,7 @@ The other options in that note are worse. A process group and a start time on th
 - **A name is never used twice.** It has 130 random bits. So removing a file is safe here, and nobody can hold a lock on another file with the same path.
 - **The place and the names never change.** They are outside `v1`, because all versions of womm share the clean copy. A version that used others would not see what this one left.
 - **Only files with exactly such a name are looked at or removed.** Anything else in the folder is left alone and does not matter.
-- **Links are not followed.** `runs` and the folder in it must be real folders. If a link has the name of a run, womm stops and says to remove it.
+- **Links are not followed.** `runs` and the folder in it must be real folders. If a link or anything else that is not a file has the name of a run, womm stops and says to remove it.
 - **A storage that is full or can only be read** ends the run with an error, since womm could not note that the run goes on.
 
 ## Who has the lock
@@ -48,11 +48,21 @@ The last row matters less than it seems, because the program itself keeps the fi
 - **What was started by a program that closes its files, once that program has ended.** A Python script that starts a server and ends is one. The lock was free while the server ran.
 - **Containers.** They are started by Docker's own service and never have the file.
 - **Daemons that close their files,** as many do on purpose. Gradle's probably does, which was not tried.
+- **What is running when the user empties womm's cache folder** during a run that is killed later. The run's file is gone, and the next run has nothing to look for.
+- **What was started by a program that ends the lock itself,** as `flock -u 83` does. All that have the file share one lock, so it ends for them all.
 - **Anything that a finished run left** outside its process group. The plan leaves that to the project's `after`.
+
+## Looking only
+
+`Look` is for `womm doctor`. It finds what `Begin` would and gives the same error, but makes, changes and removes nothing.
+
+- **It takes a shared lock** on each file for a moment, and gives it back at once. A run's own lock refuses that, and two that look at the same time do not find each other.
+- **The caller holds the lock of the working folder,** as for `Begin`. Without it, a run that goes on would look like one that was killed, and a new run could be refused because of the look. If that lock is held already, a run is going on and nothing is wrong.
+- **A missing folder** means that there is nothing to find. Anything that keeps womm from looking is an error, never "nothing found".
 
 ## The message
 
-It says that nothing was run, to stop what is left or wait for it, and how to see it.
+It says that womm runs nothing until what is left has ended, to stop it or wait for it, and how to see it. `Begin` and `Look` give the same one.
 
 - **On Linux** womm names up to ten processes with their numbers. It looks in `/proc` for those that have the lock itself, so a backup that only reads the file is not among them. The open files of another user's processes are hidden there, and `/proc` can be missing. So the message always gives the command too: `lsof`, and `fuser -v` for systems without it.
 - **On macOS** there is no such list, so the message names no process. It gives the `lsof` command alone. `lsof` was seen to work there, as the note on the lock says. The option `-v` of `fuser` is from Linux, and whether macOS has it could not be confirmed.
@@ -97,4 +107,4 @@ Nothing was tried by hand on macOS. The tests run there, with real kills of a st
 
 - **Whatever starts git or a command in a run** does so before `Subject.Release`, and leaves an error that says that something is still running where `Outcome` has it. After `Release` the file is closed, and git from the run's `Git` does not start.
 - **`womm clean`** takes the lock of the working folder and calls `Begin`. After a `StillRunningError` it leaves that folder's copy and caches alone and says so. Otherwise it calls `End` when it is done. It never removes a file in `runs` itself.
-- **`womm doctor`** needs a way to look without making or removing anything, which this package does not have yet. If the lock of the working folder is held, a run is going on and nothing is wrong.
+- **`womm doctor`** takes the lock of the working folder and calls `Look`. `storage.RunsPath` and that lock can still make folders and a lock file in womm's own storage, as for every command.

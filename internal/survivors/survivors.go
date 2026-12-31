@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sync"
+	"syscall"
 
 	"github.com/AdamAkhlaq/womm/internal/lock"
 )
@@ -29,6 +30,11 @@ const (
 // ownName matches the names of womm's files. Another version of womm finds the runs of
 // this one by them, so they must never change.
 var ownName = regexp.MustCompile(`^` + prefix + `[A-Z2-7]{26}$`)
+
+// newName returns a name that ownName matches. Go may make its text longer one day.
+func newName() string {
+	return prefix + rand.Text()[:26]
+}
 
 // Run is a run that goes on, until End is called or this process and everything that was
 // given its File have ended.
@@ -57,7 +63,7 @@ func Begin(folder string) (*Run, error) {
 		return nil, err
 	}
 
-	path := filepath.Join(folder, prefix+rand.Text())
+	path := filepath.Join(folder, newName())
 
 	held, err := lock.Acquire(path)
 	if err != nil {
@@ -94,22 +100,129 @@ func (r *Run) End() error {
 	return r.failure
 }
 
-// settle removes the files of runs that left nothing running.
-func settle(folder string) error {
-	entries, err := os.ReadDir(folder)
+// Look finds what Begin would, and makes, changes and removes nothing. It returns a
+// *StillRunningError if something that an earlier run started is still running, and nil
+// if there is nothing to be found, also when the folder is missing. Any other error means
+// that womm could not look.
+//
+// The caller holds the lock of the working folder here too. Without it a run that goes
+// on would look like one that was killed, and could not begin while Look has its file.
+func Look(folder string) error {
+	err := confirmAbove(folder)
+	if err == nil {
+		err = confirmFolder(folder)
+	}
+
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+
 	if err != nil {
-		return cannotUse(folder, err)
+		return err
+	}
+
+	paths, err := files(folder)
+	if err != nil {
+		return err
 	}
 
 	var inUse []string
 
-	for _, entry := range entries {
-		if !ownName.MatchString(entry.Name()) {
-			continue
+	for _, path := range paths {
+		held, err := isHeld(path)
+		if err != nil {
+			return fmt.Errorf("womm could not see whether an earlier run left something running: %w. Make sure that %q is a file of yours, not a link, and try again", err, path)
 		}
 
-		path := filepath.Join(folder, entry.Name())
+		if held {
+			inUse = append(inUse, path)
+		}
+	}
 
+	return stillRunning(inUse)
+}
+
+// isHeld says whether anybody has the lock on a file. A file that is gone has none.
+func isHeld(path string) (bool, error) {
+	// Without O_NONBLOCK, opening a named pipe would wait.
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0) //nolint:gosec // The name is one of womm's own.
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+
+	if err != nil {
+		return false, err
+	}
+	defer file.Close() //nolint:errcheck // It was only read.
+
+	info, err := file.Stat()
+	if err != nil {
+		return false, err
+	}
+
+	if !info.Mode().IsRegular() {
+		return false, errors.New("something else has the name of a run's file")
+	}
+
+	// A shared lock is refused as long as a run has its own, and two that look at the
+	// same time do not find each other.
+	err = flock(file, syscall.LOCK_SH|syscall.LOCK_NB)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		return true, nil
+	}
+
+	if err != nil {
+		return false, fmt.Errorf("the file could not be locked: %w", err)
+	}
+
+	// Closing alone would leave the lock to a program that is being started.
+	return false, flock(file, syscall.LOCK_UN)
+}
+
+func flock(file *os.File, how int) error {
+	for {
+		if err := syscall.Flock(int(file.Fd()), how); !errors.Is(err, syscall.EINTR) {
+			return err
+		}
+	}
+}
+
+// files returns the paths of the files of runs.
+func files(folder string) ([]string, error) {
+	entries, err := os.ReadDir(folder)
+	if err != nil {
+		return nil, cannotUse(folder, err)
+	}
+
+	var paths []string
+
+	for _, entry := range entries {
+		if ownName.MatchString(entry.Name()) {
+			paths = append(paths, filepath.Join(folder, entry.Name()))
+		}
+	}
+
+	return paths, nil
+}
+
+func stillRunning(inUse []string) error {
+	if len(inUse) == 0 {
+		return nil
+	}
+
+	return &StillRunningError{Files: inUse, Processes: holders("/proc", inUse)}
+}
+
+// settle removes the files of runs that left nothing running.
+func settle(folder string) error {
+	paths, err := files(folder)
+	if err != nil {
+		return err
+	}
+
+	var inUse []string
+
+	for _, path := range paths {
 		left, err := lock.Acquire(path)
 		if _, held := errors.AsType[*lock.HeldError](err); held {
 			inUse = append(inUse, path)
@@ -126,11 +239,7 @@ func settle(folder string) error {
 		}
 	}
 
-	if len(inUse) > 0 {
-		return &StillRunningError{Files: inUse, Processes: holders("/proc", inUse)}
-	}
-
-	return nil
+	return stillRunning(inUse)
 }
 
 func remove(path string) error {
@@ -144,11 +253,7 @@ func remove(path string) error {
 // makeFolder makes the folder, and refuses it or the one above it if it is a link,
 // because womm removes files there.
 func makeFolder(folder string) error {
-	if !filepath.IsAbs(folder) {
-		return fmt.Errorf("the folder for womm's runs, %q, is not an absolute path. Give its full path and try again", folder)
-	}
-
-	if err := confirmFolder(filepath.Dir(folder)); err != nil {
+	if err := confirmAbove(folder); err != nil {
 		return err
 	}
 
@@ -157,6 +262,15 @@ func makeFolder(folder string) error {
 	}
 
 	return confirmFolder(folder)
+}
+
+// confirmAbove checks all of the path but its last part.
+func confirmAbove(folder string) error {
+	if !filepath.IsAbs(folder) {
+		return fmt.Errorf("the folder for womm's runs, %q, is not an absolute path. Give its full path and try again", folder)
+	}
+
+	return confirmFolder(filepath.Dir(folder))
 }
 
 func confirmFolder(path string) error {
