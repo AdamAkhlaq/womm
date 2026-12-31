@@ -57,7 +57,7 @@ func partsOf(outcome *run.Outcome) map[string]fingerprint.Check {
 func TestChecksAreNoted(t *testing.T) {
 	t.Parallel()
 
-	p := newPrinted(t, printedRepo(t))
+	p := newPrinted(t, printedProject.copy(t))
 	p.options.Environ = append(p.repo.Environ(), "SEEN="+p.seen)
 	p.options.Only = []string{"last"}
 	since := time.Now()
@@ -101,7 +101,7 @@ func TestChecksAreNoted(t *testing.T) {
 func TestListsOfAnEarlierRunGo(t *testing.T) {
 	t.Parallel()
 
-	p := newPrinted(t, printedRepo(t))
+	p := newPrinted(t, printedProject.copy(t))
 	p.options.Environ = append(p.repo.Environ(), "SEEN="+p.seen)
 
 	for i, name := range []string{"", "src/a", "docs/a"} {
@@ -139,9 +139,10 @@ func TestListsOfAnEarlierRunGo(t *testing.T) {
 func TestChecksThatDoNotPassAreNoted(t *testing.T) {
 	t.Parallel()
 
-	p := newPrinted(t, printedRepo(t))
+	p := newPrinted(t, printedProject.copy(t))
+	// Choose takes a setup without files, and TestFingerprintsWithoutSetupFiles has the rest.
 	config := func(versions string) {
-		p.repo.Write("womm.yml", "version: 1\nversions: ['"+versions+"']\nchecks: [{name: a, run: exit 1}, {name: b, run: exit 1, needs: [a]}]\n")
+		p.repo.Write("womm.yml", "version: 1\nversions: ['"+versions+"']\nsetup: {run: 'true'}\nchecks: [{name: a, run: exit 1}, {name: b, run: exit 1, needs: [a]}]\n")
 		p.repo.Commit("checks")
 	}
 	p.options.Environ = p.repo.Environ()
@@ -183,7 +184,7 @@ func TestChecksThatDoNotPassAreNoted(t *testing.T) {
 func TestNothingIsNotedOfARunThatIsRefused(t *testing.T) {
 	t.Parallel()
 
-	p := newPrinted(t, printedRepo(t))
+	p := newPrinted(t, printedProject.copy(t))
 	p.options.Environ = append(p.repo.Environ(), "SEEN="+p.seen)
 
 	subject := p.choose(t)
@@ -214,7 +215,7 @@ func TestNothingIsNotedOfARunThatIsRefused(t *testing.T) {
 func TestWhatCannotBeNotedIsAWarning(t *testing.T) {
 	t.Parallel()
 
-	p := newPrinted(t, printedRepo(t))
+	p := newPrinted(t, printedProject.copy(t))
 	p.options.Environ = append(p.repo.Environ(), "SEEN="+p.seen)
 
 	subject := p.choose(t)
