@@ -321,7 +321,8 @@ func TestCutInsideACharacter(t *testing.T) {
 		"start, Windows line break":      {wrap, "\r\n\t" + second, "\n\t[KEY] is"},
 		"start, tab":                     {wrap, "\t" + second, "\t[KEY] is"},
 		"start, colour and indent":       {wrap, "\x1b[31m  " + second, "  [KEY] is"},
-		"start, indent and half a code":  {two, "  A9Zq9x4567 is", "  A9[KEY] is"},
+		"start, indent and backslash":    {`abcdefgh"klmnopqr`, `  \"klmnopqr is`, `  \[KEY] is`},
+		"start, last sequence":           {wrap, "\n\x1b[1m  \x1b[1;2AbCdEf01 is", "\n  [KEY] is"},
 		"start, second line":             {wrap, "a\n  " + second, "a\n  " + second},
 		"start, indent and base64":       {wrap, "    " + in64[8:], "    [KEY]"},
 		"half of nine characters":        {"abcdefghi", "is abcde", "is [KEY]"},
@@ -416,6 +417,65 @@ func TestStepsOfAnOrdinaryLog(t *testing.T) {
 
 		if most := stepsByCharacter * len(search.text) / 2; search.steps > most {
 			t.Errorf("%s: %d characters took %d steps, want at most %d", name, len(search.text), search.steps, most)
+		}
+	}
+}
+
+// Output often starts with a coloured box or bar. Each of its cells is a place where
+// the rest of a secret does not start.
+func TestOutputStartsWithColours(t *testing.T) {
+	t.Parallel()
+
+	random := rand.New(rand.NewPCG(20261230, 5)) //nolint:gosec // The test has to repeat itself.
+	word := func(size int) string {
+		var word strings.Builder
+		for range size {
+			word.WriteByte("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/"[random.IntN(64)])
+		}
+
+		return word.String()
+	}
+	secrets := func(count int) *Cleaner {
+		variables := map[string]string{"RULE": "----------"}
+		for i := range count {
+			variables[fmt.Sprintf("KEY%d", i)] = word(12 + random.IntN(40))
+		}
+
+		pem := "-----BEGIN PRIVATE KEY-----\n"
+		for range 26 {
+			pem += word(64) + "\n"
+		}
+
+		variables["PEM"] = pem + "-----END PRIVATE KEY-----"
+		cleaner, _ := New(Private{Variables: variables})
+
+		return cleaner
+	}
+
+	box := "\x1b[44m" + strings.Repeat(" ", 16) + "\x1b[0m\n"
+	ten, hundred := secrets(10), secrets(100)
+	many, _ := New(manySecrets())
+
+	var letters strings.Builder
+	for i, char := range "lmnopqrstuvwxyz" {
+		fmt.Fprintf(&letters, "\x1b[38;2;%d;41;9m%c\x1b[0m", 3*i, char)
+	}
+
+	for name, test := range map[string]struct {
+		cleaner      *Cleaner
+		output, want string
+	}{
+		"bar":       {hundred, strings.Repeat("\x1b[42m \x1b[43m ", 2000) + "\n", strings.Repeat(" ", 4000) + "\n"},
+		"box":       {hundred, strings.Repeat(box, 500), strings.Repeat(strings.Repeat(" ", 16)+"\n", 500)},
+		"letters":   {many, letters.String(), "lmnopqrstuvwxyz"},
+		"small box": {hundred, strings.Repeat(box, 20), strings.Repeat(strings.Repeat(" ", 16)+"\n", 20)},
+		"progress":  {ten, "  " + strings.Repeat("\x1b[48;5;28m \x1b[0m", 30) + " 100%\nok\n", strings.Repeat(" ", 33) + "100%\nok\n"},
+		"Vitest": {
+			hundred, "\n\x1b[0m\x1b[48;2;255;0;0m\x1b[38;2;0;0;0m\x1b[1m FAIL \x1b[22m\x1b[39m\x1b[49m a.test.ts\n", "\n FAIL  a.test.ts\n",
+		},
+	} {
+		if got, err := test.cleaner.Clean(test.output); got != test.want || err != nil {
+			t.Errorf("%s: cleaned output is %q, want %q, and the error is %v", name, got, test.want, err)
 		}
 	}
 }

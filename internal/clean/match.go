@@ -71,14 +71,21 @@ func (s *search) gaveUp() bool {
 func (s *search) regions(cleaner *Cleaner) []region {
 	var found []region
 
-	// The output may start in the middle of a secret that is wrapped.
-	start := s.text.blanksEnd(0)
-	for start < len(s.text) && s.text[start] == '\n' {
-		start = s.text.blanksEnd(start + 1)
+	// The output may start in the middle of a secret that is wrapped, with an indent.
+	// The rest can only start after it, or in its last sequence if that is broken off.
+	// To look for it before that takes very long if a coloured box comes first.
+	start, last := 0, 0
+	for start < len(s.text) && (isBlank(s.text[start]) || invisible(s.text[start]) || s.text[start] == '\n') {
+		last = start
+		start = s.text.sequenceEnd(start)
 	}
 
-	// Up to there the text may go on with the rest of a secret.
-	afterCut := s.text.cutEnd(start)
+	// Up to there the text may go on with the rest of a secret. The rest of a character
+	// can come first, but not after an indent.
+	afterCut := start
+	if start == 0 || s.text.has(start, `\`) {
+		afterCut = s.text.cutEnd(start)
+	}
 
 	// What a secret can start with at i.
 	var first []rune
@@ -100,7 +107,7 @@ func (s *search) regions(cleaner *Cleaner) []region {
 			afterCut = s.text.cutEnd(i)
 		}
 
-		if i > afterCut {
+		if i < last || i > afterCut {
 			continue
 		}
 
