@@ -22,6 +22,8 @@ const (
 	NotAllowed Reason = "not allowed"
 	// NotFound means that there is no such thing, or none that the token may see.
 	NotFound Reason = "not found"
+	// Refused means that GitHub understood the request and does not do it.
+	Refused Reason = "refused"
 	// RateLimited means that GitHub takes no more requests for a while.
 	RateLimited Reason = "rate limited"
 	// Unreachable means that womm got no answer, or that GitHub has a fault.
@@ -66,6 +68,8 @@ func (e *APIError) Error() string {
 		text = fmt.Sprintf("GitHub does not allow this with the token from %s", e.Source)
 	case NotFound:
 		text = "GitHub cannot find this, or the token may not see it"
+	case Refused:
+		text = "GitHub refused this"
 	case RateLimited:
 		text = "GitHub takes no more requests from this account "
 		if e.Until.IsZero() {

@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 )
 
 const (
@@ -22,7 +23,8 @@ const (
 // State is what a commit status says about its commit.
 type State string
 
-// The states that GitHub has. womm itself never posts StatePending or StateError.
+// The states that GitHub has. womm never posts StatePending or StateError, and only Pass
+// posts StateSuccess.
 const (
 	StateSuccess State = "success"
 	StateFailure State = "failure"
@@ -55,6 +57,22 @@ func checkCommit(commit string) error {
 // it has none. An error is an *APIError unless there is no token, the context ended or
 // womm cannot ask.
 func (c *Client) Status(ctx context.Context, repository KnownRepository, commit string) (*Status, error) {
+	return c.status(ctx, repository, commit, time.Time{})
+}
+
+// postedStatus is a status in an answer.
+type postedStatus struct {
+	ID          int64   `json:"id"`
+	State       State   `json:"state"`
+	Context     *string `json:"context"`
+	Description string  `json:"description"`
+	Creator     struct {
+		Login string `json:"login"`
+	} `json:"creator"`
+}
+
+// status is Status, and does not try again after end, or for a minute if that is zero.
+func (c *Client) status(ctx context.Context, repository KnownRepository, commit string, end time.Time) (*Status, error) {
 	if err := checkCommit(commit); err != nil {
 		return nil, err
 	}
@@ -63,23 +81,17 @@ func (c *Client) Status(ctx context.Context, repository KnownRepository, commit 
 
 	noNames := &APIError{Reason: BadAnswer, Status: http.StatusOK, detail: "the answer is not a list of statuses that each have a name"}
 
-	end, err := c.retryEnd(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", problem, err)
+	if end.IsZero() {
+		var err error
+		if end, err = c.retryEnd(ctx); err != nil {
+			return nil, fmt.Errorf("%s: %w", problem, err)
+		}
 	}
 
 	// The newest comes first. One that is posted meanwhile moves the others to a later
 	// page, so none is missed.
 	for page := 1; page <= mostPages; page++ {
-		var answer []*struct {
-			ID          int64   `json:"id"`
-			State       State   `json:"state"`
-			Context     *string `json:"context"`
-			Description string  `json:"description"`
-			Creator     struct {
-				Login string `json:"login"`
-			} `json:"creator"`
-		}
+		var answer []*postedStatus
 
 		more, err := c.getPage(ctx, fmt.Sprintf("/repos/%s/commits/%s/statuses?per_page=%d&page=%d", repository, commit, perPage, page), end, &answer)
 		failure, _ := errors.AsType[*APIError](err)

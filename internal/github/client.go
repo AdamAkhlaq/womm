@@ -1,6 +1,7 @@
 package github
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -232,11 +233,13 @@ func (c *Client) getPage(ctx context.Context, path string, end time.Time, answer
 		return false, err
 	}
 
+	request := call{method: http.MethodGet, path: path, status: http.StatusOK}
+
 	for pause := time.Second; ; pause *= 2 {
-		content, more, failure := c.try(ctx, token, path, min(tryLimit, end.Sub(c.now())))
+		content, more, failure := c.try(ctx, token, request, min(tryLimit, end.Sub(c.now())))
 
 		if ctx.Err() != nil {
-			return false, fmt.Errorf("womm was stopped while it asked GitHub: %w", context.Cause(ctx))
+			return false, stopped(ctx)
 		}
 
 		if failure == nil {
@@ -261,12 +264,23 @@ func (c *Client) getPage(ctx context.Context, path string, end time.Time, answer
 	}
 }
 
+func stopped(ctx context.Context) error {
+	return fmt.Errorf("womm was stopped while it asked GitHub: %w", context.Cause(ctx))
+}
+
+// call is one request, and status the only one that means that it went well.
+type call struct {
+	method, path string
+	body         []byte
+	status       int
+}
+
 // try makes one request.
-func (c *Client) try(ctx context.Context, token Token, path string, limit time.Duration) (content []byte, more bool, failure *APIError) {
+func (c *Client) try(ctx context.Context, token Token, asked call, limit time.Duration) (content []byte, more bool, failure *APIError) {
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, c.address+path, http.NoBody)
+	request, err := http.NewRequestWithContext(ctx, asked.method, c.address+asked.path, bytes.NewReader(asked.body))
 	if err != nil {
 		return nil, false, unreachable(err)
 	}
@@ -276,7 +290,17 @@ func (c *Client) try(ctx context.Context, token Token, path string, limit time.D
 	request.Header.Set("X-Github-Api-Version", apiVersion)
 	request.Header.Set("User-Agent", "womm/"+c.version)
 
-	response, err := c.http.Do(request)
+	client := *c.http
+
+	if asked.method != http.MethodGet {
+		request.Header.Set("Content-Type", "application/json")
+
+		// Go would send some of them again as a GET, which can go well without anything
+		// having been written.
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
+
+	response, err := client.Do(request)
 	if err != nil {
 		return nil, false, unreachable(err)
 	}
@@ -285,7 +309,7 @@ func (c *Client) try(ctx context.Context, token Token, path string, limit time.D
 	content, err = io.ReadAll(io.LimitReader(response.Body, longestAnswer+1))
 
 	switch {
-	case response.StatusCode != http.StatusOK:
+	case response.StatusCode != asked.status:
 		return nil, false, c.refusal(response, content, token)
 	case err != nil:
 		return nil, false, unreachable(err)
@@ -303,6 +327,9 @@ func (c *Client) try(ctx context.Context, token Token, path string, limit time.D
 func (c *Client) refusal(response *http.Response, content []byte, token Token) *APIError {
 	var said struct {
 		Message string `json:"message"`
+		Errors  []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
 	}
 
 	// Without a message, the status says enough.
@@ -310,9 +337,18 @@ func (c *Client) refusal(response *http.Response, content []byte, token Token) *
 
 	status, header := response.StatusCode, response.Header
 	failure := &APIError{Status: status, Source: token.Source()}
+	texts := []string{said.Message}
+
+	for _, one := range said.Errors {
+		if one.Message != "" {
+			texts = append(texts, one.Message)
+		}
+	}
+
+	text := strings.Join(texts, ": ")
 
 	// GitHub has no reason to repeat a token, and no part of it may be shown.
-	if message := said.Message[:min(len(said.Message), longestMessage)]; !holdsPiece(message, token.Reveal()) {
+	if message := text[:min(len(text), longestMessage)]; !holdsPiece(message, token.Reveal()) {
 		failure.Message = message
 	}
 
@@ -329,6 +365,10 @@ func (c *Client) refusal(response *http.Response, content []byte, token Token) *
 		failure.Reason = NotAllowed
 	case status == http.StatusNotFound:
 		failure.Reason = NotFound
+	case status == http.StatusUnprocessableEntity:
+		failure.Reason = Refused
+	case status >= http.StatusMultipleChoices && status < http.StatusBadRequest:
+		failure.Reason, failure.detail = BadAnswer, errRedirect.Error()
 	case status >= http.StatusInternalServerError:
 		failure.Reason, failure.again = Unreachable, true
 	default:

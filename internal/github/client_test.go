@@ -456,7 +456,7 @@ func TestSlowAnswer(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, _, failure := client.try(t.Context(), token, "/user", 20*time.Millisecond)
+	_, _, failure := client.try(t.Context(), token, call{method: http.MethodGet, path: "/user", status: http.StatusOK}, 20*time.Millisecond)
 	if failure == nil || !failure.again {
 		t.Fatalf("%v, want that another try can help", failure)
 	}
