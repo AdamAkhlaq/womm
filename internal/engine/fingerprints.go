@@ -11,8 +11,9 @@ import (
 
 var errNoFingerprint = errors.New("womm made no fingerprint for this check")
 
-// CheckFingerprint is the fingerprint of a check, or why it has none. The zero value
-// has none, so a check that is missing in a map never seems to have one.
+// CheckFingerprint is the fingerprint of a check, or why it has none that a pass can be
+// kept under. The zero value has none, so a check that is missing in a map never seems to
+// have one.
 type CheckFingerprint struct {
 	made fingerprint.Check
 	why  error
@@ -21,7 +22,14 @@ type CheckFingerprint struct {
 // Fingerprinted has the fingerprint that fingerprint.OfCheck made.
 func Fingerprinted(made *fingerprint.Check) CheckFingerprint { return CheckFingerprint{made: *made} }
 
-// NotFingerprinted says why there is none, for the user.
+// Uncovered has a fingerprint that does not cover everything the check can depend on, and
+// says for the user why. No pass is kept under it. It only serves to delete an old one.
+func Uncovered(made *fingerprint.Check, why error) CheckFingerprint {
+	return CheckFingerprint{made: *made, why: why}
+}
+
+// NotFingerprinted says, for the user, why womm could not make any. An old pass of the
+// check cannot be found then, so with Input.Begin nothing more runs.
 func NotFingerprinted(why error) CheckFingerprint { return CheckFingerprint{why: why} }
 
 // Get returns the fingerprint. With an error there is none, and no result of the check
@@ -37,8 +45,8 @@ func (f *CheckFingerprint) Get() (fingerprint.Check, error) {
 	}
 }
 
-// fingerprints asks for those of the checks that are to run. Whatever comes of it, the
-// run goes on.
+// fingerprints asks for those of the checks that are to run. What comes of it is for begin
+// to judge.
 func (r *run) fingerprints(ctx context.Context) {
 	if r.Fingerprints == nil || r.interrupted(ctx) {
 		return

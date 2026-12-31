@@ -32,6 +32,7 @@ These choices add to sections 5 and 7 of the [build plan](../plan.md) and to the
 - **A run with `--only` cannot be read as a pass of the project.** The verdict speaks of "selected checks", which are those that were named and those they need, and says how many checks were not selected, also if that is 0. It never has `LGTM`, which is for a run where every blocking check passed. Every check that was left out has its line, "not selected".
 - **`womm logs` with the name of a check that was left out** says that the last run has no log of it and that `--only` may be why. It does not show the log of an earlier run.
 - **A failed `after` command** is a warning.
+- **Checks whose pass cannot be saved** are named in one warning, with the reason. The note on [saving passes](2026-12-31-saving-passes.md#what-a-user-sees) has the rest.
 - **While a run goes on,** there is one line when a command starts and one when it is over, whatever standard output is. The terminal's live lines will replace `summary.progress`. At the end every command has its line again, in the order of the config, because checks that run side by side end in any order.
 - **The header** names the branch and the commit. On the base branch it says no more, as in the plan. For a detached HEAD there is no branch, so it has the commit and "(HEAD is detached)". "contains main" means that the files are those of the branch alone.
 - **The number of uncommitted files is left out.** `git status` can write to the project's index, and a run writes nothing into a project. It needs a way of asking that does not.

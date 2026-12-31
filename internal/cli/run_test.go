@@ -20,6 +20,7 @@ import (
 	"github.com/AdamAkhlaq/womm/internal/cleancopy"
 	"github.com/AdamAkhlaq/womm/internal/config"
 	"github.com/AdamAkhlaq/womm/internal/engine"
+	"github.com/AdamAkhlaq/womm/internal/fingerprint"
 	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/gittest"
 	"github.com/AdamAkhlaq/womm/internal/lock"
@@ -787,6 +788,11 @@ func TestVerdict(t *testing.T) {
 			4, true,
 			"Nothing ran after the `versions` commands, because files changed or could not be compared\n",
 		},
+		{
+			engine.Record{Versions: []engine.Result{lint}, Setup: []engine.Result{ended(runlog.Setup(), engine.NotStarted)}, Err: fmt.Errorf("%w: x", engine.ErrNotBegun)},
+			4, true,
+			"No check was started, because womm could not make sure that no old result is left\n",
+		},
 		{engine.Record{Versions: []engine.Result{lint}, Checks: []engine.Result{lint}, Err: errors.New("disk full")}, 4, true, "womm could not find out whether the checks pass\n"},
 		{engine.Record{Versions: []engine.Result{lint}, Err: engine.ErrTouched}, 130, true, "Stopped after 0s, so no result counts\n"},
 		{engine.Record{Versions: []engine.Result{unit}, Checks: []engine.Result{lint, advisory}}, 130, true, "Stopped after 0s, so no result counts\n"},
@@ -947,6 +953,52 @@ func TestAdviceAfterVersions(t *testing.T) {
 		found, object := notices(subject, outcome), (&finished{subject: subject, outcome: outcome, left: &left{}}).object()
 		if len(found) != 1 || !strings.HasSuffix(found[0].text, tt.want) || !strings.HasSuffix(*object.Error, tt.want) {
 			t.Errorf("%+v and %q, want %q at the end of both", found, *object.Error, tt.want)
+		}
+	}
+}
+
+func TestWithoutPass(t *testing.T) {
+	t.Parallel()
+
+	made, err := fingerprint.OfCheck(&fingerprint.CheckInput{
+		Definition: fingerprint.CheckDefinition{Run: "true", Timeout: 1}, Files: fingerprint.Files{}, Setup: fingerprint.NoSetup(),
+		Machine: fingerprint.Machine{OS: "linux", Arch: "amd64"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	odd := engine.NotFingerprinted(errors.New("odd"))
+	left := ended(runlog.Check("left"), engine.NotSelected)
+	record := engine.Record{
+		Only:   []string{"a"},
+		Checks: []engine.Result{ended(runlog.Check("a"), engine.Passed), ended(runlog.Check("b"), engine.Failed), left, ended(runlog.Check("c"), engine.Passed), ended(runlog.Check("d"), engine.Passed)},
+		Fingerprints: map[string]engine.CheckFingerprint{
+			"a": odd, "b": engine.Fingerprinted(&made), "c": engine.NotFingerprinted(errors.New("strange")), "d": odd,
+		},
+	}
+
+	const want = "womm cannot save the result of these checks for a later run, so they always run:\n  a, d: odd.\n  c: strange."
+
+	found := notices(nil, &run.Outcome{Record: &record})
+	if len(found) != 1 || found[0] != (notice{warning, want}) {
+		t.Errorf("%+v, want %q", found, want)
+	}
+
+	stopped, never := record, record
+	stopped.Interrupted, never.Fingerprints = true, nil
+
+	// Then the error says it, and nothing ran.
+	closed := record
+	closed.Err = fmt.Errorf("%w: odd", engine.ErrNotBegun)
+
+	if found := notices(nil, &run.Outcome{Record: &closed}); len(found) != 1 || found[0] != (notice{problem, "womm started no check: odd."}) {
+		t.Errorf("%+v, want only the error", found)
+	}
+
+	for _, record := range []*engine.Record{&stopped, &never} {
+		if found := notices(nil, &run.Outcome{Record: record}); len(found) > 0 {
+			t.Errorf("%+v, want nothing", found)
 		}
 	}
 }

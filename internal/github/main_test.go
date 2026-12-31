@@ -13,7 +13,8 @@ import (
 
 // TestMain takes the machine's folders off PATH and its tokens out of the
 // environment, so that nothing in these tests can start the real gh or read a real
-// token. Under the name gh, the test binary is a stand-in for it.
+// token. It also names a proxy where nobody listens, so that no request can reach the
+// real GitHub. Under the name gh, the test binary is a stand-in for it.
 func TestMain(m *testing.M) {
 	if filepath.Base(os.Args[0]) == "gh" {
 		if err := reportAsGh(); err != nil {
@@ -36,8 +37,11 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
+// deadProxy is where requests to the real GitHub end.
+const deadProxy = "http://127.0.0.1:1"
+
 // onlyGit makes a folder with nothing but a git that calls the real one by its full
-// path, and leaves it alone on PATH.
+// path, leaves it alone on PATH, and sets the rest of the environment for TestMain.
 func onlyGit() (folder string, err error) {
 	program, err := exec.LookPath("git")
 	if err != nil {
@@ -53,6 +57,7 @@ func onlyGit() (folder string, err error) {
 		os.WriteFile(filepath.Join(folder, "git"), []byte(script), 0o700), //nolint:gosec // It has to be executable.
 		os.Setenv("PATH", folder),
 		os.Unsetenv("GH_TOKEN"), os.Unsetenv("GITHUB_TOKEN"), os.Unsetenv("WOMM_GITHUB_TOKEN"),
+		os.Setenv("HTTPS_PROXY", deadProxy), os.Unsetenv("NO_PROXY"), os.Unsetenv("no_proxy"),
 	)
 
 	return folder, err

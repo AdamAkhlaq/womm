@@ -530,6 +530,8 @@ func TestMain(m *testing.M) {
 
 	path := os.Getenv(sessionFileVariable)
 	if path == "" {
+		handedToTests = handedFiles(91)
+
 		os.Exit(m.Run())
 	}
 

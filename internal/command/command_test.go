@@ -193,8 +193,6 @@ func TestEnvironmentIsExactlyWhatWasGiven(t *testing.T) {
 func TestNoOpenFileIsInherited(t *testing.T) {
 	t.Parallel()
 
-	// Only what this process was itself started with can reach the command.
-	want := inheritedFiles()
 	c := newCommand(t, standInCommand(t, "print-files"))
 	lock, err := os.Create(filepath.Join(c.Dir, "lock"))
 	if err != nil {
@@ -205,8 +203,9 @@ func TestNoOpenFileIsInherited(t *testing.T) {
 	if result := Run(t.Context(), c); !result.Passed() {
 		t.Fatalf("Run() = %+v", result)
 	}
-	if got := strings.TrimSpace(readLog(t, &c)); got != fmt.Sprint(want) {
-		t.Errorf("open files = %s, want %v", got, want)
+	// Only what this process was itself started with can reach the command.
+	if got := strings.TrimSpace(readLog(t, &c)); got != fmt.Sprint(handedToTests) {
+		t.Errorf("open files = %s, want %v", got, handedToTests)
 	}
 }
 

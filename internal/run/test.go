@@ -13,6 +13,7 @@ import (
 	"github.com/AdamAkhlaq/womm/internal/copyfiles"
 	"github.com/AdamAkhlaq/womm/internal/engine"
 	"github.com/AdamAkhlaq/womm/internal/git"
+	"github.com/AdamAkhlaq/womm/internal/passes"
 	"github.com/AdamAkhlaq/womm/internal/ports"
 	"github.com/AdamAkhlaq/womm/internal/runenv"
 	"github.com/AdamAkhlaq/womm/internal/runlog"
@@ -111,6 +112,12 @@ func (s *Subject) test(ctx context.Context, options *TestOptions, outcome *Outco
 	// Before the copy goes, because that can take long and be stopped.
 	defer func() { outcome.warn(reserved.Release()) }()
 
+	folder, err := s.Storage.PassesDir()
+	if err != nil {
+		return err
+	}
+
+	s.passes = passes.New(folder)
 	first := &setupCache{subject: s, made: made}
 
 	err = s.runIn(ctx, options, outcome, reserved, first)
@@ -160,6 +167,7 @@ func (s *Subject) runIn(ctx context.Context, options *TestOptions, outcome *Outc
 		return err
 	}
 
+	input.Begin = s.begin
 	input.Fingerprints = (&fingerprinter{subject: s, made: cache.made, env: input.Env}).ofChecks
 
 	if s.caching != nil {
