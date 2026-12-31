@@ -20,6 +20,17 @@ type repository struct {
 	commits map[string][]Status
 	// pulls has the newest first.
 	pulls []PullRequest
+	// comments holds those of each pull request, the oldest first.
+	comments map[int64][]Comment
+}
+
+// Comment is a comment on a pull request. The server gives the next ID to one that has
+// none.
+type Comment struct {
+	ID   int64  `json:"id"`
+	Body string `json:"body"`
+	// User is null in an answer if it is nil, as for an account that is gone.
+	User *User `json:"user"`
 }
 
 // PullRequest is a pull request into the repository to which it is added.
@@ -55,7 +66,7 @@ func (s *Server) AddRepository(id int64, name string, old ...string) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
-	s.repositories = append(s.repositories, repository{id, name, old, map[string][]Status{}, nil})
+	s.repositories = append(s.repositories, repository{id, name, old, map[string][]Status{}, nil, map[int64][]Comment{}})
 }
 
 // AddCommit adds a commit, by its full hash, to the repository with an id. Its statuses
@@ -92,6 +103,37 @@ func (s *Server) AddPullRequests(id int64, pulls ...PullRequest) {
 	}
 }
 
+// AddComments adds comments to a pull request of the repository with an id. Their ids
+// have to rise.
+func (s *Server) AddComments(id, number int64, comments ...Comment) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	in := s.find(id)
+
+	for _, comment := range comments {
+		s.lastID = max(s.lastID+1, comment.ID)
+		comment.ID = cmp.Or(comment.ID, s.lastID)
+		in.comments[number] = append(in.comments[number], comment)
+	}
+}
+
+// Comments returns the comments of a pull request, the oldest first.
+func (s *Server) Comments(id, number int64) []Comment {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	return slices.Clone(s.find(id).comments[number])
+}
+
+// DeleteComments deletes all comments of a pull request.
+func (s *Server) DeleteComments(id, number int64) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	delete(s.find(id).comments, number)
+}
+
 // IgnoreState makes the server list pull requests of every state, whatever the request
 // asks for.
 func (s *Server) IgnoreState() {
@@ -125,8 +167,8 @@ func (s *Server) known(method string, asked *url.URL, body string) http.HandlerF
 	switch {
 	case s.account != nil && method == http.MethodGet && asked.Path == "/user":
 		return inJSON(http.StatusOK, s.account)
-	case s.account != nil && method == http.MethodPost:
-		return s.post(asked.Path, body, missing)
+	case s.account != nil && method != http.MethodGet:
+		return s.write(method, asked.Path, body, missing)
 	case method != http.MethodGet:
 		return missing
 	}
@@ -163,50 +205,98 @@ func (s *Server) known(method string, asked *url.URL, body string) http.HandlerF
 	return missing
 }
 
-// post adds a status. That a commit that is not there is answered with 422 and an old
-// name with 404, and the words of every refusal, are guesses.
-func (s *Server) post(path, body string, missing http.HandlerFunc) http.HandlerFunc {
-	refuse := func(why string) http.HandlerFunc {
-		return inJSON(http.StatusUnprocessableEntity, map[string]any{"message": "Validation Failed", "errors": []any{map[string]string{"code": "custom", "message": why}}})
-	}
-
+// write adds a status, or adds or changes a comment. That an old name is answered with
+// 404, and all that is said about refusals below, are guesses.
+func (s *Server) write(method, path, body string, missing http.HandlerFunc) http.HandlerFunc {
 	for at := range s.repositories {
 		in := &s.repositories[at]
 
 		rest, _ := within(path, "/repos/"+in.name)
 
-		commit, ok := strings.CutPrefix(rest, "/statuses/")
-		if !ok {
+		if commit, ok := strings.CutPrefix(rest, "/statuses/"); ok && method == http.MethodPost {
+			return s.post(in, commit, body)
+		}
+
+		if number, ok := in.pullRequest(rest); ok && method == http.MethodPost {
+			return s.comment(in, number, -1, body)
+		}
+
+		id, ok := strings.CutPrefix(rest, "/issues/comments/")
+		if !ok || method != http.MethodPatch {
 			continue
 		}
 
-		var posted Status
-
-		decoder := json.NewDecoder(strings.NewReader(body))
-		decoder.DisallowUnknownFields()
-
-		all, found := in.commits[commit]
-		same := func(one Status) bool { return strings.EqualFold(one.Context, posted.Context) }
-
-		switch err := decoder.Decode(&posted); {
-		case err != nil || !slices.Contains([]string{"error", "failure", "pending", "success"}, posted.State):
-			return refuse("this is no status")
-		case !found:
-			return refuse("No commit found for SHA: " + commit)
-		case utf8.RuneCountInString(posted.Description) > 140:
-			return refuse("description is too long (maximum is 140 characters)")
-		case len(slices.DeleteFunc(slices.Clone(all), func(one Status) bool { return !same(one) })) >= 1000:
-			return refuse("This SHA and context has reached the maximum number of statuses.")
+		for number, comments := range in.comments {
+			if at := slices.IndexFunc(comments, func(one Comment) bool { return strconv.FormatInt(one.ID, 10) == id }); at >= 0 {
+				return s.comment(in, number, at, body)
+			}
 		}
-
-		s.lastID++
-		posted.ID, posted.Creator = s.lastID, s.account
-		in.commits[commit] = slices.Insert(all, 0, posted)
-
-		return inJSON(http.StatusCreated, posted)
 	}
 
 	return missing
+}
+
+func refuse(why string) http.HandlerFunc {
+	return inJSON(http.StatusUnprocessableEntity, map[string]any{"message": "Validation Failed", "errors": []any{map[string]string{"code": "custom", "message": why}}})
+}
+
+// decode reports whether a body has only the fields that it may have.
+func decode(body string, into any) bool {
+	decoder := json.NewDecoder(strings.NewReader(body))
+	decoder.DisallowUnknownFields()
+
+	return decoder.Decode(into) == nil
+}
+
+// post adds a status.
+func (s *Server) post(in *repository, commit, body string) http.HandlerFunc {
+	var posted Status
+
+	all, found := in.commits[commit]
+	same := func(one Status) bool { return strings.EqualFold(one.Context, posted.Context) }
+
+	switch ok := decode(body, &posted); {
+	case !ok || !slices.Contains([]string{"error", "failure", "pending", "success"}, posted.State):
+		return refuse("this is no status")
+	case !found:
+		return refuse("No commit found for SHA: " + commit)
+	case utf8.RuneCountInString(posted.Description) > 140:
+		return refuse("description is too long (maximum is 140 characters)")
+	case len(slices.DeleteFunc(slices.Clone(all), func(one Status) bool { return !same(one) })) >= 1000:
+		return refuse("This SHA and context has reached the maximum number of statuses.")
+	}
+
+	s.lastID++
+	posted.ID, posted.Creator = s.lastID, s.account
+	in.commits[commit] = slices.Insert(all, 0, posted)
+
+	return inJSON(http.StatusCreated, posted)
+}
+
+// comment changes the comment at a place in the list of a pull request, or adds one if
+// the place is negative. As on GitHub, an account that may write to a repository may
+// change the comments of others there.
+func (s *Server) comment(in *repository, number int64, at int, body string) http.HandlerFunc {
+	var sent struct {
+		Body string `json:"body"`
+	}
+
+	switch ok := decode(body, &sent); {
+	case !ok || sent.Body == "":
+		return refuse("this is no comment")
+	case utf8.RuneCountInString(sent.Body) > 65536:
+		return refuse("body is too long (maximum is 65536 characters)")
+	case at >= 0:
+		in.comments[number][at].Body = sent.Body
+
+		return inJSON(http.StatusOK, in.comments[number][at])
+	}
+
+	s.lastID++
+	comment := Comment{s.lastID, sent.Body, s.account}
+	in.comments[number] = append(in.comments[number], comment)
+
+	return inJSON(http.StatusCreated, comment)
 }
 
 func inJSON(status int, content any) http.HandlerFunc {
@@ -238,6 +328,10 @@ func (r *repository) answer(path string, query url.Values, address string, missi
 		return page(r.list(query.Get("state")), query, address+path)
 	}
 
+	if number, ok := r.pullRequest(path); ok {
+		return page(r.comments[number], query, address+path)
+	}
+
 	commit, isStatuses := strings.CutSuffix(strings.TrimPrefix(path, "/commits/"), "/statuses")
 
 	if statuses, found := r.commits[commit]; found && isStatuses {
@@ -245,6 +339,16 @@ func (r *repository) answer(path string, query url.Values, address string, missi
 	}
 
 	return missing
+}
+
+// pullRequest returns the number of the pull request whose comments a path stands for.
+func (r *repository) pullRequest(path string) (number int64, ok bool) {
+	at := slices.IndexFunc(r.pulls, func(one PullRequest) bool { return path == fmt.Sprintf("/issues/%d/comments", one.Number) })
+	if at < 0 {
+		return 0, false
+	}
+
+	return r.pulls[at].Number, true
 }
 
 // list returns the pull requests with a state as in an answer. As on GitHub, only the

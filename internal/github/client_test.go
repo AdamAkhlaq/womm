@@ -138,10 +138,11 @@ func TestFailures(t *testing.T) {
 		{"limit only in the message", []http.HandlerFunc{answer(403, message("You have exceeded a secondary Rate Limit"))}, RateLimited, "until 03:05:05", nil},
 
 		{"no JSON", []http.HandlerFunc{answer(200, "<html>")}, BadAnswer, "not what womm expects", nil},
-		{"no name", []http.HandlerFunc{answer(200, "{}")}, BadAnswer, "no name of an account", nil},
-		{"a strange name", []http.HandlerFunc{answer(200, `{"login": "a\u001bb"}`)}, BadAnswer, "no name of an account", nil},
-		{"a space in the name", []http.HandlerFunc{answer(200, `{"login": "a b"}`)}, BadAnswer, "no name of an account", nil},
-		{"a name that is too long", []http.HandlerFunc{answer(200, `{"login": "`+strings.Repeat("a", 101)+`"}`)}, BadAnswer, "no name of an account", nil},
+		{"no name", []http.HandlerFunc{answer(200, "{}")}, BadAnswer, "no name or no id of an account", nil},
+		{"no id", []http.HandlerFunc{answer(200, `{"login": "octo-cat_1"}`)}, BadAnswer, "no name or no id of an account", nil},
+		{"a strange name", []http.HandlerFunc{answer(200, `{"login": "a\u001bb", "id": 1}`)}, BadAnswer, "no name or no id of an account", nil},
+		{"a space in the name", []http.HandlerFunc{answer(200, `{"login": "a b", "id": 1}`)}, BadAnswer, "no name or no id of an account", nil},
+		{"a name that is too long", []http.HandlerFunc{answer(200, `{"login": "`+strings.Repeat("a", 101)+`", "id": 1}`)}, BadAnswer, "no name or no id of an account", nil},
 		{"endless", []http.HandlerFunc{githubtest.Endless(strings.Repeat(" ", 1<<16))}, BadAnswer, "too long", nil},
 	} {
 		t.Run(test.name, func(t *testing.T) {

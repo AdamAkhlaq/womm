@@ -47,6 +47,13 @@ var allowed = []use{
 	{"write", "Client.write"},
 	{"write", "Client.postStatus"},
 	{"MethodPost", "Client.postStatus"},
+	{"write", "Client.createComment"},
+	// It takes a look for success, which must stay impossible for a status.
+	{"errFound", "var"},
+	{"errFound", "Client.createComment"},
+	{"MethodPost", "Client.createComment"},
+	{"write", "Client.updateComment"},
+	{"MethodPatch", "Client.updateComment"},
 
 	// The one way to GitHub.
 	{"try", "Client.try"},
@@ -60,13 +67,13 @@ var allowed = []use{
 	{"tls.CertificateVerificationError", "unreachable"},
 	{"Do", "Client.try"},
 	// These two are of a sync.Once.
-	{"Do", "Client.Account"},
+	{"Do", "Client.ownAccount"},
 	{"Do", "Login.Token"},
 }
 
 var (
 	watched = []string{
-		"StateSuccess", "StateFailure", "StatePending", "StateError", "postStatus", "write", "try",
+		"StateSuccess", "StateFailure", "StatePending", "StateError", "postStatus", "write", "try", "errFound",
 		"MethodPost", "MethodPut", "MethodPatch", "MethodDelete",
 		"Do", "RoundTrip", "Post", "PostForm",
 	}
@@ -84,7 +91,7 @@ func TestOnlyPassPostsSuccess(t *testing.T) {
 	t.Parallel()
 
 	root := filepath.Join("..", "..")
-	found := map[use]bool{}
+	found := map[use]int{}
 
 	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 		switch {
@@ -133,17 +140,31 @@ func TestOnlyPassPostsSuccess(t *testing.T) {
 	}
 
 	for _, one := range allowed {
-		if !found[one] {
+		switch times := found[one]; {
+		case times == 0:
 			t.Errorf("%s is not used in %s any more", one.what, one.where)
+		case times > 1 && (one.where == "const" || one.where == "var"):
+			t.Errorf("%s is used in %d declarations, so it can have a second name", one.what, times)
 		}
 	}
 }
+
+// libraries are the packages from outside that womm may import. None of them sends
+// anything.
+var libraries = []string{"go.yaml.in/yaml/v4"}
 
 // canSend returns what is wrong if a file imports a package that can make a connection.
 func canSend(one *ast.ImportSpec, ours bool) string {
 	path, _ := strconv.Unquote(one.Path.Value)
 
+	first, _, _ := strings.Cut(path, "/")
+
 	switch {
+	// Only a package from outside of the standard library has a dot there.
+	case strings.Contains(first, ".") && !strings.HasPrefix(path, "github.com/AdamAkhlaq/womm/") && !slices.Contains(libraries, path):
+		return ", and nobody has looked whether that can make a connection"
+	case path == "log/syslog":
+		return ", which can make a connection"
 	case path != "net" && path != "crypto/tls" && !strings.HasPrefix(path, "net/"), path == "net/url", path == "net/netip":
 		return ""
 	case !ours:
@@ -155,7 +176,7 @@ func canSend(one *ast.ImportSpec, ours bool) string {
 	}
 }
 
-func noteUses(declaration ast.Decl, found map[use]bool) {
+func noteUses(declaration ast.Decl, found map[use]int) {
 	where := ""
 
 	switch declaration := declaration.(type) {
@@ -180,7 +201,7 @@ func noteUses(declaration ast.Decl, found map[use]bool) {
 		switch node := node.(type) {
 		case *ast.Ident:
 			if slices.Contains(watched, node.Name) {
-				found[use{node.Name, where}] = true
+				found[use{node.Name, where}]++
 			}
 		case *ast.SelectorExpr:
 			from, _ := node.X.(*ast.Ident)
@@ -190,7 +211,7 @@ func noteUses(declaration ast.Decl, found map[use]bool) {
 
 			// The methods are watched by their names.
 			if name := from.Name + "." + node.Sel.Name; !harmless.MatchString(name) && !strings.HasPrefix(name, "http.Method") {
-				found[use{name, where}] = true
+				found[use{name, where}]++
 			}
 		case *ast.BasicLit:
 			if node.Kind == token.STRING {
@@ -202,20 +223,20 @@ func noteUses(declaration ast.Decl, found map[use]bool) {
 	})
 }
 
-func noteText(quoted, where string, found map[use]bool) {
+func noteText(quoted, where string, found map[use]int) {
 	text, _ := strconv.Unquote(quoted)
 
 	for _, state := range []string{"success", "pending"} {
 		if strings.Contains(strings.ToLower(text), state) {
-			found[use{"text " + state, where}] = true
+			found[use{"text " + state, where}]++
 		}
 	}
 
 	if keyState.MatchString(text) {
-		found[use{"text state", where}] = true
+		found[use{"text state", where}]++
 	}
 
 	if writingMethod.MatchString(text) {
-		found[use{"text of a method that writes", where}] = true
+		found[use{"text of a method that writes", where}]++
 	}
 }
