@@ -41,8 +41,8 @@ func assertCommands(t *testing.T, run Run, want ...Command) {
 	}
 }
 
-// readBoth returns the errors of the two ways to read a log.
-func readBoth(run Run, command Command) []error {
+// readAll returns the errors of the three ways to read a log.
+func readAll(run Run, command Command) []error {
 	log, openErr := run.Open(command)
 	if openErr == nil {
 		openErr = log.Close()
@@ -50,13 +50,15 @@ func readBoth(run Run, command Command) []error {
 
 	_, tailErr := run.Tail(command, 1)
 
-	return []error{openErr, tailErr}
+	_, _, endErr := run.RawEnd(command)
+
+	return []error{openErr, tailErr, endErr}
 }
 
 func assertNoLog(t *testing.T, run Run, command Command, found ...Command) {
 	t.Helper()
 
-	for _, err := range readBoth(run, command) {
+	for _, err := range readAll(run, command) {
 		var missing *NoLogError
 		if !errors.As(err, &missing) || missing.Command != command || !slices.Equal(missing.Found, found) {
 			t.Errorf("got %v, want no log of %s among %v", err, command, found)
@@ -69,7 +71,7 @@ func assertRemoved(t *testing.T, run Run, command Command) {
 
 	_, listErr := run.Commands()
 
-	for _, err := range append(readBoth(run, command), listErr) {
+	for _, err := range append(readAll(run, command), listErr) {
 		var removed *RemovedError
 		if !errors.As(err, &removed) || removed.ID != run.ID {
 			t.Errorf("got %v, want a RemovedError", err)
@@ -259,7 +261,7 @@ func TestNoFileStaysOpen(t *testing.T) { //nolint:paralleltest // See above.
 	before := lowest()
 
 	for _, command := range []Command{Setup(), Check("folder"), Check("missing")} {
-		for _, err := range readBoth(run, command) {
+		for _, err := range readAll(run, command) {
 			if (err == nil) != (command == Setup()) {
 				t.Errorf("%s: %v", command, err)
 			}
@@ -385,7 +387,7 @@ func TestCannotReadLogs(t *testing.T) {
 	run := Run{ID: "raaaaaaaaaaaa", number: 1, path: file}
 	_, listErr := run.Commands()
 
-	for _, err := range append(readBoth(run, Setup()), listErr) {
+	for _, err := range append(readAll(run, Setup()), listErr) {
 		if !errors.Is(err, syscall.ENOTDIR) {
 			t.Errorf("got %v, want %v", err, syscall.ENOTDIR)
 		}
@@ -409,7 +411,7 @@ func TestLogThatMayNotBeRead(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for _, err := range readBoth(run, Setup()) {
+	for _, err := range readAll(run, Setup()) {
 		if !errors.Is(err, fs.ErrPermission) {
 			t.Errorf("got %v, want a refusal", err)
 		}
