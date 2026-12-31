@@ -30,6 +30,7 @@ type Server struct {
 	requests     []Request
 	repositories []repository
 	lastID       int64
+	ignoreState  bool
 }
 
 // New starts a server that knows no path yet. It stops when the test ends.
