@@ -337,7 +337,7 @@ func TestAdapterSavesNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	c.made.copied = nil
+	c.made.copied, c.subject.Config.Copy = nil, nil
 	c.restore(t, t.Context())
 
 	if saved, reason, err := c.Save(t.Context()); saved || reason == "" || err != nil {

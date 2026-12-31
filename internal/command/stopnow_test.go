@@ -2,6 +2,7 @@ package command
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -250,7 +251,7 @@ func TestStopNowStillWaitsForTheGroup(t *testing.T) {
 			if result.Outcome != Exited || result.Passed() != test.gone {
 				t.Errorf("result = %+v, want an exit, and a pass only if the group went", result)
 			}
-			if !test.gone && (result.Err == nil || !strings.Contains(result.Err.Error(), "was not empty")) {
+			if !test.gone && (!errors.Is(result.Err, ErrStillRunning) || !strings.Contains(result.Err.Error(), "was not empty")) {
 				t.Errorf("error = %v, want one about the group", result.Err)
 			}
 			if kills == 0 {
