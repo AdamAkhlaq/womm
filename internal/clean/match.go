@@ -71,8 +71,14 @@ func (s *search) gaveUp() bool {
 func (s *search) regions(cleaner *Cleaner) []region {
 	var found []region
 
+	// The output may start in the middle of a secret that is wrapped.
+	start := s.text.blanksEnd(0)
+	for start < len(s.text) && s.text[start] == '\n' {
+		start = s.text.blanksEnd(start + 1)
+	}
+
 	// Up to there the text may go on with the rest of a secret.
-	afterCut := s.text.cutEnd(0)
+	afterCut := s.text.cutEnd(start)
 
 	// What a secret can start with at i.
 	var first []rune
@@ -202,14 +208,15 @@ func enough(want []rune) int {
 // every reading of the text, because it cannot know which one is right: a sequence
 // that is broken off takes the first characters of what follows with it.
 func (s *search) match(i int, want []rune, first, enough int) (end int, ok bool) {
-	var seen map[step]bool
+	var (
+		left []branch
+		// seen holds the steps after which there was a branch, each as one number.
+		seen map[int]struct{}
+	)
 
 	cut := 0
 
-	for left := []step{{i, first}}; len(left) > 0 && !s.gaveUp(); {
-		at := left[len(left)-1]
-		left = left[:len(left)-1]
-
+	for at, more := (step{i, first}), true; more && !s.gaveUp(); at, more = s.goOn(&left, want) {
 		for ; ; at = (step{at.text + 1, at.want + 1}) {
 			if at.want == len(want) {
 				return at.text, true
@@ -220,17 +227,22 @@ func (s *search) match(i int, want []rune, first, enough int) (end int, ok bool)
 			}
 
 			s.steps++
-			if at.text == len(s.text) || s.gaveUp() || seen[at] {
+			if at.text == len(s.text) || s.gaveUp() {
 				break
 			}
 
-			if next := s.read(at, want); len(next) > 0 {
+			number := at.text*len(want) + at.want
+			if _, again := seen[number]; again {
+				break
+			}
+
+			if next := s.read(at, want); len(next.readings) > 0 {
 				if seen == nil {
-					seen = map[step]bool{}
+					seen = map[int]struct{}{}
 				}
 
-				seen[at] = true
-				left = append(left, next...)
+				seen[number] = struct{}{}
+				left = append(left, next)
 
 				break
 			}
@@ -244,58 +256,112 @@ func (s *search) match(i int, want []rune, first, enough int) (end int, ok bool)
 	return cut, cut > 0
 }
 
-// read returns from where to go on after what the text at a place can stand for,
-// and nothing if that is only the character itself. The last is to be tried first.
-func (s *search) read(at step, want []rune) []step {
+// branch is a place where a text can be read in several ways. To list where each
+// of them goes on would take very much memory, if the text has a long sequence there
+// and the secret many blanks.
+type branch struct {
+	at step
+	// readings are those that are left, apart from the character itself.
+	readings []reading
+	// blanks is up to where a secret may go on after a reading that is invisible,
+	// and next where it does so next.
+	blanks, next int
+}
+
+// read returns what the text at a place can stand for, and no readings if that is
+// only the character itself.
+func (s *search) read(at step, want []rune) branch {
 	readings := append(s.skips(at.text), s.text.decoded(at.text)...)
 	if len(readings) == 0 {
-		return nil
-	}
-
-	next := make([]step, 0, len(readings)+1)
-	if s.text[at.text] == want[at.want] {
-		next = append(next, step{at.text + 1, at.want + 1})
-	}
-
-	// A line is wrapped at a blank, which is then gone, a secret of several lines may
-	// be indented, and a sequence can move over a blank instead of printing it.
-	last := at.want
-	for last+1 < len(want) && unicode.IsSpace(want[last]) {
-		last++
+		return branch{}
 	}
 
 	// This takes about as long as ten comparisons.
-	s.steps += (10 + len(readings)) * (last - at.want + 1)
+	s.steps += 10 + len(readings)
 
-	for _, reading := range readings {
-		if !invisible(reading.char) {
-			if reading.char == want[at.want] {
-				next = append(next, step{reading.end, at.want + 1})
+	// A line is wrapped at a blank, which is then gone, a secret of several lines may
+	// be indented, and a sequence can move over a blank instead of printing it.
+	blanks := at.want
+	for blanks+1 < len(want) && unicode.IsSpace(want[blanks]) {
+		blanks++
+	}
+
+	return branch{at: at, readings: readings, blanks: blanks, next: blanks}
+}
+
+// goOn returns where to go on after the last branch, and takes that way off it. The
+// last reading is tried first, and the character itself at the end.
+func (s *search) goOn(left *[]branch, want []rune) (at step, ok bool) {
+	for len(*left) > 0 {
+		last := &(*left)[len(*left)-1]
+
+		for len(last.readings) > 0 {
+			next := last.readings[len(last.readings)-1]
+			if invisible(next.char) && last.next >= last.at.want {
+				last.next--
+
+				return step{next.end, last.next + 1}, true
 			}
 
-			continue
+			last.readings = last.readings[:len(last.readings)-1]
+			last.next = last.blanks
+
+			if next.char == want[last.at.want] {
+				return step{next.end, last.at.want + 1}, true
+			}
 		}
 
-		for i := at.want; i <= last; i++ {
-			next = append(next, step{reading.end, i})
+		at = last.at
+		*left = (*left)[:len(*left)-1]
+
+		if s.text[at.text] == want[at.want] {
+			return step{at.text + 1, at.want + 1}, true
 		}
 	}
 
-	return next
+	return step{}, false
 }
 
 // longestCode is how many characters an entity or an escaped character may have.
 const longestCode = len(`\U0010ffff`)
 
+// halfQuotes are what can be left of the two ways to write a quote between quotes in
+// a shell, after the first character. That one is taken for the quote itself.
+var halfQuotes = []string{`\'`, `"'`, `"`}
+
 // isCut reports whether the text ends at i or says that something is left out,
 // perhaps in the middle of an encoded character.
 func (s *search) isCut(i int) bool {
+	// Most characters are none of this.
+	if i < s.end && s.text[i] < utf8.RuneSelf && !strings.ContainsRune(`.\%&"`, s.text[i]) {
+		return false
+	}
+
+	start := i
+
+	for _, half := range halfQuotes {
+		if i > 0 && s.text[i-1] == '\'' && s.text.has(i, half) {
+			i += len(half)
+		}
+	}
+
+	for range utf8.UTFMax - 1 {
+		next := s.text.byteEnd(i)
+		if next == i {
+			break
+		}
+
+		i = next
+	}
+
 	if i < s.end && strings.ContainsRune(`\%&`, s.text[i]) {
 		i++
-		for most := i + longestCode; i < min(s.end, most) && isCode(s.text[i]); {
+		for most := i + longestCode; i < min(s.end, most) && (isCode(s.text[i]) || s.text[i] == '{'); {
 			i++
 		}
 	}
+
+	s.steps += i - start
 
 	return i >= s.end || s.text[i] == '…' || s.text.has(i, "...")
 }
@@ -307,21 +373,46 @@ func (t text) cutEnd(i int) int {
 		i++
 	}
 
+	// An entity ends with a semicolon, and some codes with a brace.
 	end := i
-	for end < min(len(t), i+longestCode) && isCode(t[end]) {
+	for end < min(len(t), i+longestCode) && (isCode(t[end]) || t[end] == '{') {
 		end++
 	}
 
-	if end < len(t) && t[end] == ';' {
+	if end < len(t) && (t[end] == ';' || t[end] == '}') {
 		return end + 1
 	}
 
 	end = i
-	for end < min(len(t), i+longestCode) && (end == i && !unicode.IsSpace(t[i]) || strings.ContainsRune(`0123456789abcdefABCDEF'"\`, t[end])) {
-		end++
+	for end < min(len(t), i+utf8.UTFMax*len(`\xff`)) {
+		if next := t.byteEnd(end); next > end {
+			end = next
+		} else if end == i && !unicode.IsSpace(t[i]) || strings.ContainsRune(`0123456789abcdefABCDEF'"\`, t[end]) {
+			end++
+		} else {
+			break
+		}
 	}
 
 	return end
+}
+
+// byteEnd returns where the text at i ends, if it stands for one byte of a character
+// that has several, and otherwise i.
+func (t text) byteEnd(i int) int {
+	if i < len(t) && t[i] == utf8.RuneError {
+		return i + 1
+	}
+
+	if i < len(t) && (t[i] == '\\' || t[i] == '%') {
+		for _, code := range t.codes(i) {
+			if code.char >= utf8.RuneSelf && code.char <= unicode.MaxLatin1 {
+				return code.end
+			}
+		}
+	}
+
+	return i
 }
 
 // isCode reports whether a character can be in the middle of an encoded one.
@@ -380,10 +471,7 @@ func (s *search) skips(i int) []reading {
 // end of a paragraph.
 func (s *search) afterLine(i int) lineEnd {
 	line := lineEnd{first: i}
-	for i < len(s.text) && (isBlank(s.text[i]) || invisible(s.text[i])) {
-		i = s.text.sequenceEnd(i)
-	}
-
+	i = s.text.blanksEnd(i)
 	line.last = i
 	s.steps += line.last - line.first
 
@@ -429,6 +517,15 @@ func (s *search) afterLine(i int) lineEnd {
 	return line
 }
 
+// blanksEnd returns where the blanks and escape sequences from i on end.
+func (t text) blanksEnd(i int) int {
+	for i < len(t) && (isBlank(t[i]) || invisible(t[i])) {
+		i = t.sequenceEnd(i)
+	}
+
+	return i
+}
+
 func isBlank(char rune) bool {
 	return char == ' ' || char == '\t'
 }
@@ -468,6 +565,16 @@ func (t text) codes(i int) []reading {
 
 	for len(bytes) < utf8.UTFMax {
 		code := string(t[i:min(i+longestCode, len(t))])
+		if hex, _, ok := strings.Cut(code, "}"); ok && strings.HasPrefix(hex, `\u{`) {
+			// JavaScript, Ruby and Rust write any number of digits.
+			char, err := strconv.ParseUint(hex[len(`\u{`):], 16, 31)
+			if err != nil {
+				break
+			}
+
+			return append(found, reading{rune(char), i + len(hex) + 1})
+		}
+
 		if hex, ok := strings.CutPrefix(code, "%"); ok {
 			code = `\x` + hex
 			i--
