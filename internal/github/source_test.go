@@ -176,6 +176,36 @@ func canSend(one *ast.ImportSpec, ours bool) string {
 	}
 }
 
+// noteNames notes each watched constant or variable that is set to anything but a text or
+// a new error with one, because what it is set to is a second name for it.
+func noteNames(values *ast.ValueSpec, where string, found map[use]int) {
+	for i, name := range values.Names {
+		if slices.Contains(watched, name.Name) && (i >= len(values.Values) || !isNew(values.Values[i])) {
+			found[use{"a second name for " + name.Name, where}]++
+		}
+	}
+}
+
+func isNew(value ast.Expr) bool {
+	if call, ok := value.(*ast.CallExpr); ok && len(call.Args) == 1 {
+		function, _ := call.Fun.(*ast.SelectorExpr)
+		if function == nil || function.Sel.Name != "New" {
+			return false
+		}
+
+		from, _ := function.X.(*ast.Ident)
+		if from == nil || from.Name != "errors" {
+			return false
+		}
+
+		value = call.Args[0]
+	}
+
+	_, ok := value.(*ast.BasicLit)
+
+	return ok
+}
+
 func noteUses(declaration ast.Decl, found map[use]int) {
 	where := ""
 
@@ -199,6 +229,8 @@ func noteUses(declaration ast.Decl, found map[use]int) {
 
 	ast.Inspect(declaration, func(node ast.Node) bool {
 		switch node := node.(type) {
+		case *ast.ValueSpec:
+			noteNames(node, where, found)
 		case *ast.Ident:
 			if slices.Contains(watched, node.Name) {
 				found[use{node.Name, where}]++
