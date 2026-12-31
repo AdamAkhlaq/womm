@@ -1,0 +1,473 @@
+// Package comment writes the text of the pull request comment. Names, reasons and
+// warnings come from the project, so none of them may do anything on GitHub.
+package comment
+
+import (
+	"cmp"
+	"errors"
+	"fmt"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/AdamAkhlaq/womm/internal/clean"
+)
+
+// Report is a run that ended, and what GitHub was told about it.
+type Report struct {
+	// Commit is the full name of the commit that the pull request ends in.
+	Commit string
+	// Base is what the commit was merged with, or nil if its own files were tested.
+	Base *Base
+	// Passed is whether the run passed. The rows have to say the same.
+	Passed  bool
+	Mark    Mark
+	Started time.Time
+	Took    time.Duration
+	Version string
+	Account string
+	// Rows are the results in the order in which they are shown.
+	Rows []Row
+	// Warnings may hold secrets. They are cleaned.
+	Warnings []string
+}
+
+// Base is the commit of the base branch in a merge result.
+type Base struct {
+	Branch, Commit string
+}
+
+// Mark is what GitHub shows for the commit.
+type Mark struct {
+	State MarkState
+	// Detail may say why there is no mark. It may hold secrets, and is cleaned.
+	Detail string
+}
+
+// MarkState says whether the commit was marked, and if not, why.
+type MarkState string
+
+// Either the commit has a mark, or one of the others is the reason why not.
+const (
+	MarkedPassed MarkState = "marked as passed"
+	MarkedFailed MarkState = "marked as failed"
+	Behind       MarkState = "behind its base"
+	NotOnGitHub  MarkState = "not on GitHub"
+	Refused      MarkState = "refused"
+	Unreachable  MarkState = "unreachable"
+	// PassGone means that a pass was not there any more when it was read again.
+	PassGone MarkState = "pass gone"
+	// Unknown means that GitHub's answer was lost.
+	Unknown MarkState = "unknown"
+)
+
+// Row is the result of one check or other command.
+type Row struct {
+	Name string
+	Kind Kind
+	// Advisory is only looked at for a check.
+	Advisory bool
+	State    State
+	// ExitCode and Signal say how a command ended. At most one of them is not 0.
+	ExitCode, Signal int
+	// BlockedBy is the name of what did not pass before it.
+	BlockedBy string
+	// Took is how long it ran, and for a reused result how long it did then. An
+	// Unverified command without it was not started.
+	Took   time.Duration
+	Reused bool
+	// Ran is when a reused result really ran.
+	Ran time.Time
+}
+
+// Kind is what a command is for.
+type Kind string
+
+// A run has these kinds of commands.
+const (
+	Check    Kind = "check"
+	Setup    Kind = "setup"
+	Before   Kind = "before"
+	After    Kind = "after"
+	Versions Kind = "versions"
+)
+
+// State is what came of a command.
+type State string
+
+// Only Passed and NotNeeded let a run pass.
+const (
+	Passed     State = "passed"
+	NotNeeded  State = "not needed"
+	Failed     State = "failed"
+	TimedOut   State = "timed out"
+	Blocked    State = "blocked"
+	NotStarted State = "not started"
+	// Unverified means that files changed, or could not be compared.
+	Unverified State = "unverified"
+)
+
+// Limits on the comment, in bytes, which are never fewer than characters. The whole
+// may have 60,000, of which 100 are left for the line that womm finds it by.
+const (
+	mostBytes    = 60_000 - 100
+	mostRows     = 100
+	mostWarnings = 20
+	longestName  = 100
+	longestText  = 300
+)
+
+var commitPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
+
+// Text returns the comment without the hidden line by which womm finds it. It returns
+// an error if the report contradicts itself, so that a mistake never reads as a pass.
+func Text(report *Report, cleaner *clean.Cleaner) (string, error) {
+	if err := report.check(); err != nil {
+		return "", fmt.Errorf("the comment cannot be written: %w", err)
+	}
+
+	paragraphs := []string{
+		"**womm: " + report.headline() + "**",
+		report.mark(cleaner),
+	}
+
+	// Right before the facts, GitHub would take the two for one list.
+	if len(report.Warnings) > 0 {
+		paragraphs = append(paragraphs, "**Warnings**", report.warnings(cleaner))
+	}
+
+	paragraphs = append(paragraphs, report.table(), report.facts(),
+		"This result is self-reported from a developer's machine. GitHub did not run these checks.")
+
+	text := strings.Join(paragraphs, "\n\n") + "\n"
+	if len(text) > mostBytes {
+		return "", fmt.Errorf("the comment has %d bytes, and %d are allowed", len(text), mostBytes)
+	}
+
+	return text, nil
+}
+
+// check returns an error if the report contradicts itself.
+func (r *Report) check() error {
+	if !commitPattern.MatchString(r.Commit) || r.Base != nil && !commitPattern.MatchString(r.Base.Commit) {
+		return errors.New("a commit is not given as 40 hexadecimal digits")
+	}
+
+	if r.Started.IsZero() {
+		return errors.New("the run has no time")
+	}
+
+	passed, checks := true, 0
+
+	for i := range r.Rows {
+		row := &r.Rows[i]
+		if err := row.check(); err != nil {
+			return err
+		}
+
+		if row.blocking() {
+			passed = passed && row.good()
+		}
+
+		if row.counts() {
+			checks++
+		}
+	}
+
+	if passed = passed && checks > 0; passed != r.Passed {
+		return fmt.Errorf("whether the run passed is given as %t, but its results say %t", r.Passed, passed)
+	}
+
+	return r.checkMark()
+}
+
+func (r *Report) checkMark() error {
+	ok := r.Base == nil
+
+	switch r.Mark.State {
+	case MarkedPassed, PassGone:
+		ok = ok && r.Passed
+	case MarkedFailed:
+		ok = ok && !r.Passed
+	case Behind:
+		ok = !ok
+	case NotOnGitHub, Refused, Unreachable, Unknown:
+	default:
+		return fmt.Errorf("the mark %q is not known", r.Mark.State)
+	}
+
+	if !ok {
+		return fmt.Errorf("the mark %q does not fit what was tested or its result", r.Mark.State)
+	}
+
+	return nil
+}
+
+func (r *Row) check() error {
+	switch r.Kind {
+	case Check, Setup, Before, After, Versions:
+	default:
+		return fmt.Errorf("the kind %q of a command is not known", r.Kind)
+	}
+
+	switch r.State {
+	case Passed, NotNeeded:
+		if r.ExitCode != 0 || r.Signal != 0 {
+			return fmt.Errorf("a command is given as %s, but it ended with exit code %d or signal %d", r.State, r.ExitCode, r.Signal)
+		}
+	case Failed, TimedOut, Blocked, NotStarted, Unverified:
+	default:
+		return fmt.Errorf("the state %q of a command is not known", r.State)
+	}
+
+	if r.State == NotNeeded && r.Kind != Setup {
+		return errors.New("only setup can be given as not needed")
+	}
+
+	if r.Reused && r.blocking() && !r.good() {
+		return errors.New("a result that did not pass is given as reused")
+	}
+
+	return nil
+}
+
+// blocking reports whether a run can only pass if this did.
+func (r *Row) blocking() bool {
+	return r.Kind != After && (r.Kind != Check || !r.Advisory)
+}
+
+// counts reports whether it is one of the checks that are counted.
+func (r *Row) counts() bool {
+	return r.Kind == Check && !r.Advisory
+}
+
+func (r *Row) good() bool {
+	return r.State == Passed || r.State == NotNeeded
+}
+
+// started reports whether it ran, now or when a reused result did.
+func (r *Row) started() bool {
+	switch r.State {
+	case NotNeeded, Blocked, NotStarted:
+		return false
+	case Unverified:
+		return r.Took > 0
+	default:
+		return true
+	}
+}
+
+func (r *Report) headline() string {
+	total, reused, failed, waiting := 0, 0, 0, 0
+
+	for i := range r.Rows {
+		row := &r.Rows[i]
+
+		switch {
+		case !row.counts():
+			continue
+		case !row.started():
+			waiting++
+		case !row.good():
+			failed++
+		case row.Reused:
+			reused++
+		}
+
+		total++
+	}
+
+	line := count(total, "check") + " passed"
+
+	switch {
+	case !r.Passed && failed > 0:
+		line = fmt.Sprintf("%d of %s failed", failed, count(total, "check"))
+	case !r.Passed && waiting == 0:
+		line = "failed"
+	case !r.Passed:
+		line = fmt.Sprintf("failed, %d of %s not started", waiting, count(total, "check"))
+	case reused > 0:
+		line += fmt.Sprintf(" (%d reused)", reused)
+	}
+
+	line += " in " + duration(r.Took)
+	if r.Base != nil {
+		line += ", for the merge result"
+	}
+
+	return line
+}
+
+// mark says whether the commit is marked, and why not.
+func (r *Report) mark(cleaner *clean.Cleaner) string {
+	const earlier = " GitHub may still show an earlier result."
+
+	commit := span(r.Commit[:7], longestName)
+	line := ""
+
+	switch r.Mark.State {
+	case MarkedPassed:
+		line = "Marked " + commit + " as passed."
+	case MarkedFailed:
+		line = "Marked " + commit + " as failed."
+	case Behind:
+		base := span(r.Base.Branch, longestName)
+		line = "Not marked: " + commit + " is behind " + base + ", so its own files are not what was tested."
+
+		if r.Passed {
+			line += " Merge it and run womm on " + base + ", or update the branch and run womm again."
+		}
+	case NotOnGitHub:
+		line = "Not marked: GitHub did not know " + commit + " yet. Push it and run womm again."
+	case Refused:
+		line = "Not marked: GitHub refused the mark for " + commit + "." + earlier
+	case Unreachable:
+		line = "Not marked: GitHub could not be reached to mark " + commit + "." + earlier
+	case PassGone:
+		line = "Not marked: a saved pass for " + commit + " was not there any more." + earlier
+	case Unknown:
+		line = "It is not known whether " + commit + " was marked, because GitHub's answer was lost." + earlier
+	}
+
+	if r.Mark.Detail != "" {
+		line += " Reason: " + cleanSpan(r.Mark.Detail, cleaner)
+	}
+
+	return line
+}
+
+func (r *Report) table() string {
+	var rows []*Row
+
+	for i := range r.Rows {
+		// What prepares or tidies up is only worth a row if it did not pass.
+		if row := &r.Rows[i]; row.Kind == Check || row.Kind == Setup || !row.good() {
+			rows = append(rows, row)
+		}
+	}
+
+	if len(rows) > mostRows {
+		slices.SortStableFunc(rows, func(a, b *Row) int { return cmp.Compare(a.rank(), b.rank()) })
+	}
+
+	lines := []string{"| Check | Result | Time | Run |", "|---|---|---|---|"}
+	for _, row := range rows[:min(len(rows), mostRows)] {
+		lines = append(lines, "| "+strings.Join([]string{span(row.Name, longestName), row.result(), row.took(), row.run()}, " | ")+" |")
+	}
+
+	table := strings.Join(lines, "\n")
+	if more := len(rows) - mostRows; more > 0 {
+		table += fmt.Sprintf("\n\nand %d more", more)
+	}
+
+	return table
+}
+
+// rank is lowest for the rows that are shown first if there are too many: those for
+// which the run did not pass, and then others that did not.
+func (r *Row) rank() int {
+	switch {
+	case r.good():
+		return 2
+	case r.blocking():
+		return 0
+	default:
+		return 1
+	}
+}
+
+func (r *Row) result() string {
+	what := string(r.State)
+
+	switch r.State {
+	case NotNeeded:
+		what = "not needed, because every check was reused"
+	case Blocked:
+		what = "not started, because " + span(r.BlockedBy, longestName) + " did not pass"
+	case Unverified:
+		what = "does not count, because files changed or could not be compared"
+	case Passed, Failed, TimedOut, NotStarted:
+	}
+
+	advisory := r.Kind == Check && r.Advisory
+
+	switch {
+	case r.State == Failed && r.Signal != 0:
+		what = fmt.Sprintf("ended by signal %d", r.Signal)
+	case r.State == Failed && r.ExitCode != 0 && !advisory:
+		what = fmt.Sprintf("failed, exit %d", r.ExitCode)
+	case r.State == Failed && r.ExitCode != 0, r.State == Passed && advisory:
+		what = fmt.Sprintf("exit %d", r.ExitCode)
+	}
+
+	switch {
+	case advisory:
+		return "advisory, " + what
+	case r.Kind == After:
+		return what + " (only a warning)"
+	default:
+		return what
+	}
+}
+
+func (r *Row) took() string {
+	if !r.started() {
+		return "-"
+	}
+
+	return duration(r.Took)
+}
+
+func (r *Row) run() string {
+	switch {
+	case !r.started():
+		return "-"
+	case !r.Reused:
+		return "fresh"
+	case r.Ran.IsZero():
+		return "reused"
+	default:
+		return "reused from " + moment(r.Ran)
+	}
+}
+
+func (r *Report) warnings(cleaner *clean.Cleaner) string {
+	var lines []string
+	for _, warning := range r.Warnings[:min(len(r.Warnings), mostWarnings)] {
+		lines = append(lines, "- "+cleanSpan(warning, cleaner))
+	}
+
+	if more := len(r.Warnings) - mostWarnings; more > 0 {
+		lines = append(lines, fmt.Sprintf("- and %d more", more))
+	}
+
+	return strings.Join(lines, "\n")
+}
+
+func (r *Report) facts() string {
+	tested := "the commit's own files"
+	if r.Base != nil {
+		tested = "the merge result with " + span(r.Base.Branch, longestName) + " at " + span(r.Base.Commit, longestName)
+	}
+
+	return "- Commit: " + span(r.Commit, longestName) + "\n" +
+		"- Tested: " + tested + "\n" +
+		"- Run: " + moment(r.Started) + ", with womm " + span(r.Version, longestName) + ", by " + span(r.Account, longestName)
+}
+
+func count(number int, what string) string {
+	if number != 1 {
+		what += "s"
+	}
+
+	return fmt.Sprintf("%d %s", number, what)
+}
+
+func duration(d time.Duration) string {
+	return strings.NewReplacer("h", "h ", "m", "m ").Replace(max(d, 0).Truncate(time.Second).String())
+}
+
+func moment(at time.Time) string {
+	return at.UTC().Format("2 January 2006, 15:04 UTC")
+}

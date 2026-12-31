@@ -69,9 +69,20 @@ func TestAliveWithALowFileLimit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("%v: %s", err, output)
 	}
-	const want = "exited <nil>\nran\nnot started the command could not be given its files, because at most 64 files may be open at once. Raise the limit to at least 256, such as with `ulimit -n 256`, and run womm again: "
+	const want = "exited <nil>\nran\nnot started the command could not be given its files, because at most 64 files may be open at once. The hard limit, which `ulimit -Hn` shows, is too low, and only root can raise it. Open a new shell if it was lowered in this one. Otherwise raise it to at least 256 where it is set, such as with Docker's `--ulimit nofile=256`. Then run womm again: "
 	if !strings.HasPrefix(string(output), want) {
 		t.Errorf("without and with the file:\n%s\nwant\n%s", output, want)
+	}
+}
+
+func TestOnlyAliveNeedsAHighLimit(t *testing.T) {
+	t.Parallel()
+
+	for alive, want := range map[*os.File]string{nil: "could not start the shell", os.Stdin: "could not be given its files"} {
+		err := newRunner().startError(&Command{Dir: "/", Alive: alive}, syscall.EBADF)
+		if !errors.Is(err, syscall.EBADF) || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "hard limit") != (alive != nil) {
+			t.Errorf("with a file %t: error = %v, want %q", alive != nil, err, want)
+		}
 	}
 }
 
