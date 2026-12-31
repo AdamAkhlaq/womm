@@ -516,6 +516,36 @@ func TestReasonShowsNoSecrets(t *testing.T) {
 
 			return []string{"GIT_SSH_VARIANT=simple", "GIT_SSH=" + refusing}
 		},
+		"address with a semicolon after a # in its password": func(project *gittest.Repo, address string) []string {
+			set(project, "remote.origin.url", strings.Replace(address, "http://", "http://me:aaaabbbbccccdddd#hunter2secret;secret-part://x@", 1))
+
+			return nil
+		},
+		"address with an equals sign and a slash in its password": func(project *gittest.Repo, _ string) []string {
+			set(project, "remote.origin.url", "ssh://octocat-work:hunter2secret=secret-part/x@host.invalid/project")
+
+			return []string{"GIT_SSH_VARIANT=simple", "GIT_SSH=" + refusing}
+		},
+		"address with an ampersand after a # in its password": func(project *gittest.Repo, _ string) []string {
+			set(project, "remote.origin.url", "ssh://me:aaaabbbb#ccccccccccccccccc:dddddddd&secret-part/x@host.invalid/project")
+
+			return []string{"GIT_SSH_VARIANT=simple", "GIT_SSH=" + refusing}
+		},
+		"address that still has a percent sign when git has decoded it": func(project *gittest.Repo, _ string) []string {
+			set(project, "remote.origin.url", "ssh://me:hunter2secret%25absecret-part@host.invalid/project")
+
+			return []string{"GIT_SSH_VARIANT=simple", "GIT_SSH=" + refusing}
+		},
+		"address that is not valid UTF-8 when git has decoded it": func(project *gittest.Repo, _ string) []string {
+			set(project, "remote.origin.url", "ssh://me:hunter2secret%E9secret-part@host.invalid/project")
+
+			return []string{"GIT_SSH_VARIANT=simple", "GIT_SSH=" + refusing}
+		},
+		"address with a user name alone that git decodes": func(project *gittest.Repo, _ string) []string {
+			set(project, "remote.origin.url", "ssh://hunter2secret%25ab%E9secret-part@host.invalid/project")
+
+			return []string{"GIT_SSH_VARIANT=simple", "GIT_SSH=" + refusing}
+		},
 		"address with percent signs, which git reads and writes again": func(project *gittest.Repo, address string) []string {
 			set(project, "credential.useHttpPath", "true")
 			set(project, "remote.origin.url", address+"?token=a%2fsecret%2Bb&key=c;secret")
@@ -690,11 +720,18 @@ func TestExplainHidesUser(t *testing.T) {
 		{"u:x/%1bheron", "host: ?heron", "host: ?" + shown},
 		{"u:x/heron%252fstork", "host: heron%252fstork", "host: " + shown},
 		{"x:a/1@cow@ox", "for cow@ox", "for " + shown},
+		{"u:aaaa%3aheron=stork%2fx", "host: u:aaaa:heron=stork", "host: u:" + shown + ":" + shown},
+		{"u:aaaa#cranecrane:heron&stork/x", "host: u:aaaa#cranecrane:heron&stork", "host: u:" + shown + "#" + shown + "&" + shown},
+		{"u:aaaa#cranecrane%3aheron&stork%2fx", "host: u:aaaa#cranecrane:heron&stork", "host: u:" + shown + "#" + shown + "&" + shown},
+		{"u:ab%3acd/x", "host: ab%3acd", "host: " + shown},
+		{"u:crane;heronstork/x", "host: heronstork", "host: " + shown},
 		{"octocat@x:heron", "heron, octocat", shown + ", " + shown},
 
 		{"octocat", "octocat/project, octocat@host: refused", "octocat/project, " + shown + "@host: refused"},
 		{"me%40example.com", "me@example.com@host: refused, me@example.com", shown + "@host: refused, me@example.com"},
 		{"octocat:heron", "octocat/heron, octocat:heron@host: refused", "octocat/" + shown + ", " + shown + "@host: refused"},
+		{"octocat:heron%25abstork", "octocat:heron%25abstork@host, heron%25abstork", shown + "@host, " + shown},
+		{"octocat:heron%25abstork", "octocat:heron%abstork@host, heron%abstork", shown + "@host, " + shown},
 		{"octocat:heron:stork@crane", "heron, stork, crane", shown + ", " + shown + ", " + shown},
 		{"octocat:", "octocat: refused", "octocat: refused"},
 		{"git", "git@host: refused", "git@host: refused"},
