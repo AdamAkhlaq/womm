@@ -41,6 +41,8 @@ var (
 type secret struct {
 	name string
 	want []rune
+	// mark is a negative character, which stands for the secret in a text.
+	mark rune
 }
 
 type secrets []secret
@@ -238,13 +240,40 @@ func (s *secrets) add(name, value string) {
 
 	for part := range strings.FieldsFuncSeq(value, isSeparator) {
 		s.addText(name, strings.TrimSpace(part))
+		s.addAssigned(name, part)
 
-		if _, assigned, ok := strings.Cut(part, "="); ok {
-			s.addText(name, strings.TrimSpace(assigned))
+		for word := range strings.FieldsFuncSeq(part, func(char rune) bool { return strings.ContainsRune(" \t?", char) }) {
+			s.addAssigned(name, word)
 		}
 	}
 
-	_, address, _ := strings.Cut(value, "://")
+	addresses := strings.Split(value, "://")
+	if len(addresses) == 1 {
+		// This may be user:password@host.
+		if _, password, ok := strings.Cut(value, ":"); ok {
+			s.addLogin(name, ":"+password)
+		}
+
+		return
+	}
+
+	// The first may have :// in its password.
+	s.addLogin(name, value[len(addresses[0])+len("://"):])
+
+	for _, address := range addresses[1:] {
+		s.addLogin(name, address)
+	}
+}
+
+// addAssigned adds the value in a text such as name=value.
+func (s *secrets) addAssigned(name, text string) {
+	if _, assigned, ok := strings.Cut(text, "="); ok {
+		s.addDecoded(name, strings.TrimSpace(assigned))
+	}
+}
+
+// addLogin adds the user and the password at the start of an address.
+func (s *secrets) addLogin(name, address string) {
 	// A password may hold an @, and so may what follows the server's name.
 	for end, char := range address {
 		if char != '@' {
@@ -256,13 +285,17 @@ func (s *secrets) add(name, value string) {
 		}
 
 		user, password, _ := strings.Cut(address[:end], ":")
-		for _, part := range []string{user, password} {
-			s.addText(name, part)
+		s.addDecoded(name, user)
+		s.addDecoded(name, password)
+	}
+}
 
-			if plain, err := url.PathUnescape(part); err == nil {
-				s.addText(name, plain)
-			}
-		}
+// addDecoded adds a part of an address as it is and with its %40 and the like read.
+func (s *secrets) addDecoded(name, value string) {
+	s.addText(name, value)
+
+	if plain, err := url.PathUnescape(value); err == nil && plain != value {
+		s.addText(name, plain)
 	}
 }
 
@@ -278,7 +311,7 @@ func (s *secrets) addText(name, value string) {
 		return
 	}
 
-	*s = append(*s, secret{name, want})
+	*s = append(*s, secret{name: name, want: want})
 }
 
 // pattern returns what to look for to find a value, without the characters that
