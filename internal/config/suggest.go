@@ -49,8 +49,13 @@ func closest(name string, known []string) string {
 	return found
 }
 
-// respell turns a name into lowercase words with the separator between them.
+// respell turns a name into lowercase words with the separator between them. It makes
+// nothing of an address, because one of the words could be a password.
 func respell(name string, separator rune) string {
+	if strings.Contains(name, "://") {
+		return ""
+	}
+
 	words := strings.FieldsFunc(strings.ToLower(name), func(char rune) bool {
 		return (char < 'a' || char > 'z') && (char < '0' || char > '9')
 	})

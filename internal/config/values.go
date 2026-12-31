@@ -318,9 +318,11 @@ func (p *parser) isInside(label string, node *yaml.Node, text string) bool {
 	return false
 }
 
+// reportSpelling says how to write a path, unless it is an address, because that is no
+// path and can hold a password.
 func (p *parser) reportSpelling(label string, node *yaml.Node, want string, isValid func(string) bool, otherwise string) {
 	advice := otherwise
-	if shown := offer(want, isValid); shown != "" {
+	if shown := offer(want, isValid); shown != "" && !strings.Contains(node.Value, "://") {
 		advice = keepQuotes("Write it as "+shown, shown)
 	}
 

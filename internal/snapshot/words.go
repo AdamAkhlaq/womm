@@ -202,10 +202,17 @@ func secretsIn(settings []setting) []secret {
 			}
 		}
 
+		addName := func(name string) {
+			if len(name) >= shortestSecret {
+				hidden = append(hidden, secret{text: name + "@", name: shown + "@"})
+			}
+		}
+
 		switch {
 		case section == "url" || last == "url":
-			// The user name and password are gone from what git printed.
 			for _, address := range []string{rest, entry.value} {
+				addUser(address, addName, add)
+
 				if start := strings.IndexAny(address, "?#"); start >= 0 {
 					addQuery(strings.TrimSuffix(strings.TrimSuffix(address[start+1:], ".insteadof"), ".pushinsteadof"), add)
 				}
@@ -236,11 +243,94 @@ func isUnusualInPath(char rune) bool {
 	return !unicode.IsLetter(char) && !unicode.IsDigit(char) && !strings.ContainsRune("/._~+-", char)
 }
 
+// addUser adds the user name and password of an address. They are gone from what git
+// printed, unless one of them holds a character that ends the user or the host for git
+// or for the program that it runs. Such a program can then take any piece for the host,
+// or name it alone.
+func addUser(address string, addName func(name string), add func(text string, shortest int)) {
+	_, rest, _ := strings.Cut(address, "://")
+	// The last @, because a password can hold one too.
+	user, _, found := strings.CutLast(rest, "@")
+	if !found {
+		return
+	}
+
+	name, password, _ := strings.Cut(user, ":")
+	plain, _ := decoded(user)
+
+	if !strings.ContainsFunc(plain, endsUser) && !strings.Contains(name, "@") {
+		// Some programs print it decoded. Hiding does not find that by itself if it then
+		// still looks like percent signs, or is not valid UTF-8.
+		plainName, _ := decoded(name)
+		plainPassword, _ := decoded(password)
+
+		// An ordinary name, such as octocat, is often also the owner in the path.
+		addName(name)
+		addName(printable(plainName))
+
+		if password != "" {
+			add(user, shortestSecret)
+			add(plain, shortestSecret)
+			addPieces(password, add)
+			addPieces(plainPassword, add)
+		}
+
+		return
+	}
+
+	// Git decodes some addresses itself, and an escape sequence can take the start of
+	// a piece with it.
+	for _, text := range []string{user, plain, printable(plain)} {
+		addPieces(text, add)
+	}
+}
+
+// endsUser reports whether a character has a meaning in an address, so that none of
+// them belongs into a user name or password as it is.
+func endsUser(char rune) bool {
+	return strings.ContainsRune(`/?#[]\`, char) || unicode.IsControl(char)
+}
+
+func endsPiece(char rune) bool {
+	return char == '@' || char == ':' || endsUser(char)
+}
+
+// addPieces adds a user or password, every end of it after an @, and all its pieces.
+func addPieces(text string, add func(text string, shortest int)) {
+	for _, piece := range strings.FieldsFunc(text, endsPiece) {
+		add(piece, shortestSecret)
+
+		// A word may not go on into another piece, not even when it is decoded: it would
+		// be replaced before a shorter piece that it overlaps, and leave the end of that.
+		if plain, _ := decoded(piece); !strings.ContainsFunc(plain, endsPiece) {
+			addParts(piece, add)
+		}
+	}
+
+	for more := true; more; {
+		add(text, shortestSecret)
+
+		for line := range strings.Lines(text) {
+			add(line, shortestSecret)
+		}
+
+		_, text, more = strings.Cut(text, "@")
+	}
+}
+
 // addQuery adds the end of an address and each piece of it.
 func addQuery(query string, add func(text string, shortest int)) {
-	pieces := strings.FieldsFunc(query, func(char rune) bool { return strings.ContainsRune("?#&=;,", char) })
+	endsValue := func(char rune) bool { return strings.ContainsRune("?#&=;,", char) }
+	pieces := append(strings.FieldsFunc(query, endsValue), query)
 
-	for _, text := range append(pieces, query) {
+	// Up to an @ it can also be the end of a password. A piece of the one can then
+	// overlap a piece of the other, so what is left of either is added as well.
+	if password, _, found := strings.CutLast(query, "@"); found {
+		plain, _ := decoded(password)
+		pieces = append(pieces, strings.FieldsFunc(plain, func(char rune) bool { return endsValue(char) || endsPiece(char) })...)
+	}
+
+	for _, text := range pieces {
 		add(text, shortestSecret)
 	}
 }
