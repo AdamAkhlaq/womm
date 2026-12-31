@@ -91,7 +91,6 @@ func TestAddressOfOrigin(t *testing.T) {
 		{"https://github.com\t/octo/app", "", unknown},
 		{"https://github.com./octo/app", "", unknown},
 		{"https://github.com/octo/app\n", "", "ends in a line break"},
-		{"https://github.com/octo/app\r", "", unknown},
 		{"ext::sh -c " + hidden + "% %S octo/app", "", "does not show"},
 		{hidden + " x://github.com/octo/app", "", "does not show"},
 
@@ -269,6 +268,8 @@ func TestBadSetting(t *testing.T) {
 		{"octo/app.git", `"octo/app.git"`},
 		{"https://evil.example?@github.com/octo/app", "Set it to the owner and name"},
 		{"octo/app\n", `"octo/app\n"`},
+		// An older git loses this when it writes its config, so it is only tried here.
+		{"https://github.com/octo/app\r", "Set it to the owner and name"},
 		{"https://github.com/octo/app.git", `Set it to "octo/app"`},
 		{"https://x:" + hidden + "@github.com/octo/app", `"https://***@github.com/octo/app"`},
 		{strings.Repeat("a", 300), `"` + strings.Repeat("a", 200) + `"`},
