@@ -59,6 +59,10 @@ func TestSomethingOfAnEarlierRunStillRuns(t *testing.T) {
 		t.Errorf("the copy of the earlier run was touched: %v", err)
 	}
 
+	if last := lastAttempt(t, c.logsFolder(t)); last.RunID != "" || last.ExitCode != 4 || last.Ended.IsZero() {
+		t.Errorf("the attempt is %+v, want one without an id that ended with exit code 4", last)
+	}
+
 	c.assertLockFree(t)
 
 	if err = earlier.End(); err != nil {

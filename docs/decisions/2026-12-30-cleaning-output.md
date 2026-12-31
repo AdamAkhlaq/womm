@@ -122,7 +122,7 @@ It is valid UTF-8 without escape sequences, control characters or characters tha
 - Call `New` once with the contents that `copyfiles.Copy` returned, all inherited variables, also those from `inherit_untracked`, and every path of the two folders. Add the GitHub token as one more variable. It costs nothing.
 - If `Clean` returns `ErrTooHard`, output is left out in every mode, and the comment says so and why.
 - If `New` returns names, output is left out under `auto`, and the comment says which files are the reason.
-- Clean everything that comes from a run or the config, so also names of checks, commands and messages of errors, and not only output. Outside a fence GitHub reads cleaned text as Markdown.
+- Clean everything that a program or an error wrote, so also reasons and warnings, and not only output. Names of checks and of the base branch are not cleaned: they are in the repository or on GitHub already, and with `MODE=integration` a check of that name would become `[MODE]`. Outside a fence GitHub reads cleaned text as Markdown.
 - Clean the raw bytes of a log, not the lines of `runlog.Excerpt`, in which a broken sequence has already taken characters away. Clean first, then cut. A text of more than 1,048,576 characters is refused, so of a longer log only a part can be cleaned, and that should start at a line break.
 - The fence and the line about what is left out come on top of the limit for characters, so the length of the finished comment has to be checked.
 - A block must not be indented or put in a list.
