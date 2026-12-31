@@ -11,6 +11,7 @@ import (
 	"github.com/AdamAkhlaq/womm/internal/config"
 	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/lock"
+	"github.com/AdamAkhlaq/womm/internal/passes"
 	"github.com/AdamAkhlaq/womm/internal/snapshot"
 	"github.com/AdamAkhlaq/womm/internal/storage"
 	"github.com/AdamAkhlaq/womm/internal/unsupported"
@@ -70,6 +71,8 @@ type Subject struct {
 	Config *config.Config
 
 	caching *caching
+	// passes is nil until Test needs it.
+	passes *passes.Store
 	// entries are the files of the snapshot, once somebody has asked for them.
 	entries  []git.TreeEntry
 	lock     *lock.Lock
@@ -77,6 +80,7 @@ type Subject struct {
 
 	// These are those of the Options.
 	only    []string
+	version string
 	environ []string
 	stopNow <-chan struct{}
 }
@@ -96,7 +100,7 @@ func Choose(ctx context.Context, options *Options) (*Subject, error) {
 type fetcher func(store *snapshot.Store, ctx context.Context, name string) (snapshot.Base, error)
 
 func chooseFetching(ctx context.Context, options *Options, fetch fetcher) (*Subject, error) {
-	subject := &Subject{only: options.Only, environ: options.Environ, stopNow: options.StopNow}
+	subject := &Subject{only: options.Only, version: options.Version, environ: options.Environ, stopNow: options.StopNow}
 
 	// Asked last of all, because some steps do not run git, and because a step can
 	// fail for its own reason in the moment when womm is told to stop.
@@ -109,7 +113,7 @@ func chooseFetching(ctx context.Context, options *Options, fetch fetcher) (*Subj
 }
 
 // Release ends the lock on the working folder. Call it when the clean copy is
-// gone. Further calls do nothing and return the same result. Without a lock, as
+// gone, and nothing needs the passes of the run any more. Further calls do nothing and return the same result. Without a lock, as
 // for a nil Subject, it does nothing.
 //
 // An error is no more than a warning: it says nothing about the checks. The lock
@@ -120,6 +124,10 @@ func (s *Subject) Release() error {
 	}
 
 	s.released = true
+
+	if s.passes != nil {
+		s.passes.Close()
+	}
 
 	return s.lock.Release()
 }

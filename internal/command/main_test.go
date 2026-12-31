@@ -36,6 +36,11 @@ const forever = `{ exec 3<>"$LIFELINE" 4<"$LIFELINE" 3>&-; read -r _ <&4; }`
 // is far longer than that takes, and short enough for a broken test to wait for.
 const patient = 30 * time.Second
 
+// handedToTests are the open files that the test binary was itself handed, as CI does.
+// They are listed before any test runs: later, a file that a test is just opening can
+// look like one of them for a moment.
+var handedToTests []int
+
 // TestMain lets the test binary act as the commands that the tests run, when its
 // first argument is standIn.
 func TestMain(m *testing.M) {
@@ -47,6 +52,7 @@ func TestMain(m *testing.M) {
 		os.Exit(actAs(os.Args[2], os.Args[3:]))
 	}
 
+	handedToTests = inheritedFiles()
 	code, err := runTests(m)
 	if err != nil {
 		fmt.Println(err)

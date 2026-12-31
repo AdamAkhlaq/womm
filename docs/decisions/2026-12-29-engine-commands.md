@@ -87,7 +87,7 @@ Added on 30 December 2026. `Input.Only` names the checks that `womm --only` was 
 ## For the pull requests that follow
 
 - **Before calling `Run`,** the caller settles commands that survived a killed run, prepares the folder, makes the environment for that same folder and starts the logs. Afterwards it looks at the context again before it marks anything, and shows every `Err`, whatever the state beside it: a process may still be running.
-- **Passes** are saved after the last look for an interruption, and not where a check settles, because that look can still take the pass away.
+- **Passes** are [saved](2026-12-31-saving-passes.md) after the last look for an interruption, and not where a check settles, because that look can still take the pass away.
 - **For milestone 3,** the record should also say whether a check's own verification was clean. An advisory check that exited with code 3, and one that did so after changing files, now both read "failed".
 - **Signals:** the first cancels the context, and the second closes `StopNow`. `Verify` hears only the first. The summary and `womm --json` read the `Record`.
 - **Reuse of passes** goes between `versions` and setup, as a function in `Input` that is given the hashes. It adds the state "reused", and is asked only about the checks that are still "not started", so never about one that is "not selected". Nothing of what a [partial run](#a-partial-run) is has to change for that.
