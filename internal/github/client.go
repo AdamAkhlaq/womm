@@ -207,35 +207,42 @@ func (c *Client) askAccount(ctx context.Context) (string, error) {
 // when that can help. An error is an *APIError unless there is no token or the
 // context ended.
 func (c *Client) get(ctx context.Context, path string, answer any) error {
+	_, err := c.getPage(ctx, path, answer)
+
+	return err
+}
+
+// getPage is get for a list, and says whether GitHub has another page of it.
+func (c *Client) getPage(ctx context.Context, path string, answer any) (more bool, err error) {
 	token, err := c.login.Token(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	end := c.now().Add(retryLimit)
 
 	for pause := time.Second; ; pause *= 2 {
-		content, failure := c.try(ctx, token, path, min(tryLimit, end.Sub(c.now())))
+		content, more, failure := c.try(ctx, token, path, min(tryLimit, end.Sub(c.now())))
 
 		if ctx.Err() != nil {
-			return fmt.Errorf("womm was stopped while it asked GitHub: %w", context.Cause(ctx))
+			return false, fmt.Errorf("womm was stopped while it asked GitHub: %w", context.Cause(ctx))
 		}
 
 		if failure == nil {
 			if json.Unmarshal(content, answer) != nil {
-				return &APIError{Reason: BadAnswer, Status: http.StatusOK, detail: "the answer is not what womm expects"}
+				return false, &APIError{Reason: BadAnswer, Status: http.StatusOK, detail: "the answer is not what womm expects"}
 			}
 
-			return nil
+			return more, nil
 		}
 
 		if !failure.again {
-			return failure
+			return false, failure
 		}
 
 		next := max(pause, failure.Until.Sub(c.now()))
 		if !c.now().Add(next).Before(end) {
-			return failure
+			return false, failure
 		}
 
 		// If the context ends meanwhile, the next try fails before it sends anything.
@@ -244,13 +251,13 @@ func (c *Client) get(ctx context.Context, path string, answer any) error {
 }
 
 // try makes one request.
-func (c *Client) try(ctx context.Context, token Token, path string, limit time.Duration) ([]byte, *APIError) {
+func (c *Client) try(ctx context.Context, token Token, path string, limit time.Duration) (content []byte, more bool, failure *APIError) {
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, c.address+path, http.NoBody)
 	if err != nil {
-		return nil, unreachable(err)
+		return nil, false, unreachable(err)
 	}
 
 	request.Header.Set("Authorization", "Bearer "+token.Reveal())
@@ -260,21 +267,24 @@ func (c *Client) try(ctx context.Context, token Token, path string, limit time.D
 
 	response, err := c.http.Do(request)
 	if err != nil {
-		return nil, unreachable(err)
+		return nil, false, unreachable(err)
 	}
 	defer response.Body.Close() //nolint:errcheck // It is only read.
 
-	content, err := io.ReadAll(io.LimitReader(response.Body, longestAnswer+1))
+	content, err = io.ReadAll(io.LimitReader(response.Body, longestAnswer+1))
 
 	switch {
 	case response.StatusCode != http.StatusOK:
-		return nil, c.refusal(response, content, token)
+		return nil, false, c.refusal(response, content, token)
 	case err != nil:
-		return nil, unreachable(err)
+		return nil, false, unreachable(err)
 	case len(content) > longestAnswer:
-		return nil, &APIError{Reason: BadAnswer, Status: response.StatusCode, detail: "the answer is too long"}
+		return nil, false, &APIError{Reason: BadAnswer, Status: response.StatusCode, detail: "the answer is too long"}
 	default:
-		return content, nil
+		// The address of the next page is not used: womm counts the pages itself.
+		more = strings.Contains(strings.Join(response.Header.Values("Link"), ","), `rel="next"`)
+
+		return content, more, nil
 	}
 }
 
