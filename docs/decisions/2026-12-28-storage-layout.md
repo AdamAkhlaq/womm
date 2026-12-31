@@ -20,7 +20,7 @@ These choices add to section 7 of the [build plan](../plan.md). None of them cha
 - **A home folder that is a worktree of the project,** as for some dotfiles, holds the cache folder, so womm refuses that one project, from every worktree of it. On Linux `XDG_CACHE_HOME` can name a folder outside. On macOS there is no way round it in the first version. Other projects below such a home folder are not affected.
 - **A symbolic link, something other than a folder, or a folder of another user** in the place of womm's folder is refused. Running womm once with `sudo` can cause the last.
 - **Any access for the group or others is refused, not tightened.** Someone who could write there may have left a pass, and someone who could read there may have the logs. One rule for both is simplest. womm makes the folder with mode 0700, so this only happens when something else changed it, and removing the folder costs one full run.
-- **Below womm's folder nothing is checked,** since only the user can reach it. A link that the user puts there is followed, even into the project. The exception is `copies`, which must be a real folder, because womm deletes what it finds there: see [the folder of the clean copy](2026-12-28-clean-copy-folder.md). Access control lists are not looked at, and neither is who may write to the cache folder itself.
+- **Below womm's folder nothing is checked,** since only the user can reach it. A link that the user puts there is followed, even into the project. The exceptions are `copies` and `runs`, which must be real folders, because womm deletes what it finds there: see [the folder of the clean copy](2026-12-28-clean-copy-folder.md) and [commands of a killed run](2026-12-31-commands-of-a-killed-run.md). Access control lists are not looked at, and neither is who may write to the cache folder itself.
 
 ## The layout
 
@@ -29,6 +29,7 @@ These choices add to section 7 of the [build plan](../plan.md). None of them cha
 | `copies/<folder id>` | The clean copy |
 | `locks/<folder id>` | The lock file of a working folder |
 | `ports/` | Port reservations |
+| `runs/<folder id>/` | [A file for each run that goes on](2026-12-31-commands-of-a-killed-run.md) |
 | `tmp/` | Files being written |
 | `v1/projects/<project id>/passes/` | Passes |
 | `v1/projects/<project id>/last-seen/` | [What the most recent run saw of each check](2026-12-30-last-seen.md) |
@@ -36,7 +37,7 @@ These choices add to section 7 of the [build plan](../plan.md). None of them cha
 | `v1/folders/<folder id>/logs/` | Logs of recent runs |
 | `v1/folders/<folder id>/setup/` | Setup caches |
 
-- **Outside the version folder** is what must stay the same when womm is upgraded, or must be shared by two versions running at once. The clean copy's path is what direnv and mise remember. Locks and port reservations only work if every version uses the same ones. Their format can therefore never change in a way an older womm would misread.
+- **Outside the version folder** is what must stay the same when womm is upgraded, or must be shared by two versions running at once. The clean copy's path is what direnv and mise remember. Locks, port reservations and the files of runs only work if every version uses the same ones. Their format can therefore never change in a way an older womm would misread.
 - **`v1` is the version of what is kept below it,** not the pass format version that is part of a fingerprint. It is raised only when an older or newer womm would misread the files.
 - **Folders are made when first asked for,** with mode 0700. The clean copy, the lock file and the snapshot repository are not made by this package, only the folder that holds them.
 
