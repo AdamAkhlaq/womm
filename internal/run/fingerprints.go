@@ -2,6 +2,7 @@ package run
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/AdamAkhlaq/womm/internal/config"
@@ -22,6 +23,8 @@ type fingerprinter struct {
 	everything fingerprint.Files
 	// uncovered says what no fingerprint covers, if there is anything.
 	uncovered error
+	// seen has the files of each check that has a fingerprint, also of an uncovered one.
+	seen map[string]fingerprint.Files
 }
 
 // ofChecks returns the fingerprint of each check, or why it has none. The checks have
@@ -45,6 +48,7 @@ func (f *fingerprinter) ofChecks(ctx context.Context, checks []config.Check, ver
 // make leaves it to ofChecks to say what the fingerprints do not cover.
 func (f *fingerprinter) make(ctx context.Context, checks []config.Check, versions []engine.Result) map[string]engine.CheckFingerprint {
 	found := make(map[string]engine.CheckFingerprint, len(checks))
+	f.seen = make(map[string]fingerprint.Files, len(checks))
 	common, err := f.common(ctx, versions)
 
 	// Each time round makes those whose needs are all made. A check that is never
@@ -149,7 +153,7 @@ func (f *fingerprinter) setup(versions []engine.Result) (fingerprint.CheckSetup,
 // needs.
 func (f *fingerprinter) ofCheck(ctx context.Context, check *config.Check, common *fingerprint.CheckInput, err error, found map[string]engine.CheckFingerprint) engine.CheckFingerprint {
 	switch {
-	case ctx.Err() != nil:
+	case ctx.Err() != nil && !errors.Is(err, git.ErrStillRunning):
 		return engine.NotFingerprinted(fmt.Errorf("womm was stopped before it had made the fingerprint: %w", context.Cause(ctx)))
 	case err != nil:
 		return engine.NotFingerprinted(err)
@@ -183,6 +187,8 @@ func (f *fingerprinter) ofCheck(ctx context.Context, check *config.Check, common
 	if err != nil {
 		return engine.NotFingerprinted(err)
 	}
+
+	f.seen[check.Name] = input.Files
 
 	return engine.Fingerprinted(&made)
 }

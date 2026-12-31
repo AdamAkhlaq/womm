@@ -42,9 +42,9 @@ An ssh configuration can give the name `github.com` itself to another machine. w
 ### Passwords in an address
 
 - **An address with a password is refused,** even if everything else about it is right, with advice to take the password out.
-- **No message shows one.** Everything before the last `@` is replaced by `***`, unless it is exactly `git`. That includes a user name alone, because GitHub accepts a token there. A text with `?`, `#` or `::`, or with an odd word before `://`, is not shown at all, and neither is an address whose host is followed by `:` and something that is no port. The same holds for a value of `WOMM_REPO` or `repo` that is refused, through `config.ShowAddress`.
+- **No message shows one.** Everything before the last `@` is replaced by `***`, unless it is exactly `git`. That includes a user name alone, because GitHub accepts a token there. A text with `?`, `#` or `::`, with two `://`, or with an odd word before `://`, is not shown at all, and neither is an address whose host is followed by `:` and something that is no port. The same holds for a value of `WOMM_REPO` or `repo` that is refused, through `config.ShowAddress`.
 - **A password with a line break in it** stands on two lines of what git prints, and the first of them does not show that it is part of a password. When git prints more than one line and any of them has a user other than `git`, no line is shown.
-- **What cannot be noticed:** a secret in the path of an address is shown, and so is a token that stands alone where an owner and name belong.
+- **What cannot be noticed:** a secret in the path of an address is shown, and so is a token that stands alone where an owner and name belong. A secret whose next line begins with exactly `git@` is shown up to the line break: for `https://TOKEN`, a line break and `git@github.com/octo/app`, the error shows `"https://TOKEN"`. An address that lost its host is shown with what follows the last `@`, so `https://user:abc@def` becomes `"https://***@def"`, also when `@def` was the end of the password.
 
 ## The token
 

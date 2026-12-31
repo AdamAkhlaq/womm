@@ -100,7 +100,7 @@ Nothing was tried by hand on macOS. The tests run there, with real kills of a st
 - **Git gets the file from then on,** through the one `Git` that the run has. What git did before that only read.
 - **The engine gives it to every command** in the one place that starts them, those of `versions`, `before` and `after` included.
 - **`End` comes in `Subject.Release`,** when every command and every git has returned and the clean copy is gone, or stays because of `--keep`. It comes just before the lock is given up. An error is a warning.
-- **`End` is left out** if a `git.ErrStillRunning` or a `command.ErrStillRunning` is anywhere in what the run says: its error, a warning, or the result of any command. One is enough, also in a run that was stopped, and `Choose` goes by the same rule when it fails. It is also left out after a panic, since nobody knows then what is left. If nothing was, the next run finds a free file and removes it.
+- **`End` is left out** if a `git.ErrStillRunning` or a `command.ErrStillRunning` is anywhere in what the run says: its error, a warning, the reason why a check has no fingerprint, or the result of any command. One is enough, also in a run that was stopped, and `Choose` goes by the same rule when it fails. It is also left out after a panic, since nobody knows then what is left. A panic while womm saves a pass does not count, because saving starts no program. If nothing was, the next run finds a free file and removes it.
 - **If womm is started by a check of another run** and both are killed, what the inner womm had started does not count for the outer run. It has the file of the inner run only.
 
 ## For the pull requests that follow

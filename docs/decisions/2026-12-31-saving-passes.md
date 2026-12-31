@@ -62,5 +62,5 @@ A run of 100 checks that do nothing took 0.24 seconds without the passes and 0.3
 ## For the pull requests that follow
 
 - **`Subject.Release` closes the store.** Marking a commit comes between `Test` and `RemoveExpired`, while the passes are still held.
-- **Commands of a killed run** can still be alive when the next run makes its clean copy at the same path, as the note on [what a run tests](2026-12-29-what-a-run-tests.md#for-the-pull-requests-that-follow) says. They could change files there that no comparison covers. That has to be settled before any check is skipped because of a pass.
+- **Commands of a killed run** could change files in the clean copy of the next one that no comparison covers. The next run therefore looks for them before it makes its copy, and stops if it finds any. The note on [commands of a killed run](2026-12-31-commands-of-a-killed-run.md#what-is-not-found) says which ones it does not find.
 - **`womm --dry-run`** removes no old passes.
