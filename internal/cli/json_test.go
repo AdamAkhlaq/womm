@@ -35,7 +35,7 @@ func TestObject(t *testing.T) {
 		nothing  = `"changes":[],"changes_omitted":0,"setup_cache":{"restored":null,"not_restored_reason":null,"saved":null,"not_saved_reason":null},"warnings":[],"kept_copy":null}`
 		exact    = `"tested":{"commit":"` + headHash + `","branch":"main","tree":"t","own_files":true,"base":"main","base_commit":null,"base_stale":false,"base_unused_reason":"on_base"},`
 		// The rest of a command that ran for 1.5 seconds.
-		ran = `"started":"1970-01-01T00:00:01.000Z","duration_ms":1500,"has_log":true}`
+		ran = `"started":"1970-01-01T00:00:01.000Z","duration_ms":1500,"has_log":true,"reused":null}`
 	)
 
 	const later = `\nThe next run in this folder removes it`
@@ -88,7 +88,7 @@ func TestObject(t *testing.T) {
 				Setup: []engine.Result{restored}, Checks: []engine.Result{result(runlog.Check("unit"), engine.Passed, 0), advisory}, Started: at, Duration: 61500 * time.Millisecond,
 			}}},
 			`{"version":1,"womm_version":"` + currentVersion() + `","result":"passed","exit_code":0,` + noError + `"run_id":"r1",` + times + exact + `"commands":[` +
-				`{"name":"setup","kind":"setup","advisory":false,"state":"restored","exit_code":null,"signal":null,"signal_name":null,"blocked_by":null,"error":null,"started":"1970-01-01T00:00:01.000Z","duration_ms":1500,"has_log":false},` +
+				`{"name":"setup","kind":"setup","advisory":false,"state":"restored","exit_code":null,"signal":null,"signal_name":null,"blocked_by":null,"error":null,"started":"1970-01-01T00:00:01.000Z","duration_ms":1500,"has_log":false,"reused":null},` +
 				`{"name":"unit","kind":"check","advisory":false,"state":"passed","exit_code":0,"signal":null,"signal_name":null,"blocked_by":null,"error":null,` + ran + `,` +
 				`{"name":"review","kind":"check","advisory":true,"state":"failed","exit_code":3,"signal":null,"signal_name":null,"blocked_by":null,"error":null,` + ran + `],` + strings.Replace(nothing, `"restored":null`, `"restored":true`, 1),
 		},
@@ -105,7 +105,7 @@ func TestObject(t *testing.T) {
 				`{"name":"versions command 1","kind":"versions","advisory":false,"state":"passed","exit_code":0,"signal":null,"signal_name":null,"blocked_by":null,"error":null,` + ran + `,` +
 				`{"name":"before command 2","kind":"before","advisory":false,"state":"timed_out","exit_code":null,"signal":null,"signal_name":null,"blocked_by":null,"error":null,` + ran + `,` +
 				`{"name":"e2e","kind":"check","advisory":false,"state":"failed","exit_code":null,"signal":9,"signal_name":"SIGKILL","blocked_by":null,"error":"something still runs.",` + ran + `,` +
-				`{"name":"lint","kind":"check","advisory":false,"state":"blocked","exit_code":null,"signal":null,"signal_name":null,"blocked_by":"before command 2","error":null,"started":null,"duration_ms":null,"has_log":false},` +
+				`{"name":"lint","kind":"check","advisory":false,"state":"blocked","exit_code":null,"signal":null,"signal_name":null,"blocked_by":"before command 2","error":null,"started":null,"duration_ms":null,"has_log":false,"reused":null},` +
 				`{"name":"after command 1","kind":"after","advisory":false,"state":"passed","exit_code":0,"signal":null,"signal_name":null,"blocked_by":null,"error":null,` + ran + `],` +
 				`"changes":[{"path":"x\n","path_base64":null,"change":"missing","when":"during_checks","text":"\"x\\n\" is missing"},{"path":"z","path_base64":null,"change":"other_content","when":"after_checks","text":"\"z\" has other content"}],"changes_omitted":0,` +
 				`"setup_cache":{"restored":false,"not_restored_reason":"none fits","saved":false,"not_saved_reason":"it is empty"},"warnings":[` +
@@ -120,7 +120,7 @@ func TestObject(t *testing.T) {
 				Checks: []engine.Result{{Command: runlog.Check("unit"), State: engine.Unverified}}, Changed: []cleancopy.Change{{Path: "x", Kind: cleancopy.OtherTarget}}, ChangedBefore: true, Started: at, Duration: 61500 * time.Millisecond,
 			}}},
 			`{"version":1,"womm_version":"` + currentVersion() + `","result":"failed","exit_code":1,` + noError + `"run_id":"r1",` + times + exact +
-				`"commands":[{"name":"unit","kind":"check","advisory":false,"state":"unverified","exit_code":null,"signal":null,"signal_name":null,"blocked_by":null,"error":null,"started":null,"duration_ms":null,"has_log":false}],` +
+				`"commands":[{"name":"unit","kind":"check","advisory":false,"state":"unverified","exit_code":null,"signal":null,"signal_name":null,"blocked_by":null,"error":null,"started":null,"duration_ms":null,"has_log":false,"reused":null}],` +
 				strings.NewReplacer(`"changes":[]`, `"changes":[{"path":"x","path_base64":null,"change":"other_target","when":"before_checks","text":"\"x\" leads somewhere else"}]`, `"warnings":[]`, `"warnings":["In the place of the clean copy there is now a file that womm did not make: `+file+later+`\nIf something moved the clean copy, womm does not remove it where it is now"]`).Replace(nothing),
 		},
 		"copy replaced": {
@@ -141,7 +141,7 @@ func TestObject(t *testing.T) {
 				Checks: []engine.Result{{Command: runlog.Check("unit"), State: engine.NotStarted}}, Err: errors.New("disk full"), Started: at, Duration: 61500 * time.Millisecond,
 			}}},
 			`{"version":1,"womm_version":"` + currentVersion() + `","result":"could_not_run","exit_code":4,"error":"disk full.","marked":false,"not_marked_reason":"no_mark","only":null,"run_id":"r1",` + times + exact +
-				`"commands":[{"name":"unit","kind":"check","advisory":false,"state":"not_started","exit_code":null,"signal":null,"signal_name":null,"blocked_by":null,"error":null,"started":null,"duration_ms":null,"has_log":false}],` + nothing,
+				`"commands":[{"name":"unit","kind":"check","advisory":false,"state":"not_started","exit_code":null,"signal":null,"signal_name":null,"blocked_by":null,"error":null,"started":null,"duration_ms":null,"has_log":false,"reused":null}],` + nothing,
 		},
 		"partial": {
 			finished{subject: onBase, only: []string{"unit"}, outcome: &run.Outcome{RunID: "r1", Record: &engine.Record{
@@ -149,7 +149,14 @@ func TestObject(t *testing.T) {
 			}}},
 			`{"version":1,"womm_version":"` + currentVersion() + `","result":"passed","exit_code":0,"error":null,"marked":false,"not_marked_reason":"only","only":["unit"],"run_id":"r1",` + times + exact +
 				`"commands":[{"name":"unit","kind":"check","advisory":false,"state":"passed","exit_code":0,"signal":null,"signal_name":null,"blocked_by":null,"error":null,` + ran + `,` +
-				`{"name":"e2e","kind":"check","advisory":false,"state":"not_selected","exit_code":null,"signal":null,"signal_name":null,"blocked_by":null,"error":null,"started":null,"duration_ms":null,"has_log":false}],` + nothing,
+				`{"name":"e2e","kind":"check","advisory":false,"state":"not_selected","exit_code":null,"signal":null,"signal_name":null,"blocked_by":null,"error":null,"started":null,"duration_ms":null,"has_log":false,"reused":null}],` + nothing,
+		},
+		"reused": {
+			finished{subject: onBase, outcome: &run.Outcome{RunID: "r1", Record: &engine.Record{
+				Checks: []engine.Result{reusedCheck("unit", at)}, Started: at, Duration: 61500 * time.Millisecond,
+			}}},
+			`"commands":[{"name":"unit","kind":"check","advisory":false,"state":"reused","exit_code":null,"signal":null,"signal_name":null,"blocked_by":null,"error":null,"started":null,"duration_ms":null,"has_log":false,` +
+				`"reused":{"started":"1970-01-01T00:00:01.500Z","duration_ms":7000,"commit":"` + baseHash + `"}}],`,
 		},
 		"working files": {
 			finished{subject: inProgress, wip: true, outcome: &run.Outcome{}},

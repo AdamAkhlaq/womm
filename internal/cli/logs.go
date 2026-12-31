@@ -86,7 +86,7 @@ func notFound(process *Process, interrupted bool, err error) int {
 }
 
 func showLogs(process *Process, run runlog.Run, last *runlog.Attempt, names []string, raw bool) int {
-	sayWhich(process.Stderr, run, last)
+	sayWhich(process.Stderr, run, last, len(names) == 0)
 
 	out := &output{to: process.Stdout}
 	err := showRun(out, run, names, process.Terminal && !raw)
@@ -105,8 +105,9 @@ func showLogs(process *Process, run runlog.Run, last *runlog.Attempt, names []st
 
 // sayWhich names the run whose logs follow, and says how it ended or that a later one has
 // no logs. It says nothing if there are no logs or they cannot be read, because an error
-// follows then.
-func sayWhich(stderr io.Writer, run runlog.Run, last *runlog.Attempt) {
+// follows then. If all of them follow, it also names the checks that have none because they
+// were reused.
+func sayWhich(stderr io.Writer, run runlog.Run, last *runlog.Attempt, all bool) {
 	commands, err := run.Commands()
 	if err != nil || len(commands) == 0 {
 		return
@@ -143,6 +144,10 @@ func sayWhich(stderr io.Writer, run runlog.Run, last *runlog.Attempt) {
 		report(stderr, "these logs are from run %s, which began at %s. It is still going or was killed, so they may not be all.\n", run.ID, clock(last.Began))
 	default:
 		report(stderr, "these logs are from run %s, which began at %s and ended with exit code %d.\n", run.ID, clock(last.Began), last.ExitCode)
+	}
+
+	if reused, err := run.Reused(); all && err == nil && len(reused) > 0 {
+		report(stderr, "it reused earlier results, which have no log here: %s.\n", listed(reused))
 	}
 }
 
@@ -263,7 +268,12 @@ func showRun(out *output, run runlog.Run, names []string, forTerminal bool) erro
 		return ifRemoved(err)
 	}
 
-	commands, err := choose(found, names)
+	reused, err := run.Reused()
+	if err != nil {
+		return ifRemoved(err)
+	}
+
+	commands, err := choose(found, reused, names)
 	if err != nil {
 		return err
 	}
@@ -296,7 +306,12 @@ func ifRemoved(err error) error {
 // choose returns the commands to show. A name is that of a check, or what womm
 // calls a command elsewhere, such as "setup" and "before command 1", where the
 // number can be left out to get them all.
-func choose(found []runlog.Command, names []string) ([]runlog.Command, error) {
+func choose(found, reused []runlog.Command, names []string) ([]runlog.Command, error) {
+	missing := slices.DeleteFunc(slices.Clone(reused), func(command runlog.Command) bool { return len(names) > 0 && !isNamed(command, names[0]) })
+	if len(found) == 0 && len(missing) > 0 {
+		return nil, reusedError(missing)
+	}
+
 	if len(found) == 0 {
 		return nil, errNothingLogged
 	}
@@ -309,6 +324,10 @@ func choose(found []runlog.Command, names []string) ([]runlog.Command, error) {
 		return !isNamed(command, names[0]) && !strings.HasPrefix(command.String(), names[0]+" command ")
 	})
 
+	if len(chosen) == 0 && len(missing) > 0 {
+		return nil, reusedError(missing)
+	}
+
 	if len(chosen) == 0 {
 		return nil, unknownName(found, names[0])
 	}
@@ -320,16 +339,25 @@ func isNamed(command runlog.Command, name string) bool {
 	return command == runlog.Check(name) || command.String() == name
 }
 
+func reusedError(checks []runlog.Command) error {
+	return fmt.Errorf("the last run reused an earlier result, so it has no log of %s. To run every check again and get its log, run womm with `--fresh`", listed(checks))
+}
+
 func unknownName(found []runlog.Command, name string) error {
 	if chars := []rune(name); len(chars) > longestName {
 		name = string(chars[:longestName]) + "..."
 	}
 
+	return fmt.Errorf("the run has no log called %q. No command of that name started, `--only` left it out, or the logs of the run are being removed. Ask for one that has a log: %s", name, listed(found))
+}
+
+// listed names the first of the commands.
+func listed(commands []runlog.Command) string {
 	var list strings.Builder
 
-	for i, command := range found {
+	for i, command := range commands {
 		if i == mostNames {
-			_, _ = fmt.Fprintf(&list, " and %d more", len(found)-i)
+			_, _ = fmt.Fprintf(&list, " and %d more", len(commands)-i)
 
 			break
 		}
@@ -341,7 +369,7 @@ func unknownName(found []runlog.Command, name string) error {
 		list.WriteString(command.String())
 	}
 
-	return fmt.Errorf("the run has no log called %q. No command of that name started, `--only` left it out, its result was reused, or the logs of the run are being removed. Ask for one that has a log: %s", name, list.String())
+	return list.String()
 }
 
 func showLog(out *output, run runlog.Run, command runlog.Command, heading, forTerminal bool) error {

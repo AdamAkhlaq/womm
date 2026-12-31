@@ -327,11 +327,11 @@ func (r *run) short(text string) command.Command {
 }
 
 func (r *run) passed(result *Result) bool {
-	if !result.State.good() && result.State != Interrupted {
+	if !result.good() && result.State != Interrupted {
 		r.cause = result.Command
 	}
 
-	return result.State.good()
+	return result.good()
 }
 
 // finisher ends the work on a command that has ended, and can change its result.
