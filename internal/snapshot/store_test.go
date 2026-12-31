@@ -31,7 +31,7 @@ func TestNothingIsWrittenToProject(t *testing.T) {
 				store := run.opened(t)
 				assertExact(t, store, repo, commit)
 
-				if _, err := store.ReadFileUpTo(t.Context(), commit, "womm.yml", 100); err != nil {
+				if _, err := store.ReadFile(t.Context(), commit, "womm.yml"); err != nil {
 					t.Errorf("%s: %v", name, err)
 				}
 

@@ -247,14 +247,14 @@ func (s *Store) Tree(ctx context.Context, commit string) ([]git.TreeEntry, error
 	return s.repository.Tree(ctx, commit)
 }
 
-// ReadFileUpTo returns one file of a commit, as git.Repository.ReadFileUpTo does. It
+// ReadFile returns one file of a commit, as git.Repository.ReadFile does. It
 // returns ErrNotFullHash when the commit is not named by its full hash.
-func (s *Store) ReadFileUpTo(ctx context.Context, commit, name string, limit int) ([]byte, error) {
+func (s *Store) ReadFile(ctx context.Context, commit, name string) ([]byte, error) {
 	if err := s.checkHash(commit); err != nil {
 		return nil, err
 	}
 
-	return s.repository.ReadFileUpTo(ctx, commit, name, limit)
+	return s.repository.ReadFile(ctx, commit, name)
 }
 
 // checkHash refuses the start of a longer hash too: 40 digits are a full hash

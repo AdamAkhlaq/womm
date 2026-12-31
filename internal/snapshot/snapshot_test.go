@@ -29,7 +29,7 @@ func TestExact(t *testing.T) {
 			assertExact(t, store, repo, first)
 
 			for commit, want := range map[string]string{first: "version: 1\n", head: "version: 2\n"} {
-				if got, err := store.ReadFileUpTo(t.Context(), commit, "womm.yml", 100); err != nil || string(got) != want {
+				if got, err := store.ReadFile(t.Context(), commit, "womm.yml"); err != nil || string(got) != want {
 					t.Errorf("womm.yml = %q, %v, want %q", got, err, want)
 				}
 			}
@@ -133,7 +133,7 @@ func TestAbbreviatedSHA256IsRefused(t *testing.T) {
 
 	_, exactErr := store.Exact(t.Context(), short)
 	_, treeErr := store.Tree(t.Context(), short)
-	_, readErr := store.ReadFileUpTo(t.Context(), short, "womm.yml", 100)
+	_, readErr := store.ReadFile(t.Context(), short, "womm.yml")
 
 	for name, err := range map[string]error{"Exact": exactErr, "Tree": treeErr, "ReadFile": readErr} {
 		if !errors.Is(err, ErrNotFullHash) {

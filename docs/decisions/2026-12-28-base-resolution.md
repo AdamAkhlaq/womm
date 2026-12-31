@@ -44,5 +44,5 @@ These choices add to sections 5, 6 and 7 of the [build plan](../plan.md). None o
 - **HEAD is asked for once,** through `Repository.Head`, and everything else in the decision follows from its answer. The note on [git plumbing](2026-12-24-git-plumbing.md) says what one reading of HEAD covers. Whatever follows must use the commit in the decision and not the name `HEAD`, which may have moved.
 - **Quote a base when printing it,** `Decision.Base` included. Git accepts invisible characters, ones that change the direction of text, and bytes that are not UTF-8 in a branch name. The errors of this package already do.
 - **Exit codes:** `NameError`, `FileError`, `RecordError` and `ErrNoBase` are exit code 2. A `FileError` can hold a `*config.ParseError`, whose `RequiresUnchecked` must be reported as for any other.
-- **`internal/run` reads `womm.yml` with the same limit,** through `ReadFileUpTo` of `internal/snapshot` (31 December 2026).
+- **`internal/run` asks for the size of `womm.yml` itself.** That question can go once `internal/snapshot` passes `ReadFileUpTo` on.
 - **On a command line,** write the base as a full reference, `refs/heads/<name>`. A recorded default branch may have an odd name such as `refs/x`.

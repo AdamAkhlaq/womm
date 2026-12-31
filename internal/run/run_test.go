@@ -526,7 +526,7 @@ func stopped(t *testing.T) {
 	p.assertUnchanged(t, func() {
 		for _, step := range []string{
 			" version ", " --is-bare-repository ", " worktree list ", " --show-object-format ", " init ", " fetch ",
-			" merge-tree ", " commit-tree ", " cat-file -s ", " cat-file blob ", " --quiet --no-walk ",
+			" merge-tree ", " commit-tree ", " --batch-check=%(objectsize) ", " cat-file blob ", " --quiet --no-walk ",
 		} {
 			p.stopAt(t, started, step, true)
 		}
