@@ -69,7 +69,7 @@ func TestTokenFromGh(t *testing.T) {
 		{"a token", printed, ""},
 		{"no line end", "printf %s " + madeUp, ""},
 		{"complaints beside it", "echo noise >&2\n" + printed, ""},
-		{"something left behind", "(read -r never) <\"$0.fifo\" &\n" + printed, ""},
+		{"something left behind", "exec 4<\"$0.fifo\"\n(read -r never <&4) &\n" + printed, ""},
 		{"not logged in", "echo " + madeUp + " >&2; exit 1", `(exit status 1), so it is probably not logged in. Run "gh auth login" or set WOMM_GITHUB_TOKEN`},
 		{"fails after a token", printed + "exit 4", "(exit status 4)"},
 		{"killed", printed + "kill -9 $$", "(signal: killed)"},
