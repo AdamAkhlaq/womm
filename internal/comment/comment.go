@@ -22,7 +22,10 @@ type Report struct {
 	// Base is what the commit was merged with, or nil if its own files were tested.
 	Base *Base
 	// Passed is whether the run passed. The rows have to say the same.
-	Passed  bool
+	Passed bool
+	// Changed is set if files changed in the clean copy. Without it, an Unverified command
+	// means that womm could not compare them.
+	Changed bool
 	Mark    Mark
 	Started time.Time
 	Took    time.Duration
@@ -60,7 +63,7 @@ const (
 	NotOnGitHub  MarkState = "not on GitHub"
 	Refused      MarkState = "refused"
 	Unreachable  MarkState = "unreachable"
-	// PassGone means that a pass was not there any more when it was read again.
+	// PassGone means that a pass did not count any more when it was read again.
 	PassGone MarkState = "pass gone"
 	// Unknown means that GitHub's answer was lost.
 	Unknown MarkState = "unknown"
@@ -77,8 +80,8 @@ type Row struct {
 	ExitCode, Signal int
 	// BlockedBy is the name of what did not pass before it.
 	BlockedBy string
-	// Took is how long it ran, and for a reused result how long it did then. An
-	// Unverified command without it was not started.
+	// Took is how long it ran, and for a reused result how long it did then, or zero if
+	// that is not known. An Unverified command without it was not started.
 	Took   time.Duration
 	Reused bool
 	// Ran is when a reused result really ran.
@@ -90,7 +93,18 @@ type Row struct {
 	Earlier bool
 	// NoOutput says that there is no log any more, as for a reused result.
 	NoOutput bool
+	// Gap says why Output is missing although there is a log, or is empty.
+	Gap Gap
 }
+
+// Gap is why the output of a command is not in the report.
+type Gap string
+
+// The comment says these after "because".
+const (
+	Unreadable Gap = "womm could not read its log"
+	TooMuch    Gap = "this run has more output than womm reads for one comment"
+)
 
 // Kind is what a command is for.
 type Kind string
@@ -109,10 +123,12 @@ type State string
 
 // Only Passed and NotNeeded let a run pass.
 const (
-	Passed     State = "passed"
-	NotNeeded  State = "not needed"
-	Failed     State = "failed"
-	TimedOut   State = "timed out"
+	Passed    State = "passed"
+	NotNeeded State = "not needed"
+	Failed    State = "failed"
+	TimedOut  State = "timed out"
+	// NoStart is a check that failed because it could not be started.
+	NoStart    State = "failed, because it could not be started"
 	Blocked    State = "blocked"
 	NotStarted State = "not started"
 	// Unverified means that files changed, or could not be compared.
@@ -275,13 +291,21 @@ func (r *Row) check() error {
 		if r.ExitCode != 0 || r.Signal != 0 {
 			return fmt.Errorf("a command is given as %s, but it ended with exit code %d or signal %d", r.State, r.ExitCode, r.Signal)
 		}
-	case Failed, TimedOut, Blocked, NotStarted, Unverified:
+	case Failed, TimedOut, NoStart, Blocked, NotStarted, Unverified:
 	default:
 		return fmt.Errorf("the state %q of a command is not known", r.State)
 	}
 
 	if r.NoOutput && len(r.Output) > 0 {
 		return errors.New("a command is given with output and as without a log")
+	}
+
+	if r.Gap != "" && r.Gap != Unreadable && r.Gap != TooMuch {
+		return fmt.Errorf("the reason %q for a missing output is not known", r.Gap)
+	}
+
+	if r.Gap != "" && (r.NoOutput || len(r.Output) > 0) {
+		return errors.New("a command is given with output or without a log, and with another reason why its output is missing")
 	}
 
 	if r.State == NotNeeded && r.Kind != Setup {
@@ -312,7 +336,7 @@ func (r *Row) good() bool {
 // started reports whether it ran, now or when a reused result did.
 func (r *Row) started() bool {
 	switch r.State {
-	case NotNeeded, Blocked, NotStarted:
+	case NotNeeded, NoStart, Blocked, NotStarted:
 		return false
 	case Unverified:
 		return r.Took > 0
@@ -322,18 +346,19 @@ func (r *Row) started() bool {
 }
 
 func (r *Report) headline() string {
-	total, reused, failed, waiting := 0, 0, 0, 0
+	total, reused, failed, waiting, unverified := 0, 0, 0, 0, false
 
 	for i := range r.Rows {
 		row := &r.Rows[i]
+		unverified = unverified || row.blocking() && row.State == Unverified
 
 		switch {
 		case !row.counts():
 			continue
+		case row.State == Failed, row.State == TimedOut, row.State == NoStart:
+			failed++
 		case !row.started():
 			waiting++
-		case !row.good():
-			failed++
 		case row.Reused:
 			reused++
 		}
@@ -341,11 +366,15 @@ func (r *Report) headline() string {
 		total++
 	}
 
-	line := count(total, "check") + " passed"
+	line, took := count(total, "check")+" passed", " in "
 
 	switch {
 	case !r.Passed && failed > 0:
 		line = fmt.Sprintf("%d of %s failed", failed, count(total, "check"))
+	case !r.Passed && unverified && r.Changed:
+		line, took = "failed, because files changed in the clean copy", ", after "
+	case !r.Passed && unverified:
+		line, took = "failed, because files in the clean copy could not be compared", ", after "
 	case !r.Passed && waiting == 0:
 		line = "failed"
 	case !r.Passed:
@@ -354,7 +383,7 @@ func (r *Report) headline() string {
 		line += fmt.Sprintf(" (%d reused)", reused)
 	}
 
-	line += " in " + duration(r.Took)
+	line += took + duration(r.Took)
 	if r.Base != nil {
 		line += ", for the merge result"
 	}
@@ -384,11 +413,11 @@ func (r *Report) mark(cleaner *clean.Cleaner) string {
 	case NotOnGitHub:
 		line = "Not marked: GitHub did not know " + commit + " yet. Push it and run womm again."
 	case Refused:
-		line = "Not marked: GitHub refused the mark for " + commit + "." + earlier
+		line = "Not marked: " + commit + " could not be marked." + earlier
 	case Unreachable:
 		line = "Not marked: GitHub could not be reached to mark " + commit + "." + earlier
 	case PassGone:
-		line = "Not marked: a saved pass for " + commit + " was not there any more." + earlier
+		line = "Not marked: a saved pass for " + commit + " does not count any more." + earlier
 	case Unknown:
 		line = "It is not known whether " + commit + " was marked, because GitHub's answer was lost." + earlier
 	}
@@ -457,7 +486,7 @@ func (r *Row) result() string {
 		what = "not started, because " + span(r.BlockedBy, longestName) + " did not pass"
 	case Unverified:
 		what = "does not count, because files changed or could not be compared"
-	case Passed, Failed, TimedOut, NotStarted:
+	case Passed, Failed, TimedOut, NoStart, NotStarted:
 	}
 
 	advisory := r.Kind == Check && r.Advisory
@@ -482,7 +511,7 @@ func (r *Row) result() string {
 }
 
 func (r *Row) took() string {
-	if !r.started() {
+	if !r.started() || r.Reused && r.Took == 0 {
 		return "-"
 	}
 
