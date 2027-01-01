@@ -43,7 +43,8 @@ const (
 	CommentUnknown CommentState = "unknown"
 	// CommentFailed means that GitHub does not have it.
 	CommentFailed CommentState = "failed"
-	// NotTried means that womm sent nothing to this pull request.
+	// NotTried means that GitHub does not have it, because womm was stopped or out of time. It
+	// had sent nothing by then, or only what GitHub refused and womm was to try again.
 	NotTried CommentState = "not tried"
 )
 
@@ -300,6 +301,15 @@ func (c *commenting) each(ctx context.Context, repository github.KnownRepository
 
 		err := c.hub.Comment(ctx, repository, one.Number, text)
 		state := stateOf(ctx, err)
+
+		// The client takes a time that is over for a stop.
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) && errors.Is(err, context.DeadlineExceeded) {
+			err = late(ctx, err)
+
+			if state == CommentUnknown {
+				err = fmt.Errorf("%w. %w", err, github.ErrMaybeDone)
+			}
+		}
 
 		c.turn <- struct{}{}
 

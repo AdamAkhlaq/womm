@@ -438,6 +438,57 @@ func TestStopWithTheText(t *testing.T) {
 	})
 }
 
+// The client says that womm was stopped, also if only the time was over.
+func TestCommentIsLate(t *testing.T) {
+	t.Parallel()
+
+	const late = "GitHub did not answer in time, so womm gave up. Run womm again"
+
+	refused := &github.APIError{Reason: github.BadAnswer, Status: 502}
+	broken := func(ctx context.Context) error {
+		return fmt.Errorf("could not look: womm was stopped while it asked GitHub: %w", context.Cause(ctx))
+	}
+
+	for name, test := range map[string]struct {
+		answer      func(ctx context.Context) error
+		state, text string
+		unknown     bool
+	}{
+		"an answer was lost": {func(ctx context.Context) error { return fmt.Errorf("%w. %w", broken(ctx), github.ErrMaybeDone) }, "42 unknown", late + ". " + github.ErrMaybeDone.Error(), true},
+		"refused, and late":  {func(ctx context.Context) error { return fmt.Errorf("%w. %w", refused, broken(ctx)) }, "42 failed", late + ". The last answer was: " + refused.Error(), false},
+		"refused at the end": {func(context.Context) error { return refused }, "42 failed", refused.Error(), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				result := commented(t.Context(), nil, &talk{
+					pulls:   func(context.Context) ([]int64, bool, error) { return []int64{42}, true, nil },
+					comment: func(ctx context.Context, _ int64) error { <-ctx.Done(); return test.answer(ctx) },
+				}, marked())
+				assertComments(t, result, test.state, "")
+
+				if err := result.PullRequests[0].Err; err == nil || err.Error() != test.text || errors.Is(err, github.ErrMaybeDone) != test.unknown || result.Stopped != nil {
+					t.Errorf("the error is %v and the stop %v, want %q", err, result.Stopped, test.text)
+				}
+			})
+		})
+	}
+
+	t.Log("a stop")
+
+	ctx, cancel := context.WithCancelCause(t.Context())
+	result := commented(ctx, nil, &talk{comment: func(ctx context.Context, _ int64) error {
+		cancel(errTest)
+
+		return fmt.Errorf("%w. %w", broken(ctx), github.ErrMaybeDone)
+	}}, marked())
+
+	if err := result.PullRequests[0].Err; !errors.Is(err, errTest) || !errors.Is(err, github.ErrMaybeDone) {
+		t.Errorf("the error is %v, want the one of the client", err)
+	}
+}
+
 // A request that writes is finished after the first signal, and no other begins.
 func TestCommentIsFinished(t *testing.T) {
 	t.Parallel()

@@ -56,6 +56,10 @@ var allowed = []use{
 	{"write", "Client.postStatus"},
 	{"MethodPost", "Client.postStatus"},
 	{"write", "Client.createComment"},
+	// Nothing else here may ask for a comment, for the same reason as with Pass.
+	{"Comment", "Client.Comment"},
+	{"comment", "Client.Comment"},
+	{"comment", "Client.comment"},
 	// It takes a look for success, which must stay impossible for a status.
 	{"errFound", "var"},
 	{"errFound", "Client.createComment"},
@@ -81,7 +85,7 @@ var allowed = []use{
 
 // callers holds every use of the names Pass and Reveal outside of this package, of Comment
 // but for the setting of that name, of Post in internal/marking and where that is imported,
-// and of post in internal/marking, which takes a made-up run too.
+// and there of post, which takes a made-up run too, and of the steps of its Comment.
 var callers = map[use]int{
 	{"Post", "internal/marking: Post"}:         1,
 	{"Pass", "internal/marking: type"}:         1,
@@ -94,13 +98,22 @@ var callers = map[use]int{
 	{"Comment", "internal/marking: Comment"}:         1,
 	{"Comment", "internal/marking: type"}:            1,
 	{"Comment", "internal/marking: commenting.each"}: 1,
+
+	{"wait", "internal/marking: Comment"}:            1,
+	{"wait", "internal/marking: commenting.wait"}:    1,
+	{"comment", "internal/marking: commenting.wait"}: 1,
+	// Its own name, and below the package with the text that one is missing.
+	{"comment", "internal/marking: commenting.comment"}: 1,
+	{"comment", "internal/marking: commenting.text"}:    1,
+	{"each", "internal/marking: commenting.comment"}:    1,
+	{"each", "internal/marking: commenting.each"}:       1,
 }
 
 var (
 	watched = []string{
 		"StateSuccess", "StateFailure", "StatePending", "StateError", "postStatus", "write", "try", "errFound",
 		"MethodPost", "MethodPut", "MethodPatch", "MethodDelete",
-		"Do", "RoundTrip", "Post", "PostForm", "Pass", "Reveal",
+		"Do", "RoundTrip", "Post", "PostForm", "Pass", "Reveal", "Comment", "comment",
 	}
 
 	// harmless is what the package uses of net/http that sends nothing.
@@ -253,7 +266,9 @@ func notePass(file *ast.File, declaration ast.Decl, folder string, found map[use
 	}
 
 	if folder == "internal/marking" {
-		noteName("post", declaration, folder, found)
+		for _, name := range []string{"post", "wait", "comment", "each"} {
+			noteName(name, declaration, folder, found)
+		}
 	}
 
 	if folder == "internal/marking" || slices.ContainsFunc(file.Imports, func(one *ast.ImportSpec) bool {
