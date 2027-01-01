@@ -312,6 +312,10 @@ func TestSteps(t *testing.T) {
 
 			// After a failure womm looks for an older tick, once it knows the repository.
 			known := strings.Contains(failed, "say") && !test.twice
+			if account := result.Account; (account == "octo-cat") != (failed != "account") || account != "" && account != "octo-cat" || (result.Repository.ID != 0) != known {
+				t.Errorf("posted by %q to %v", account, result.Repository)
+			}
+
 			if known {
 				failed += ", status"
 			}
