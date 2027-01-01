@@ -38,7 +38,7 @@ The comparison at the end of the run would be the other choice. It is not made a
 
 At its end a run removes the passes of the project that are [too old](2026-12-30-pass-expiry.md#expired-passes) for every check. `Subject.RemoveExpired` does it, and `internal/cli` calls it.
 
-- **When:** after the result is known and before `Subject.Release`, so while the run still holds its own passes and the lock on the folder. Only then is anything printed, since a reader that takes nothing would otherwise keep the lock from the next run. Since 1 January 2027 a run that marks its commit does so before this.
+- **When:** after the result is known and before `Subject.Release`, so while the run still holds its own passes and the lock on the folder. womm waits for nothing that is printed until the lock is given up, since a reader that takes nothing would otherwise keep it from the next run. The header, the [results](2026-12-31-results-before-the-end.md) and the line that says where womm posts can be out before that, and the verdict comes after it. Since 1 January 2027 a run that marks its commit does so before this.
 - **The limit is the longest `max_age` that stands anywhere in `womm.yml`,** at the top or at a check, also at one that `--only` left out. So a run with `--only` takes no pass away that the next whole run could use. A value at the top counts even if every check has its own.
 - **With `max_age: 0` everywhere,** the passes of this run stay until the next one, because this run is using them.
 - **Every run does it that came to its checks,** whatever became of them. After a stop it does nothing, and a stop in the middle ends it. The exit code is then 130, as for any stop before womm has let go of the folder.
@@ -51,7 +51,7 @@ At its end a run removes the passes of the project that are [too old](2026-12-30
 - **A run that could not make a fingerprint** ends with an error that names the first such check and says why there is none.
 - **A pass that could not be saved** is a warning that names the check. The result of the run stands.
 - **An old pass that could not be deleted when its check had not passed** is an error, because another run may have saved one meanwhile. The exit code is 1 if something failed anyway, 130 after a stop and otherwise 4.
-- **A pass that another run took away** is not mentioned. The result of this run stands, and the check runs again the next time.
+- **A pass that another run took away** is not mentioned if the run does not mark its commit. The result of this run stands, and the check runs again the next time. A run that is to mark has [no mark](2026-12-31-marking-a-commit.md#errors) then, says why and ends with exit code 3.
 
 ## What it costs
 

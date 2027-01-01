@@ -49,10 +49,10 @@ The room for output goes first to the blocking checks that failed, then to setup
 
 ## For the pull request that calls it
 
-- `Output` is the raw end of the log, from the start of a line on and with at most 1,048,576 characters. It must not be cleaned before: what is cleaned twice can lose more, and what was cut before it was cleaned can show half a secret. The cleaned text is saved nowhere, and only the end that may be shown stays in memory.
+- `Output` is the raw end of the log, from the start of a line on and with at most 1,048,576 characters. It must not be cleaned before: what is cleaned twice can lose more, and what was cut before it was cleaned can show half a secret. `Text` saves the cleaned text nowhere, and only the end that may be shown stays in memory.
 - If the last line of the log is longer than that, there is no `Output` that starts with a line. Then `Output` is empty and `Earlier` is set, and the comment says that the last line is too long to be read. It is no error, because an error would mean no comment at all.
 - Each output is cleaned as a whole, which takes up to about a second for an ordinary log of that length. So a run with many failed checks and long logs takes that much longer to post. What bounds it is that at most 100 rows are shown, that each output has its limit of steps, as the note on cleaning output says, and that everything in one comment together may take 1,000 million steps. Without the last, 100 logs that are made to be slow could take over an hour. With it, four kinds of them took between 18 and 81 seconds.
 - 1,000 million steps are enough for about 27 to 90 ordinary logs of full length with 100 secrets, and for many more with fewer secrets. The checks that failed are cleaned first. What comes after the limit is left out, and the comment says that it cannot be searched for secrets.
-- A reused check is given as passed and reused. A reused advisory check can be given as failed too. There is no output of it any more, unless womm still has its log.
+- A reused check is given as passed and reused. A reused advisory check can be given as failed too. Its log can be gone by then. Since 1 January 2027 its record has the [cleaned end of its output](2027-01-01-output-of-advisory-checks.md).
 - A check that was not selected is no row.
 - If `Text` returns an error, the caller has to show it: an older comment may still say that the run passed.
