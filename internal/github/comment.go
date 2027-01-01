@@ -120,14 +120,14 @@ func (c *Client) comment(ctx context.Context, repository KnownRepository, number
 		}
 	}
 
-	found, err = c.createComment(ctx, repository, number, own, gone, body, end)
+	found, lost, err := c.createComment(ctx, repository, number, own, gone, body, end)
 	if err != nil || found == nil {
 		return err
 	}
 
-	// Its own can still arrive beside that one.
+	// After a lost answer, its own can still arrive beside that one.
 	err = c.updateComment(ctx, repository, found.ID, own, body, end)
-	if err == nil || errors.Is(err, ErrMaybeDone) {
+	if err == nil || !lost || errors.Is(err, ErrMaybeDone) {
 		return err
 	}
 
@@ -180,8 +180,9 @@ func (c *Client) findComment(ctx context.Context, repository KnownRepository, nu
 var errFound = errors.New("womm has a comment there by now")
 
 // createComment adds a comment. If womm looks before another try and there is a comment of womm
-// with another text by then, it returns that one, and has added none that it knows of.
-func (c *Client) createComment(ctx context.Context, repository KnownRepository, number, own, gone int64, body string, end time.Time) (other *postedComment, err error) {
+// with another text by then, it returns that one, and has added none that it knows of. lost
+// says whether an answer was lost before.
+func (c *Client) createComment(ctx context.Context, repository KnownRepository, number, own, gone int64, body string, end time.Time) (other *postedComment, lost bool, err error) {
 	err = c.write(ctx, &write{
 		method: http.MethodPost, path: fmt.Sprintf("/repos/%s/issues/%d/comments", repository, number), status: http.StatusCreated, end: end, onceMore: true,
 		content: map[string]string{"body": body},
@@ -201,10 +202,10 @@ func (c *Client) createComment(ctx context.Context, repository KnownRepository, 
 		},
 	})
 	if errors.Is(err, errFound) {
-		return other, nil
+		return other, errors.Is(err, ErrMaybeDone), nil
 	}
 
-	return nil, err
+	return nil, false, err
 }
 
 // updateComment gives a comment another text. To do that twice does no harm, so it does
