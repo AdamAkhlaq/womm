@@ -158,7 +158,7 @@ func TestPullRequestsOfAnUnknownRepository(t *testing.T) {
 	t.Parallel()
 
 	for name, repository := range map[string]KnownRepository{
-		"nothing": {}, "no id": {Repository: testRepository.Repository}, "an id below zero": {testRepository.Repository, -7},
+		"nothing": {}, "no id": {Repository: testRepository.Repository}, "an id below zero": {Repository: testRepository.Repository, ID: -7},
 	} {
 		server := githubtest.New(t)
 		server.AddRepository(7, "octo/app")
