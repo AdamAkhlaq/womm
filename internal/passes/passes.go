@@ -31,8 +31,9 @@ const (
 	// noMark is the mark of an attempt that has ended. No file ever has this name.
 	noMark = "ended"
 
-	// maxRecord bounds the memory that a damaged file takes.
-	maxRecord = 64 << 10
+	// maxRecord bounds the memory that a damaged file takes. An output of full length takes
+	// 360 KB at most, if JSON has six characters for each of its own.
+	maxRecord = 1 << 20
 
 	fault = "This is a fault in womm, so please report it at https://github.com/AdamAkhlaq/womm/issues"
 )

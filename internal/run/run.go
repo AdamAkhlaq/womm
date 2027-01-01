@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/AdamAkhlaq/womm/internal/base"
+	"github.com/AdamAkhlaq/womm/internal/clean"
 	"github.com/AdamAkhlaq/womm/internal/config"
 	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/github"
@@ -99,6 +100,10 @@ type Subject struct {
 	settled bool
 	// hidden is set while there is something to post about the last Test.
 	hidden hidden
+	// output is for the commands in the clean copy of hidden, while they run.
+	output outputs
+	// newCleaner is clean.New, and replaced in tests.
+	newCleaner func(private clean.Private) (cleaner *clean.Cleaner, unreadable []string)
 
 	// These are those of the Options.
 	only     []string
@@ -126,6 +131,7 @@ type fetcher func(store *snapshot.Store, ctx context.Context, name string) (snap
 func chooseFetching(ctx context.Context, options *Options, fetch fetcher) (*Subject, error) {
 	subject := &Subject{
 		only: options.Only, version: options.Version, environ: options.Environ, cacheDir: options.CacheDir, marks: options.Marks, stopNow: options.StopNow,
+		newCleaner: clean.New,
 	}
 
 	// Asked last of all, because some steps do not run git, and because a step can

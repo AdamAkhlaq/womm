@@ -9,6 +9,7 @@ import (
 
 	"github.com/AdamAkhlaq/womm/internal/clean"
 	"github.com/AdamAkhlaq/womm/internal/copyfiles"
+	"github.com/AdamAkhlaq/womm/internal/runlog"
 )
 
 func TestSecretsAreNotPrinted(t *testing.T) {
@@ -23,6 +24,8 @@ func TestSecretsAreNotPrinted(t *testing.T) {
 		t.Fatal("the content is not kept")
 	}
 
+	kept := (&Subject{hidden: private, newCleaner: clean.New}).keepOutputs(t.Context(), runlog.Run{})
+
 	forms := []string{value}
 	for _, format := range []string{"%v", "%x", "%X", "%q"} {
 		forms = append(forms, strings.Trim(fmt.Sprintf(format, []byte(value)), "[]"))
@@ -33,8 +36,8 @@ func TestSecretsAreNotPrinted(t *testing.T) {
 	for name, holder := range map[string]any{
 		"files": files, "private": private,
 		"prepared": prepared{secrets: files}, "pointer to prepared": &prepared{secrets: files},
-		"Subject": Subject{hidden: private}, "pointer to Subject": &Subject{hidden: private},
-		"list": []any{files, private}, "exported": struct{ A, B any }{files, private},
+		"Subject": Subject{hidden: private, output: kept}, "pointer to Subject": &Subject{hidden: private, output: kept},
+		"list": []any{files, private, kept}, "exported": struct{ A, B, C any }{files, private, kept},
 	} {
 		var shown []string
 

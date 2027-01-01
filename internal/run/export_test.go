@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/AdamAkhlaq/womm/internal/clean"
 	"github.com/AdamAkhlaq/womm/internal/config"
 	"github.com/AdamAkhlaq/womm/internal/copyfiles"
 	"github.com/AdamAkhlaq/womm/internal/engine"
@@ -43,6 +44,14 @@ func Prepared(ctx context.Context, s *Subject, files fingerprint.Files) (fingerp
 	}
 
 	return files, sums, err
+}
+
+// KeepsCleaner reports whether a cleaner for what is saved may still be in memory.
+func KeepsCleaner(s *Subject) bool { return s.output != nil }
+
+// MakeCleanersWith takes the place of clean.New for what is saved.
+func MakeCleanersWith(s *Subject, newCleaner func(clean.Private) (*clean.Cleaner, []string)) {
+	s.newCleaner = newCleaner
 }
 
 // Untouched prepares a clean copy. It returns its path and what the engine asks after the

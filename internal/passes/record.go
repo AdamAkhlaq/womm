@@ -15,7 +15,7 @@ import (
 
 // formatVersion is raised with every change to what a record holds or means. A record of
 // another version is not used.
-const formatVersion = 1
+const formatVersion = 2
 
 var (
 	errDamaged = errors.New("it is damaged")
@@ -24,7 +24,8 @@ var (
 )
 
 // Record is the result of one run of a check. It has hashes and never the value of a
-// variable or the content of a file.
+// variable or the content of a file, but for what an advisory check prints of them that
+// womm cannot know for a secret.
 type Record struct {
 	// Name is the name that the check had in the config. It is for people. A check with
 	// another name and the same fingerprint may use the record.
@@ -46,12 +47,16 @@ type Record struct {
 	Took    time.Duration
 	// Womm is the version of womm that ran it.
 	Womm string
+	// Output is nil for a check that was not advisory when it ran.
+	Output *Output
 }
 
 // stored is a record as it lies on the disk.
 type stored struct {
 	Version int
 	Record
+	// Output goes before that of the Record, which JSON has no text of.
+	Output *storedOutput
 }
 
 // encode makes sure that a reader accepts the text.
@@ -59,7 +64,7 @@ func (r *Record) encode(of fingerprint.Fingerprint) ([]byte, error) {
 	record := *r
 	record.Started = record.Started.UTC()
 
-	text, err := json.Marshal(stored{Version: formatVersion, Record: record})
+	text, err := json.Marshal(stored{Version: formatVersion, Record: record, Output: r.Output.stored()})
 	text = seal(text)
 
 	if err == nil && len(text) > maxRecord {
@@ -105,6 +110,9 @@ func decode(text []byte, of fingerprint.Fingerprint) (*Record, error) {
 	}
 
 	r := &read.Record
+	if r.Output, err = read.Output.output(); err != nil {
+		return nil, err
+	}
 
 	switch {
 	case r.Check.Fingerprint != of:

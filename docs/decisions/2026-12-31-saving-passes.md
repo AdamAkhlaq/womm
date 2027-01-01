@@ -22,7 +22,7 @@ The comparison at the end of the run would be the other choice. It is not made a
 
 - **Side by side:** if a check changes a tracked file, it gets no pass, and neither does any check whose own comparison comes after the change. One whose comparison was clean keeps its pass.
 - **If only `after` changes a tracked file,** or fails, the passes stay. By the plan it changes "neither the passes, the tick nor the exit code".
-- **An advisory check** that exits with 0 has a pass like any other. One that fails is not recorded. The plan wants its result kept together with its cleaned output, and neither the output nor anything that would read it exists yet.
+- **An advisory check** that exits with 0 has a pass like any other. Its record has its [cleaned output](2027-01-01-output-of-advisory-checks.md) too. One that fails is not recorded, because nothing would read that yet.
 - **Every other end deletes the pass once more,** as the pass store asks: a failure, a timeout, a check that was blocked or never reached, a stop, a panic. For checks that never started it happens before `after`, which can take minutes. A killed womm does none of that. Its checks have no pass, because it deleted them at the start.
 
 **No kind of run is kept from saving.** `--no-mark`, `--keep` and `--only` make no difference to what a check depends on, and `--only` touches only the checks that it runs.
