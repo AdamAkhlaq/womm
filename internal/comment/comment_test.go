@@ -196,8 +196,11 @@ func TestHeadline(t *testing.T) {
 	}{
 		{[]Row{check(Passed)}, "1 check passed in 9m 32s"},
 		{[]Row{check(Failed), check(TimedOut), check(Unverified)}, "2 of 3 checks failed in 9m 32s"},
+		{[]Row{check(Failed), check(Blocked)}, "1 of 2 checks failed in 9m 32s"},
 		{[]Row{{Name: "setup", Kind: Setup, State: Failed}, check(Blocked), check(Passed)}, "failed, 1 of 2 checks not started in 9m 32s"},
-		{[]Row{{Name: "setup", Kind: Setup, State: Unverified}, check(Passed)}, "failed in 9m 32s"},
+		{[]Row{{Name: "setup", Kind: Setup, State: Failed}, check(Passed)}, "failed in 9m 32s"},
+		{[]Row{{Name: "setup", Kind: Setup, State: Unverified}, check(NotStarted)}, "failed, because files in the clean copy could not be compared, after 9m 32s"},
+		{[]Row{check(Unverified), check(Passed)}, "failed, because files in the clean copy could not be compared, after 9m 32s"},
 	} {
 		report := passed()
 		report.Rows = test.rows

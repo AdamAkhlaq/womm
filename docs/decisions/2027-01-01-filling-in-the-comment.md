@@ -15,6 +15,7 @@ These choices add to section 9 of the [build plan](../plan.md), "The pull reques
 - **"Marked" stands only for a mark that GitHub has confirmed.** All else has the reason from `internal/marking`, cleaned and cut like any text from outside.
 - **If GitHub may have the mark although womm gave up,** the comment says that it is not known, whatever the reason was not to try again. "Not marked" could be wrong then.
 - **An older tick that contradicts the run** is a warning in the comment, with the account that posted it. Both can be seen on GitHub anyway. Whoever reads only the tick would take the commit for passed.
+- **The reason for a missing mark can name a path.** The home folder and the clean copy are shortened in it. If womm's cache folder is outside the home folder, its path is shown in full. By the plan that is no secret, and the output of a check can name any path too.
 - **That the repository has another name on GitHub** is only said in the terminal. It is for the developer to correct, and the comment is in the right repository.
 
 ## The rows
@@ -22,6 +23,8 @@ These choices add to section 9 of the [build plan](../plan.md), "The pull reques
 - **Every command goes to `internal/comment`,** which leaves out `versions`, `before` and `after` commands that passed. So it can compare all of them with what the run came to, and refuses a comment that contradicts itself.
 - **A setup that was restored** is shown as passed and reused, with `-` for its time. womm does not know how long the saved one took, or when it ran. The time that it took to restore it would read as if it were that.
 - **The reason why a command went wrong beyond its exit code** and the warnings of the run stay in the terminal. They are about the developer's machine.
+
+- **The first line fits the description of the status.** It counts the blocking checks that ran and failed, and not those that did not start. If none failed and files changed, it says that, because no check is to blame. If setup or a `before` command failed, it says how many checks did not start, and the row of that command says why.
 
 ## The output
 
@@ -31,6 +34,7 @@ These choices add to section 9 of the [build plan](../plan.md), "The pull reques
 
 ## For the pull request that posts it
 
+- It has both the description of the status and the first line of the comment. So it owes a test with made-up runs that the two never contradict each other, in the count or in the cause.
 - It asks for the account itself. A commit behind its base has a comment but no mark, and `internal/marking` asks nobody then.
 - It must not call `(*Subject).Cleaner` before the limit on large `copy` files is in `internal/clean`.
 - It shows the warnings and the error of `report.Text`. If there is an error, an older comment may still say that the run passed.

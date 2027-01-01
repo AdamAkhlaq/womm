@@ -271,6 +271,7 @@ func TestKindsOfRun(t *testing.T) {
 
 	for name, change := range map[string]func(r *Run){
 		"working files":   func(r *Run) { r.Subject.Snapshot.Kind = snapshot.WorkInProgress },
+		"no mark":         func(r *Run) { r.Mark = nil },
 		"no account":      func(r *Run) { r.Account = "" },
 		"no record":       func(r *Run) { r.Outcome.Record = nil },
 		"an error beside": func(r *Run) { r.Outcome.Err = errTest },
@@ -281,6 +282,44 @@ func TestKindsOfRun(t *testing.T) {
 
 		if text, _, err := Text(made, logs{}, cleaner(), nil); err == nil || text != "" {
 			t.Errorf("%s: the error %v and\n%s", name, err, text)
+		}
+	}
+}
+
+// The first line gives the cause as the description of the status does.
+func TestFirstLineOfAFailure(t *testing.T) {
+	t.Parallel()
+
+	const files = "failed, because files changed in the clean copy, after"
+
+	failed, passed, blocked := check("lint", engine.Failed), check("lint", engine.Passed), check("unit", engine.Blocked)
+	unsure, unstarted := check("unit", engine.Unverified), check("e2e", engine.Unverified)
+	unstarted.Started, unstarted.Duration = time.Time{}, 0
+
+	for name, test := range map[string]struct {
+		want    string
+		changed bool
+		record  engine.Record
+	}{
+		"one failed, one blocked":   {"1 of 2 checks failed in", false, engine.Record{Checks: []engine.Result{failed, blocked}}},
+		"out of time":               {"1 of 2 checks failed in", false, engine.Record{Checks: []engine.Result{check("lint", engine.TimedOut), blocked}}},
+		"only files":                {files, true, engine.Record{Checks: []engine.Result{passed, unsure, unstarted}}},
+		"files before every check":  {files, true, engine.Record{Checks: []engine.Result{unstarted}, ChangedBefore: true}},
+		"files in setup":            {files, true, engine.Record{Setup: []engine.Result{ended(runlog.Setup(), engine.Unverified)}, Checks: []engine.Result{blocked}}},
+		"a failure and files":       {"1 of 2 checks failed in", true, engine.Record{Checks: []engine.Result{failed, unsure}}},
+		"a failure, not compared":   {"1 of 2 checks failed in", false, engine.Record{Checks: []engine.Result{failed, unsure}, Err: errTest}},
+		"a review failed and files": {files, true, engine.Record{Checks: []engine.Result{unsure, review(engine.Failed)}}},
+		"setup":                     {"failed, 1 of 1 check not started in", false, engine.Record{Setup: []engine.Result{ended(runlog.Setup(), engine.Failed)}, Checks: []engine.Result{blocked}}},
+		"setup, and files":          {"failed, 1 of 1 check not started in", true, engine.Record{Setup: []engine.Result{ended(runlog.Setup(), engine.Failed)}, Checks: []engine.Result{blocked}}},
+		"setup, and a review":       {"failed, 1 of 1 check not started in", false, engine.Record{Setup: []engine.Result{ended(runlog.Setup(), engine.Failed)}, Checks: []engine.Result{blocked, review(engine.Unverified)}}},
+		"before":                    {"failed, 1 of 1 check not started in", false, engine.Record{Before: []engine.Result{ended(runlog.Before(1), engine.TimedOut)}, Checks: []engine.Result{blocked}}},
+	} {
+		if test.changed {
+			test.record.Changed = []cleancopy.Change{{}}
+		}
+
+		if got, _, _ := strings.Cut(written(t, of(&test.record), logs{}), "\n"); got != "**womm: "+test.want+" 9m 32s**" {
+			t.Errorf("%s: the first line is %q, want %q", name, got, test.want)
 		}
 	}
 }

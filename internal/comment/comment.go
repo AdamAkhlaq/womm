@@ -22,7 +22,10 @@ type Report struct {
 	// Base is what the commit was merged with, or nil if its own files were tested.
 	Base *Base
 	// Passed is whether the run passed. The rows have to say the same.
-	Passed  bool
+	Passed bool
+	// Changed is set if files changed in the clean copy. Without it, an Unverified command
+	// means that womm could not compare them.
+	Changed bool
 	Mark    Mark
 	Started time.Time
 	Took    time.Duration
@@ -331,18 +334,19 @@ func (r *Row) started() bool {
 }
 
 func (r *Report) headline() string {
-	total, reused, failed, waiting := 0, 0, 0, 0
+	total, reused, failed, waiting, unverified := 0, 0, 0, 0, false
 
 	for i := range r.Rows {
 		row := &r.Rows[i]
+		unverified = unverified || row.blocking() && row.State == Unverified
 
 		switch {
 		case !row.counts():
 			continue
+		case row.State == Failed, row.State == TimedOut:
+			failed++
 		case !row.started():
 			waiting++
-		case !row.good():
-			failed++
 		case row.Reused:
 			reused++
 		}
@@ -350,11 +354,15 @@ func (r *Report) headline() string {
 		total++
 	}
 
-	line := count(total, "check") + " passed"
+	line, took := count(total, "check")+" passed", " in "
 
 	switch {
 	case !r.Passed && failed > 0:
 		line = fmt.Sprintf("%d of %s failed", failed, count(total, "check"))
+	case !r.Passed && unverified && r.Changed:
+		line, took = "failed, because files changed in the clean copy", ", after "
+	case !r.Passed && unverified:
+		line, took = "failed, because files in the clean copy could not be compared", ", after "
 	case !r.Passed && waiting == 0:
 		line = "failed"
 	case !r.Passed:
@@ -363,7 +371,7 @@ func (r *Report) headline() string {
 		line += fmt.Sprintf(" (%d reused)", reused)
 	}
 
-	line += " in " + duration(r.Took)
+	line += took + duration(r.Took)
 	if r.Base != nil {
 		line += ", for the merge result"
 	}

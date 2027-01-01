@@ -80,12 +80,14 @@ func fill(of *Run) (*comment.Report, []runlog.Command, error) {
 		return nil, nil, fmt.Errorf("the run ended with exit code %d", code)
 	case len(record.Only) > 0:
 		return nil, nil, errors.New("the run was for selected checks only")
+	case of.Mark == nil:
+		return nil, nil, errors.New("nobody tried to mark the commit")
 	case of.Account == "":
 		return nil, nil, errors.New("there is no account")
 	}
 
 	filled := &comment.Report{
-		Commit: subject.Decision.Head.Commit, Passed: code == run.ExitPassed,
+		Commit: subject.Decision.Head.Commit, Passed: code == run.ExitPassed, Changed: len(record.Changed) > 0,
 		Started: record.Started, Took: record.Duration, Version: of.Version, Account: of.Account,
 		Excerpts: comment.Excerpts(subject.Config.Comment.Excerpts),
 	}
