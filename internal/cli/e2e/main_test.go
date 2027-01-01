@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/AdamAkhlaq/womm/internal/git"
+	"github.com/AdamAkhlaq/womm/internal/githubtest"
 	"github.com/AdamAkhlaq/womm/internal/gittest"
 	"github.com/AdamAkhlaq/womm/internal/runlog"
 	"github.com/AdamAkhlaq/womm/internal/storage"
@@ -60,9 +61,8 @@ func buildAndRun(m *testing.M) int {
 		return 1
 	}
 
-	// A test that forgets womm below hands on its own environment. So this one starts no gh
-	// and leads to an address where nobody listens.
-	if err = errors.Join(os.Setenv("WOMM_GITHUB_TOKEN", "made-up-token"), os.Setenv("WOMM_TEST_API_URL", "http://127.0.0.1:1")); err != nil {
+	// It comes after the build, which can need a proxy. Every womm inherits it.
+	if err = githubtest.LeadNowhere(); err != nil {
 		_, _ = fmt.Fprintln(os.Stderr, err)
 
 		return 1
@@ -74,10 +74,7 @@ func buildAndRun(m *testing.M) int {
 func TestTheEnvironmentLeadsNowhere(t *testing.T) {
 	t.Parallel()
 
-	// The value itself could be a real token.
-	if os.Getenv("WOMM_GITHUB_TOKEN") != "made-up-token" || os.Getenv("WOMM_TEST_API_URL") != "http://127.0.0.1:1" {
-		t.Error("a womm with the environment of the tests could reach GitHub")
-	}
+	githubtest.AssertNowhere(t)
 }
 
 // womm returns womm ready to start in a repository's folder, with an environment

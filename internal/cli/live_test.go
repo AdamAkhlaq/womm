@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,6 +18,7 @@ import (
 	"time"
 
 	"github.com/AdamAkhlaq/womm/internal/engine"
+	"github.com/AdamAkhlaq/womm/internal/githubtest"
 	"github.com/AdamAkhlaq/womm/internal/runlog"
 	"github.com/AdamAkhlaq/womm/internal/terminaltest"
 )
@@ -654,7 +653,7 @@ const asksBoth = "asks Both"
 func TestMain(m *testing.M) {
 	terminaltest.Lead()
 
-	if err := leadNowhere(); err != nil {
+	if err := githubtest.LeadNowhere(); err != nil {
 		_, _ = fmt.Fprintln(os.Stderr, err)
 
 		os.Exit(1)
@@ -669,30 +668,9 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// leadNowhere keeps a test that hands on its own environment, or one that it made up, from
-// starting gh and from reaching GitHub. Nobody listens at the address.
-func leadNowhere() error {
-	const nowhere = "http://127.0.0.1:1"
-
-	return errors.Join(
-		os.Setenv("WOMM_GITHUB_TOKEN", "made-up-token"), os.Setenv("WOMM_TEST_API_URL", nowhere),
-		// Go takes the proxy from here, whatever environment womm is given.
-		os.Setenv("HTTPS_PROXY", nowhere), os.Unsetenv("https_proxy"), os.Unsetenv("NO_PROXY"), os.Unsetenv("no_proxy"),
-	)
-}
-
 func TestTheEnvironmentLeadsNowhere(t *testing.T) {
 	t.Parallel()
-
-	// The value itself could be a real token.
-	if os.Getenv("WOMM_GITHUB_TOKEN") != "made-up-token" {
-		t.Error("womm would ask gh for a token")
-	}
-
-	request := &http.Request{URL: &url.URL{Scheme: "https", Host: "api.github.com"}}
-	if proxy, err := http.ProxyFromEnvironment(request); err != nil || proxy == nil || proxy.String() != os.Getenv("WOMM_TEST_API_URL") || proxy.Port() != "1" {
-		t.Errorf("a request to GitHub would not end at a proxy that is not there (%v)", err)
-	}
+	githubtest.AssertNowhere(t)
 }
 
 func TestBothIsAboutStandardError(t *testing.T) {

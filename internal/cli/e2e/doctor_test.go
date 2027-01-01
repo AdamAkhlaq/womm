@@ -69,6 +69,26 @@ func onGitHub(t *testing.T, push bool) *githubtest.Server {
 	return server
 }
 
+// A womm that is given neither a stand-in nor a text that it refuses asks the real GitHub.
+func TestAForgottenStandInLeadsNowhere(t *testing.T) {
+	t.Parallel()
+
+	repo := gittest.New(t)
+	repo.Git("remote", "add", "origin", "https://github.com/octo/app.git")
+	repo.Write("womm.yml", "version: 1\nbase: none\nchecks: [{name: unit, run: 'true'}]\n")
+	repo.Commit("checks")
+
+	githubtest.AssertNowhere(t)
+
+	cmd := womm(t, repo, "doctor")
+	cmd.Env = append(cmd.Env, "WOMM_TEST_API_URL=")
+
+	// womm does not try again after such a certificate.
+	if got := finish(t, cmd); !strings.Contains(got.stdout, "FAIL account ") || !strings.Contains(got.stdout, "certificate") {
+		t.Errorf("%+v, want an account that womm could not ask for", got)
+	}
+}
+
 func TestDoctorAsksGitHub(t *testing.T) {
 	t.Parallel()
 

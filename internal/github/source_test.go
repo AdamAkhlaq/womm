@@ -305,12 +305,15 @@ func noteName(wanted string, declaration ast.Decl, folder string, found map[use]
 
 // Only a client can reach GitHub. In the tests of other packages one function makes it, with
 // a made-up token and the address of a stand-in. A womm that a test starts has both from
-// gittest.Environ, unless the test gives it others.
+// gittest.Environ, unless the test gives it others. So every package with tests that can have
+// a client or a womm also calls githubtest.LeadNowhere.
 func TestWhoMakesAClient(t *testing.T) {
 	t.Parallel()
 
 	root := filepath.Join("..", "..")
 	found := map[use]int{}
+	// tested, able and kept hold folders.
+	tested, able, kept := map[string]bool{}, map[string]bool{}, map[string]bool{}
 
 	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 		switch {
@@ -323,17 +326,33 @@ func TestWhoMakesAClient(t *testing.T) {
 		}
 
 		folder, err := filepath.Rel(root, filepath.Dir(path))
-		if err != nil || filepath.ToSlash(folder) == "internal/github" {
+		if err != nil {
 			return err
 		}
+
+		folder = filepath.ToSlash(folder)
 
 		file, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
 		if err != nil {
 			return err
 		}
 
+		here := map[use]int{}
 		for _, declaration := range file.Decls {
-			noteName("NewClient", declaration, filepath.ToSlash(folder), found)
+			noteName("NewClient", declaration, folder, here)
+		}
+
+		able[folder] = able[folder] || len(here) > 0 || canStart(file)
+
+		if folder != "internal/github" {
+			for one, times := range here {
+				found[one] += times
+			}
+		}
+
+		if strings.HasSuffix(path, "_test.go") {
+			tested[folder] = true
+			kept[folder] = kept[folder] || leadsNowhere(file)
 		}
 
 		return nil
@@ -350,6 +369,57 @@ func TestWhoMakesAClient(t *testing.T) {
 	if !maps.Equal(found, want) {
 		t.Errorf("NewClient is used in %v, want %v", found, want)
 	}
+
+	// These two start no womm. The first is the stand-in, and the second only asks go what
+	// womm is made of.
+	delete(able, "internal/githubtest")
+	delete(able, "internal/terminaltest")
+
+	for folder := range tested {
+		if able[folder] && !kept[folder] {
+			t.Errorf("the tests of %s could reach the real GitHub. Call githubtest.LeadNowhere in their TestMain, and githubtest.AssertNowhere in a test", folder)
+		}
+	}
+}
+
+// canStart reports whether a file can start a womm, or use a part of it that makes a client.
+func canStart(file *ast.File) bool {
+	const ours = "github.com/AdamAkhlaq/womm/"
+
+	can := slices.ContainsFunc(file.Imports, func(one *ast.ImportSpec) bool {
+		path, _ := strconv.Unquote(one.Path.Value)
+
+		return path == ours+"internal/cli" || path == ours+"internal/doctor" || path == ours+"internal/githubtest"
+	})
+
+	ast.Inspect(file, func(node ast.Node) bool {
+		if text, ok := node.(*ast.BasicLit); ok && strings.Contains(text.Value, "cmd/womm") {
+			can = true
+		}
+
+		return true
+	})
+
+	return can
+}
+
+// leadsNowhere reports whether a file both calls LeadNowhere and has TestMain.
+func leadsNowhere(file *ast.File) bool {
+	main, calls := false, false
+
+	ast.Inspect(file, func(node ast.Node) bool {
+		switch node := node.(type) {
+		case *ast.FuncDecl:
+			main = main || node.Recv == nil && node.Name.Name == "TestMain"
+		case *ast.CallExpr:
+			name, ok := node.Fun.(*ast.SelectorExpr)
+			calls = calls || ok && name.Sel.Name == "LeadNowhere"
+		}
+
+		return true
+	})
+
+	return main && calls
 }
 
 // place returns the function that a declaration is, or its kind.
