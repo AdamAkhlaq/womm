@@ -2,7 +2,6 @@ package e2e
 
 import (
 	"fmt"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,14 +9,15 @@ import (
 	"testing"
 
 	"github.com/AdamAkhlaq/womm/internal/git"
-	"github.com/AdamAkhlaq/womm/internal/githubtest"
 	"github.com/AdamAkhlaq/womm/internal/gittest"
 	"github.com/AdamAkhlaq/womm/internal/runlog"
 	"github.com/AdamAkhlaq/womm/internal/storage"
 )
 
 // The tests in this file are the rows of section 14 of the build plan, "Proof that womm never
-// marks a commit that did not pass". Three rows need what comes with the reuse of passes.
+// marks a commit that did not pass". Two rows need what comes with the reuse of passes, and
+// mark_test.go has a status that GitHub refuses, a branch behind its base, and the flags with
+// which womm posts nothing.
 //
 // Two things cannot be tried here. A build for tests does not enforce `requires`, and a
 // release refuses the stand-in for GitHub: TestReleaseEnforcesRequires is in internal/cli.
@@ -173,7 +173,7 @@ func TestProofOfARefusedRun(t *testing.T) {
 	}{
 		"no checks":           {"checks: []\n", "nothing to run", 2, nil},
 		"only advisory":       {"checks: [{name: unit, run: ': > $OUT/started', advisory: true}]\n", "advisory", 2, nil},
-		"not YAML":            {"checks: [\n", "womm.yml", 2, nil},
+		"not YAML":            {"checks: [\n", "not valid YAML", 2, nil},
 		"an unknown setting":  {"chekcs: []\n" + one, "chekcs", 2, nil},
 		"a tag":               {"checks: [{name: !!str unit, run: ': > $OUT/started'}]\n", "tag", 2, nil},
 		"an alias":            {"checks: [{name: &a unit, run: *a}]\n", "alias", 2, nil},
@@ -383,30 +383,46 @@ func TestProofOfABackgroundProcess(t *testing.T) {
 	}
 }
 
-func TestProofOfARefusedStatus(t *testing.T) {
+func TestProofOfACommitThatIsNotOnGitHub(t *testing.T) {
 	t.Parallel()
 
-	const config = "checks: [{name: unit, run: 'true'}]\n"
-
-	p := newProof(t, proofHead+config, nil)
-	p.server.Handle(http.MethodPost, p.statusPath(), githubtest.Answer(http.StatusForbidden, "{}"))
-	got := finish(t, p.womm(t))
-	p.came(t, got, 3, "unit", "success: 1 check passed")
-
-	if strings.Contains(got.stdout, "\nMarked") || strings.Contains(got.stdout, "LGTM") {
-		t.Errorf("womm claims to have marked: %q", got.stdout)
-	}
-
-	t.Log("a commit that is not on GitHub")
-
-	p = newProof(t, proofHead+config, nil)
+	p := newProof(t, proofHead+"checks: [{name: unit, run: 'true'}]\n", nil)
 	p.repo.Write("file", "not pushed\n")
 	p.commit = p.repo.Commit("not pushed")
-	got = finish(t, p.womm(t))
+	got := finish(t, p.womm(t))
 	p.came(t, got, 3, "unit")
 
 	if strings.Contains(got.stdout, "\nMarked") || strings.Contains(got.stdout, "LGTM") {
 		t.Errorf("womm claims to have marked: %q", got.stdout)
+	}
+}
+
+// The run has the pass of one, and is still in two, when one fails in another folder.
+func TestProofOfAPassThatAnotherRunTakes(t *testing.T) {
+	t.Parallel()
+
+	p := newProof(t, proofHead+"checks: [{name: one, run: test ! -e $OUT/broken}, {name: two, run: 'echo started $WOMM_ROOT > $OUT/events; read -r line < $OUT/release'}]\n", nil)
+	events, gate := p.pipe(t, "events"), openPipe(t, p.pipe(t, "release"))
+
+	h := hold(t, p.womm(t), events)
+	assertPasses(t, p.repo, "one")
+
+	if err := os.WriteFile(filepath.Join(p.outside, "broken"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if other := finish(t, womm(t, p.repo.AddWorktree("other"), "--no-mark", "--only=one")); other.code != 1 {
+		t.Errorf("the other run: %+v", other)
+	}
+
+	assertPasses(t, p.repo, "")
+	release(t, gate, "go on")
+
+	got := h.finish(t)
+	p.came(t, got, 3, "two")
+
+	if !strings.Contains(got.stdout, "\nNot marked: a pass that the commit needs does not count any more\n") {
+		t.Errorf("standard output %q, want that a pass is gone", got.stdout)
 	}
 }
 
@@ -429,9 +445,9 @@ func TestProofOfAMovingHead(t *testing.T) {
 func TestProofOfWhatNeverBlocks(t *testing.T) {
 	t.Parallel()
 
-	for name, row := range map[string]struct{ config, warning string }{
-		"an advisory check": {"checks: [{name: unit, run: 'true'}, {name: review, run: exit 3, advisory: true}]\n", ""},
-		"after fails":       {"after: ['false']\nchecks: [{name: unit, run: 'true'}]\n", "after command 1"},
+	for name, row := range map[string]struct{ config, said string }{
+		"an advisory check": {"checks: [{name: unit, run: 'true'}, {name: review, run: exit 3, advisory: true}]\n", "note review   advisory, exit 3"},
+		"after fails":       {"after: ['false']\nchecks: [{name: unit, run: 'true'}]\n", "womm: warning: after command 1 failed"},
 		"an exclusion":      {"checks: [{name: unit, files: [file, '!flie'], run: 'true'}]\n", ""},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -441,8 +457,8 @@ func TestProofOfWhatNeverBlocks(t *testing.T) {
 			got := finish(t, p.womm(t))
 			p.came(t, got, 0, "unit", "success: 1 check passed")
 
-			if text := got.stdout + got.stderr; !strings.Contains(text, row.warning) || !strings.Contains(text, "\nMarked ") {
-				t.Errorf("%+v, want the mark and %q", got, row.warning)
+			if text := got.stdout + got.stderr; !strings.Contains(text, row.said) || !strings.Contains(text, "\nMarked ") {
+				t.Errorf("%+v, want the mark and %q", got, row.said)
 			}
 		})
 	}
