@@ -1,11 +1,15 @@
 package run_test
 
 import (
+	"context"
 	"errors"
+	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/AdamAkhlaq/womm/internal/github"
 	"github.com/AdamAkhlaq/womm/internal/run"
+	"github.com/AdamAkhlaq/womm/internal/unsupported"
 )
 
 // A run that is to mark its commit knows the repository before any command has started.
@@ -114,5 +118,100 @@ func TestEndOfARunThatMarks(t *testing.T) {
 				t.Errorf("after Release the attempt became %+v, want %+v", after, last)
 			}
 		})
+	}
+}
+
+// A repository that is found does not hide what is wrong besides, and neither does one that
+// is not found.
+func marksHidesNoOtherError(t *testing.T) {
+	t.Parallel()
+
+	for name, variable := range map[string]string{"found": "WOMM_REPO=octo/app", "not found": "WOMM_REPO="} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			p := copyAt(t, onBranch("modules"))
+			p.options.Marks, p.options.Base = true, new("none")
+			p.options.Environ = append(p.options.Environ, variable)
+
+			subject, err := run.Choose(t.Context(), &p.options)
+			if _, ok := errors.AsType[*unsupported.ContentError](err); !ok || subject != nil || run.ExitCode(err) != run.ExitCouldNotRun {
+				t.Errorf("with a submodule Choose = %v, %v", subject, err)
+			}
+
+			p.options.Only = []string{"no-such-check"}
+
+			subject, err = run.Choose(t.Context(), &p.options)
+			if _, ok := errors.AsType[*run.UnknownCheckError](err); !ok || subject != nil {
+				t.Errorf("with an unknown check Choose = %v, %v", subject, err)
+			}
+		})
+	}
+}
+
+// The womm.yml on this branch asks for a newer womm, which may know another way.
+func marksAndRequires(t *testing.T) {
+	t.Parallel()
+
+	p := copyAt(t, onBranch("feature"))
+	p.options.Marks = true
+
+	_, err := run.Choose(t.Context(), &p.options)
+	if _, ok := errors.AsType[*github.RepositoryError](err); !ok || !run.RequiresUnchecked(err) {
+		t.Errorf("Choose = %v, and that requires is unchecked: %t", err, run.RequiresUnchecked(err))
+	}
+}
+
+func stoppedWithMarks(t *testing.T) {
+	t.Parallel()
+
+	started := filepath.Join(t.TempDir(), "started")
+	if err := syscall.Mkfifo(started, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	p := copyAt(t, onBranch("main"))
+	p.options.Marks, p.options.Base = true, new("none")
+
+	p.stopAt(t, started, " remote get-url ", false)
+	p.stopAt(t, started, " remote get-url ", true)
+}
+
+// Only the caller knows when a run that marks is over.
+func TestOnlyEndEndsARunThatMarks(t *testing.T) {
+	t.Parallel()
+
+	c := newCached(t)
+	c.options.Marks = true
+	c.options.Environ = append(c.options.Environ, "WOMM_REPO=octo/app")
+
+	stopped, stop := context.WithCancel(t.Context())
+	stop()
+
+	subject := c.choose(t)
+	if outcome := c.test(t, stopped, subject, &run.TestOptions{}, run.ExitInterrupted); outcome.Record != nil {
+		t.Errorf("a run that was stopped before its first command has the record %+v", outcome.Record)
+	}
+
+	if last := lastAttempt(t, c.logsFolder(t)); !last.Ended.IsZero() {
+		t.Errorf("Test without any command left the attempt %+v, want no end", last)
+	}
+
+	if err := subject.Release(); err != nil {
+		t.Fatal(err)
+	}
+
+	if last := lastAttempt(t, c.logsFolder(t)); !last.Ended.IsZero() {
+		t.Errorf("Release left the attempt %+v, want no end", last)
+	}
+
+	// The last one counts, because womm can be told to stop after the first.
+	subject = c.choose(t)
+	if err := errors.Join(subject.End(run.ExitPassed), subject.End(run.ExitInterrupted)); err != nil {
+		t.Fatal(err)
+	}
+
+	if last := lastAttempt(t, c.logsFolder(t)); last.ExitCode != run.ExitInterrupted {
+		t.Errorf("after two ends the attempt is %+v, want the last exit code", last)
 	}
 }

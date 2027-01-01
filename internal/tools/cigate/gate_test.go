@@ -29,12 +29,24 @@ var expression = regexp.MustCompile(`(?s)\$\{\{.*\}\}`)
 
 // job is what the tests that run scripts read of a job.
 type job struct {
-	Needs []string `yaml:"needs"`
-	Steps []step   `yaml:"steps"`
+	Needs    []string `yaml:"needs"`
+	Strategy struct {
+		Matrix struct {
+			Include []entry `yaml:"include"`
+		} `yaml:"matrix"`
+	} `yaml:"strategy"`
+	Steps []step `yaml:"steps"`
+}
+
+// entry is one of the jobs that the matrix of the test job makes.
+type entry struct {
+	OS   string `yaml:"os"`
+	Part string `yaml:"part"`
 }
 
 type step struct {
 	Name string `yaml:"name"`
+	If   string `yaml:"if"`
 	Run  string `yaml:"run"`
 }
 
