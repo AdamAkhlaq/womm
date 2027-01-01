@@ -195,8 +195,9 @@ checks:
 }
 
 const (
-	// two goes on for as long as the test wants, once there are pipes.
-	two = `  - {name: two, run: 'test ! -e "$OUT/two" || exit 1; test -e "$OUT/events" || exit 0; echo "started $WOMM_ROOT" > "$OUT/events"; read -r line < "$OUT/release"; test "$line" = pass'}` + "\n"
+	// two goes on for as long as the test wants, once there are pipes. It opens the one that it
+	// waits on first, because after a kill the test may be gone before it reads.
+	two = `  - {name: two, run: 'test ! -e "$OUT/two" || exit 1; test -e "$OUT/events" || exit 0; exec 3< "$OUT/release"; echo "started $WOMM_ROOT" > "$OUT/events"; read -r line <&3; test "$line" = pass'}` + "\n"
 	// With the same command, one and three would share a pass.
 	three = "checks:\n  - {name: one, run: 'true'}\n" + two + "  - {name: three, run: 'exit 0'}\n"
 )
