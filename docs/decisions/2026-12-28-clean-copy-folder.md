@@ -86,4 +86,4 @@ womm's own git commands are among the survivors, and the answer must cover them 
 
 ## What only macOS shows
 
-The `test (macos-26-intel)` job is the only evidence for these: that a folder with mode 0000 can be opened up through `/.vol` and removed there, that device and inode numbers read as on Linux, and that 1,024 levels fit within the limit of open files. The Linux job also runs as an ordinary user, whom permission bits do stop.
+The macOS jobs of CI are the only evidence for these: that a folder with mode 0000 can be opened up through `/.vol` and removed there, that device and inode numbers read as on Linux, and that 1,024 levels fit within the limit of open files. The Linux job also runs as an ordinary user, whom permission bits do stop.
