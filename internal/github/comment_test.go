@@ -511,3 +511,100 @@ func TestCommentFourTimes(t *testing.T) {
 		t.Errorf("GitHub has %+v, want the deleted one and one more", got)
 	}
 }
+
+// Without time for another search, womm must not say that GitHub cannot be reached.
+func TestCommentDeletedTooLate(t *testing.T) {
+	t.Parallel()
+
+	for name, test := range map[string]struct {
+		updates []http.HandlerFunc
+		// passed is how long the last update and the second search take.
+		passed []time.Duration
+		find   http.HandlerFunc
+		asked  []string
+		stop   bool
+	}{
+		"before the search":   {[]http.HandlerFunc{githubtest.Answer(429, "", "Retry-After", "59"), githubtest.Answer(404, "")}, seconds(1, 0), githubtest.Answer(200, "[]"), []string{"find", "update 1", "update 1"}, false},
+		"after a lost answer": {[]http.HandlerFunc{githubtest.Gone, githubtest.Answer(404, "")}, seconds(59, 0), githubtest.Answer(200, "[]"), []string{"find", "update 1", "update 1"}, false},
+		"during the search":   {[]http.HandlerFunc{githubtest.Answer(429, "", "Retry-After", "58"), githubtest.Answer(404, "")}, seconds(1, 1), githubtest.Gone, []string{"find", "update 1", "update 1", "find"}, false},
+		"stopped":             {[]http.HandlerFunc{githubtest.Answer(429, "", "Retry-After", "59"), githubtest.Answer(404, "")}, seconds(1, 0), githubtest.Answer(200, "[]"), []string{"find", "update 1", "update 1"}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			server, client, fake := commenting(t, githubtest.Comment{Body: oldText, User: octo})
+			server.Handle(http.MethodPatch, oneCommentPath+"1", test.updates...)
+			server.Handle(http.MethodGet, commentsPath, server.Known, test.find)
+
+			updates := 0
+			next := client.http.Transport
+			client.http.Transport = roundTrip(func(request *http.Request) (*http.Response, error) {
+				response, err := next.RoundTrip(request)
+
+				switch {
+				case request.Method == http.MethodPatch:
+					updates++
+					if updates == 2 {
+						fake.time = fake.time.Add(test.passed[0])
+
+						if test.stop {
+							cancel()
+						}
+					}
+				case updates == 2:
+					fake.time = fake.time.Add(test.passed[1])
+				}
+
+				return response, err
+			})
+
+			err := client.Comment(ctx, testRepository, 12, "new")
+			if test.stop {
+				if !errors.Is(err, context.Canceled) {
+					t.Errorf("%v, want that womm was stopped", err)
+				}
+			} else if want := commentProblem + "the earlier comment of womm was deleted meanwhile, and no time was left to add another. Run womm again"; err == nil || err.Error() != want || errors.Is(err, ErrMaybeDone) {
+				t.Errorf("%v, want %s", err, want)
+			}
+
+			if got := askedAbout(t, server); !slices.Equal(got, test.asked) {
+				t.Errorf("asked %q, want %q", got, test.asked)
+			}
+		})
+	}
+}
+
+// What GitHub itself reports is worth more, and so is any reason before the end.
+func TestCommentDeletedAndNoSearch(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		find   http.HandlerFunc
+		passed time.Duration
+		says   string
+	}{
+		{githubtest.Answer(500, ""), time.Minute, "GitHub has a fault"},
+		{githubtest.Gone, 59*time.Second + 500*time.Millisecond, "GitHub could not be reached"},
+	} {
+		server, client, fake := commenting(t, githubtest.Comment{Body: oldText, User: octo})
+		server.Handle(http.MethodPatch, oneCommentPath+"1", githubtest.Answer(404, ""))
+		server.Handle(http.MethodGet, commentsPath, server.Known, test.find)
+
+		next, looks := client.http.Transport, 0
+		client.http.Transport = roundTrip(func(request *http.Request) (*http.Response, error) {
+			if request.Method == http.MethodGet && strings.HasPrefix(request.URL.Path, commentsPath) {
+				looks++
+				if looks == 2 {
+					fake.time = fake.time.Add(test.passed)
+				}
+			}
+
+			return next.RoundTrip(request)
+		})
+
+		assertFailure(t, client.Comment(t.Context(), testRepository, 12, "new"), Unreachable, test.says)
+	}
+}
