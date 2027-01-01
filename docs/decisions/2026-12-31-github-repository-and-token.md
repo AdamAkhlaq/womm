@@ -8,6 +8,7 @@ These choices add to section 9 of the [build plan](../plan.md), "Login and repos
 
 - **The first place that is set wins:** `repo` in `womm.yml`, then `WOMM_REPO`, then `origin`. An empty text counts as not set. A later place is not looked at, so a `WOMM_REPO` that is wrong does not matter when `repo` is set, and git is not asked when either is set.
 - **One rule for owner and name,** the one that `internal/config` has for `repo`, through `config.IsRepo`. The owner has ASCII letters, digits, dashes and underscores and does not start with a dash. The name has those and dots, is not `.` or `..` and does not end in `.git`. That is a little wider than what GitHub allows, so a name that passes may still not exist: `octo/-app` is one that womm lets through without knowing whether GitHub has such names. Only GitHub can say so, and a wrong name gives no more than "not found".
+- **womm reads the `womm.yml` of the commit,** so an error that asks for `repo` there also says to commit it.
 - **`WOMM_REPO` is not an address.** It takes the owner and name only, as `repo` does. When it holds an address that womm knows, the error gives the text to set.
 - **Letter case** is ignored in the host and kept as written in the owner and name. GitHub ignores it there, so anything that compares two repositories has to as well.
 - **The result says where it came from,** so that womm can print the repository and its source before it posts.

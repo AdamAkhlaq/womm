@@ -41,9 +41,11 @@ type object struct {
 	Marked          bool    `json:"marked"`
 	NotMarkedReason *string `json:"not_marked_reason"`
 	// Status is what womm posted, if GitHub has confirmed it.
-	Status       *string `json:"status"`
-	Account      *string `json:"account"`
-	Repository   *string `json:"repository"`
+	Status     *string `json:"status"`
+	Account    *string `json:"account"`
+	Repository *string `json:"repository"`
+	// PullRequests are those whose comment GitHub has confirmed. Without any, it is null if
+	// womm did not look through all open pull requests.
 	PullRequests []int64 `json:"pull_requests"`
 	// Only has the checks that --only named, and is null for a full run.
 	Only           []string   `json:"only"`
@@ -128,7 +130,7 @@ func (f *finished) object() *object {
 		made.addMark(f.marker, f.code)
 	}
 
-	for _, each := range slices.Concat(notices(f.subject, outcome), f.marker.notices(f.subject)) {
+	for _, each := range slices.Concat(notices(f.subject, outcome), f.marker.notices(f.subject, f.code)) {
 		if each.kind != problem {
 			made.Warnings = append(made.Warnings, each.text)
 		}
@@ -151,17 +153,18 @@ func (f *finished) object() *object {
 }
 
 func (o *object) addMark(marker *marker, code int) {
-	o.NotMarkedReason = orNull(marker.reason(code))
+	o.NotMarkedReason, o.PullRequests = orNull(marker.reason(code)), marker.confirmed()
 
 	result := marker.result
 	if result == nil {
 		return
 	}
 
-	o.Marked, o.Account = result.Mark == marking.Marked, orNull(result.Account)
+	account, repository, _ := marker.where()
+	o.Marked, o.Account = result.Mark == marking.Marked, orNull(account)
 
-	if result.Repository.ID != 0 {
-		o.Repository = new(result.Repository.String())
+	if repository.ID != 0 {
+		o.Repository = new(repository.String())
 	}
 
 	if o.Marked {

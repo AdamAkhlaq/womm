@@ -43,7 +43,9 @@ const (
 	CommentUnknown CommentState = "unknown"
 	// CommentFailed means that GitHub does not have it.
 	CommentFailed CommentState = "failed"
-	// NotTried means that GitHub does not have it, because womm was stopped or out of time. It
+	// NotTried means that GitHub does not have it, because womm was stopped or out of time, had
+	// no answer or another one from its second look at the repository, or heard at an earlier
+	// pull request that the token is bad, that there is a rate limit or that nobody answers. It
 	// had sent nothing by then, or only what GitHub refused and womm was to try again.
 	NotTried CommentState = "not tried"
 )
@@ -69,13 +71,18 @@ type Comments struct {
 	TextErr error
 	// Stopped is why womm was told to stop, or nil.
 	Stopped error
+
+	// These are as in Result, which does not have them for a commit that is behind its base.
+	Account    string
+	Repository github.KnownRepository
+	Renamed    bool
 }
 
 // These are beside the reason why there is no mark.
 var (
-	errNoUse        = errors.New("womm did not try to write its comment on the pull request, because GitHub takes no requests from it now or does not answer")
-	errNoAccount    = errors.New("womm did not try to write its comment on the pull request, because it could not find out which account writes to which repository on GitHub")
-	errNoRepository = errors.New("womm did not try to write its comment on the pull request, because it does not know which repository on GitHub that is in")
+	errNoUse        = errors.New("womm did not try to write one, because GitHub takes no requests from it now or does not answer")
+	errNoAccount    = errors.New("womm did not try to write one, because it could not find out which account writes to which repository on GitHub")
+	errNoRepository = errors.New("womm did not try to write one, because it does not know which repository on GitHub the pull request is in")
 )
 
 // Comment puts womm's comment on each open pull request whose last commit is that of the
@@ -166,7 +173,7 @@ func (c *commenting) wait(ctx context.Context, stopNow <-chan struct{}) *Comment
 	cancel()
 
 	result := c.found
-	result.Err = err
+	result.Err, result.Renamed = err, renamed(c.found.Repository, c.job)
 	result.PullRequests = slices.Clone(result.PullRequests)
 
 	return &result
@@ -187,6 +194,14 @@ func (c *commenting) inTurn(ctx context.Context, do func()) bool {
 	return true
 }
 
+// note changes what womm has found out. Once Comment has returned, nobody reads that any more.
+func (c *commenting) note(do func()) {
+	c.turn <- struct{}{}
+	defer func() { <-c.turn }()
+
+	do()
+}
+
 // comment returns why womm did not come to try all pull requests.
 func (c *commenting) comment(ctx context.Context) error {
 	account, err := c.hub.Account(ctx)
@@ -194,12 +209,16 @@ func (c *commenting) comment(ctx context.Context) error {
 		return late(ctx, err)
 	}
 
+	c.note(func() { c.found.Account = account })
+
 	repository := c.marked.Repository
 	if repository.ID == 0 {
 		if repository, err = c.hub.Repository(ctx, c.job.Repository); err != nil {
 			return late(ctx, err)
 		}
 	}
+
+	c.note(func() { c.found.Repository = repository })
 
 	if err = c.look(ctx, repository); err != nil || len(c.found.PullRequests) == 0 {
 		return err
@@ -221,8 +240,12 @@ func (c *commenting) comment(ctx context.Context) error {
 	}
 
 	if again.ID != repository.ID {
+		c.note(func() { c.found.Repository = github.KnownRepository{} })
+
 		return fmt.Errorf("the name %q led to two repositories on GitHub within a moment, so womm wrote no comment. Check the name and run womm again", c.job.Repository)
 	}
+
+	c.note(func() { c.found.Repository = again })
 
 	return c.each(ctx, again, text)
 }
@@ -258,7 +281,9 @@ func (c *commenting) text(ctx context.Context, account string) (string, error) {
 		got   answer
 	)
 
-	if !c.inTurn(ctx, func() { write, got.err = c.words.Prepare(account) }) {
+	if !c.inTurn(ctx, func() {
+		got.err = safely(func() (err error) { write, err = c.words.Prepare(account); return err })
+	}) {
 		return "", errLate
 	}
 
@@ -266,8 +291,10 @@ func (c *commenting) text(ctx context.Context, account string) (string, error) {
 		written := make(chan answer, 1)
 
 		go func() {
-			text, err := write()
-			written <- answer{text, err}
+			var now answer
+
+			now.err = safely(func() (err error) { now.text, err = write(); return err })
+			written <- now
 		}()
 
 		// It hears of no stop itself.
@@ -287,6 +314,18 @@ func (c *commenting) text(ctx context.Context, account string) (string, error) {
 	}
 
 	return comment.Missing(c.job.Commit), nil
+}
+
+// safely calls do and returns a panic as an error. Otherwise Go would end womm, after it has
+// perhaps marked the commit and before it says so.
+func safely(do func() error) (err error) {
+	defer func() {
+		if why := recover(); why != nil {
+			err = fmt.Errorf("womm failed while it wrote its comment: %v. This is a fault in womm, so please report it at https://github.com/AdamAkhlaq/womm/issues", why)
+		}
+	}()
+
+	return do()
 }
 
 func (c *commenting) each(ctx context.Context, repository github.KnownRepository, text string) error {
@@ -311,13 +350,11 @@ func (c *commenting) each(ctx context.Context, repository github.KnownRepository
 			}
 		}
 
-		c.turn <- struct{}{}
-
-		if one.State = state; state != NotTried {
-			one.Err = err
-		}
-
-		<-c.turn
+		c.note(func() {
+			if one.State = state; state != NotTried {
+				one.Err = err
+			}
+		})
 
 		if state == NotTried {
 			return errLate

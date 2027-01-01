@@ -13,14 +13,14 @@ Every doubt is settled by the first principle, never a false pass. When the stor
 - **The name in a record is for people.** It is the name under which the check ran, and nothing compares it. A caller that shows it has to expect another name than the one in the config.
 - **A record** has what the plan lists, and whether the check passed. It is JSON on one line, and before it, on a line of its own, the SHA-256 of that JSON. The hash is there because a damaged disk can turn one date or commit into another that looks as good. It does not protect against somebody who changes the file on purpose, who could do so with any file in womm's folder.
 - **When it started** is what the age is measured from. The time at which it ended would make a long check look younger than it is.
-- **Its own format version** is 1. It is raised with every change to a record. The plan's pass format version is that of the fingerprint. After a change of that one, a record is not found at all.
-- **An advisory check's output** is not in it yet. It will be a new field and version 2. No record may be larger than 64 KiB, and that limit has to be looked at then.
+- **Its own format version** is 2. It is raised with every change to a record. The plan's pass format version is that of the fingerprint. After a change of that one, a record is not found at all.
+- **An advisory check's output** is in it since version 2, as the note on the [output of advisory checks](2027-01-01-output-of-advisory-checks.md) says. No record may be larger than 1 MiB.
 
 ## Finding one
 
 `Find` returns a record only if all of this holds. Otherwise it returns a reason in words for the user and no error, and the check runs.
 
-- It is a file, and not a link, a folder or a pipe, and has at most 64 KiB.
+- It is a file, and not a link, a folder or a pipe, and has at most 1 MiB.
 - The hash is right, the version is that of this womm, and the text is to the last byte what womm would write for what it says. So there is no unknown, missing or repeated field and nothing after it, and none of the eight fingerprints is zero.
 - The fingerprint in it is the one that was asked for.
 - It says that the check passed. A failed result of an advisory check is saved too, and a check that is not advisory can have the same fingerprint.
@@ -79,7 +79,7 @@ This relies on what one system call does at once, and on nothing that a process 
 The engine:
 
 - **It calls `Begin` as soon as it decides that a check will run,** before anything of it starts, also when a need of the check then fails. It keeps the attempt until the result is known, and ends each one with `Save` or `Discard`.
-- **It calls `Save` only when a pass may be recorded** as the plan lists it, after its last look for an interruption, and `Discard` otherwise, as soon as it knows. For an advisory check it also saves a failure, with `Passed` false, once something reads that. Until the record has the output, in version 2, the engine [discards it](2026-12-31-saving-passes.md).
+- **It calls `Save` only when a pass may be recorded** as the plan lists it, after its last look for an interruption, and `Discard` otherwise, as soon as it knows. For an advisory check it also saves a failure, with `Passed` false, once something reads that. Until then the engine [discards it](2026-12-31-saving-passes.md).
 - **It measures `Started` with the system clock** just before the command starts.
 - **An error of `Begin`** ends the check as something that womm could not do, not as a failure of the project. One of `Save` with a pass is a warning. One of `Discard`, or of `Save` with a failed result, has to be shown as an error of womm, whatever the check did.
 

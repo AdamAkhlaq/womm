@@ -19,6 +19,11 @@ func (c *Client) PullRequests(ctx context.Context, repository KnownRepository, c
 		return nil, false, err
 	}
 
+	// Without an id, every pull request would seem to be into another repository.
+	if repository.ID <= 0 {
+		return nil, false, errors.New("womm was to look for pull requests in a repository that it has not looked up on GitHub. This is a fault in womm, so please report it at https://github.com/AdamAkhlaq/womm/issues")
+	}
+
 	problem := fmt.Sprintf("could not look for the open pull requests of the commit %.7s in %s", commit, repository)
 
 	end, err := c.retryEnd(ctx)

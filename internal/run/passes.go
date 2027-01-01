@@ -2,6 +2,7 @@ package run
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -53,8 +54,17 @@ func (s *Subject) begin(check string, made *fingerprint.Check) (engine.Attempt, 
 func (a *attempt) Save(result *engine.Result) error {
 	taken := &a.subject.Snapshot
 
+	var output *passes.Output
+	if result.Advisory {
+		var err error
+
+		if output, err = a.subject.output(result.Command); output == nil {
+			return errors.Join(err, a.Discard())
+		}
+	}
+
 	_, err := a.Attempt.Save(&passes.Record{
-		Name: a.check, Check: a.made, Passed: true,
+		Name: a.check, Check: a.made, Passed: true, Output: output,
 		Tree: taken.Tree, Commit: taken.Commit, Base: taken.Base,
 		Started: result.Started, Took: result.Duration, Womm: a.subject.version,
 	})

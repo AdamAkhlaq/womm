@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/AdamAkhlaq/womm/internal/doctor"
+	"github.com/AdamAkhlaq/womm/internal/githubtest"
 )
 
 func TestDoctorUsage(t *testing.T) {
@@ -31,10 +32,15 @@ func TestDoctorUsage(t *testing.T) {
 	process.Stops = stops(false, false, false)
 
 	// Without an origin it is not known which repository this is.
+	server := githubtest.New(t)
+	server.SetAccount(githubtest.User{Login: "octocat", ID: 1})
+
+	process.Environ = server.Alone(t, process.Environ, "")
+
 	got := execute(t, process, "doctor")
 	got.assertCode(t, exitProblem)
 
-	if !strings.Contains(got.stdout, "\n  ok   base         \"main\", from womm.yml, which is the current branch\n") || !strings.HasSuffix(got.stdout, "\n\n1 problem\n") || got.stderr != "" {
+	if !strings.Contains(got.stdout, "\n  ok   base         \"main\", from womm.yml, which is the current branch\n") || !strings.HasSuffix(got.stdout, "\n  -    permission   not checked: see repository above\n\n1 problem\n") || !strings.Contains(got.stdout, "\n  note account      octocat, says the stand-in at "+server.Address) || got.stderr != "" {
 		t.Errorf("womm doctor gives %+v", got)
 	}
 

@@ -124,6 +124,14 @@ const (
 	noneTried        = "60 not tried, 57 not tried, 42 not tried"
 )
 
+func assertWhere(t *testing.T, got *Comments, account string, repository github.KnownRepository, renamed bool) {
+	t.Helper()
+
+	if got.Account != account || got.Repository != repository || got.Renamed != renamed {
+		t.Errorf("%q writes to %+v (renamed: %t), want %q and %+v (%t)", got.Account, got.Repository, got.Renamed, account, repository, renamed)
+	}
+}
+
 func TestComments(t *testing.T) {
 	t.Parallel()
 
@@ -140,7 +148,9 @@ func TestComments(t *testing.T) {
 
 	// Nobody has said yet who posts.
 	h = &talk{}
-	assertComments(t, commented(t.Context(), nil, h, &Result{Mark: Behind}), all, "")
+	result = commented(t.Context(), nil, h, &Result{Mark: Behind})
+	assertComments(t, result, all, "")
+	assertWhere(t, result, "octo-cat", known, false)
 	assertAsked(t, &h.hub, "account, repository, pulls, prepare octo-cat, say octo-cat octo/app, repository"+allCommented)
 
 	h = &talk{pulls: func(context.Context) ([]int64, bool, error) { return []int64{42}, false, nil }}
@@ -259,6 +269,38 @@ func TestCommentSteps(t *testing.T) {
 		}
 	}
 
+	// The mark has neither behind the base, so the user hears of them from here.
+	nowhere := github.KnownRepository{}
+	moved := github.KnownRepository{Owner: "octo", Name: "new", ID: known.ID}
+
+	for name, test := range map[string]struct {
+		account    error
+		repository func(times int) (github.KnownRepository, error)
+		who        string
+		want       github.KnownRepository
+		renamed    bool
+	}{
+		"no account":    {errTest, nil, "", nowhere, false},
+		"no repository": {nil, func(int) (github.KnownRepository, error) { return nowhere, errTest }, "octo-cat", nowhere, false},
+		"renamed":       {nil, func(int) (github.KnownRepository, error) { return moved, nil }, "octo-cat", moved, true},
+		"renamed meanwhile": {nil, func(times int) (github.KnownRepository, error) {
+			return []github.KnownRepository{known, moved}[times-1], nil
+		}, "octo-cat", moved, true},
+		"two repositories": {nil, func(times int) (github.KnownRepository, error) {
+			return github.KnownRepository{Owner: "octo", Name: "app", ID: known.ID + int64(times) - 1}, nil
+		}, "octo-cat", nowhere, false},
+	} {
+		h := &talk{pulls: func(context.Context) ([]int64, bool, error) { return []int64{42}, true, nil }}
+		h.account = func(context.Context) error { return test.account }
+
+		if test.repository != nil {
+			h.repository = func(_ context.Context, times int) (github.KnownRepository, error) { return test.repository(times) }
+		}
+
+		t.Log(name)
+		assertWhere(t, commented(t.Context(), nil, h, &Result{Mark: Behind}), test.who, test.want, test.renamed)
+	}
+
 	// The name has changed, and it is the same repository.
 	h := &talk{}
 	h.repository = func(context.Context, int) (github.KnownRepository, error) {
@@ -308,11 +350,19 @@ func TestCommentWithoutAText(t *testing.T) {
 	for name, h := range map[string]*talk{
 		"prepare": {prepare: func() error { return errTest }},
 		"write":   {write: func() (string, error) { return "half of it", errTest }},
+		// Without these, Go would end womm with an exit code of its own.
+		"prepare panics": {prepare: func() error { panic(errTest) }},
+		"write panics":   {write: func() (string, error) { panic(errTest) }},
 	} {
-		result := commented(t.Context(), nil, h, marked())
+		before := marked()
+		result := commented(t.Context(), nil, h, before)
 		assertComments(t, result, "60 commented, 57 commented, 42 commented", "")
 
-		if !errors.Is(result.TextErr, errTest) || h.texts[42] != comment.Missing(testCommit) {
+		if *before != *marked() {
+			t.Errorf("%s: the mark is now %+v", name, before)
+		}
+
+		if result.TextErr == nil || !strings.Contains(result.TextErr.Error(), errTest.Error()) || h.texts[42] != comment.Missing(testCommit) {
 			t.Errorf("%s: %v, and womm wrote %q", name, result.TextErr, h.texts[42])
 		}
 	}
@@ -416,6 +466,24 @@ func TestCommentIsStopped(t *testing.T) {
 				close(again)
 			})
 		})
+	}
+}
+
+// A second signal can come just when GitHub answers. The race detector notices it if Comment
+// reads what is still being written.
+func TestCommentEndsWithAnAnswer(t *testing.T) {
+	t.Parallel()
+
+	for range 50 {
+		for _, last := range []string{"account", "first repository", "repository", "comment"} {
+			h, stopNow := &talk{}, make(chan struct{})
+
+			steps[last].set(h, func(context.Context) error { close(stopNow); return nil })
+
+			if result := commented(t.Context(), stopNow, h, &Result{Mark: Behind}); result.Stopped == nil {
+				t.Errorf("%s: %+v", last, result)
+			}
+		}
 	}
 }
 

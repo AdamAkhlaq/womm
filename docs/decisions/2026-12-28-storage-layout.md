@@ -63,4 +63,5 @@ These choices add to section 7 of the [build plan](../plan.md). None of them cha
 
 - **The pass store** must sync the folder that the pass was in, and `passes` itself, after deleting it, or a power loss could bring the pass back.
 - **Whoever writes with `WriteFile`** should hold the working folder's lock. Otherwise `womm clean` could remove the temporary file, and the write would fail with an error.
-- **`womm clean`** can go from the id in `copies/`, `tmp/` and `v1/folders/` to the lock of the same name. A project's folder is shared by several working folders, and its id does not say which.
+- **`womm clean`** can go from the id in `copies/`, `tmp/` and `v1/folders/` to the lock of the same name. A project's folder is shared by several working folders, and its id does not say which. What it finds is in the note on [listing what womm keeps](2027-01-01-listing-what-womm-keeps.md).
+- **A new place** needs a row in `places` in `internal/storage/list.go`, in the table above and in the one in that note.

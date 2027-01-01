@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"math/rand/v2"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -14,12 +15,12 @@ func TestTextOfARecord(t *testing.T) {
 	t.Parallel()
 
 	_, path := saved(t)
-	want := `{"Version":1,"Name":"unit","Check":{` +
+	want := `{"Version":2,"Name":"unit","Check":{` +
 		`"Fingerprint":"` + strings.Repeat("f", 64) + `","Definition":"` + strings.Repeat("1", 64) + `","Files":"` + strings.Repeat("2", 64) +
 		`","Setup":"` + strings.Repeat("3", 64) + `","Versions":"` + strings.Repeat("4", 64) + `","Machine":"` + strings.Repeat("5", 64) +
 		`","Environment":"` + strings.Repeat("6", 64) + `","Copied":"` + strings.Repeat("7", 64) + `"},"Passed":true,` +
 		`"Tree":"` + strings.Repeat("a", 40) + `","Commit":"` + strings.Repeat("b", 40) + `","Base":"` + strings.Repeat("c", 64) +
-		`","Started":"2026-12-30T11:00:00.000000005Z","Took":90000000000,"Womm":"0.1.0"}`
+		`","Started":"2026-12-30T11:00:00.000000005Z","Took":90000000000,"Womm":"0.1.0","Output":null}`
 
 	if _, got, _ := bytes.Cut(read(t, path), []byte("\n")); string(got) != want {
 		t.Errorf("the record is\n%s\nwant\n%s", got, want)
@@ -51,9 +52,9 @@ func TestRecordThatCannotBeUsed(t *testing.T) {
 	}{
 		"empty":              {func(string) string { return "" }, damaged},
 		"null":               {func(string) string { return "null" }, "it is of version 0"},
-		"no version":         {replace(`"Version":1,`, ""), "it is of version 0"},
-		"older version":      {replace(`"Version":1`, `"Version":0`), "it is of version 0, and this womm uses version 1"},
-		"newer version":      {replace(`"Version":1`, `"Version":2,"More":true`), "it is of version 2"},
+		"no version":         {replace(`"Version":2,`, ""), "it is of version 0"},
+		"older version":      {replace(`"Version":2`, `"Version":1`), "it is of version 1, and this womm uses version 2"},
+		"newer version":      {replace(`"Version":2`, `"Version":3,"More":true`), "it is of version 3"},
 		"cut short":          {func(text string) string { return text[:len(text)-1] }, damaged},
 		"line after it":      {func(text string) string { return text + "\n" }, damaged},
 		"record after it":    {func(text string) string { return text + text }, damaged},
@@ -160,7 +161,17 @@ func TestDamagedRecordIsNeverAPass(t *testing.T) {
 
 	const attempts = 20000
 
-	store, path := saved(t)
+	store := New(t.TempDir())
+	attempt := begin(t, store, hash(t, "f"))
+	path := filepath.Join(attempt.path, passName)
+
+	saved, err := attempt.Save(reviewed(t, KeepOutput(cleaned(t, "what it printed\n"), false)))
+	must(t, err)
+
+	if !saved {
+		t.Fatal("the result was not saved")
+	}
+
 	whole := read(t, path)
 	random := rand.New(rand.NewPCG(1, 2)) //nolint:gosec // The same damage every time.
 	changed, wellFormed := 0, 0

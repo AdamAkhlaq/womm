@@ -64,16 +64,10 @@ func Open(cacheDir string, repository *git.Repository) (*Storage, error) {
 }
 
 func open(cacheDir string, repository *git.Repository, user int) (*Storage, error) {
-	if !filepath.IsAbs(cacheDir) {
-		return nil, fmt.Errorf("%q is a relative path: %w", cacheDir, ErrNoCacheDir)
-	}
-
-	parent, err := resolve(filepath.Clean(cacheDir))
+	root, err := rootIn(cacheDir)
 	if err != nil {
-		return nil, cannotUse(filepath.Join(cacheDir, rootName), err)
+		return nil, err
 	}
-
-	root := filepath.Join(parent, rootName)
 
 	inside, err := insideProject(root, repository)
 	if err != nil {
@@ -96,6 +90,20 @@ func open(cacheDir string, repository *git.Repository, user int) (*Storage, erro
 		write:   (*os.File).Write,
 		sync:    (*os.File).Sync,
 	}, nil
+}
+
+// rootIn returns the path of womm's folder, which may not exist.
+func rootIn(cacheDir string) (string, error) {
+	if !filepath.IsAbs(cacheDir) {
+		return "", fmt.Errorf("%q is a relative path: %w", cacheDir, ErrNoCacheDir)
+	}
+
+	parent, err := resolve(filepath.Clean(cacheDir))
+	if err != nil {
+		return "", cannotUse(filepath.Join(cacheDir, rootName), err)
+	}
+
+	return filepath.Join(parent, rootName), nil
 }
 
 // resolve resolves symbolic links in a path whose last parts may not exist.
@@ -258,6 +266,10 @@ func makePrivate(folder string, user int) error {
 		return cannotUse(folder, err)
 	}
 
+	return inspectAt(folder, info, user)
+}
+
+func inspectAt(folder string, info fs.FileInfo, user int) error {
 	if err := inspect(info, user); err != nil {
 		return fmt.Errorf("%q: %w", folder, err)
 	}

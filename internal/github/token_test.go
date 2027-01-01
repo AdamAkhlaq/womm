@@ -386,6 +386,25 @@ func TestGhTakesTooLong(t *testing.T) {
 	}
 }
 
+// The caller can have less time for gh than womm gives it.
+func TestGhHasNoMoreTime(t *testing.T) {
+	t.Parallel()
+
+	folder := standIn(t, "echo "+madeUp+"\nread -r never <\"$0.fifo\"")
+	holdFifo(t, filepath.Join(folder, "gh.fifo"))
+
+	for _, left := range []time.Duration{time.Nanosecond, 50 * time.Millisecond} {
+		ctx, cancel := context.WithTimeout(t.Context(), left)
+		_, err := NewLogin([]string{path(folder)}).Token(ctx)
+
+		cancel()
+
+		if want := `"gh auth token" gave no answer in the time that womm had for it: context deadline exceeded. See whether it waits for an answer from you, such as in a window of the system's password store, or set WOMM_GITHUB_TOKEN`; err == nil || err.Error() != want || !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("%s: %v, want %s", left, err, want)
+		}
+	}
+}
+
 func TestTokenIsNeverPrinted(t *testing.T) {
 	t.Parallel()
 

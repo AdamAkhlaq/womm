@@ -2,7 +2,7 @@
 
 1 January 2027
 
-These choices add to section 9 of the [build plan](../plan.md) and to the notes on the [womm status of a commit](2026-12-31-womm-status-of-a-commit.md) and on [whether a commit may be marked](2026-12-31-marking-a-commit.md). One of them is an [exception to two sentences of the plan](#stopped-and-marked-all-the-same). They describe `internal/marking`, which posts what a run came to. Nothing calls it yet, so womm still marks no commit.
+These choices add to section 9 of the [build plan](../plan.md) and to the notes on the [womm status of a commit](2026-12-31-womm-status-of-a-commit.md) and on [whether a commit may be marked](2026-12-31-marking-a-commit.md). One of them is an [exception to two sentences of the plan](#stopped-and-marked-all-the-same). They describe `internal/marking`, which posts what a run came to. The [command line](2027-01-01-marking-from-the-command-line.md) calls it.
 
 ## One way to a tick
 

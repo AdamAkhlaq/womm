@@ -22,6 +22,7 @@ import (
 	"github.com/AdamAkhlaq/womm/internal/run"
 	"github.com/AdamAkhlaq/womm/internal/runlog"
 	"github.com/AdamAkhlaq/womm/internal/setupcache"
+	"github.com/AdamAkhlaq/womm/internal/storage"
 )
 
 // cachedConfig has a setup that counts its starts. Each hook is a script that the test
@@ -246,6 +247,37 @@ func TestSetupIsReused(t *testing.T) {
 
 	c.mustRun(t, "another worktree", true)
 	c.mustRun(t, "another worktree again", false)
+}
+
+// Whatever a run keeps has to be found again by `womm clean`.
+func TestEverythingKeptIsListed(t *testing.T) {
+	t.Parallel()
+
+	c := newCached(t)
+	c.mustRun(t, "first", true)
+
+	listing, err := storage.List(t.Context(), c.options.CacheDir)
+	if err != nil || listing.Err != nil {
+		t.Fatalf("got the error %v, and the listing %+v", err, listing)
+	}
+
+	var kinds []storage.Kind
+
+	for _, owner := range listing.Owners {
+		for _, item := range owner.Items {
+			kinds = append(kinds, item.Kind)
+
+			if item.Kind == storage.Unknown || item.Kind == storage.Unfinished {
+				t.Errorf("the listing has %q as %s. If a package keeps something new there, add a row for it to places in internal/storage/list.go", item.Paths, item.Kind)
+			}
+		}
+	}
+
+	for _, kind := range []storage.Kind{storage.SetupCaches, storage.Logs, storage.Snapshots, storage.Results, storage.Bookkeeping} {
+		if !slices.Contains(kinds, kind) {
+			t.Errorf("the listing has no %s, only %q", kind, kinds)
+		}
+	}
 }
 
 // The key has the files that setup names, whether they are committed or not.
