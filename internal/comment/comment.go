@@ -77,8 +77,8 @@ type Row struct {
 	ExitCode, Signal int
 	// BlockedBy is the name of what did not pass before it.
 	BlockedBy string
-	// Took is how long it ran, and for a reused result how long it did then. An
-	// Unverified command without it was not started.
+	// Took is how long it ran, and for a reused result how long it did then, or zero if
+	// that is not known. An Unverified command without it was not started.
 	Took   time.Duration
 	Reused bool
 	// Ran is when a reused result really ran.
@@ -90,7 +90,18 @@ type Row struct {
 	Earlier bool
 	// NoOutput says that there is no log any more, as for a reused result.
 	NoOutput bool
+	// Gap says why Output is missing although there is a log, or is empty.
+	Gap Gap
 }
+
+// Gap is why the output of a command is not in the report.
+type Gap string
+
+// The comment says these after "because".
+const (
+	Unreadable Gap = "womm could not read its log"
+	TooMuch    Gap = "this run has more output than womm reads for one comment"
+)
 
 // Kind is what a command is for.
 type Kind string
@@ -272,6 +283,14 @@ func (r *Row) check() error {
 
 	if r.NoOutput && len(r.Output) > 0 {
 		return errors.New("a command is given with output and as without a log")
+	}
+
+	if r.Gap != "" && r.Gap != Unreadable && r.Gap != TooMuch {
+		return fmt.Errorf("the reason %q for a missing output is not known", r.Gap)
+	}
+
+	if r.Gap != "" && (r.NoOutput || len(r.Output) > 0) {
+		return errors.New("a command is given with output or without a log, and with another reason why its output is missing")
 	}
 
 	if r.State == NotNeeded && r.Kind != Setup {
@@ -472,7 +491,7 @@ func (r *Row) result() string {
 }
 
 func (r *Row) took() string {
-	if !r.started() {
+	if !r.started() || r.Reused && r.Took == 0 {
 		return "-"
 	}
 

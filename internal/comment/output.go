@@ -53,6 +53,12 @@ func (r *Row) group() int {
 	}
 }
 
+// Shows reports whether the comment shows the output of a row, if there is any. So the log of
+// another one need not be read.
+func (r *Report) Shows(row *Row) bool {
+	return r.withheld() == "" && row.lines() > 0
+}
+
 // needsCleaner reports whether the report has anything that may hold secrets.
 func (r *Report) needsCleaner() bool {
 	return r.Mark.Detail != "" || len(r.Warnings) > 0 ||
@@ -155,6 +161,8 @@ func newExcerpt(row *Row, cleaner *clean.Cleaner, room int) *excerpt {
 	switch {
 	case row.NoOutput:
 		return fixed(" is left out, because womm did not keep it.")
+	case row.Gap != "":
+		return fixed(" is left out, because " + string(row.Gap) + ".")
 	case len(row.Output) == 0 && row.Earlier:
 		return fixed(" is left out, because its last line is too long to be read.")
 	case len(row.Output) == 0:

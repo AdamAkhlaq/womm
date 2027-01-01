@@ -26,7 +26,7 @@ A report that contradicts itself is an error and gives no comment. So a mistake 
 ## What it shows
 
 - **Rows** for each check and for setup. `before`, `after` and `versions` commands have one only if they did not pass. One of `after` says that it is only a warning.
-- **A reused result** has the time it took when it really ran, and when that was. Times are in UTC and say so.
+- **A reused result** has the time it took when it really ran, and when that was. If that time is not known, there is a `-`. Times are in UTC and say so.
 - **If GitHub refused the mark, could not be reached, or its answer was lost,** the comment says so, and that GitHub may still show an earlier result.
 - **Warnings come before the table,** where they are seen. Right before the list with the commit they would become one list with it.
 - **Plain words,** without the "LGTM" of the terminal, since a reader may not know womm.
@@ -39,7 +39,7 @@ A report that contradicts itself is an error and gives no comment. So a mistake 
 - **Clean, then cut, then fence.** A secret at the place of the cut would otherwise be left in part. The block is closed after the cut, never indented and never in a list.
 - **No output is shown** with `comment.excerpts: never`, and with `auto` if a `copy` file could not be read as `KEY=value` lines. The comment names up to 10 of these files. `always` shows it all the same.
 - **An output that cannot be searched for secrets is left out in every mode,** also with `always`, as the note on cleaning output decided.
-- **Everything that is missing is said:** lines left out in the block itself, and in a sentence if womm did not keep the output, if only its end was read, if its last line was too long to be read at all, if the comment had no more room, or if one of the reasons above holds.
+- **Everything that is missing is said:** lines left out in the block itself, and in a sentence if womm did not keep the output, if its log could not be read, if the run has more output than womm reads for one comment, if only its end was read, if its last line was too long to be read at all, if the comment had no more room, or if one of the reasons above holds.
 
 ## Its length
 
