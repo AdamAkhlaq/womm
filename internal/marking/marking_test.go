@@ -235,6 +235,8 @@ func TestSteps(t *testing.T) {
 		maybeDone bool
 		// posts is set if womm came as far as posting.
 		posts bool
+		// twice is set if the name leads to two repositories, so that womm asks neither.
+		twice bool
 	}{
 		"no login": {
 			hub:  func() *hub { return &hub{account: func(context.Context) error { return errTest }} },
@@ -274,7 +276,7 @@ func TestSteps(t *testing.T) {
 					return github.KnownRepository{Repository: named, ID: int64(6 + times)}, nil
 				}}
 			},
-			mark: Refused, text: "led to two repositories", asked: beforePosting,
+			mark: Refused, text: "led to two repositories", asked: beforePosting, twice: true,
 		},
 		"not posted": {
 			hub:  func() *hub { return &hub{post: func(context.Context) error { return apiError(github.Refused) }} },
@@ -309,7 +311,7 @@ func TestSteps(t *testing.T) {
 			}
 
 			// After a failure womm looks for an older tick, once it knows the repository.
-			known := strings.Contains(failed, "say")
+			known := strings.Contains(failed, "say") && !test.twice
 			if known {
 				failed += ", status"
 			}
@@ -404,6 +406,33 @@ func TestNoFromTheRun(t *testing.T) {
 				t.Errorf("%+v", result)
 			}
 		})
+	}
+}
+
+// Once womm is told to stop, that GitHub may have the tick counts for more than the no.
+func TestStopAfterANo(t *testing.T) {
+	t.Parallel()
+
+	for _, no := range []error{errGone, errTest} {
+		ctx, cancel := context.WithCancel(t.Context())
+		h := &hub{post: func(context.Context) error { return github.ErrMaybeDone }, tries: 2}
+		r := &tested{confirm: func(_ context.Context, times int) error {
+			if times == 1 {
+				return nil
+			}
+
+			cancel()
+
+			return no
+		}}
+
+		result := posted(ctx, nil, h, r, job(true))
+		assertResult(t, result, Unknown, 130, "")
+		assertAsked(t, h, beforePosting+", pass octo/app in short, sent")
+
+		if !result.MaybeDone || result.Stopped == nil {
+			t.Errorf("%+v", result)
+		}
 	}
 }
 
@@ -712,4 +741,25 @@ func stopWhileConfirming(t *testing.T, tries int, mark Mark) {
 	close(confirmed)
 	<-over
 	assertResult(t, result, mark, 130, "")
+}
+
+// The channel alone is closed, and the confirmation hears of it.
+func TestStopNowEndsAConfirmation(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		stopNow := make(chan struct{})
+		r := &tested{confirm: func(ctx context.Context, _ int) error {
+			close(stopNow)
+			<-ctx.Done()
+
+			if !errors.Is(ctx.Err(), context.Canceled) {
+				t.Errorf("the confirmation ended only with %v", ctx.Err())
+			}
+
+			return errTest
+		}}
+
+		assertResult(t, posted(t.Context(), stopNow, &hub{}, r, job(true)), NotPosted, 130, "")
+	})
 }
