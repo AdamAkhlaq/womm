@@ -2,7 +2,7 @@
 
 31 December 2026
 
-These choices add to sections 9 and 14 of the [build plan](../plan.md). None of them changes a decision in it. They describe the part of `internal/github` that sends requests to the GitHub API, and `internal/githubtest`, the stand-in for GitHub in tests. Which repository and which token are used is in the note on [the repository and the token](2026-12-31-github-repository-and-token.md). The client reads the account, [the repository](2026-12-31-repository-on-github.md), [the womm status of a commit](2026-12-31-womm-status-of-a-commit.md), and [its open pull requests](2026-12-31-pull-requests-of-a-commit.md). It writes [a status](2026-12-31-posting-a-status.md) and [a comment](2026-12-31-posting-the-comment.md). Nothing calls it yet.
+These choices add to sections 9 and 14 of the [build plan](../plan.md). None of them changes a decision in it. They describe the part of `internal/github` that sends requests to the GitHub API, and `internal/githubtest`, the stand-in for GitHub in tests. Which repository and which token are used is in the note on [the repository and the token](2026-12-31-github-repository-and-token.md). The client reads the account, [the repository](2026-12-31-repository-on-github.md), [the womm status of a commit](2026-12-31-womm-status-of-a-commit.md), and [its open pull requests](2026-12-31-pull-requests-of-a-commit.md). It writes [a status](2026-12-31-posting-a-status.md) and [a comment](2026-12-31-posting-the-comment.md). Since 1 January 2027 a run that marks its commit and `womm doctor` make one.
 
 Everything here was tried against the stand-in. How GitHub answers is taken from its documentation as we know it. The first request to the real GitHub is part of milestone 4's proof.
 
@@ -55,7 +55,7 @@ The plan has requests "retried for up to a minute on network errors, server erro
 
 ## The guard in the tests
 
-`TestMain` of every package that makes a client sets `HTTPS_PROXY` to `http://127.0.0.1:1`, where nobody listens, and unsets `NO_PROXY` and `no_proxy`. It does so before anything asks, because Go reads them once for each process. A request that is meant for the real GitHub by mistake then ends on this machine, unless the proxy setting itself is lost. So far that is only `internal/github`.
+`TestMain` of `internal/github` and of `internal/cli` sets `HTTPS_PROXY` to `http://127.0.0.1:1`, where nobody listens, and unsets `NO_PROXY` and `no_proxy`. It does so before anything asks, because Go reads them once for each process. A request that is meant for the real GitHub by mistake then ends on this machine, unless the proxy setting itself is lost. At first only `internal/github` made clients. Those in the tests of `internal/doctor` and `internal/marking` do not have this guard: each gets an environment that the test made, with the address of the stand-in or [none that womm can read](2027-01-01-marking-from-the-command-line.md#tests-stay-away-from-github).
 
 **The guard works only through the proxy setting.** A change to `NewClient` that keeps the real address and also sets the proxy to nil, as the override does, would let the tests look for `api.github.com`. So whoever tries single changes to that line still runs them without a network.
 

@@ -23,5 +23,5 @@ These choices add to section 6 of the [build plan](../plan.md). None of them cha
 
 - **Validation runs inside `Parse`,** on the YAML nodes, so its errors carry a line and a column. There will be no separate step that takes a `Config`, and `Config` does not hold positions.
 - **`version` and `requires` are judged first,** before unknown settings are reported. A file written for a newer womm then gets an error that says which womm is needed, not one that says to remove a setting.
-- **Validation still owes** a rule for `files: []`, which must not come to mean that a check depends on nothing, and a rule for valid variable names in `env`. `max_age: "0"` is accepted in quotes, as every other duration is.
+- **Validation still owed** a rule for `files: []`, which must not come to mean that a check depends on nothing, and a rule for valid variable names in `env`. It [has both](2026-12-24-config-validation.md) now. `max_age: "0"` is accepted in quotes, as every other duration is.
 - **Licence notices:** the YAML library is under the Apache 2.0 licence, with some files under MIT, and comes with a `NOTICE` file. Release downloads must carry its licence text and notices. The release work in milestone 6 owes this.

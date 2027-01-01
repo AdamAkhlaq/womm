@@ -2,7 +2,7 @@
 
 31 December 2026
 
-These choices add to section 9 of the [build plan](../plan.md), and follow the notes on [the client](2026-12-31-github-client.md) and [the repository](2026-12-31-repository-on-github.md). None of them changes a decision in the plan. `Client.Status` asks GitHub for the latest `womm` status of a commit. Nothing calls it yet. It is for finding out whether a status arrived when the answer to posting it was lost, and for telling the user what GitHub shows when posting failed.
+These choices add to section 9 of the [build plan](../plan.md), and follow the notes on [the client](2026-12-31-github-client.md) and [the repository](2026-12-31-repository-on-github.md). None of them changes a decision in the plan. `Client.Status` asks GitHub for the latest `womm` status of a commit. `Client.Pass` and `Client.Fail` [call it](2026-12-31-posting-a-status.md), and since 1 January 2027 so does `internal/marking`. It is for finding out whether a status arrived when the answer to posting it was lost, and for telling the user what GitHub shows when posting failed.
 
 ## How it reads
 

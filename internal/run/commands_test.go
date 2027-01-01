@@ -76,7 +76,7 @@ checks:
 func TestTest(t *testing.T) {
 	t.Parallel()
 
-	commits := makeCommands(t)
+	made.commands.Do(func() { made.configs = makeCommands(t) })
 
 	for name, test := range map[string]func(*testing.T, *commands){
 		"full":                 fullRun,
@@ -95,7 +95,7 @@ func TestTest(t *testing.T) {
 
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			test(t, commandsAt(t, commits[commit]))
+			test(t, commandsAt(t, made.configs[commit]))
 		})
 	}
 }

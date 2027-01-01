@@ -34,7 +34,7 @@ The caller gives `Verify`, which compares the tracked files with what was prepar
 
 - **An interruption comes first,** because exit code 130 posts nothing. Then comes a failure that womm saw, and then anything that womm could not find out.
 - **A failed `versions` command** gives exit code 4, as section 7 says, also when it timed out.
-- **A command that womm could not start,** for example because the disk is full, gives exit code 4 and not 1. womm does not know that anything is wrong with the project, and exit code 1 will say so on GitHub.
+- **A command that womm could not start,** for example because the disk is full, gives exit code 4 and not 1. womm does not know that anything is wrong with the project, and exit code 1 says so on GitHub.
 - **An advisory check never counts.** If it changes files after every blocking check has passed, the run passes and the record names the files. If it does so earlier, the blocking checks that had not passed never will, and the run fails. If womm cannot verify the files after it, the exit code is 4, because womm itself failed. That is so also when every blocking check already has its own clean answer, as the maintainer decided on 29 December 2026.
 - **A panic** that the scheduler caught gives exit code 4, and `after` still runs. The engine then tells nobody anything more, because telling may be what panicked.
 - **A pass during an interruption is none.** Nothing is recorded as passed unless the run was not being stopped when the last step for that command had ended. A request to stop that comes while a command's leftovers are being stopped does not show in what `internal/command` returns, and another can come while the output is hashed. So the engine looks last of all, just before it tells anybody the result.
@@ -75,7 +75,7 @@ Added on 30 December 2026. `Input.Only` names the checks that `womm --only` was 
 - **Every other verdict** is reached as in a full run, from the selected checks alone.
 - **If only advisory checks are selected,** none can fail the run, as always. But no blocking check is there to show that files changed, so any change fails the run, also one that the advisory check made. And if such a check could not be started, the exit code is 4 and not 0.
 - **The setup cache** is used as in a full run, and either may restore what the other saved. Setup is the same whatever is selected, so the names are not in the key. A partial run saves nothing that is less certain, because setup, the verification after it and the save all come before the first check. A cache that cannot be used goes, and the partial run begins again with the same checks.
-- **The passes of the selected checks** will be saved in milestone 3, as the plan says. Nothing saves one yet.
+- **The passes of the selected checks** are saved, as the plan says. That came after this note, with the one on [saving passes](2026-12-31-saving-passes.md).
 - **A name that no check has** is refused by `internal/run`. Should one reach the engine all the same, nothing runs, and `Record.Err` says so.
 
 ## What is kept

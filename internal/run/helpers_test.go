@@ -36,9 +36,13 @@ const (
 // that such tests take goes into starting git, and a copy starts none.
 var made struct {
 	dir string
+	// With -count the tests run several times in one process, which has one folder.
+	project, commands sync.Once
 	// commits holds the tip of each branch of the project. Those of origin have
 	// "origin/" in front, and are not the ones that the project last fetched.
 	commits map[string]string
+	// configs holds the commit of each of the configs, in a project of their own.
+	configs map[string]string
 }
 
 const (

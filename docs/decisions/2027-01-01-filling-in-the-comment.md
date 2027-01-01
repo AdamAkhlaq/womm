@@ -36,7 +36,7 @@ These choices add to section 9 of the [build plan](../plan.md), "The pull reques
 
 ## For the pull request that posts it
 
-- It has both the description of the status and the first line of the comment. So it owes a test with made-up runs that the two never contradict each other, in the count or in the cause.
+- It has both the description of the status and the first line of the comment. So it owes a test with made-up runs that the two never contradict each other, in the count or in the cause. `internal/cli` has it.
 - It asks for the account itself. A commit behind its base has a comment but no mark, and `internal/marking` asks nobody then.
-- It must not call `(*Subject).Cleaner` before the limit on large `copy` files is in `internal/clean`.
+- It must not call `(*Subject).Cleaner` before the limit on large `copy` files is in `internal/clean`. It is there now.
 - It shows the warnings and the error of `report.Text`. If there is an error, an older comment may still say that the run passed.

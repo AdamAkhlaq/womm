@@ -25,6 +25,6 @@ These choices add to section 6 of the [build plan](../plan.md) and follow the no
 
 ## For the pull requests that follow
 
-- **Pattern matching still owes** an error for a `files` list whose exclusions cancel everything it includes, such as `["a", "!a"]`. Validation cannot see that without matching patterns.
+- **Pattern matching still owed** an error for a `files` list whose exclusions cancel everything it includes, such as `["a", "!a"]`. Validation cannot see that without matching patterns. The note on [files patterns](2026-12-24-files-patterns.md) settles it.
 - **The `.git` at the repository root is never touched** by saving or restoring a cache, or by copying files in. Patterns such as `**` and `**/.git` can match it, and the file alone cannot show that, so the code that does the work must leave it out. A `.git` in a folder below the root is ordinary content, because some tools keep git checkouts inside their build folders.
 - **`parallel` may be any number,** so nothing may be sized by it without a bound of its own.

@@ -25,7 +25,7 @@ import (
 
 func TestChoose(t *testing.T) {
 	t.Parallel()
-	makeProject(t)
+	made.project.Do(func() { makeProject(t) })
 
 	t.Run("a subject", chooseSubject)
 	t.Run("an error", chooseError)
