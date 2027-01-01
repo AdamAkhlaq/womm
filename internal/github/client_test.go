@@ -778,24 +778,24 @@ func TestNoConnectionStaysOpen(t *testing.T) {
 	}
 }
 
-// TestRealGitHubIsOutOfReach asks only which way a request would go, and sends none.
+// A client without a stand-in asks the real GitHub. It ends at the proxy of TestMain, and womm
+// does not try again.
 func TestRealGitHubIsOutOfReach(t *testing.T) {
 	t.Parallel()
 
-	client, err := NewClient(NewLogin(nil), nil, development)
+	githubtest.AssertNowhere(t)
+
+	environ := []string{"WOMM_GITHUB_TOKEN=" + madeUp}
+
+	client, err := NewClient(NewLogin(environ), environ, development)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, client.address+"/user", http.NoBody)
-	if err != nil {
-		t.Fatal(err)
-	}
+	client.wait = func(context.Context, time.Duration) { t.Error("womm tried again") }
 
-	transport, _ := client.http.Transport.(*http.Transport)
-	if proxy, err := transport.Proxy(request); err != nil || proxy == nil || proxy.String() != deadProxy {
-		t.Error("a request to the real GitHub would not end at the proxy of TestMain")
-	}
+	_, err = client.Account(t.Context())
+	assertFailure(t, err, Unreachable, "certificate")
 }
 
 // Go's own words for a broken answer can hold a part of it.

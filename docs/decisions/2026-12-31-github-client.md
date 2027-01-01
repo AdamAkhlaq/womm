@@ -59,6 +59,13 @@ The plan has requests "retried for up to a minute on network errors, server erro
 
 **The guard works only through the proxy setting.** A change to `NewClient` that keeps the real address and also sets the proxy to nil, as the override does, would let the tests look for `api.github.com`. So whoever tries single changes to that line still runs them without a network.
 
+**One guard for all packages,** since 1 January 2027: `githubtest.LeadNowhere`, which `TestMain` calls. It takes the place of the proxy where nobody listens.
+
+- **The proxy is a server of the tests** with a certificate that nobody knows. Every request to the real GitHub ends there before it is sent, and womm does not try again after such a fault. Where nobody listens, it goes on for about half a minute.
+- **A womm that a test starts inherits it,** and the made-up token.
+- **A source test holds who needs it:** each package with tests that makes a client, starts a womm, or uses `internal/cli`, `internal/doctor` or the stand-in. Now these are `internal/github`, `internal/cli`, `internal/cli/e2e`, `internal/doctor` and `internal/marking`. Other packages, such as `internal/run` and `internal/report`, have no client to ask with.
+- **`githubtest.AssertNowhere` shows in each of them** that a request ends at that proxy. Without the guard it says so and sends nothing.
+
 ## Starting gh
 
 `gh` is started directly. If womm itself was started by a command of another womm run, it could pass on the file that it inherited as descriptor 83. `gh` only reads a token and ends, so this is left as it is.
