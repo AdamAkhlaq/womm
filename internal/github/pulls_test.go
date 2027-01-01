@@ -85,14 +85,14 @@ func TestPullRequestsOnTwoPages(t *testing.T) {
 	t.Parallel()
 
 	first := "[" + pull(42, "open", testCommit, `{"id": 7}`) + "]"
-	second := "[" + pull(42, "open", testCommit, `{"id": 7}`) + "," + pull(41, "open", testCommit, `{"id": 70}`) + "]"
+	second := "[" + pull(42, "open", testCommit, `{"id": 7}`) + "," + pull(41, "open", testCommit, `{"id": 7}`) + "]"
 
 	server := githubtest.New(t)
 	server.Handle(http.MethodGet, "/repos/octo/app/pulls", githubtest.Answer(200, first, "Link", `<a>; rel="next"`), githubtest.Answer(200, second))
 	client, _ := testClient(t, server.Address)
 
-	if got, all, err := client.PullRequests(t.Context(), testRepository, testCommit); err != nil || !all || !slices.Equal(got, []int64{42}) {
-		t.Errorf("%d, %t, %v, want 42 once, and not the one into another repository", got, all, err)
+	if got, all, err := client.PullRequests(t.Context(), testRepository, testCommit); err != nil || !all || !slices.Equal(got, []int64{42, 41}) {
+		t.Errorf("%d, %t, %v, want 42 once, and 41", got, all, err)
 	}
 }
 
@@ -100,8 +100,9 @@ func TestPullRequestsFailures(t *testing.T) {
 	t.Parallel()
 
 	const (
-		start = "could not look for the open pull requests of the commit 3f9c2ab in octo/app: "
-		no    = "a pull request that is not open, or has no number, head or repository) (HTTP status 200)"
+		start     = "could not look for the open pull requests of the commit 3f9c2ab in octo/app: "
+		no        = "a pull request that is not open, or has no number or head) (HTTP status 200)"
+		elsewhere = "Try again, and look for a newer womm if it stays like this (the answer has the pull request 41, which is into another repository or does not say into which) (HTTP status 200). If a newer womm says this too, report it at https://github.com/AdamAkhlaq/womm/issues"
 	)
 
 	answer := func(content string) []http.HandlerFunc {
@@ -126,7 +127,10 @@ func TestPullRequestsFailures(t *testing.T) {
 		{"no state", answer("[" + pull(42, "", testCommit, `{"id": 7}`) + "]"), BadAnswer, no},
 		{"no commit", answer("[" + pull(42, "open", "", `{"id": 7}`) + "]"), BadAnswer, no},
 		{"a short commit", answer("[" + pull(42, "open", testCommit[:7], `{"id": 7}`) + "]"), BadAnswer, no},
-		{"no base repository", answer("[" + pull(42, "open", testCommit, "null") + "]"), BadAnswer, no},
+		{"no base repository", answer("[" + pull(41, "open", testCommit, "null") + "]"), BadAnswer, elsewhere},
+		{"into another repository", answer("[" + pull(42, "open", testCommit, `{"id": 7}`) + "," + pull(41, "open", testCommit, `{"id": 70}`) + "]"), BadAnswer, start + "GitHub gave an answer that womm cannot use. " + elsewhere},
+		{"into another repository, with another head", answer("[" + pull(41, "open", strings.Repeat("0", 40), `{"id": 70}`) + "]"), BadAnswer, elsewhere},
+		{"into another repository, on the second page", []http.HandlerFunc{githubtest.Answer(200, "["+pull(42, "open", testCommit, `{"id": 7}`)+"]", "Link", `<a>; rel="next"`), githubtest.Answer(200, "["+pull(41, "open", testCommit, `{"id": 70}`)+"]")}, BadAnswer, elsewhere},
 		{"a good one before", answer("[" + pull(42, "open", testCommit, `{"id": 7}`) + "," + pull(41, "", testCommit, `{"id": 7}`) + "]"), BadAnswer, no},
 	} {
 		t.Run(test.name, func(t *testing.T) {

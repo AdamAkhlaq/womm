@@ -68,13 +68,16 @@ func hear(signals <-chan os.Signal, cancel context.CancelCauseFunc, atOnce chan<
 }
 
 // sayStopping tells the user what womm waits for after each request to stop, until
-// nothing is left to wait for.
-func sayStopping(ctx context.Context, stopNow, ended <-chan struct{}, stderr io.Writer) {
+// nothing is left to wait for. It closes said after the first time, or once there will be none.
+func sayStopping(ctx context.Context, stopNow, ended <-chan struct{}, said chan<- struct{}, stderr io.Writer) {
 	if !comes(ctx.Done(), ended) {
+		close(said)
+
 		return
 	}
 
 	report(stderr, "stopping: waiting for what is running to end. Press Ctrl-C again to stop it at once.\n")
+	close(said)
 
 	if comes(stopNow, ended) {
 		report(stderr, "stopping at once. If womm does not end, end it with `kill -9` and its process id. Whatever the checks started may then go on until you stop it. The next run in this folder removes the clean copy once that has ended.\n")
