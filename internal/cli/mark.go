@@ -96,25 +96,34 @@ func describeRun(record *engine.Record, passed bool) string {
 	counted := countResults(record)
 	checks := count(counted.total, "check")
 
-	// A check that womm could not verify did not fail. Files that changed are why.
-	failed := slices.ContainsFunc(slices.Concat(record.Setup, record.Before, record.Selected()), func(result engine.Result) bool {
-		return !result.Advisory && (result.State == engine.Failed || result.State == engine.TimedOut)
-	})
+	// A check that did not start, or that womm could not verify, did not fail.
+	failed := 0
+
+	selected := record.Selected()
+	for i := range selected {
+		if result := &selected[i]; !result.Advisory && didFail(result) {
+			failed++
+		}
+	}
 
 	switch {
 	case passed && counted.reused > 0:
 		return fmt.Sprintf("%s passed, %d reused", checks, counted.reused)
 	case passed:
 		return checks + " passed"
-	case !failed && len(record.Changed) > 0:
-		return "files changed in the clean copy"
-	case failed && counted.stopper != nil:
+	case failed > 0:
+		return fmt.Sprintf("%d of %s failed", failed, checks)
+	case counted.stopper != nil && didFail(counted.stopper):
 		return label(counted.stopper.Command) + " failed"
-	case failed && len(counted.missing) > 0:
-		return fmt.Sprintf("%d of %s failed", len(counted.missing), checks)
+	case len(record.Changed) > 0:
+		return "files changed in the clean copy"
 	default:
 		return "the run failed"
 	}
+}
+
+func didFail(result *engine.Result) bool {
+	return result.State == engine.Failed || result.State == engine.TimedOut
 }
 
 // fate says in one or two lines what became of the mark.

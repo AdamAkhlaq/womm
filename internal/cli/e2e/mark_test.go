@@ -252,7 +252,8 @@ func TestOlderTickStands(t *testing.T) {
 	}
 }
 
-// The merge result is not the commit's own, so nobody asks GitHub for anything.
+// The merge result is not the commit's own, so nobody asks GitHub for anything. That is so even
+// if its files are the same.
 func TestBehindItsBaseIsNotMarked(t *testing.T) {
 	t.Parallel()
 
@@ -274,6 +275,17 @@ func TestBehindItsBaseIsNotMarked(t *testing.T) {
 		t.Errorf("exit code %d and %q, want 0 and %q at the end", got.code, got.stdout, want)
 	}
 
+	object := markOf(t, finish(t, m.womm(t, "--json")))
+	object.assert(t, "passed", false, "behind_base", "null", "null", "null")
+
+	m.repo.Write("behind", "")
+	m.commit = m.repo.Commit("has what main has")[:7]
+
+	got = finish(t, m.womm(t))
+	if strings.Contains(got.stdout, "merge result\n") || !strings.Contains(got.stdout, "Not marked: "+m.commit+" is behind main") || got.code != 0 {
+		t.Errorf("the same files: exit code %d and %q", got.code, got.stdout)
+	}
+
 	m.repo.Write("broken", "")
 	m.commit = m.repo.Commit("breaks unit")[:7]
 
@@ -281,7 +293,7 @@ func TestBehindItsBaseIsNotMarked(t *testing.T) {
 		t.Errorf("exit code %d and %q", got.code, got.stdout)
 	}
 
-	object := markOf(t, finish(t, m.womm(t, "--json")))
+	object = markOf(t, finish(t, m.womm(t, "--json")))
 	object.assert(t, "failed", false, "behind_base", "null", "null", "null")
 
 	if asked := m.server.Requests(); len(asked) != 0 {
@@ -415,10 +427,19 @@ type heldPost struct {
 func holdPost(t *testing.T, args ...string) *heldPost {
 	t.Helper()
 
-	h := &heldPost{marked: newMarked(t), answer: make(chan struct{}), lines: make(chan string, 100)}
+	m := newMarked(t)
+
+	return holdRequest(t, m, http.MethodPost, m.statusPath(), args...)
+}
+
+// holdRequest starts womm and returns once the first such request waits for its answer.
+func holdRequest(t *testing.T, m *marked, method, path string, args ...string) *heldPost {
+	t.Helper()
+
+	h := &heldPost{marked: m, answer: make(chan struct{}), lines: make(chan string, 100)}
 	arrived := make(chan struct{})
 
-	h.server.Handle(http.MethodPost, h.statusPath(), func(writer http.ResponseWriter, request *http.Request) {
+	h.server.Handle(method, path, func(writer http.ResponseWriter, request *http.Request) {
 		close(arrived)
 
 		select {
@@ -535,6 +556,20 @@ func TestStoppedWhilePosting(t *testing.T) {
 
 	object := markOf(t, got)
 	object.assert(t, "interrupted", false, "unknown", "null", "octo-cat", "octo/app")
+}
+
+// Nothing was posted yet, so nobody has to wait for an answer.
+func TestStoppedBeforePosting(t *testing.T) {
+	t.Parallel()
+
+	h := holdRequest(t, newMarked(t), http.MethodGet, "/user")
+	h.signal(t, syscall.SIGINT)
+
+	if got := h.finish(t); got.code != 130 || !strings.HasSuffix(got.stdout, "\nNot marked: womm was stopped before it posted anything\n"+noComment) {
+		t.Errorf("exit code %d, %q and %q", got.code, got.stdout, got.stderr)
+	}
+
+	h.assertPosted(t)
 }
 
 // A run that is killed while it posts never looks like one that ended, and the next marks.

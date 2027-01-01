@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -12,9 +13,11 @@ import (
 	"github.com/AdamAkhlaq/womm/internal/engine"
 	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/github"
+	"github.com/AdamAkhlaq/womm/internal/githubtest"
 	"github.com/AdamAkhlaq/womm/internal/marking"
 	"github.com/AdamAkhlaq/womm/internal/run"
 	"github.com/AdamAkhlaq/womm/internal/runlog"
+	"github.com/AdamAkhlaq/womm/internal/snapshot"
 )
 
 // posts is a GitHub and a run for marking.Post that only give the answers of a test.
@@ -167,6 +170,40 @@ func TestMarkInWords(t *testing.T) {
 	}
 }
 
+// The second signal is the only one here, so nothing else can be why womm does not wait.
+func TestPostEndsAtOnce(t *testing.T) {
+	t.Parallel()
+
+	server := githubtest.New(t)
+	server.SetAccount(githubtest.User{Login: "octo-cat", ID: 1})
+	server.AddRepository(7, "octo/app")
+	server.AddCommit(7, headHash)
+
+	stopNow := make(chan struct{})
+
+	server.Handle(http.MethodPost, "/repos/octo/app/statuses/"+headHash, func(_ http.ResponseWriter, request *http.Request) {
+		close(stopNow)
+		<-request.Context().Done()
+	}, server.Known)
+
+	m, err := newMarker(&runFlags{}, []string{"WOMM_GITHUB_TOKEN=made-up-token", "WOMM_TEST_API_URL=" + server.Address})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	subject := &run.Subject{
+		Decision: &base.Decision{Head: git.Head{Commit: headHash}}, Snapshot: snapshot.Snapshot{Kind: snapshot.Exact},
+		Repository: github.Repository{Owner: "octo", Name: "app", Source: github.FromOrigin},
+	}
+	outcome := &run.Outcome{Record: &engine.Record{Checks: []engine.Result{ended(runlog.Check("unit"), engine.Failed)}}}
+
+	m.post(t.Context(), stopNow, subject, outcome, make(chan string, 1))
+
+	if code := m.code(t.Context(), outcome); code != exitInterrupted || !m.is(marking.Unknown) {
+		t.Errorf("exit code %d, and the mark is %s", code, m.result.Mark)
+	}
+}
+
 func TestMarkWithoutAResult(t *testing.T) {
 	t.Parallel()
 
@@ -203,15 +240,16 @@ func TestDescribeRun(t *testing.T) {
 		"passed":                 {"1 check passed", engine.RunPassed, engine.Record{Checks: []engine.Result{lint, advisory}}},
 		"reused":                 {"2 checks passed, 1 reused", engine.RunPassed, engine.Record{Checks: []engine.Result{lint, reusedCheck("build", time.Unix(1, 0))}}},
 		"a check":                {"1 of 2 checks failed", engine.RunFailed, engine.Record{Checks: []engine.Result{lint, unit, advisory}}},
+		"a check and who waits":  {"1 of 3 checks failed", engine.RunFailed, engine.Record{Checks: []engine.Result{check("lint", engine.Failed), check("unit", engine.Blocked), notRun}}},
 		"a check out of time":    {"1 of 2 checks failed", engine.RunFailed, engine.Record{Checks: []engine.Result{lint, check("unit", engine.TimedOut)}}},
 		"setup":                  {"setup failed", engine.RunFailed, engine.Record{Setup: setup(engine.Failed), Checks: []engine.Result{notRun}}},
 		"before":                 {"before command 2 failed", engine.RunFailed, engine.Record{Before: []engine.Result{ended(runlog.Before(1), engine.Passed), ended(runlog.Before(2), engine.TimedOut)}, Checks: []engine.Result{notRun}}},
 		"files":                  {"files changed in the clean copy", engine.RunFailed, engine.Record{Checks: []engine.Result{unsure, unsure}, Changed: changed}},
-		"files and a check":      {"2 of 2 checks failed", engine.RunFailed, engine.Record{Checks: []engine.Result{unsure, unit}, Changed: changed}},
+		"files and a check":      {"1 of 2 checks failed", engine.RunFailed, engine.Record{Checks: []engine.Result{unsure, unit}, Changed: changed}},
 		"files in setup":         {"files changed in the clean copy", engine.RunFailed, engine.Record{Setup: setup(engine.Unverified), Checks: []engine.Result{notRun}, Changed: changed, ChangedBefore: true}},
 		"files not compared":     {"1 of 2 checks failed", engine.RunFailed, engine.Record{Checks: []engine.Result{lint, unit}, Err: errors.New("disk full")}},
 		"selected and no count":  {"files changed in the clean copy", engine.RunFailed, engine.Record{Only: []string{"review"}, Checks: []engine.Result{advisory}, Changed: changed}},
-		"versions, not posted":   {"the run failed", engine.CouldNotRun, engine.Record{Versions: []engine.Result{unit}, Checks: []engine.Result{notRun}}},
+		"versions, not posted":   {"versions command 1 failed", engine.CouldNotRun, engine.Record{Versions: []engine.Result{ended(runlog.Versions(1), engine.Failed)}, Checks: []engine.Result{notRun}}},
 		"an error, not posted":   {"the run failed", engine.CouldNotRun, engine.Record{Checks: []engine.Result{lint}, Err: errors.New("disk full")}},
 		"no sense, for the rest": {"the run failed", engine.CouldNotRun, engine.Record{}},
 	} {
