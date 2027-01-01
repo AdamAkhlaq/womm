@@ -123,9 +123,9 @@ func TestMarks(t *testing.T) {
 
 	for state, want := range map[MarkState]string{
 		NotOnGitHub: "Not marked: GitHub did not know `3f9c2ab` yet. Push it and run womm again.",
-		Refused:     "Not marked: GitHub refused the mark for `3f9c2ab`." + earlier,
+		Refused:     "Not marked: `3f9c2ab` could not be marked." + earlier,
 		Unreachable: "Not marked: GitHub could not be reached to mark `3f9c2ab`." + earlier,
-		PassGone:    "Not marked: a saved pass for `3f9c2ab` was not there any more." + earlier,
+		PassGone:    "Not marked: a saved pass for `3f9c2ab` does not count any more." + earlier,
 		Unknown:     "It is not known whether `3f9c2ab` was marked, because GitHub's answer was lost." + earlier,
 	} {
 		report := passed()
@@ -162,6 +162,8 @@ func TestRows(t *testing.T) {
 		{Row{Kind: Before, State: TimedOut, Took: second}, "timed out | 1s | fresh"},
 		{Row{Kind: Versions, State: NotStarted}, "not started | - | -"},
 		{Row{Kind: Check, State: Failed, Took: second}, "failed | 1s | fresh"},
+		{Row{Kind: Check, State: NoStart}, "failed, because it could not be started | - | -"},
+		{Row{Kind: Check, Advisory: true, State: NoStart}, "advisory, failed, because it could not be started | - | -"},
 		{Row{Kind: Check, State: Failed, Signal: 9, Took: second}, "ended by signal 9 | 1s | fresh"},
 		{Row{Kind: Check, State: Unverified, Took: second}, "does not count, because files changed or could not be compared | 1s | fresh"},
 		{Row{Kind: Check, State: Unverified}, "does not count, because files changed or could not be compared | - | -"},
@@ -196,8 +198,12 @@ func TestHeadline(t *testing.T) {
 	}{
 		{[]Row{check(Passed)}, "1 check passed in 9m 32s"},
 		{[]Row{check(Failed), check(TimedOut), check(Unverified)}, "2 of 3 checks failed in 9m 32s"},
+		{[]Row{check(Failed), check(Blocked)}, "1 of 2 checks failed in 9m 32s"},
+		{[]Row{check(NoStart), check(Blocked), check(Passed)}, "1 of 3 checks failed in 9m 32s"},
 		{[]Row{{Name: "setup", Kind: Setup, State: Failed}, check(Blocked), check(Passed)}, "failed, 1 of 2 checks not started in 9m 32s"},
-		{[]Row{{Name: "setup", Kind: Setup, State: Unverified}, check(Passed)}, "failed in 9m 32s"},
+		{[]Row{{Name: "setup", Kind: Setup, State: Failed}, check(Passed)}, "failed in 9m 32s"},
+		{[]Row{{Name: "setup", Kind: Setup, State: Unverified}, check(NotStarted)}, "failed, because files in the clean copy could not be compared, after 9m 32s"},
+		{[]Row{check(Unverified), check(Passed)}, "failed, because files in the clean copy could not be compared, after 9m 32s"},
 	} {
 		report := passed()
 		report.Rows = test.rows
@@ -315,6 +321,9 @@ func TestReportContradictsItself(t *testing.T) {
 		"an advisory state, not known":     func(r *Report) { r.Rows[4].State = "" },
 		"no value for showing output":      func(r *Report) { r.Excerpts = "" },
 		"output without a log":             func(r *Report) { r.Rows[4].NoOutput = true },
+		"output that could not be read":    func(r *Report) { r.Rows[4].Gap = Unreadable },
+		"two reasons for no output":        func(r *Report) { r.Rows[4].Output, r.Rows[4].NoOutput, r.Rows[4].Gap = nil, true, TooMuch },
+		"another reason for no output":     func(r *Report) { r.Rows[4].Output, r.Rows[4].Gap = nil, "because" },
 		"a short commit":                   func(r *Report) { r.Commit = commit[:7] },
 		"a commit with something after it": func(r *Report) { r.Commit = commit + "\n" },
 		"a commit with something before":   func(r *Report) { r.Commit = "a" + commit },

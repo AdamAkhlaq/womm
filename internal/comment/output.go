@@ -53,6 +53,32 @@ func (r *Row) group() int {
 	}
 }
 
+// Needed returns which rows need their output, the most important ones first. They are places
+// in Rows. The comment shows no output of any other, so nobody need read its log.
+func (r *Report) Needed() []int {
+	if r.withheld() != "" {
+		return nil
+	}
+
+	rows, _ := r.shown()
+
+	var needed []int
+
+	for i := range r.Rows {
+		if row := &r.Rows[i]; row.lines() > 0 && !row.NoOutput && slices.Contains(rows, row) {
+			needed = append(needed, i)
+		}
+	}
+
+	slices.SortStableFunc(needed, func(a, b int) int {
+		one, other := &r.Rows[a], &r.Rows[b]
+
+		return cmp.Or(cmp.Compare(one.group(), other.group()), cmp.Compare(one.rank(), other.rank()))
+	})
+
+	return needed
+}
+
 // needsCleaner reports whether the report has anything that may hold secrets.
 func (r *Report) needsCleaner() bool {
 	return r.Mark.Detail != "" || len(r.Warnings) > 0 ||
@@ -155,6 +181,8 @@ func newExcerpt(row *Row, cleaner *clean.Cleaner, room int) *excerpt {
 	switch {
 	case row.NoOutput:
 		return fixed(" is left out, because womm did not keep it.")
+	case row.Gap != "":
+		return fixed(" is left out, because " + string(row.Gap) + ".")
 	case len(row.Output) == 0 && row.Earlier:
 		return fixed(" is left out, because its last line is too long to be read.")
 	case len(row.Output) == 0:

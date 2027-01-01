@@ -79,7 +79,8 @@ func homeOf(environ []string) string {
 
 // Cleaner returns what makes the output of the last Test fit to be posted, and the names of
 // the `copy` files in which it cannot know every secret. The token is that for GitHub, or
-// empty. Call it after Test and before Release, which lets go of every secret.
+// empty. Call it after Test and before Release, which lets go of every secret, and never
+// while a Test is going on.
 //
 // It is the only way to them from outside this package, and shows none itself.
 func (s *Subject) Cleaner(token string) (cleaner *clean.Cleaner, unreadable []string, err error) {
