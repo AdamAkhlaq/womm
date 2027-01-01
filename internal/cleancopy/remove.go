@@ -27,12 +27,20 @@ type removal struct {
 
 	// names lead from the copy to where the removal is.
 	names []string
-	// onDevice is the device of the copy.
+	// onDevice is the device of the folder of all copies.
 	onDevice any
 }
 
+// Remove deletes the clean copy at a path, which storage.CopyPath returns, without making a
+// new one. It goes through the open folder of all copies and looks for nothing above it.
+// Otherwise it is like the method of a Copy: whatever is there is deleted, no link is
+// followed, and the errors are the same. The caller holds the lock of the working folder.
+func Remove(ctx context.Context, copies *os.Root, path string) error {
+	return newCopy(path).removeFrom(ctx, copies)
+}
+
 func (c *Copy) removeFrom(ctx context.Context, parent *os.Root) error {
-	info, err := parent.Lstat(filepath.Base(c.path))
+	_, err := parent.Lstat(filepath.Base(c.path))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
@@ -41,11 +49,18 @@ func (c *Copy) removeFrom(ctx context.Context, parent *os.Root) error {
 		return c.cannotRemove(c.path, err)
 	}
 
-	if err := c.checkMounts(); err != nil {
+	err = c.checkMounts()
+	if err != nil {
 		return err
 	}
 
-	r := &removal{Copy: c, onDevice: c.device(info)}
+	// Not the copy's own device, or what is mounted in its place would be emptied.
+	above, err := parent.Stat(".")
+	if err != nil {
+		return c.cannotRemove(c.path, err)
+	}
+
+	r := &removal{Copy: c, onDevice: c.device(above)}
 
 	return r.removeEntry(ctx, parent, filepath.Base(c.path))
 }

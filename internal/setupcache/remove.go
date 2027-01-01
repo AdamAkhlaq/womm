@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"syscall"
@@ -67,9 +68,98 @@ func (c *Cache) Remove(ctx context.Context) error {
 	}
 }
 
+// Clear deletes every setup cache of a working folder, and what killed saves left. The
+// folder of all its caches is open already, and the path is only for messages and for the
+// system's list of what is mounted. Anything that womm did not make stays there.
+//
+// Each cache loses its name first, so after a stop no run restores a part of one. After
+// another error Clear goes on with the next cache. The caller holds the lock of the working
+// folder.
+func Clear(ctx context.Context, caches *os.Root, path string) error {
+	return newCache(&Options{Folder: path}).clear(ctx, caches)
+}
+
+func (c *Cache) clear(ctx context.Context, caches *os.Root) error {
+	err := c.checkMounts(c.Folder, c.Folder)
+	if err != nil {
+		return fmt.Errorf("womm removed no setup cache in %q: %w. Then try again", c.Folder, err)
+	}
+
+	top, err := caches.Stat(".")
+	if err != nil {
+		return c.notCleared(c.Folder, err)
+	}
+
+	c.reached("folder looked at")
+
+	names, err := c.transfer(nil).list(caches)
+	failed := []error{c.notCleared(c.Folder, err)}
+
+	stopped := func() error {
+		return fmt.Errorf("womm was stopped before it had removed every setup cache in %q: %w. Try again to remove the rest", c.Folder, context.Cause(ctx))
+	}
+
+	for _, name := range names {
+		if ctx.Err() != nil {
+			return stopped()
+		}
+
+		if !validKey.MatchString(name) && !unfinishedKey.MatchString(name) {
+			continue
+		}
+
+		c.reached("cache chosen")
+
+		doomed := unfinishedName()
+
+		err := caches.Rename(name, doomed)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+
+		if err != nil {
+			failed = append(failed, c.notCleared(filepath.Join(c.Folder, name), err))
+
+			continue
+		}
+
+		c.reached("name taken away")
+
+		t := c.transfer(nil)
+		t.at, t.onDevice = doomed, t.device(top)
+
+		err = t.delete(ctx, caches, doomed)
+		if err != nil && ctx.Err() != nil {
+			return stopped()
+		}
+
+		failed = append(failed, c.notCleared(filepath.Join(c.Folder, t.at), err))
+	}
+
+	return errors.Join(failed...)
+}
+
+// notCleared returns nil for nil.
+func (c *Cache) notCleared(path string, err error) error {
+	if err == nil {
+		return nil
+	}
+
+	// Its path is the end of the one here.
+	if failed, ok := errors.AsType[*failure](err); ok {
+		err = failed.cause
+	}
+
+	return fmt.Errorf("womm could not remove %q, which belongs to a setup cache: %w. Make sure that nothing is mounted there, that no program is using it and that you may change the folder it is in, then try again. If that does not help, remove it by hand, with sudo if another user made it", path, reason(err))
+}
+
 func (c *Cache) notRemoved(err error) error {
 	return fmt.Errorf("%w: %w. If this happens again, make sure that nothing is mounted in %q, and remove that folder", ErrNotRemoved, err, c.Folder+"/"+c.Key)
 }
+
+// unfinishedKey is narrower than the prefix, which is enough where a run tidies up after
+// runs. Go may make its text longer one day.
+var unfinishedKey = regexp.MustCompile(`^` + unfinished + `[A-Z2-7]{26,}$`)
 
 func unfinishedName() string {
 	return unfinished + rand.Text()

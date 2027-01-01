@@ -111,6 +111,11 @@ func list(folder string) ([]Run, error) {
 		return nil, cannotRead(folder, err)
 	}
 
+	return runsAmong(entries, folder)
+}
+
+// runsAmong returns the runs whose folders are among the entries, the most recent first.
+func runsAmong(entries []fs.DirEntry, folder string) ([]Run, error) {
 	var runs []Run
 
 	for _, entry := range entries {

@@ -56,7 +56,7 @@ What it cannot tell:
 Removing the copy would delete what the mount holds, so womm stops with `ErrMounted`, which names the place.
 
 - On Linux, `/proc/self/mountinfo` is read before anything is deleted. It also shows a folder of the same file system that is mounted a second time. If it cannot be read, womm removes nothing and returns `ErrUnknownMounts`.
-- Everywhere, a folder on another device than the copy is not entered. By then, other parts of the copy may be gone, which does no harm. This is all that protects on macOS, which has no such list.
+- Everywhere, a folder on another device than `copies` is not entered, the copy itself included. Until 1 January 2027 it was compared with the copy, so on macOS a disk mounted in the place of the copy would have been emptied. By then, other parts of the copy may be gone, which does no harm. This is all that protects on macOS, which has no such list.
 
 Nothing was mounted to try this: the tests use a list in the kernel's format and made-up device numbers.
 
@@ -82,7 +82,7 @@ womm's own git commands are among the survivors, and the answer must cover them 
 - **The caller holds the working folder's lock** from before `Claim` until `Remove` has returned. Nothing here guards against two runs at once.
 - **Exit codes:** every error from `Claim` maps to exit code 4, unless the context ended. An error from `Remove` after the checks says nothing about them, so it is a warning.
 - **After Ctrl-C** the run's own context has ended, so `Remove` needs another, which a second signal ends.
-- **`womm clean`** must remove a copy through this package.
+- **`womm clean`** must remove a copy through this package. `Remove` does that without making a new one, as the note on [removing what womm keeps for a folder](2027-01-01-removing-what-womm-keeps-for-a-folder.md) says.
 
 ## What only macOS shows
 

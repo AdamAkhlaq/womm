@@ -473,6 +473,38 @@ func TestKilledAtAnyStep(t *testing.T) {
 	}
 }
 
+func TestRemoveWithoutMaking(t *testing.T) {
+	t.Parallel()
+
+	folder := claimed(t)
+	above := filepath.Dir(folder.path)
+	outside := gittest.TempDir(t)
+	write(t, filepath.Join(outside, "file"), "")
+	write(t, filepath.Join(folder.path, "deep", "file"), "")
+	must(t, os.Symlink(outside, filepath.Join(folder.path, "link")), chmod(filepath.Join(folder.path, "deep"), 0o500))
+	// Another copy, and a file that is not womm's.
+	write(t, folder.path+"-2/file", "")
+	write(t, filepath.Join(above, "file"), "")
+
+	copies, err := os.OpenRoot(above)
+	must(t, err)
+
+	defer func() { _ = copies.Close() }()
+
+	stopped, stop := context.WithCancel(t.Context())
+	stop()
+
+	if err := Remove(stopped, copies, folder.path); !errors.Is(err, context.Canceled) {
+		t.Errorf("error = %v, want that it was stopped", err)
+	}
+
+	gittest.AssertUnchanged(t, outside, func() {
+		// The second time there is none.
+		must(t, Remove(t.Context(), copies, folder.path), Remove(t.Context(), copies, folder.path))
+	})
+	assertHolds(t, above, "file", filepath.Base(folder.path)+"-2")
+}
+
 func TestStoppedBetweenEntries(t *testing.T) {
 	t.Parallel()
 
@@ -635,6 +667,10 @@ func TestMountedFolderIsKept(t *testing.T) {
 		mount  func(t *testing.T, folder *Copy, path string)
 	}{
 		"another device": {long + "/data", func(_ *testing.T, folder *Copy, path string) {
+			folder.device = func(info fs.FileInfo) any { return info.Name() == filepath.Base(path) }
+		}},
+		// This is all that protects it on macOS.
+		"another device in place of the copy": {"", func(_ *testing.T, folder *Copy, path string) {
 			folder.device = func(info fs.FileInfo) any { return info.Name() == filepath.Base(path) }
 		}},
 		"listed":        {long + "/data", listMount},

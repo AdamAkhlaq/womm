@@ -153,6 +153,7 @@ Added on 29 December 2026. A restored cache can turn out to be bad, for example 
 - **Whatever has the key as its name goes,** also a link, which is removed as a link, or a folder without a record. No cache under the key is no error.
 - **What keeps womm from removing a cache can also keep a later save from replacing it,** since `Save` begins with the same comparison and takes the old cache away in the same way. The old cache is whole then. It is restored again next time, and what the caller finds out about it, it finds out again. That costs time and gives no false pass.
 - **A power loss** straight after `Remove` can undo the rename, as for a save. The same holds then.
+- **All of them at once** is `Clear`, for `womm clean`. It is narrower than the tidying of a save: of the names that begin with `unfinished-`, only those with the random part that womm adds go. See the note on [removing what womm keeps for a folder](2027-01-01-removing-what-womm-keeps-for-a-folder.md).
 
 ## Which caches are kept
 

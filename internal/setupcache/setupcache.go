@@ -106,6 +106,10 @@ func New(options *Options) (*Cache, error) {
 		return nil, fmt.Errorf("womm accepted a malformed \"cache\" in its config: %w. "+fault, err)
 	}
 
+	return newCache(options), nil
+}
+
+func newCache(options *Options) *Cache {
 	c := &Cache{Options: *options, sync: syncDisk, syncRecord: (*os.File).Sync, create: create, now: time.Now, maxRecord: 64 << 20, lstat: (*os.Root).Lstat, transfer: newTransfer, reached: func(string) {}}
 
 	switch runtime.GOOS {
@@ -116,7 +120,7 @@ func New(options *Options) (*Cache, error) {
 		c.flush = func(handle *os.File) error { return syscall.Fsync(int(handle.Fd())) }
 	}
 
-	return c, nil
+	return c
 }
 
 func isWithin(path, folder string) bool {

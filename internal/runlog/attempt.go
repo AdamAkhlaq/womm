@@ -13,6 +13,8 @@ import (
 
 const (
 	attemptName = "last-attempt"
+	// newSuffix is for the attempt that is being written.
+	newSuffix = ".new"
 	// longestAttempt is in bytes, and far more than one needs.
 	longestAttempt = 1000
 )
@@ -39,7 +41,7 @@ func (a *Attempt) Write(folder string) error {
 
 	path := filepath.Join(folder, attemptName)
 
-	err := a.write(path+".new", path)
+	err := a.write(path+newSuffix, path)
 	if err != nil {
 		forget(path)
 

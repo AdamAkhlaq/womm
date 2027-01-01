@@ -30,6 +30,34 @@ If a person deletes `locks`, the next run in a working folder makes its file aga
 - **womm's own folder may be a mount,** as in a container.
 - **Something mounted in the moment after womm has looked** is noticed if it is another disk, and not if it is a second mount of a folder of the same one.
 
+## What is deleted
+
+Only what has a name that womm gives, in the place where womm gives it. Anything else is not touched.
+
+| Place | Names |
+|---|---|
+| `v1/folders/<folder id>/setup` | 64 hexadecimal characters, and `unfinished-` with the 26 random characters that womm adds |
+| `v1/folders/<folder id>/logs` | `last-attempt`, `last-attempt.new`, and in the folders of runs the files with the names of logs |
+| `copies` | `<folder id>` |
+| `tmp` | `<folder id>.` and digits |
+
+- **A cache and a clean copy are removed with all they hold,** because setup and checks write there whatever they like. So nobody should keep a file of their own in one. Of everything else womm deletes single files, and then folders that are empty. It never deletes a tree there.
+- **A file is a regular file.** A link or a folder with the name of a log or of an unfinished file is left. For an unfinished file it is an error, because nothing but womm should use such a name.
+- **No id holds a dot,** so a file in `tmp` never belongs to two working folders, also when one id begins like another.
+- **The folder of the caches or of the logs goes too if it is empty,** and then `<folder id>` above them. If not, it stays, and the caller is told.
+
+## When womm is stopped or killed
+
+- **A cache loses its key first,** by a rename, and is deleted after that. So no run ever restores a part of one. The next save or the next removal deletes what is left.
+- **The last attempt goes before the logs, and the oldest run first.** So the last attempt never speaks of logs that are gone, and the most recent logs stay whole for longest. If the last attempt cannot be removed, the logs of every run stay too, and womm says so.
+- **A part of a clean copy** is removed by the next run in the folder, as after every kill.
+- **An empty `<folder id>`** can be left if womm is killed just before it would have removed it. The list does not show it, because it holds nothing. It goes the next time that something of that folder is removed.
+
+## Errors
+
+- **One error does not keep the rest.** womm goes on with the next cache, the next run's logs or the next file. Only a last attempt that cannot be removed keeps all logs, as above.
+- **Each error names the path and what to do.** Only the path of something deep inside a clean copy is shortened, when it is longer than 200 characters. The path of the copy itself is always whole.
+
 ## When the cache folder is the wrong one
 
 `XDG_CACHE_HOME` can lead into a project, or to the user's home folder. A run refuses a folder inside its own project, but `List` and what removes know of no project, so they refuse nothing for that. What protects the user's own files is this:
