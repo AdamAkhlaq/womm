@@ -54,6 +54,8 @@ type Options struct {
 	CacheDir func() (string, error)
 	// Version is that of the running womm.
 	Version string
+	// StopNow stops git at once when it is closed, as for a run. Nil means never.
+	StopNow <-chan struct{}
 }
 
 // examination keeps what each step finds out for those that follow.
@@ -179,7 +181,7 @@ func problemIf(err error, known ...error) error {
 func (e *examination) findGit(ctx context.Context) (string, error) {
 	var err error
 
-	e.git, err = git.Find(ctx, e.Environ)
+	e.git, err = git.Find(ctx, e.Environ, git.StopNow(e.StopNow))
 	if _, ok := errors.AsType[*git.TooOldError](err); ok {
 		return "", &problemError{err}
 	}
