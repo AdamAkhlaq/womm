@@ -2,7 +2,9 @@ package cigate
 
 import (
 	"fmt"
+	"maps"
 	"os/exec"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -12,6 +14,10 @@ const (
 	testJob   = "test"
 	testFlags = "-race -shuffle=on -timeout 7m"
 )
+
+// condition is every if that a step with tests may have besides none. It finds the
+// part of the matrix that the step is not in.
+var condition = regexp.MustCompile(`^\$\{\{ (?:!cancelled\(\)|(?:!cancelled\(\) && )?matrix\.part != '(\w+)') \}\}$`)
 
 func TestEveryPackageIsTested(t *testing.T) {
 	t.Parallel()
@@ -34,7 +40,7 @@ func TestEveryPackageIsTested(t *testing.T) {
 		module, packages = root, append(packages, name)
 	}
 
-	for _, problem := range checkTests(t, jobsOf(t)[testJob].Steps, module, packages) {
+	for _, problem := range checkTests(t, jobsOf(t)[testJob], module, packages) {
 		t.Error(problem)
 	}
 }
@@ -43,12 +49,22 @@ func TestCheckTestsFindsEachWeakness(t *testing.T) {
 	t.Parallel()
 
 	const sound = `
+strategy:
+  matrix:
+    include:
+    - {os: linux, part: all}
+    - {os: mac, part: alone}
+    - {os: mac, part: others}
+steps:
 - run: go build ./...
 - name: one
+  if: ${{ matrix.part != 'others' }}
   run: go test FLAGS ./internal/a
 - name: two
+  if: ${{ !cancelled() && matrix.part != 'others' }}
   run: go test FLAGS ./internal/b ./internal/c
 - name: rest
+  if: ${{ !cancelled() && matrix.part != 'alone' }}
   run: |
     all=$(go list ./...)
     others=$(grep -vxE 'host/m/internal/(a|b|c)' <<< "$all" || true)
@@ -60,19 +76,19 @@ func TestCheckTestsFindsEachWeakness(t *testing.T) {
 	check := func(t *testing.T, content string) []string {
 		t.Helper()
 
-		var steps []step
-		if err := readDocument([]byte(strings.ReplaceAll(content, "FLAGS", testFlags)), &steps); err != nil {
+		var current job
+		if err := readDocument([]byte(strings.ReplaceAll(content, "FLAGS", testFlags)), &current); err != nil {
 			t.Fatal(err)
 		}
 
-		return checkTests(t, steps, "host/m", packages)
+		return checkTests(t, current, "host/m", packages)
 	}
 
 	if problems := check(t, sound); len(problems) > 0 {
 		t.Fatalf("the sound steps were rejected: %q", problems)
 	}
 
-	if problems := check(t, "- run: go test FLAGS ./...\n"); len(problems) > 0 {
+	if problems := check(t, "strategy: {matrix: {include: [{os: linux}]}}\nsteps: [{run: go test FLAGS ./...}]\n"); len(problems) > 0 {
 		t.Fatalf("a single step for every package was rejected: %q", problems)
 	}
 
@@ -84,6 +100,16 @@ func TestCheckTestsFindsEachWeakness(t *testing.T) {
 		{"every package below a group left out", "(a|b|c)'", "(a|b|c).*'", `test "host/m/internal/a/deep" 0 times`},
 		{"package with the name of a group", "'host/m/", "'.*/", `test "host/m/internal/x/internal/a" 0 times`},
 		{"package in two steps", "(a|b|c)", "(a|b)", `test "host/m/internal/c" 2 times`},
+		{"half without its tests", "{os: mac, part: alone}", "{os: mac, part: OTHERS}", `test "host/m/internal/a" 0 times on mac`},
+		{"half left out", "    - {os: mac, part: others}\n", "", `test "host/m/other" 0 times on mac`},
+		{"half twice", "    - {os: mac, part: others}\n", "    - {os: mac, part: others}\n    - {os: mac, part: others}\n", `test "host/m/other" 2 times on mac`},
+		{"unknown half", "{os: mac, part: alone}", "{os: mac, part: alnoe}", `test "host/m/other" 2 times on mac`},
+		{"only a half on the other system", "{os: linux, part: all}", "{os: linux, part: others}", `test "host/m/internal/c" 0 times on linux`},
+		{"step in both halves", "  if: ${{ matrix.part != 'others' }}\n", "", `test "host/m/internal/a" 2 times on mac`},
+		{"step in the other half too", "&& matrix.part != 'alone' ", "", `test "host/m/other" 2 times on mac`},
+		{"step for one system", "{{ matrix.part != 'others' }}", "{{ matrix.os != 'mac' }}", `step 2 ("one") of the test job runs if "${{ matrix.os != 'mac' }}"`},
+		{"step after a failure only", "{{ matrix.part != 'others' }}", "{{ failure() && matrix.part != 'others' }}", `step 2 ("one") of the test job runs if`},
+		{"no matrix", "    include:", "    exclude:", "has no matrix"},
 		{"package that does not exist", " ./internal/a\n", " ./internal/a ./internal/gone\n", `"host/m/internal/gone", which is no package`},
 		{"rest written out", "${others:?none}", "./other ./internal/a/deep", `test "host/m/cmd" 0 times`},
 		{"no race detector", "FLAGS ./internal/a", "-shuffle=on -timeout 7m ./internal/a", `step 2 ("one")`},
@@ -128,16 +154,25 @@ func TestCheckTestsFindsEachWeakness(t *testing.T) {
 }
 
 // checkTests runs the steps of the test job with a stand-in for go, and checks
-// that together they would test each package of a module exactly once.
-func checkTests(t *testing.T, steps []step, module string, packages []string) []string {
+// that on each system together they would test each package of a module exactly once.
+func checkTests(t *testing.T, tests job, module string, packages []string) []string {
 	t.Helper()
 
 	var problems []string
 
-	var tested []string
+	entries := tests.Strategy.Matrix.Include
+	if len(entries) == 0 {
+		problems = append(problems, fmt.Sprintf("%s: the %s job has no matrix with an include, so nothing says where its tests run: add one", gateFile, testJob))
+	}
 
-	for i := range steps {
-		current := &steps[i]
+	// tested holds how often each package is tested on each system.
+	tested := map[string]map[string]int{}
+	for _, one := range entries {
+		tested[one.OS] = map[string]int{}
+	}
+
+	for i := range tests.Steps {
+		current := &tests.Steps[i]
 		if !strings.Contains(current.Run, "go test") {
 			continue
 		}
@@ -146,7 +181,22 @@ func checkTests(t *testing.T, steps []step, module string, packages []string) []
 
 		run := runTestStep(t, current.Run, packages, "")
 		names := run.packages(module, packages)
-		tested = append(tested, names...)
+
+		found := condition.FindStringSubmatch(current.If)
+		if found == nil && current.If != "" {
+			problems = append(problems, fmt.Sprintf("%s runs if %q, which this test cannot read: name the part of the matrix that the step is not in, as the other steps do, or change condition in tests_test.go", where, current.If))
+		}
+
+		for _, one := range entries {
+			// GitHub ignores case when it compares text.
+			if len(found) > 1 && found[1] != "" && strings.EqualFold(found[1], one.Part) {
+				continue
+			}
+
+			for _, name := range names {
+				tested[one.OS][name]++
+			}
+		}
 
 		problems = append(problems, run.problems(where)...)
 		problems = append(problems, checkTestFailures(t, where, current.Run, packages, names, &run)...)
@@ -158,17 +208,11 @@ func checkTests(t *testing.T, steps []step, module string, packages []string) []
 		}
 	}
 
-	for _, name := range packages {
-		times := 0
-
-		for _, other := range tested {
-			if other == name {
-				times++
+	for _, system := range slices.Sorted(maps.Keys(tested)) {
+		for _, name := range packages {
+			if times := tested[system][name]; times != 1 {
+				problems = append(problems, fmt.Sprintf("%s: the steps of the %s job test %q %d times on %s, want once: correct the groups of packages or the parts of the matrix", gateFile, testJob, name, times, system))
 			}
-		}
-
-		if times != 1 {
-			problems = append(problems, fmt.Sprintf("%s: the steps of the %s job test %q %d times, want once: correct the groups of packages", gateFile, testJob, name, times))
 		}
 	}
 

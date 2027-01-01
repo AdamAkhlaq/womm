@@ -7,7 +7,7 @@ These choices add to sections 6 and 18 of the [build plan](../plan.md). They do 
 ## What womm.yml covers
 
 - **The four checks are the four that CI requires of the code:** `go mod tidy -diff`, `go build ./...`, `golangci-lint run` and the tests, with the same flags as in the `test` job. So a commit that passes here should pass there on the same system.
-- **One check for all tests.** The `test` job has four steps because a stalled macOS runner leaves nothing but the state of its steps. Here Go already runs packages side by side and names each one, and several `go test` at the same time would only compete.
+- **One check for all tests.** The `test` job has four steps, and two jobs on macOS, because a stalled macOS runner leaves nothing but the state of its steps. Here Go already runs packages side by side and names each one, and several `go test` at the same time would only compete.
 - **With the race detector,** because a pass that means less than one in CI would mislead. It needs a C compiler. Without it one would need a second set of flags, and could not trust the result as much.
 - **`lint` and `test` need `build`.** When the code does not compile, one check says so and the other two do not repeat it.
 - **`files` for `tidy`, `build` and `lint`,** because they read Go files, the two module files and, for `lint`, its settings. A run does not use earlier passes yet, so today `files` only has to match something, but the lists are right for when it does. **`test` has none:** one test reads the plan and others read the workflows and `womm.yml`, so a list would be wrong as soon as a test reads one more file.
@@ -20,7 +20,7 @@ These choices add to sections 6 and 18 of the [build plan](../plan.md). They do 
 
 ## What the other jobs still cover
 
-macOS, the title of the pull request, CodeQL and the scan for known vulnerabilities. The jobs `lint` and `test` stay as they are, though this one repeats their work on Linux: if womm wrongly said that everything passed, they would still fail.
+macOS, the title of the pull request, CodeQL and the scan for known vulnerabilities. The jobs `lint` and `test` stay, though this one repeats their work on Linux: if womm wrongly said that everything passed, they would still fail.
 
 ## The job
 
@@ -31,13 +31,13 @@ macOS, the title of the pull request, CodeQL and the scan for known vulnerabilit
 - **womm is started with `exec`,** so that it takes the place of the shell. GitHub sends its signal at a cancel, or when the time is over, only to the process that it started, and bash does not pass it on. womm would then run until it is killed, and nothing would name the check that hung. Two runs of a draft showed that it works, one cancelled and one with a limit of two minutes: womm stopped its checks in under a second and its summary named the one that never ended.
 - **After a failure or a cancel `womm logs` prints everything,** since the run itself shows the last 40 lines of a failed command. When an earlier step failed and womm was never built, that step does nothing, so that the job has one red step and not two. The logs are not uploaded: they are short, and all of them are in the job's log then.
 - **The limit is 20 minutes,** as for the `test` job. The job took 86 seconds in its first run, of which womm took 75.
-- **Linux only.** On macOS the same run would add about 8 minutes of a runner for each push, going by the `test` job there, whose runners have also stalled. That job already runs womm on macOS through the end-to-end tests. It is worth adding once the stalls are explained.
+- **Linux only.** On macOS the same run would add about 8 minutes of a runner for each push, going by the tests there, whose runners have also stalled. Those already run womm on macOS through the end-to-end tests. It is worth adding once the stalls are explained.
 
 ## What the tests in cigate hold
 
 - **All of `ci.yml` and `womm.yml`:** the folder `internal/tools/cigate/testdata` has a copy of what each has to hold, and a test compares the two. So no job can check out another commit, run in a container or on another runner, get more permissions, skip a step, hide a failure or put another program in womm's place, and no script can do nothing in one job or on one system. A change to either file is also a change to its copy, which a reviewer sees, except for what the next points leave free. At first the tests named single weaknesses in the other jobs and held only the job `self`. That took far more code than the workflow has, and each review found an edit that passed.
 - **The copies are not enough by themselves,** because somebody can change both and be wrong. So other tests still run the scripts of `title`, `test` and `required`, and check that `required` needs every job.
-- **What may change without the copy:** names of jobs and steps, time limits, the versions of actions, a new job, the version of golangci-lint in `.golangci-lint-version` and that of Go in `go.mod`, and in `womm.yml` also `needs`, `uses_git`, and `files` and `cache` of `setup`. A new job only has to be in the `needs` of `required`, and may not hold what was refused in every job before, such as `continue-on-error`, another shell or `GOFLAGS`, nor `permissions` of its own.
+- **What may change without the copy:** names of jobs and steps, except those in a matrix, time limits, the versions of actions, a new job, the version of golangci-lint in `.golangci-lint-version` and that of Go in `go.mod`, and in `womm.yml` also `needs`, `uses_git`, and `files` and `cache` of `setup`. A new job only has to be in the `needs` of `required`, and may not hold what was refused in every job before, such as `continue-on-error`, another shell or `GOFLAGS`, nor `permissions` of its own.
 - **What has to change in the copy too:** everything else, such as another way to group the test steps, another command or runner, a new step in a job that exists, and also a new check in `womm.yml`. A check is a command that can write a Go file into the clean copy, and `test` would then run something else, so a new one was refused from the start. The message of the failed test names the file to edit and why.
 - **How this is tested:** a test makes every small edit to the two real files, such as a key or an item taken away, added or changed, and expects a complaint about each one that is not in the first list.
 - **Every action, in every workflow,** has to name the 40 digits of a commit, and the same commit wherever it is used. Dependabot changes a version everywhere at once, so its updates need no edit in the tests. Before, `@main` passed.
