@@ -198,6 +198,12 @@ func TestNotMarked(t *testing.T) {
 			},
 			"refused", "GitHub does not accept the token from WOMM_GITHUB_TOKEN.", "womm could not post the result to GitHub", "null", "null",
 		},
+		"no repository": {
+			func(m *marked) {
+				m.server.Handle(http.MethodGet, "/repos/octo/app", githubtest.Answer(http.StatusNotFound, "{}"))
+			},
+			"refused", "GitHub cannot find", "womm could not post the result to GitHub", "octo-cat", "null",
+		},
 		"may not post": {
 			func(m *marked) { m.server.Handle(http.MethodPost, m.statusPath(), refused) },
 			"refused", "GitHub does not allow this", "womm could not post the result to GitHub", "octo-cat", "octo/app",
@@ -212,7 +218,7 @@ func TestNotMarked(t *testing.T) {
 			got := finish(t, m.womm(t))
 			got.assertText(t, test.err)
 
-			if got.code != 3 || strings.Contains(got.stdout, "LGTM") || strings.Contains(got.stdout, "\nMarked") || !strings.Contains(got.stdout, "\n2 checks passed in ") || !strings.HasSuffix(got.stdout, "Not marked: "+test.last+"\n"+map[bool]string{true: m.noPull()}[test.account != "null"]) {
+			if got.code != 3 || strings.Contains(got.stdout, "LGTM") || strings.Contains(got.stdout, "\nMarked") || !strings.Contains(got.stdout, "\n2 checks passed in ") || !strings.HasSuffix(got.stdout, "Not marked: "+test.last+"\n"+map[bool]string{true: m.noPull()}[test.repository != "null"]) {
 				t.Errorf("exit code %d and %q", got.code, got.stdout)
 			}
 

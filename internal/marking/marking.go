@@ -267,6 +267,10 @@ func (p *posting) prepare(ctx context.Context) error {
 		return err
 	}
 
+	p.turn <- struct{}{}
+	p.account = account
+	<-p.turn
+
 	repository, err := p.hub.Repository(ctx, p.job.Repository)
 	if err != nil {
 		return err
@@ -305,7 +309,7 @@ func (p *posting) tell(account string, repository github.KnownRepository) bool {
 		return false
 	}
 
-	p.account, p.repository = account, repository
+	p.repository = repository
 	p.say(account, repository)
 
 	return true
