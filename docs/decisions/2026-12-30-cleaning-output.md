@@ -36,8 +36,22 @@ There is no one format. Shells and the libraries for each language disagree on e
   - A name with small and capital letters that has no value, or only a `=`. That can be the last line of a base64 text. The price is that `databaseUrl=` makes a file not cleanable.
   - A control character, or bytes that are not UTF-8.
 - **The price** is that some ordinary files are not cleanable: those with a password hash such as `$2b$10$...`, JSON in double quotes with `\"`, a Windows path, `KEY=it's-x` or a blank after `KEY=`. Most people will meet it with `${OTHER}`: Laravel's default `.env` has `MAIL_FROM_NAME="${APP_NAME}"` and is not cleanable. Output of runs with such a file is held back.
-- **From a file that is not cleanable** each line is still looked for, and what follows the first `:` or `=` on it, under the name of the file. That is for `comment.excerpts: always` and promises nothing. It is not done for a file over 1 MiB.
+- **From a file that is not cleanable** each line is still looked for, and what follows the first `:` or `=` on it, under the name of the file. That is for `comment.excerpts: always` and promises nothing. It is not done for a file that is too large, as below.
 - **Of two names for one value** the first in the alphabet is shown. The name of a file that is not cleanable is shown only if there is no other. Without that, the name would change from run to run.
+
+## How much is searched for
+
+Added on 1 January 2027. womm copies files of up to 10 MiB each and 50 MiB together. Before this, 1 MiB of `KEY=value` lines took 1.9 seconds and 0.5 GB of memory to read, and 50 MiB more memory than a machine with 16 GB has. 20 KB of addresses with very many `@` took 5.8 seconds and 1.5 GB.
+
+- **All `copy` files together may have 1 MiB,** and so may a single one. An ordinary `.env` has a few kilobytes. With as many values as 1 MiB can hold, the search in the output reaches its own limit soon.
+- **The smallest files are read first,** and of two alike the first in the alphabet. So a large file, such as a test database, is not the reason why the `.env` beside it is not read.
+- **All secrets together may have 16,777,216 characters,** in all forms in which they are looked for. That is the limit on memory, because the size of a file says little about it: a value is looked for as a whole, in parts and in base64. 1 MiB of ordinary lines has 2 to 8 million. 1 MiB of long values with many `#` or with `\n` can have more.
+- **The characters of all values that are read may be four times that,** 67,108,864, and here a value counts each time it is met. A value that is met again is not kept, but it has to be cut out, decoded and looked up first. Without this limit, 1 MiB of one line again and again, a comment with 490 `@` and 10 `#`, took 17 seconds. Nine other kinds of 1 MiB had at most 22 million, so they reach the second limit first, or none.
+- **A file beyond any of these limits is not cleanable, and its name is returned** like that of a file that is not `KEY=value` lines. So with `comment.excerpts: auto` all output is left out, and the comment names the file. No value is left out without that. Of a file beyond the second or third limit, the values found before it are still looked for.
+- **With `always`, output is posted all the same,** as the plan says for every file that cannot be cleaned. So values of a file that is too large can then be seen in it, also if it is `KEY=value` lines.
+- **Variables have no name to return.** They are read first, and in the order of their names, and if they alone are beyond the second or third limit, every output is refused with `ErrTooHard`, in every mode.
+- **Afterwards,** 1 MiB took about a second and 230 MB at most, for eleven kinds of content, and the 20 KB of addresses 0.7 seconds and 210 MB. Of 50 files of 1 MiB, one is read, in 0.4 seconds. What is looked for stayed the same, which was compared on 40,000 made-up sets of files and variables.
+- **If a value is also the base64 of another one with the same name,** it now always counts as base64, so that all of the base64 text around it is hidden. Before, that depended on the order in which they were sorted.
 
 ## How a secret is found
 
@@ -122,7 +136,7 @@ It is valid UTF-8 without escape sequences, control characters or characters tha
 - A cleaner may be a part of any struct. It holds the secrets behind a function, so nothing that prints such a struct, with any verb, shows them.
 - Call `New` once with the contents that `copyfiles.Copy` returned, all inherited variables, also those from `inherit_untracked`, and every path of the two folders. Add the GitHub token as one more variable. It costs nothing.
 - If `Clean` returns `ErrTooHard`, output is left out in every mode, and the comment says so and why.
-- If `New` returns names, output is left out under `auto`, and the comment says which files are the reason.
+- If `New` returns names, output is left out under `auto`, and the comment says which files are the reason. They are not `KEY=value` lines, or too large.
 - Clean everything that a program or an error wrote, so also reasons and warnings, and not only output. Names of checks and of the base branch are not cleaned: they are in the repository or on GitHub already, and with `MODE=integration` a check of that name would become `[MODE]`. Outside a fence GitHub reads cleaned text as Markdown.
 - Clean the raw bytes of a log, not the lines of `runlog.Excerpt`, in which a broken sequence has already taken characters away. Clean first, then cut. A text of more than 1,048,576 characters is refused, so of a longer log only a part can be cleaned, and that should start at a line break.
 - The fence and the line about what is left out come on top of the limit for characters, so the length of the finished comment has to be checked.

@@ -33,6 +33,8 @@ type summary struct {
 	restoring bool
 	// again is set once womm has begun again, after which it restores nothing.
 	again bool
+	// marker is nil for a run that is not to mark its commit.
+	marker *marker
 }
 
 func (s *summary) print(format string, args ...any) {
@@ -94,6 +96,11 @@ func (s *summary) verdict(record *engine.Record, code int) {
 	total, reused, partial := counted.total, counted.reused, len(record.Only) > 0
 
 	checks, left, praise := count(total, "check"), "", "LGTM  "
+	if code == exitNotMarked {
+		// The checks passed, but nobody may take the run for done.
+		code, praise = run.ExitPassed, ""
+	}
+
 	if partial {
 		// Nobody may take this for a pass of the project.
 		checks, praise = count(total, "selected check"), ""
@@ -106,6 +113,8 @@ func (s *summary) verdict(record *engine.Record, code int) {
 	}
 
 	switch {
+	case code == exitInterrupted && s.marker.reached():
+		s.print("Stopped after the checks, which took %s\n", took)
 	case code == exitInterrupted:
 		s.print("Stopped after %s, so no result counts\n", took)
 	case code == run.ExitPassed && total == 0 && counted.reusedAdvisory > 0:
@@ -134,6 +143,18 @@ func (s *summary) verdict(record *engine.Record, code int) {
 
 	if len(counted.advisory) > 0 && code != exitInterrupted {
 		s.print("Advisory only: %s did not pass\n", counted.advisory)
+	}
+
+	if s.marker != nil {
+		s.print("%s\n", s.marker.fate(s.subject, code))
+
+		for _, each := range s.marker.doubts(s.subject) {
+			s.print("%s\n", each)
+		}
+
+		s.print("This build does not write a comment on the pull request yet\n")
+
+		return
 	}
 
 	reason := "--no-mark"

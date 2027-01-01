@@ -1,6 +1,7 @@
-// Package marking posts what a run came to as the womm status of its commit. It is the only
-// part of womm that asks for a tick, and holds the order in which that happens.
-// See docs/decisions/2027-01-01-order-of-marking.md.
+// Package marking posts what a run came to, as the womm status of its commit and as womm's
+// comment on the pull requests. It is the only part of womm that asks for either, and holds
+// the order in which that happens. See docs/decisions/2027-01-01-order-of-marking.md and
+// docs/decisions/2027-01-01-order-of-commenting.md.
 package marking
 
 import (
@@ -19,6 +20,9 @@ const (
 	limit = 3 * time.Minute
 
 	exitNotMarked = 3
+
+	// sha1Length is how long the longest name of a commit is that GitHub has.
+	sha1Length = 40
 )
 
 // GitHub is what Post needs of a github.Client. Whoever calls Post makes one for the run.
@@ -86,7 +90,8 @@ type Result struct {
 	// be so with any Mark but Marked, MarkedFailed, Behind and NotPosted.
 	MaybeDone bool
 
-	// Account and Repository are empty if womm did not come to ask, or got no answer.
+	// Account and Repository are empty if womm did not come to ask, or got no answer. So is
+	// Repository if the name led to two of them.
 	Account    string
 	Repository github.KnownRepository
 	// Renamed is set if GitHub's name for the repository is another one than the project's,
@@ -154,8 +159,7 @@ func post(ctx context.Context, stopNow <-chan struct{}, p *posting) *Result {
 		return &Result{Mark: Behind}
 	}
 
-	// GitHub has no commits with longer names.
-	if sha1Length := 40; len(p.job.Commit) > sha1Length {
+	if len(p.job.Commit) > sha1Length {
 		return &Result{Mark: Refused, Err: fmt.Errorf("womm cannot mark commit %s, because this repository names its commits by SHA-256, and GitHub knows only names by SHA-1. Run womm with --no-mark", p.job.Commit)}
 	}
 
@@ -170,6 +174,9 @@ func post(ctx context.Context, stopNow <-chan struct{}, p *posting) *Result {
 	case result := <-done:
 		return result
 	case <-stopNow:
+		// There may have been no first signal, and then a confirmation has heard nothing yet.
+		cancel()
+
 		return p.leave()
 	}
 }
@@ -271,12 +278,15 @@ func (p *posting) prepare(ctx context.Context) error {
 		return err
 	}
 
-	if again.ID != repository.ID {
-		return fmt.Errorf("the name %q led to two repositories on GitHub within a moment, so womm posted nothing. Check the name and run womm again", p.job.Repository)
-	}
-
 	p.turn <- struct{}{}
 	defer func() { <-p.turn }()
+
+	if again.ID != repository.ID {
+		// Neither is known to be the right one, so none is asked for an older tick.
+		p.repository = github.KnownRepository{}
+
+		return fmt.Errorf("the name %q led to two repositories on GitHub within a moment, so womm posted nothing. Check the name and run womm again", p.job.Repository)
+	}
 
 	p.repository = again
 
@@ -340,10 +350,7 @@ func (p *posting) explain(ctx context.Context, err error) *Result {
 
 	switch {
 	case ctx.Err() != nil && (no == nil || run.ExitCode(no) == run.ExitInterrupted):
-		why := errLate
-		if answered {
-			why = fmt.Errorf("%w. The last answer was: %w", errLate, failure)
-		}
+		why := late(ctx, err)
 
 		if maybeDone {
 			return p.result(Unknown, why, true)
@@ -366,7 +373,7 @@ func (p *posting) explain(ctx context.Context, err error) *Result {
 // older looks for a tick that contradicts this run.
 func (p *posting) older(ctx context.Context) (*github.Status, error) {
 	if p.repository.ID == 0 {
-		return nil, errors.New("womm did not get as far as asking GitHub for it")
+		return nil, errors.New("womm does not know which repository on GitHub to ask for it")
 	}
 
 	if ctx.Err() != nil {
