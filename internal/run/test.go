@@ -69,9 +69,11 @@ func (s *Subject) Test(ctx context.Context, options *TestOptions) *Outcome {
 	outcome.conclude(err)
 	s.settled = settled && !outcome.leftRunning()
 
-	// Without any command there is an error already, as in Choose.
-	if err := s.end(outcome.ExitCode()); outcome.Record != nil {
-		outcome.warn(err)
+	if !s.marks {
+		// Without any command there is an error already, as in Choose.
+		if err := s.End(outcome.ExitCode()); outcome.Record != nil {
+			outcome.warn(err)
+		}
 	}
 
 	s.outcome = outcome

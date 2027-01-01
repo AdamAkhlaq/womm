@@ -12,6 +12,7 @@ import (
 	"github.com/AdamAkhlaq/womm/internal/base"
 	"github.com/AdamAkhlaq/womm/internal/config"
 	"github.com/AdamAkhlaq/womm/internal/git"
+	"github.com/AdamAkhlaq/womm/internal/github"
 	"github.com/AdamAkhlaq/womm/internal/lock"
 	"github.com/AdamAkhlaq/womm/internal/passes"
 	"github.com/AdamAkhlaq/womm/internal/runlog"
@@ -45,6 +46,9 @@ type Options struct {
 	// Only has the values of --only. If there are any, only these checks are run, and
 	// those that they need.
 	Only []string
+	// Marks says that the run is to post its result to GitHub. Choose then finds the
+	// repository, without the network, and the caller of Test has to call End.
+	Marks bool
 	// Version is that of the running womm.
 	Version string
 	// StopNow stops git and every command at once when it is closed. Never send on
@@ -73,6 +77,9 @@ type Subject struct {
 	StaleBase error
 	// Config is the womm.yml of the snapshot.
 	Config *config.Config
+	// Repository is the one that Config, the environment or origin names. It is empty
+	// without Options.Marks.
+	Repository github.Repository
 
 	caching *caching
 	// passes is nil until Test needs it.
@@ -95,6 +102,7 @@ type Subject struct {
 	only    []string
 	version string
 	environ []string
+	marks   bool
 	stopNow <-chan struct{}
 }
 
@@ -113,7 +121,7 @@ func Choose(ctx context.Context, options *Options) (*Subject, error) {
 type fetcher func(store *snapshot.Store, ctx context.Context, name string) (snapshot.Base, error)
 
 func chooseFetching(ctx context.Context, options *Options, fetch fetcher) (*Subject, error) {
-	subject := &Subject{only: options.Only, version: options.Version, environ: options.Environ, stopNow: options.StopNow}
+	subject := &Subject{only: options.Only, version: options.Version, environ: options.Environ, marks: options.Marks, stopNow: options.StopNow}
 
 	// Asked last of all, because some steps do not run git, and because a step can
 	// fail for its own reason in the moment when womm is told to stop.
@@ -126,7 +134,7 @@ func chooseFetching(ctx context.Context, options *Options, fetch fetcher) (*Subj
 
 	// If this cannot be written down, nothing is left that womm logs could take for the
 	// last run, and there is an error already.
-	_ = subject.end(ExitCode(err))
+	_ = subject.End(ExitCode(err))
 
 	return nil, errors.Join(err, subject.Release())
 }
@@ -182,6 +190,11 @@ func (s *Subject) choose(ctx context.Context, options *Options, fetch fetcher) e
 
 	if err == nil {
 		err = s.checkSupported(ctx)
+	}
+
+	// Before anything runs, because a setting that is missing now is missing afterwards too.
+	if err == nil && options.Marks {
+		s.Repository, err = github.FindRepository(ctx, s.Config.Repo, options.Environ, s.Project)
 	}
 
 	if err != nil && s.Config.RequiresUnchecked {
@@ -260,8 +273,11 @@ func (s *Subject) writeAttempt() error {
 	return s.attempt.Write(folder)
 }
 
-// end writes down that the run is over. Without the lock there is no run.
-func (s *Subject) end(code int) error {
+// End writes down that the run is over, and its exit code. With Options.Marks, whoever calls
+// Test calls it before Release, when womm has posted all that it is going to post. Until then
+// the run counts as one that is still going or was killed. Without the lock it does nothing.
+// An error is no more than a warning.
+func (s *Subject) End(code int) error {
 	if s.lock == nil || s.released {
 		return nil
 	}
