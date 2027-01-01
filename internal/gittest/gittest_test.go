@@ -164,7 +164,7 @@ func TestEnvironLeadsToNoGitHub(t *testing.T) {
 	}
 
 	for name, want := range map[string]string{
-		"WOMM_GITHUB_TOKEN": "made-up-token", "GH_TOKEN": "", "GITHUB_TOKEN": "", "WOMM_TEST_API_URL": "http://127.0.0.1:1",
+		"WOMM_GITHUB_TOKEN": "made-up-token", "GH_TOKEN": "", "GITHUB_TOKEN": "", "WOMM_TEST_API_URL": "no stand-in for GitHub",
 	} {
 		// The value itself could be a real token.
 		if got, set := last[name]; !set || got != want {
