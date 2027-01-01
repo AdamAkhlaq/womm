@@ -174,17 +174,17 @@ func TestCommentAfterTheMark(t *testing.T) {
 		"unknown":   {func(r *Result) { r.Mark, r.Err, r.MaybeDone = Unknown, apiError(github.BadAnswer), true }, ""},
 		"unknown, and lost": {func(r *Result) {
 			r.Mark, r.Err = Unknown, errors.Join(apiError(github.Unreachable), github.ErrMaybeDone)
-		}, "did not try"},
-		"unknown, and late": {func(r *Result) { r.Mark, r.Err = Unknown, errLate }, "did not try"},
-		"bad token":         {func(r *Result) { r.Mark, r.Err = Refused, apiError(github.BadToken) }, "did not try"},
-		"rate limited":      {func(r *Result) { r.Mark, r.Err = Refused, apiError(github.RateLimited) }, "did not try"},
-		"unreachable":       {func(r *Result) { r.Mark = Unreachable }, "did not try"},
-		"no login":          {func(r *Result) { r.Mark, r.Account, r.Repository = Refused, "", github.KnownRepository{} }, "did not try"},
-		"no account":        {func(r *Result) { r.Mark, r.Account = Refused, "" }, "did not try"},
-		"two repositories":  {func(r *Result) { r.Mark, r.Repository = Refused, github.KnownRepository{} }, "did not try"},
+		}, "takes no requests from it now or does not answer"},
+		"unknown, and late": {func(r *Result) { r.Mark, r.Err = Unknown, errLate }, "takes no requests from it now or does not answer"},
+		"bad token":         {func(r *Result) { r.Mark, r.Err = Refused, apiError(github.BadToken) }, "takes no requests from it now or does not answer"},
+		"rate limited":      {func(r *Result) { r.Mark, r.Err = Refused, apiError(github.RateLimited) }, "takes no requests from it now or does not answer"},
+		"unreachable":       {func(r *Result) { r.Mark = Unreachable }, "takes no requests from it now or does not answer"},
+		"no login":          {func(r *Result) { r.Mark, r.Account, r.Repository = Refused, "", github.KnownRepository{} }, "could not find out which account"},
+		"no account":        {func(r *Result) { r.Mark, r.Account = Refused, "" }, "could not find out which account"},
+		"two repositories":  {func(r *Result) { r.Mark, r.Repository = Refused, github.KnownRepository{} }, "does not know which repository"},
 		"no older tick seen": {func(r *Result) {
 			r.Mark, r.Err, r.OlderErr = Refused, apiError(github.Refused), apiError(github.RateLimited)
-		}, "did not try"},
+		}, "takes no requests from it now or does not answer"},
 	} {
 		h, before := &talk{}, marked()
 		test.change(before)

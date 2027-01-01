@@ -23,6 +23,8 @@ These choices add to section 9 of the [build plan](../plan.md), "The pull reques
 - **For a commit that is named by SHA-256,** because GitHub has none.
 - **After a stop.**
 
+But for a stop, womm says which of these it was, beside the reason why there is no mark.
+
 Not being allowed to mark is none of these. A token can be allowed to write a comment all the same.
 
 **If one comment fails, the others are still tried,** unless it failed for one of the first three reasons. womm names those that it did not try. No comment that fails changes the exit code.

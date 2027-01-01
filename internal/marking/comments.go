@@ -70,7 +70,12 @@ type Comments struct {
 	Stopped error
 }
 
-var errNoUse = errors.New("womm did not try to write its comment on the pull request, because GitHub would not have taken it either")
+// These are beside the reason why there is no mark.
+var (
+	errNoUse        = errors.New("womm did not try to write its comment on the pull request, because GitHub takes no requests from it now or does not answer")
+	errNoAccount    = errors.New("womm did not try to write its comment on the pull request, because it could not find out which account writes to which repository on GitHub")
+	errNoRepository = errors.New("womm did not try to write its comment on the pull request, because it does not know which repository on GitHub that is in")
+)
 
 // Comment puts womm's comment on each open pull request whose last commit is that of the
 // job, after Post came to marked and while the run still holds its lock.
@@ -122,8 +127,12 @@ func (c *commenting) hopeless() error {
 		return errors.New("womm cannot find the pull requests of this commit, because this repository names its commits by SHA-256, and GitHub knows only names by SHA-1")
 	case c.marked.Mark == Behind:
 		return nil
-	case c.marked.Mark == Unreachable, c.marked.Account == "", c.marked.Repository.ID == 0, lastOne(c.marked.Err), lastOne(c.marked.OlderErr):
+	case c.marked.Mark == Unreachable, lastOne(c.marked.Err), lastOne(c.marked.OlderErr):
 		return errNoUse
+	case c.marked.Account == "":
+		return errNoAccount
+	case c.marked.Repository.ID == 0:
+		return errNoRepository
 	default:
 		return nil
 	}
