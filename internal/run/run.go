@@ -90,12 +90,15 @@ type Subject struct {
 	// settled means that nothing which this run started is still running, as far as womm
 	// knows, but for what a finished command left on purpose.
 	settled bool
+	// hidden is set while there is something to post about the last Test.
+	hidden hidden
 
 	// These are those of the Options.
-	only    []string
-	version string
-	environ []string
-	stopNow <-chan struct{}
+	only     []string
+	version  string
+	environ  []string
+	cacheDir string
+	stopNow  <-chan struct{}
 }
 
 // Choose locks the working folder and works out what a run in it tests. The lock
@@ -113,7 +116,7 @@ func Choose(ctx context.Context, options *Options) (*Subject, error) {
 type fetcher func(store *snapshot.Store, ctx context.Context, name string) (snapshot.Base, error)
 
 func chooseFetching(ctx context.Context, options *Options, fetch fetcher) (*Subject, error) {
-	subject := &Subject{only: options.Only, version: options.Version, environ: options.Environ, stopNow: options.StopNow}
+	subject := &Subject{only: options.Only, version: options.Version, environ: options.Environ, cacheDir: options.CacheDir, stopNow: options.StopNow}
 
 	// Asked last of all, because some steps do not run git, and because a step can
 	// fail for its own reason in the moment when womm is told to stop.
@@ -145,7 +148,7 @@ func (s *Subject) Release() error {
 		return nil
 	}
 
-	s.released = true
+	s.released, s.hidden = true, nil
 
 	if s.passes != nil {
 		s.passes.Close()

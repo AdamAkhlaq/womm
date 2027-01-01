@@ -26,7 +26,7 @@ type copiedFile struct {
 	sum [sha256.Size]byte
 }
 
-// hashed lets go of the content of the files.
+// hashed does without the content of the files.
 func hashed(files []copyfiles.File) []copiedFile {
 	copied := make([]copiedFile, len(files))
 	for i, file := range files {
