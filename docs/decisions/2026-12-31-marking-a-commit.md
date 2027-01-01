@@ -6,7 +6,7 @@ These choices add to section 9 of the [build plan](../plan.md), "The tick". None
 
 ## The conditions
 
-`ConfirmPass` holds the conditions of the plan in the order that they have there, and one of its own before and after them. The first that does not hold ends the matter.
+`ConfirmPass` holds the conditions of the plan in the order that they have there, with one of its own before them and two after them. The first that does not hold ends the matter.
 
 | The plan's words | What womm looks at |
 |---|---|
@@ -16,6 +16,7 @@ These choices add to section 9 of the [build plan](../plan.md), "The tick". None
 | "every blocking check holds a valid pass for that snapshot" | Each has a fingerprint from this run, and the store has a pass under it that is younger than `max_age` |
 | "each of those passes has just been read again from the store" | The files are read in the same call |
 | "nothing blocking failed in this run" | The verdict on the whole run is "passed", and the run ended without an error |
+| | The lock file is still in its place |
 | | womm has not been told to stop |
 
 - **The conditions overlap on purpose.** A run with a failed check normally has no pass for it either. Each is still held for itself, and has tests in which it alone is not met.
@@ -47,5 +48,6 @@ The one about `max_age` follows the plan to the letter, and it is the careful re
 - **It is asked only after a run whose exit code is 0.** After any other there is nothing to mark, and `Test` can have ended before there was a result, such as when the folder for the logs cannot be used (4) or womm is stopped at once (130). `ConfirmPass` would then report a fault in womm that is none.
 - **It is asked before every try,** as [the plan's words](../plan.md) "just been read again" need, because womm can wait between two tries. It starts git a few times.
 - **It comes before `RemoveExpired` and `Release`.** After `Release` it always refuses.
-- **It still does not look whether the lock file is in its place.** That needs a question in `internal/lock` first, which is a pull request of its own.
+- **Its last look is at the lock file.** Added on 1 January 2027. If the file at the path is no longer the one that is locked, for example because somebody emptied womm's cache folder, another run may have begun beside this one in the same clean copy. So womm does not mark, and neither if it cannot find out. This comes after the passes are read, and again before every try, so that little can happen between it and the request. A file that was away and came back in between goes unnoticed, as the note on the [folder lock](2026-12-28-folder-lock.md) says.
+- **A failure is posted without that look,** because nobody asks `ConfirmPass` then. It can only refuse a merge, never allow one.
 - **It says nothing about marking a failure.** That has fewer conditions, and they are not here.

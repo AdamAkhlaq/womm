@@ -57,6 +57,12 @@ func (s *Subject) confirm(ctx context.Context, commit string) error {
 		return fmt.Errorf("womm does not mark a commit as passed after a run that did not pass as a whole (%s). Correct what did not pass, then run womm again with every check, which means without `--only`", verdict)
 	}
 
+	// The plan does not name this one. It comes last, so that as little as possible can
+	// happen between it and the request.
+	if err := s.lock.InPlace(); err != nil {
+		return fmt.Errorf("womm did not mark the commit: %w", err)
+	}
+
 	return nil
 }
 
