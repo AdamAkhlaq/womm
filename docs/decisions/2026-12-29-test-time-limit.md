@@ -16,3 +16,4 @@ This choice adds to section 18 of the [build plan](../plan.md). It does not chan
 - **Not `-v` or `-json`:** with several packages, `go test -v` holds back what a package prints until that package ends, so it would not name a test that still runs. `-json` does not hold it back, but its log is hard to read and it gives no stacks.
 - **Locally** nothing changes. Nothing else ends the tests there, so Go's 10 minutes are right.
 - **Later the same day** the tests were split over [several steps](2026-12-29-test-steps.md), each with this limit, because a job stalled again without a log.
+- **Since 31 December `internal/run` is the slowest.** In the 400 macOS jobs from 30 December to 16:33 on 1 January that came to the end of its tests, it took up to 370 seconds, which leaves 50. `internal/snapshot` took up to 236 once it had a step of its own.

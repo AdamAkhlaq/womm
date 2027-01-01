@@ -2,7 +2,7 @@
 
 31 December 2026
 
-These choices add to section 9 of the [build plan](../plan.md), "The pull request comment", and follow the notes on [the client](2026-12-31-github-client.md), [posting a status](2026-12-31-posting-a-status.md) and [the text of the comment](2026-12-31-comment-text.md). One of them is an exception to a sentence of the plan: [a new comment is tried only once more](#trying-again) after a lost answer. No other changes a decision in it. `Client.Comment` puts a finished text into womm's own comment on one pull request, or adds that comment. Nothing calls it yet.
+These choices add to section 9 of the [build plan](../plan.md), "The pull request comment", and follow the notes on [the client](2026-12-31-github-client.md), [posting a status](2026-12-31-posting-a-status.md) and [the text of the comment](2026-12-31-comment-text.md). One of them is an exception to a sentence of the plan: [a new comment is tried only once more](#trying-again) after a lost answer. No other changes a decision in it. `Client.Comment` puts a finished text into womm's own comment on one pull request, or adds that comment. Since 1 January 2027 `internal/marking` [calls it](2027-01-01-order-of-commenting.md).
 
 ## The marker
 

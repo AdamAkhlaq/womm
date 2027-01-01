@@ -2,7 +2,7 @@
 
 30 December 2026
 
-These choices add to section 8 of the [build plan](../plan.md) and follow the note on the [setup fingerprint](2026-12-29-setup-fingerprint.md). None of them changes a decision in the plan. They describe `OfCheck` in `internal/fingerprint`, which makes the hash by which the pass of a check will be found. How a run gathers the input is in the note on [what a run tests](2026-12-29-what-a-run-tests.md#the-fingerprints-of-the-checks).
+These choices add to section 8 of the [build plan](../plan.md) and follow the note on the [setup fingerprint](2026-12-29-setup-fingerprint.md). None of them changes a decision in the plan. They describe `OfCheck` in `internal/fingerprint`, which makes the hash by which the pass of a check is found. How a run gathers the input is in the note on [what a run tests](2026-12-29-what-a-run-tests.md#the-fingerprints-of-the-checks).
 
 Every doubt is settled by the first principle, never a false pass. Two checks that could end differently must not share a fingerprint. One that changes too often only costs one more run.
 

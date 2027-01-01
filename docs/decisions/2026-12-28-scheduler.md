@@ -2,7 +2,7 @@
 
 28 December 2026
 
-These choices add to sections 6 and 7 of the [build plan](../plan.md). None of them changes a decision in it. They describe `internal/schedule`, which decides when each check of a run starts. It knows only names, needs and a limit: running a command, verifying the clean copy and recording passes belong to the engine that calls it. The note says "task" where the engine will say "check".
+These choices add to sections 6 and 7 of the [build plan](../plan.md). None of them changes a decision in it. They describe `internal/schedule`, which decides when each check of a run starts. It knows only names, needs and a limit: running a command, verifying the clean copy and recording passes belong to the engine that calls it. The note says "task" where the engine says "check".
 
 ## How a run ends for each task
 

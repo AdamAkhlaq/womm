@@ -2,7 +2,7 @@
 
 29 December 2026
 
-These choices add to sections 5, 6 and 7 of the [build plan](../plan.md). None of them changes a decision in it. They describe `internal/run`, which joins the parts of womm into a run. `Choose` covers steps 1 and 2 of section 7, from the folder womm was started in to a snapshot that can be copied. `Test` covers the clean copy and the commands, and puts everything away. It makes the fingerprints of the checks and [saves passes](2026-12-31-saving-passes.md), but uses none yet, and nothing here prints.
+These choices add to sections 5, 6 and 7 of the [build plan](../plan.md). None of them changes a decision in it. They describe `internal/run`, which joins the parts of womm into a run. `Choose` covers steps 1 and 2 of section 7, from the folder womm was started in to a snapshot that can be copied. `Test` covers the clean copy and the commands, and puts everything away. It makes the fingerprints of the checks and [saves passes](2026-12-31-saving-passes.md), but skips no check because of one yet, and nothing here prints.
 
 ## The shape
 

@@ -2,7 +2,7 @@
 
 30 December 2026
 
-These choices add to section 8 of the [build plan](../plan.md) and follow the notes on the [check fingerprint](2026-12-30-check-fingerprint.md) and the [storage layout](2026-12-28-storage-layout.md). None of them changes a decision in the plan. They describe `internal/passes`, which saves, finds and deletes the results of checks. A run saves and deletes passes, and nothing looks for one yet.
+These choices add to section 8 of the [build plan](../plan.md) and follow the notes on the [check fingerprint](2026-12-30-check-fingerprint.md) and the [storage layout](2026-12-28-storage-layout.md). None of them changes a decision in the plan. They describe `internal/passes`, which saves, finds and deletes the results of checks. A run saves and deletes passes. Since 1 January 2027 it looks for them [before it marks a commit](2026-12-31-marking-a-commit.md), but it skips no check because of one yet.
 
 Every doubt is settled by the first principle, never a false pass. When the store is not sure, there is no pass and the check runs.
 

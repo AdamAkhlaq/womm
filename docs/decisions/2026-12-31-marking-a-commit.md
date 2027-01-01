@@ -2,7 +2,7 @@
 
 31 December 2026
 
-These choices add to section 9 of the [build plan](../plan.md), "The tick". None of them changes a decision in the plan. `Subject.ConfirmPass` in `internal/run` decides whether a commit may be marked as passed. Nothing calls it yet.
+These choices add to section 9 of the [build plan](../plan.md), "The tick". None of them changes a decision in the plan. `Subject.ConfirmPass` in `internal/run` decides whether a commit may be marked as passed. Since 1 January 2027 `internal/marking` [calls it](2027-01-01-order-of-marking.md).
 
 ## The conditions
 

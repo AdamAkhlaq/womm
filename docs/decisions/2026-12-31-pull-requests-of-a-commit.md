@@ -2,7 +2,7 @@
 
 31 December 2026
 
-These choices add to section 9 of the [build plan](../plan.md), "The pull request comment", and follow the notes on [the client](2026-12-31-github-client.md), [the repository](2026-12-31-repository-on-github.md) and [the womm status of a commit](2026-12-31-womm-status-of-a-commit.md). `Client.PullRequests` returns the numbers of the open pull requests whose head is a commit. Nothing calls it yet. It is for the comment.
+These choices add to section 9 of the [build plan](../plan.md), "The pull request comment", and follow the notes on [the client](2026-12-31-github-client.md), [the repository](2026-12-31-repository-on-github.md) and [the womm status of a commit](2026-12-31-womm-status-of-a-commit.md). `Client.PullRequests` returns the numbers of the open pull requests whose head is a commit. It is for the comment, and since 1 January 2027 `internal/marking` [calls it](2027-01-01-order-of-commenting.md).
 
 ## How it finds them
 

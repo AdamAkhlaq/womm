@@ -66,7 +66,7 @@ One function, `copyContent`, copies what a file holds. Cloning (`FICLONE` on Lin
 
 The macOS jobs of CI are the only evidence that modes, times and links are kept on APFS, that a swapped file or folder is noticed there, that `/.vol` leads to an open file so that its time can be set, and that 1,000 levels fit within the limit of open files. The test of those levels copies only the last 20 and counts exactly two more open files for each. It fails in CI where the limit is too low for 1,000 such levels. Names that are not UTF-8 are tested on Linux only, because APFS refuses them.
 
-Permission bits do not stop root, so the tests of folders that may not be read run only as an ordinary user, as in both CI jobs.
+Permission bits do not stop root, so the tests of folders that may not be read run only as an ordinary user, as in every CI job that has them.
 
 ## What a restore owes
 
