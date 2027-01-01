@@ -112,6 +112,40 @@ func (l *Lock) File() (*os.File, error) {
 	return os.NewFile(uintptr(fd), l.path), nil
 }
 
+// InPlace returns nil only if the lock is held and its path still leads to the locked file.
+// Without that, another process can hold a lock on a new file at the same path, and the two
+// do not exclude each other. The error is ErrReplaced if there is another file or none, and
+// any other means that womm could not find out.
+//
+// It tells how things are now, and not whether the file was away in between.
+func (l *Lock) InPlace() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if !l.acquired || l.released {
+		return errors.New("there is no lock whose file could be looked for, because none is held. Call Acquire first, and InPlace before Release")
+	}
+
+	var locked, found syscall.Stat_t
+
+	if err := uninterrupted(func() error { return syscall.Fstat(l.fd, &locked) }); err != nil {
+		return cannotLookFor(l.path, err)
+	}
+
+	err := uninterrupted(func() error { return syscall.Lstat(l.path, &found) })
+
+	switch {
+	case errors.Is(err, syscall.ENOENT), errors.Is(err, syscall.ENOTDIR):
+		return replaced(l.path)
+	case err != nil:
+		return cannotLookFor(l.path, err)
+	case found.Dev != locked.Dev || found.Ino != locked.Ino:
+		return replaced(l.path)
+	default:
+		return nil
+	}
+}
+
 func open(path string) (int, error) {
 	// O_RDWR is needed because NFS refuses an exclusive lock on a file that is
 	// open only for reading.

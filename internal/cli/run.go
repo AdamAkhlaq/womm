@@ -121,18 +121,15 @@ func conduct(ctx context.Context, flags *runFlags, process *Process, text io.Wri
 	// terminal that takes nothing must not keep womm from stopping.
 	var printing sync.WaitGroup
 
+	text, messages := asOne(text, process.Stderr)
+
 	screen, endScreen := newScreen(process, text, flags.json)
 	defer endScreen()
 
-	stdout, stderr := screen.above(text), screen.aboveToo(process.Stderr)
-
+	stdout, stderr := screen.above(text), screen.aboveToo(messages)
 	said := make(chan struct{})
 
-	printing.Go(func() {
-		defer close(said)
-
-		sayStopping(ctx, stopNow, ended, stderr)
-	})
+	printing.Go(func() { sayStopping(ctx, stopNow, ended, said, stderr) })
 
 	summary := &summary{out: &output{to: stdout}, screen: screen, inWords: needsWords(process.Environ), now: time.Now()}
 
