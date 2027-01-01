@@ -5,6 +5,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"maps"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -71,6 +72,12 @@ var allowed = []use{
 	{"Do", "Login.Token"},
 }
 
+// callers holds every use of the name Pass outside of this package.
+var callers = map[use]int{
+	{"Pass", "internal/marking: type"}:         1,
+	{"Pass", "internal/marking: posting.post"}: 1,
+}
+
 var (
 	watched = []string{
 		"StateSuccess", "StateFailure", "StatePending", "StateError", "postStatus", "write", "try", "errFound",
@@ -91,7 +98,7 @@ func TestOnlyPassPostsSuccess(t *testing.T) {
 	t.Parallel()
 
 	root := filepath.Join("..", "..")
-	found := map[use]int{}
+	found, outside := map[use]int{}, map[use]int{}
 
 	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 		switch {
@@ -121,9 +128,11 @@ func TestOnlyPassPostsSuccess(t *testing.T) {
 			}
 		}
 
-		if ours {
-			for _, declaration := range file.Decls {
+		for _, declaration := range file.Decls {
+			if ours {
 				noteUses(declaration, found)
+			} else {
+				notePass(declaration, filepath.ToSlash(folder), outside)
 			}
 		}
 
@@ -131,6 +140,10 @@ func TestOnlyPassPostsSuccess(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+
+	if !maps.Equal(outside, callers) {
+		t.Errorf("Pass is used in %v, want %v", outside, callers)
 	}
 
 	for one := range found {
@@ -206,7 +219,22 @@ func isNew(value ast.Expr) bool {
 	return ok
 }
 
-func noteUses(declaration ast.Decl, found map[use]int) {
+// notePass notes every use of the name, also in an interface or as a value, because any
+// other package could be handed a client in that way.
+func notePass(declaration ast.Decl, folder string, found map[use]int) {
+	where := folder + ": " + place(declaration)
+
+	ast.Inspect(declaration, func(node ast.Node) bool {
+		if name, ok := node.(*ast.Ident); ok && name.Name == "Pass" {
+			found[use{"Pass", where}]++
+		}
+
+		return true
+	})
+}
+
+// place returns the function that a declaration is, or its kind.
+func place(declaration ast.Decl) string {
 	where := ""
 
 	switch declaration := declaration.(type) {
@@ -226,6 +254,12 @@ func noteUses(declaration ast.Decl, found map[use]int) {
 			}
 		}
 	}
+
+	return where
+}
+
+func noteUses(declaration ast.Decl, found map[use]int) {
+	where := place(declaration)
 
 	ast.Inspect(declaration, func(node ast.Node) bool {
 		switch node := node.(type) {

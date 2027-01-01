@@ -366,6 +366,25 @@ func TestCounted(t *testing.T) {
 	}
 }
 
+func TestInherited(t *testing.T) {
+	t.Parallel()
+
+	shell := []string{"B=old", "B=new=1", "A=", "UNTRACKED=2", "PATH=/bin", "OTHER=3", "SET=shell"}
+
+	environment, err := New(shell, config.Env{
+		Set:              map[string]string{"SET": "config"},
+		Inherit:          []string{"MISSING", "B", "A"},
+		InheritUntracked: []string{"UNTRACKED", "UNTRACKED_MISSING"},
+	}, nil, Run{ID: testID, Root: testRoot})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got, want := environment.Inherited(), []Variable{{"B", "new=1", true}, {"A", "", true}, {"UNTRACKED", "2", true}}; !slices.Equal(got, want) {
+		t.Errorf("Inherited() = %+v, want %+v", got, want)
+	}
+}
+
 func TestReservedAndInvalidNamesAreRefused(t *testing.T) {
 	t.Parallel()
 

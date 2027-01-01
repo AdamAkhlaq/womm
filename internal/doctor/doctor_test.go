@@ -675,6 +675,19 @@ func TestStopped(t *testing.T) {
 	}
 }
 
+func TestStopNow(t *testing.T) {
+	t.Parallel()
+
+	p := newPatient(t)
+	stopNow := make(chan struct{})
+	close(stopNow)
+	p.StopNow = stopNow
+
+	if err := Look(t.Context(), p.Options, func(Finding) {}); !errors.Is(err, git.ErrStopped) {
+		t.Errorf("Look = %v", err)
+	}
+}
+
 // A stop between two git commands leaves its reason only in the context.
 func TestStoppedKeepsBoth(t *testing.T) {
 	t.Parallel()

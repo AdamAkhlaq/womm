@@ -52,6 +52,8 @@ func (s *Subject) Test(ctx context.Context, options *TestOptions) *Outcome {
 	outcome := &Outcome{}
 	outcome.warn(s.StaleBase)
 
+	s.hidden = nil
+
 	// It stays so if this panics.
 	settled := s.settled
 	s.settled, s.outcome = false, nil
@@ -69,9 +71,11 @@ func (s *Subject) Test(ctx context.Context, options *TestOptions) *Outcome {
 	outcome.conclude(err)
 	s.settled = settled && !outcome.leftRunning()
 
-	// Without any command there is an error already, as in Choose.
-	if err := s.end(outcome.ExitCode()); outcome.Record != nil {
-		outcome.warn(err)
+	if !s.marks {
+		// Without any command there is an error already, as in Choose.
+		if err := s.End(outcome.ExitCode()); outcome.Record != nil {
+			outcome.warn(err)
+		}
 	}
 
 	s.outcome = outcome
@@ -174,6 +178,8 @@ func (s *Subject) runIn(ctx context.Context, options *TestOptions, outcome *Outc
 		return err
 	}
 
+	s.hidden = s.hide(cache.made, input.Env)
+
 	maker := &fingerprinter{subject: s, made: cache.made, env: input.Env}
 	kept := s.newNotes()
 
@@ -198,6 +204,7 @@ type prepared struct {
 	// written is that of folder.
 	written func(path string) (kind, hash string, known bool)
 	copied  []copiedFile
+	secrets secretFiles
 }
 
 // prepare makes the clean copy, with the copy files in it. After an error the caller
@@ -219,7 +226,7 @@ func (s *Subject) prepare(ctx context.Context, outcome *Outcome) (*prepared, err
 		return made, err
 	}
 
-	made.copied = hashed(files)
+	made.copied, made.secrets = hashed(files), keepSecret(files)
 
 	if err := hideFromGit(folder.Path(), s.Config.Copy); err != nil {
 		return made, err
