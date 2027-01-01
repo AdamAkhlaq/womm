@@ -47,7 +47,7 @@ The promise is for a local disk. On a network file system the outcome depends on
 - **Exit codes:** the engine maps `HeldError` to 4, and every other error from `Acquire` to 4 as well, since womm could not run.
 - **After a hard kill the lock is free, but commands of the dead run may still be running.** Each command has a process group of its own, so it survives womm. Removing the leftover copy is not enough: the new copy is made at the same path, and an old command that uses absolute paths can go on writing into it. Verifying the tracked files would not show a change to an untracked or ignored one, such as a build output, so a check could pass on files that the old command wrote. Before it uses the new copy, the engine must make sure that none is left, as the note on [commands of a killed run](2026-12-31-commands-of-a-killed-run.md) says.
 - **An end-to-end test that kills womm** and then expects the lock to be free must first wait for the commands that womm was starting. Each may briefly hold a copy of the descriptor, and the test would otherwise fail now and then.
-- **Before womm marks a commit** it should ask `InPlace`, as the next section says.
+- **Before womm marks a commit** it asks `InPlace`, as the next section says. `ConfirmPass` in `internal/run` does that.
 
 ## Whether the lock file is still in its place
 
