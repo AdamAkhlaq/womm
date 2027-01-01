@@ -27,7 +27,8 @@ Usage:
 
 It looks at git, the project, womm's own folder, what a killed run may have
 left running, womm.yml and the files of the last commit, the base branch, and
-which GitHub repository this is. It does not contact GitHub or origin yet.
+which GitHub repository this is. Then it asks GitHub about your login and the
+repository, for 20 seconds at most. It posts nothing, and does not ask origin.
 
 It exits with 0 if it finds no problem, and with 1 if there is one or if it
 could not look at something.
@@ -35,9 +36,10 @@ could not look at something.
 It changes nothing in the project. Like every command it can make folders and a
 lock file in womm's own folder.
 
-The output names paths, branches, the repository and programs that are still
-running. It can also quote a setting that is wrong, from womm.yml, WOMM_REPO or
-git's configuration. So look for anything secret before you share it.
+The output names paths, branches, the repository, your account and programs
+that are still running. It can also quote a setting that is wrong, from
+womm.yml, WOMM_REPO or git's configuration. So look for anything secret before
+you share it.
 `
 )
 
