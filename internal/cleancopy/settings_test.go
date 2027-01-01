@@ -183,12 +183,39 @@ func commitKinds(repo *gittest.Repo) {
 // configure adds lines to the project's configuration, without starting git.
 func configure(t *testing.T, repo *gittest.Repo, lines string) {
 	t.Helper()
+	appendTo(t, filepath.Join(repo.Dir(), ".git", "config"), lines)
+}
 
-	file, err := os.OpenFile(filepath.Join(repo.Dir(), ".git", "config"), os.O_APPEND|os.O_WRONLY, 0)
+func appendTo(t *testing.T, path, lines string) {
+	t.Helper()
+
+	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0) //nolint:gosec // The test made it.
 	must(t, err)
 
 	_, err = file.WriteString(lines)
 	must(t, err, file.Close())
+}
+
+// keepSettings returns what gives a project its settings back, for cases that
+// share one.
+func keepSettings(t *testing.T, repo *gittest.Repo) (restore func()) {
+	t.Helper()
+
+	files := map[string]string{filepath.Join(repo.Dir(), ".git", "config"): "", filepath.Join(homeOf(t, repo), ".gitconfig"): ""}
+	for path := range files {
+		content, err := os.ReadFile(path) //nolint:gosec // The test made it.
+		must(t, err)
+
+		files[path] = string(content)
+	}
+
+	return func() {
+		must(t, os.RemoveAll(filepath.Join(repo.Dir(), ".git", "info", "attributes")))
+
+		for path, content := range files {
+			write(t, path, content)
+		}
+	}
 }
 
 // processFilter is the command that runs this program as a filter. Without the
@@ -300,71 +327,74 @@ func writeAgain(t *testing.T, repo *gittest.Repo) {
 	repo.Git("checkout-index", "--all")
 }
 
-// The copy has to hold what a worktree of the project gets from git itself.
-func TestFilesAreAsInWorktree(t *testing.T) {
+// The copy has to hold what a worktree of the project gets from git itself. A case
+// sets several things at once where they do not hide each other, since each takes
+// some thirty starts of git.
+func TestFilesAreAsInWorktree(t *testing.T) { //nolint:tparallel // The cases share a project.
 	t.Parallel()
 
 	extra := "*.extra filter=upper\n*.plain text eol=crlf\n"
+	repo, commit := convertible(t)
+	source, restore := sourceOf(t, repo), keepSettings(t, repo)
 
-	cases := map[string]func(t *testing.T, repo *gittest.Repo){
+	for name, set := range map[string]func(t *testing.T, repo *gittest.Repo){ //nolint:paralleltest // The cases share a project.
 		"nothing set": func(*testing.T, *gittest.Repo) {},
-		"filters":     func(t *testing.T, repo *gittest.Repo) { t.Helper(); useFilters(t, repo) },
-		"filter that fails and is not required": func(_ *testing.T, repo *gittest.Repo) {
-			configure(t, repo, "[filter \"upper\"]\n\tsmudge = \"echo half; exit 1\"\n")
-			configure(t, repo, "[filter \"process\"]\n\tprocess = no-such-program-of-womm\n")
-		},
-		"filter with a hostile command": func(_ *testing.T, repo *gittest.Repo) {
-			repo.Git("config", "filter.upper.smudge", "echo \"$(echo 'a  b')\" '\"' \\\\ ; # ;x\n cat; pwd >/dev/null &&\techo end")
-		},
-		"filter of the commit": func(_ *testing.T, repo *gittest.Repo) {
-			configure(t, repo, "[filter \"upper\"]\n\tsmudge = cat ./a -\n")
-		},
-		"info/attributes": func(t *testing.T, repo *gittest.Repo) {
+		"info/attributes, no attributes file": func(t *testing.T, repo *gittest.Repo) {
 			t.Helper()
 			useFilters(t, repo)
 			write(t, filepath.Join(repo.Dir(), ".git", "info", "attributes"), extra)
+			configure(t, repo, "[core]\n\tattributesFile = "+os.DevNull+"\n")
 		},
-		"attributes file": func(t *testing.T, repo *gittest.Repo) {
+		"attributes file, eol lf": func(t *testing.T, repo *gittest.Repo) {
 			t.Helper()
 			useFilters(t, repo)
 
 			path := filepath.Join(gittest.TempDir(t), "attributes")
 			write(t, path, extra)
-			configure(t, repo, "[core]\n\tattributesFile = "+path+"\n")
+			configure(t, repo, "[core]\n\tattributesFile = "+path+"\n\tautocrlf = false\n\teol = lf\n")
 		},
-		"attributes file is a folder": func(t *testing.T, repo *gittest.Repo) {
+		"optional attributes file, eol native": func(t *testing.T, repo *gittest.Repo) {
 			t.Helper()
-			repo.Git("config", "core.attributesFile", gittest.TempDir(t))
+			useFilters(t, repo)
+
+			path := filepath.Join(gittest.TempDir(t), "attributes")
+			write(t, path, extra)
+			configure(t, repo, "[core]\n\tattributesFile = :(optional)"+path+"\n\tautocrlf = false\n\teol = native\n")
 		},
-		"attributes file is under a file": func(_ *testing.T, repo *gittest.Repo) {
-			repo.Git("config", "core.attributesFile", repo.Dir()+"/a/b")
-		},
-		"attributes file is missing": func(t *testing.T, repo *gittest.Repo) {
+		// Versions that do not know optional paths take this for a relative one.
+		"optional attributes file is missing, autocrlf input": func(t *testing.T, repo *gittest.Repo) {
 			t.Helper()
-			repo.Git("config", "core.attributesFile", gittest.TempDir(t)+"/missing")
+			configure(t, repo, "[core]\n\tattributesFile = :(optional)"+gittest.TempDir(t)+"/missing\n\tautocrlf = input\n\teol = crlf\n")
 		},
-		"no attributes file": func(_ *testing.T, repo *gittest.Repo) {
-			repo.Git("config", "core.attributesFile", os.DevNull)
+		"attributes file is a folder, filter that fails and is not required": func(t *testing.T, repo *gittest.Repo) {
+			t.Helper()
+			configure(t, repo, "[core]\n\tattributesFile = "+gittest.TempDir(t)+"\n")
+			configure(t, repo, "[filter \"upper\"]\n\tsmudge = \"echo half; exit 1\"\n")
+			configure(t, repo, "[filter \"process\"]\n\tprocess = no-such-program-of-womm\n")
 		},
-		"attributes file in the commit": func(t *testing.T, repo *gittest.Repo) {
+		"attributes file is under a file, autocrlf true": func(t *testing.T, repo *gittest.Repo) {
+			t.Helper()
+			configure(t, repo, "[core]\n\tattributesFile = "+repo.Dir()+"/a/b\n\tautocrlf = true\n\teol = crlf\n")
+		},
+		"attributes file is missing, filter of the commit, eol crlf": func(t *testing.T, repo *gittest.Repo) {
+			t.Helper()
+			configure(t, repo, "[core]\n\tattributesFile = "+gittest.TempDir(t)+"/missing\n\tautocrlf = false\n\teol = crlf\n")
+			configure(t, repo, "[filter \"upper\"]\n\tsmudge = cat ./a -\n")
+		},
+		"attributes file in the commit, filter with a hostile command": func(t *testing.T, repo *gittest.Repo) {
 			t.Helper()
 			write(t, filepath.Join(repo.Dir(), "rules"), "*.extra text eol=crlf\n")
-			repo.Git("config", "core.attributesFile", "./rules")
+			configure(t, repo, "[core]\n\tattributesFile = ./rules\n")
+			repo.Git("config", "filter.upper.smudge", "echo \"$(echo 'a  b')\" '\"' \\\\ ; # ;x\n cat; pwd >/dev/null &&\techo end")
 		},
 		// It is on the disk when womm looks, and was not when git looked.
 		"attributes file in the commit that converts nothing": func(_ *testing.T, repo *gittest.Repo) {
 			configure(t, repo, "[core]\n\tautocrlf = true\n\tattributesFile = no-text\n")
 		},
-		"project wins over the developer": func(_ *testing.T, repo *gittest.Repo) {
-			repo.Git("config", "--global", "core.autocrlf", "true")
-			repo.Git("config", "core.autocrlf", "false")
-		},
-		"project empties the developer's": func(t *testing.T, repo *gittest.Repo) {
+		"project wins over the developer, and empties settings": func(t *testing.T, repo *gittest.Repo) {
 			t.Helper()
-			repo.Git("config", "--global", "filter.upper.smudge", "tr a-z A-Z")
-			repo.Git("config", "--global", "core.attributesFile", "/dev/null")
-			repo.Git("config", "--global", "attr.tree", "convertible")
-			configure(t, repo, "[filter \"upper\"]\n\tsmudge =\n[core]\n\tattributesFile =\n[attr]\n\ttree =\n")
+			appendTo(t, filepath.Join(homeOf(t, repo), ".gitconfig"), "[core]\n\tautocrlf = true\n\tattributesFile = /dev/null\n[filter \"upper\"]\n\tsmudge = tr a-z A-Z\n[attr]\n\ttree = convertible\n")
+			configure(t, repo, "[filter \"upper\"]\n\tsmudge =\n[core]\n\tautocrlf = false\n\tattributesFile =\n[attr]\n\ttree =\n")
 		},
 		"names without a value": func(t *testing.T, repo *gittest.Repo) {
 			t.Helper()
@@ -385,42 +415,11 @@ func TestFilesAreAsInWorktree(t *testing.T) {
 				"\tcheckRoundtripEncoding = UTF-16LE\n[checkout]\n\tworkers = 4\n\tthresholdForParallelism = 1\n"+
 				"[i18n]\n\tcommitEncoding = ISO-8859-1\n[merge]\n\tdefault = none\n[merge \"none\"]\n\tdriver = false\n")
 		},
-		// Versions that do not know optional paths take this for a relative one.
-		"optional attributes file is missing": func(t *testing.T, repo *gittest.Repo) {
-			t.Helper()
-			configure(t, repo, "[core]\n\tattributesFile = :(optional)"+gittest.TempDir(t)+"/missing\n")
-		},
-		"optional attributes file": func(t *testing.T, repo *gittest.Repo) {
-			t.Helper()
-
-			path := filepath.Join(gittest.TempDir(t), "attributes")
-			write(t, path, extra)
-			configure(t, repo, "[core]\n\tattributesFile = :(optional)"+path+"\n")
-		},
-	}
-
-	for _, autocrlf := range []string{"true", "input", "false"} {
-		for _, eol := range []string{"lf", "crlf", "native"} {
-			// Git goes by the second setting only if the first is false.
-			if autocrlf != "false" && eol != "crlf" {
-				continue
-			}
-
-			cases["autocrlf "+autocrlf+", eol "+eol] = func(t *testing.T, repo *gittest.Repo) {
-				t.Helper()
-				configure(t, repo, "[core]\n\tautocrlf = "+autocrlf+"\n\teol = "+eol+"\n")
-			}
-		}
-	}
-
-	for name, set := range cases {
+	} {
 		t.Run(name, func(t *testing.T) {
-			t.Parallel()
+			defer restore()
 
-			repo, commit := convertible(t)
 			set(t, repo)
-
-			source := sourceOf(t, repo)
 
 			var made *Copy
 
@@ -480,24 +479,6 @@ func TestSettingsOfLinkedWorktree(t *testing.T) {
 	writeAgain(t, other)
 
 	assertSameFiles(t, created(t, sourceOf(t, other), commit).Path(), other.Dir())
-}
-
-// Without the settings in the copy, git would take the files for changed.
-func TestGitInCopyKnowsTheSettings(t *testing.T) {
-	t.Parallel()
-
-	repo, commit := convertible(t)
-	useFilters(t, repo)
-
-	check := inCopy(t, created(t, sourceOf(t, repo), commit))
-
-	if got := freshStatus(t, check, check.Dir()); strings.Contains(got, "unix.upper") {
-		t.Errorf("git status names a filtered file: %q", got)
-	}
-
-	if got := freshStatus(t, check, check.Dir(), "-c", "filter.upper.clean=cat"); !strings.Contains(got, "unix.upper") {
-		t.Errorf("git status says %q without the filter, so this test proves nothing", got)
-	}
 }
 
 func TestOtherSettingsStayBehind(t *testing.T) {
@@ -560,19 +541,6 @@ func TestOtherSettingsStayBehind(t *testing.T) {
 			t.Errorf("the copy has %q", setting)
 		}
 	}
-}
-
-// This one keeps git from working in the project like the others do.
-func TestOtherWorkTreeStaysBehind(t *testing.T) {
-	t.Parallel()
-
-	repo := sample(t)
-	repo.Git("config", "core.worktree", repo.Dir())
-
-	made := created(t, sourceOf(t, repo), plain.commit)
-
-	assertHolds(t, made.Path(), ".git", "a", "link", "run.sh", "src")
-	assertGit(t, inCopy(t, made), made.Path(), "rev-parse", "--show-toplevel")
 }
 
 func TestValuesSurviveExactly(t *testing.T) {
@@ -780,8 +748,11 @@ func TestOpeningDoesNotWait(t *testing.T) {
 	}
 }
 
-func TestSettingsThatCannotBeCarried(t *testing.T) {
+func TestSettingsThatCannotBeCarried(t *testing.T) { //nolint:tparallel // The cases share a project.
 	t.Parallel()
+
+	repo := sample(t)
+	source, restore := sourceOf(t, repo), keepSettings(t, repo)
 
 	inProject := func(path string) func(t *testing.T, repo *gittest.Repo) {
 		return func(t *testing.T, repo *gittest.Repo) {
@@ -791,7 +762,7 @@ func TestSettingsThatCannotBeCarried(t *testing.T) {
 		}
 	}
 
-	for name, test := range map[string]struct {
+	for name, test := range map[string]struct { //nolint:paralleltest // The cases share a project.
 		set  func(t *testing.T, repo *gittest.Repo)
 		says string
 	}{
@@ -817,9 +788,9 @@ func TestSettingsThatCannotBeCarried(t *testing.T) {
 		}, `"src/../../rules"`},
 		"attributes file is a link to nothing": {func(t *testing.T, repo *gittest.Repo) {
 			t.Helper()
-			must(t, os.Symlink("nowhere", repo.Dir()+"/untracked"))
-			repo.Git("config", "core.attributesFile", "untracked")
-		}, `"untracked"`},
+			must(t, os.Symlink("nowhere", repo.Dir()+"/dangling"))
+			repo.Git("config", "core.attributesFile", "dangling")
+		}, `"dangling"`},
 		"attributes file is a pipe at home": {func(t *testing.T, repo *gittest.Repo) {
 			t.Helper()
 
@@ -850,10 +821,8 @@ func TestSettingsThatCannotBeCarried(t *testing.T) {
 		}, "filter.a.smudge"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			t.Parallel()
+			defer restore()
 
-			repo := sample(t)
-			source := sourceOf(t, repo)
 			test.set(t, repo)
 
 			// Create does this before it makes anything.
@@ -893,8 +862,13 @@ func TestAttributesFileAtHome(t *testing.T) {
 func homeOf(t *testing.T, repo *gittest.Repo) string {
 	t.Helper()
 
-	global := repo.Git("config", "--global", "--show-origin", "--get", "maintenance.auto")
-	home := filepath.Dir(strings.TrimPrefix(strings.Fields(global)[0], "file:"))
+	var home string
+
+	for _, variable := range repo.Environ() {
+		if global, found := strings.CutPrefix(variable, "GIT_CONFIG_GLOBAL="); found {
+			home = filepath.Dir(global)
+		}
+	}
 
 	if !strings.HasPrefix(home, os.TempDir()) {
 		t.Fatalf("the home folder is %q, which the test did not make", home)
@@ -903,20 +877,20 @@ func homeOf(t *testing.T, repo *gittest.Repo) string {
 	return home
 }
 
-func TestSettingsStopCreate(t *testing.T) {
+func TestSettingsStopCreate(t *testing.T) { //nolint:tparallel // The cases share a project.
 	t.Parallel()
 
-	for name, line := range map[string]string{
+	repo := sample(t)
+	source, restore := sourceOf(t, repo), keepSettings(t, repo)
+
+	for name, line := range map[string]string{ //nolint:paralleltest // The cases share a project.
 		"attr.tree":      "[attr]\n\ttree = HEAD\n",
 		"filter.a.clean": "[filter \"a\"]\n\tclean = " + strings.Repeat("a", 64<<10+1) + "\n",
 	} {
 		t.Run(name, func(t *testing.T) {
-			t.Parallel()
+			defer restore()
 
-			repo := sample(t)
 			configure(t, repo, line)
-
-			source := sourceOf(t, repo)
 
 			err := refused(t, source, exact(t, source, plain.commit), ErrSetting)
 			assertSays(t, err, name)

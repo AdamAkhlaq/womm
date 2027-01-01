@@ -124,9 +124,7 @@ func (s *summary) progress(result *engine.Result) {
 }
 
 // results prints what commands does in one piece, because a message can come at any time
-// until the run has ended. Only if both streams lead to one pipe that is full can the message
-// still come in the middle. After a stop, this waits until the run has ended, so that all that
-// womm says about stopping comes first.
+// until the run has ended. After a stop it waits until womm has said that it is stopping.
 func (s *summary) results(ctx context.Context, outcome *run.Outcome, said <-chan struct{}) {
 	if outcome.Record == nil {
 		return

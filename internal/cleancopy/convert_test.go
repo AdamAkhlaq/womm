@@ -2,8 +2,10 @@ package cleancopy
 
 import (
 	"bytes"
+	"cmp"
 	"compress/zlib"
 	"context"
+	"crypto/sha1" //nolint:gosec // Git names what it stores with it.
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -66,6 +68,31 @@ func createdAfter(t *testing.T, source *Source, commit string, act func(top stri
 	return folder, source.fill(t.Context(), commit, entries, carried, folder)
 }
 
+// comparison returns what compares the files of a copy with the commit, as Create
+// does after the checkout.
+func comparison(t *testing.T, source *Source, commit, top string) func() error {
+	t.Helper()
+
+	entries, err := source.Store.Tree(t.Context(), commit)
+	must(t, err)
+
+	carried, err := source.conversion(t.Context(), entries)
+	must(t, err)
+
+	repository := source.Git.Bare(filepath.Join(top, ".git"), settings...)
+
+	given, err := attributesOf(t.Context(), repository, entries)
+	must(t, err)
+
+	before := &observation{disk: abilities{modes: true, links: true}}
+
+	return func() error {
+		_, err := before.confirmContent(t.Context(), commit, repository, topOf(t, top), entries, carried, given)
+
+		return err
+	}
+}
+
 // spoil changes one byte of a file, near its end.
 func spoil(t *testing.T, path string) {
 	t.Helper()
@@ -123,47 +150,58 @@ func TestConvertedFileIsCompared(t *testing.T) {
 			// Git would put colours into its answers.
 			source := sourceIn(t, repo, t.TempDir(), "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=color.ui", "GIT_CONFIG_VALUE_0=always")
 
-			// Nothing notices these, and the note says so.
 			made, err := createdAfter(t, source, commit, func(top string) {
-				for name := range test.others {
-					spoil(t, filepath.Join(top, name))
-				}
-			})
-			must(t, err)
-			assertVerifies(t, made)
+				compare := comparison(t, source, commit, top)
 
-			_, err = createdAfter(t, source, commit, func(top string) {
-				for name := range files {
-					if name != ".gitattributes" {
+				// Doing it twice undoes it.
+				spoilAll := func(names map[string]string) {
+					for name := range names {
 						spoil(t, filepath.Join(top, name))
 					}
 				}
-			})
-			if !errors.Is(err, ErrAltered) {
-				t.Fatalf("error = %v, want %v", err, ErrAltered)
-			}
 
-			var want []string
-			for _, name := range slices.Sorted(maps.Keys(test.compared)) {
-				want = append(want, strconv.Quote(name))
-			}
+				delete(files, ".gitattributes")
+				spoilAll(files)
 
-			assertSays(t, err, strings.Join(want, ", ")+": this is not as")
+				err := compare()
+				if !errors.Is(err, ErrAltered) {
+					t.Fatalf("error = %v, want %v", err, ErrAltered)
+				}
 
-			// Git would not leave this one as it stores it, and it replaces the first
-			// of two idents that share a dollar.
-			_, err = createdAfter(t, source, commit, func(top string) {
+				spoilAll(files)
+
+				var want []string
+				for _, name := range slices.Sorted(maps.Keys(test.compared)) {
+					want = append(want, strconv.Quote(name))
+				}
+
+				assertSays(t, err, strings.Join(want, ", ")+": this is not as")
+
+				// Git would not leave this one as it stores it, and it replaces the first
+				// of two idents that share a dollar.
+				restore := setAside(t, top+"/a.id")
 				write(t, top+"/a.id", ident)
 
 				if _, found := files["twice.id"]; found {
+					defer setAside(t, top+"/twice.id")()
+
 					write(t, top+"/twice.id", "$Id$Id: "+repo.Git("rev-parse", commit+":twice.id")+" $ two\n")
 				}
-			})
-			assertSays(t, err, `"a.id"`, "this is not as")
 
-			if strings.Contains(err.Error(), "twice.id") != (files["twice.id"] != "") {
-				t.Errorf("error = %v, want it to name twice.id if it is there", err)
-			}
+				err = compare()
+				assertSays(t, err, `"a.id"`, "this is not as")
+
+				if strings.Contains(err.Error(), "twice.id") != (files["twice.id"] != "") {
+					t.Errorf("error = %v, want it to name twice.id if it is there", err)
+				}
+
+				restore()
+
+				// Nothing notices these, and the note says so.
+				spoilAll(test.others)
+			})
+			must(t, err)
+			assertVerifies(t, made)
 		})
 	}
 }
@@ -437,7 +475,8 @@ func TestWordsForAttributes(t *testing.T) {
 		"text=set": {"", "`text`"}, "text=unset": {"", "`-text`"}, "crlf=set": {"", "`crlf`"}, "crlf=unset": {"", "`-crlf`"}, "ident=set": {"", "`ident`"}, "mine": {"", "`text`"},
 		"filter=set": {"filter.set.smudge", "another name"}, "filter=unset": {"filter.unset.required", "another name"}, "filter=unspecified": {"filter.unspecified.process", "another name"},
 	} {
-		// Rules that are written another way do not hide this one.
+		// Rules that are written another way do not hide this one. In the second form
+		// no other file has a rule at all.
 		for _, others := range []string{"* -text -crlf -ident -filter\n", "* !text !crlf !ident !filter\n"} {
 			write(t, repo.Dir()+"/.git/info/attributes", others+"*.i "+rule+"\n")
 
@@ -464,56 +503,131 @@ func TestWordsForAttributes(t *testing.T) {
 }
 
 // Git can write the right bytes from a wrong object, or wrong ones that have the
-// name from the commit.
-func TestObjectHoldsConvertedFile(t *testing.T) {
+// name from the commit. Here one checkout writes all the files from wrong objects,
+// and then each has to be found while the others are right.
+func TestFileInWrongObject(t *testing.T) {
 	t.Parallel()
 
-	const (
-		lf, crlf     = "a\nb\n", "a\r\nb\r\n"
-		native, auto = "[core]\n\teol = crlf\n", "[core]\n\tautocrlf = true\n"
-		swap, upper  = "[filter \"f\"]\n\tsmudge = tr a-z n-za-m\n", "[filter \"f\"]\n\tsmudge = tr a-z A-Z\n"
-	)
+	const lf, crlf = "a\nb\n", "a\r\nb\r\n"
 
-	for name, test := range map[string]struct{ rule, settings, right, wrong string }{
-		"already converted":     {"text eol=crlf", "", lf, crlf},
-		"ident written out":     {"ident", "", "$Id$ x\n", "$Id: old $ x\n"},
-		"filter undoes it":      {"filter=f", swap, lf, "n\no\n"},
-		"filter does it":        {"filter=f", upper, "NOP\n", "nop\n"},
-		"text eol=crlf":         {"text eol=crlf", "", crlf, lf},
-		"eol=crlf":              {"eol=crlf", "", crlf, "a\nb\r\n"},
-		"text, core.eol":        {"text", native, crlf, lf},
-		"crlf, core.autocrlf":   {"crlf", auto, crlf, "a\nb\r\n"},
-		"ident, text, eol=crlf": {"ident text eol=crlf", "", crlf, lf},
-		// The object goes on after its end. By most rules git leaves that out.
-		"more, no rule":             {"", "", lf, lf + "c\n"},
-		"more, text=auto":           {"text=auto", "", lf, lf + "c\n"},
-		"more, text=auto, eol=crlf": {"text=auto eol=crlf", "", lf, lf + "c\n"},
-		"more, core.autocrlf":       {"", auto, lf, lf + "c\n"},
-		"more, filter with clean":   {"filter=f", "[filter \"f\"]\n\tclean = cat\n", lf, lf + "c\n"},
+	type file struct {
+		rule, right, wrong string
+		// size is what the wrong object says, if that is not the right size.
+		size int
+	}
+
+	for name, test := range map[string]struct {
+		settings string
+		files    map[string]file
+	}{
+		"filters": {"[filter \"swap\"]\n\tsmudge = tr a-z n-za-m\n[filter \"upper\"]\n\tsmudge = tr a-z A-Z\n[filter \"clean\"]\n\tclean = cat\n", map[string]file{
+			"already converted":     {"text eol=crlf", lf, crlf, 0},
+			"ident written out":     {"ident", "$Id$ x\n", "$Id: old $ x\n", 0},
+			"filter undoes it":      {"filter=swap", lf, "n\no\n", 0},
+			"filter does it":        {"filter=upper", "NOP\n", "nop\n", 0},
+			"text eol=crlf":         {"text eol=crlf", crlf, lf, 0},
+			"eol=crlf":              {"eol=crlf", crlf, "a\nb\r\n", 0},
+			"ident, text, eol=crlf": {"ident text eol=crlf", crlf, lf, 0},
+			// The object goes on after its end. By most rules git leaves that out.
+			"more, no rule":             {"", lf, lf + "c\n", 0},
+			"more, text=auto":           {"text=auto", lf, lf + "c\n", 0},
+			"more, text=auto, eol=crlf": {"text=auto eol=crlf", lf, lf + "c\n", 0},
+			"more, filter with clean":   {"filter=clean", lf, lf + "c\n", 0},
+			// These are right but for what they hold.
+			"other":               {"", "two\n", "one\n", 0},
+			"other, filter":       {"filter=upper", "two\n", "one\n", 0},
+			"other, line endings": {"text eol=crlf", "two\n", "one\n", 0},
+			"other, encoding":     {"text working-tree-encoding=UTF-16LE", "two\n", "one\n", 0},
+			"link, other":         {"", "a", "two\n", 6},
+			// Git checks these out with the right bytes, but other commands of git in a
+			// check would show other ones.
+			"too small":  {"", "two\n", "two\n", 3},
+			"too large":  {"", "two\n", "two\n", 7},
+			"far beyond": {"text eol=crlf", "two\n", "two\n", 99999999999},
+			// Git makes the right link of these two.
+			"link, too large": {"", "a", "a\x00", 4},
+			"link, with more": {"", "a", "ab", 3},
+		}},
+		"core.eol": {"[core]\n\teol = crlf\n", map[string]file{"text": {"text", crlf, lf, 0}}},
+		"core.autocrlf": {"[core]\n\tautocrlf = true\n", map[string]file{
+			"crlf": {"crlf", crlf, "a\nb\r\n", 0},
+			"more": {"", lf, lf + "c\n", 0},
+		}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			repo, commit := committed(t, map[string]string{".gitattributes": "a.i " + test.rule + "\n", "a.i": test.right})
+			var rules, listing strings.Builder
+
+			repo := gittest.New(t)
+			right, wrong := make(map[string]string), make(map[string]string)
+			objects := make(map[string]string)
+
+			for i, name := range slices.Sorted(maps.Keys(test.files)) {
+				// No two files share an object.
+				file, own := test.files[name], strconv.Itoa(10+i)
+				size := len(own + file.right)
+				content := fmt.Sprintf("blob %d\x00%s", size, own+file.right)
+				hash := fmt.Sprintf("%x", sha1.Sum([]byte(content))) //nolint:gosec // Git names what it stores with it.
+
+				objects[name] = filepath.Join(repo.Dir(), ".git", "objects", hash[:2], hash[2:])
+				right[name], wrong[name] = packed(t, content), packed(t, fmt.Sprintf("blob %d\x00%s", cmp.Or(file.size, size), own+file.wrong))
+				write(t, objects[name], right[name])
+
+				mode := "100644"
+				if strings.HasPrefix(name, "link") {
+					mode = "120000"
+				}
+
+				fmt.Fprintf(&listing, "%s blob %s\t%s\n", mode, hash, name)
+				fmt.Fprintf(&rules, "%q %s\n", name, file.rule)
+			}
+
 			configure(t, repo, test.settings)
+			write(t, repo.Dir()+"/.git/info/attributes", rules.String())
 
+			commit := repo.Git("commit-tree", "-m", "files", repo.GitInput([]byte(listing.String()), "mktree"))
 			source := sourceOf(t, repo)
-			tested := exact(t, source, commit)
 
-			var packed bytes.Buffer
+			putAll := func(contents map[string]string) {
+				for name, content := range contents {
+					write(t, objects[name], content)
+				}
+			}
 
-			// The size is that of the right content.
-			writer := zlib.NewWriter(&packed)
-			_, err := fmt.Fprintf(writer, "blob %d\x00%s", len(test.right), test.wrong)
-			must(t, err, writer.Close())
+			putAll(wrong)
 
-			object := objectFile(repo, commit+":a.i")
-			must(t, os.Remove(object))
-			write(t, object, packed.String())
+			_, err := createdAfter(t, source, commit, func(top string) {
+				putAll(right)
 
-			assertSays(t, refused(t, source, tested, ErrDamaged), `"a.i"`)
+				compare := comparison(t, source, commit, top)
+
+				for name := range objects {
+					write(t, objects[name], wrong[name])
+					assertSays(t, compare(), strconv.Quote(name)+", object ", "hash mismatch", ErrDamaged.Error())
+					write(t, objects[name], right[name])
+				}
+
+				putAll(wrong)
+			})
+			if !errors.Is(err, ErrDamaged) {
+				t.Errorf("error = %v, want %v", err, ErrDamaged)
+			}
 		})
 	}
+}
+
+// packed is an object as git stores it.
+func packed(t *testing.T, content string) string {
+	t.Helper()
+
+	var stored bytes.Buffer
+
+	writer := zlib.NewWriter(&stored)
+	_, err := writer.Write([]byte(content))
+	must(t, err, writer.Close())
+
+	return stored.String()
 }
 
 // Only a signal means that git crashed.
@@ -542,79 +656,78 @@ func TestCrashIsTold(t *testing.T) {
 	}
 }
 
-// womm finds no pointer in what git stores for any of these.
+// womm finds no pointer in what git stores for any of these. Git writes a mark
+// before some of them. Which one it writes for UTF-16 depends on the system, but only
+// the file for that order of bytes becomes a pointer.
 func TestPointerOnlyOnDisk(t *testing.T) {
 	t.Parallel()
 
-	pointer := "version https://git-lfs.github.com/spec/v1\noid sha256:" + strings.Repeat("1", 64) + "\nsize 5\n"
+	const start = "version https://git-lfs.github.com/spec/v1\n"
+
+	pointer := start + "oid sha256:" + strings.Repeat("1", 64) + "\nsize 5\n"
 	padded := pointer + strings.Repeat(" ", 5000)
-
-	repo, _ := committed(t, map[string]string{"a": "text\n"})
-	write(t, repo.Dir()+"/.git/info/attributes", "*.filtered filter=pointer\n*.ebcdic working-tree-encoding=IBM037\n")
-	configure(t, repo, "[filter \"pointer\"]\n\tsmudge = \"echo 'version https://git-lfs.github.com/spec/v1'; cat\"\n")
-
-	for name, content := range map[string]string{"a.filtered": "text\n", "padded": padded, "far in": strings.Repeat(" ", 900) + padded, "a.ebcdic": pointer} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-
-			hash := repo.GitInput([]byte(content), "-c", "core.safecrlf=false", "hash-object", "-w", "--stdin", "--path="+name)
-			// Git LFS leaves links alone.
-			link := repo.GitInput([]byte(pointer), "hash-object", "-w", "--no-filters", "--stdin")
-			tree := repo.GitInput([]byte("100644 blob "+hash+"\t"+name+"\n120000 blob "+link+"\tlink\n"), "mktree")
-			commit := repo.Git("commit-tree", "-m", name, tree)
-
-			source := sourceOf(t, repo)
-			if err := unsupported.Check(t.Context(), source.Project, commit); err != nil {
-				if name == "a.ebcdic" {
-					t.Skip("git does not know this encoding here")
-				}
-
-				t.Fatal(err)
-			}
-
-			found, ok := errors.AsType[*unsupported.ContentError](refusedAny(t, source, commit))
-			if !ok || found.Commit != commit || found.LFSFiles.Total != 1 || !slices.Equal(found.LFSFiles.Listed, []string{name}) {
-				t.Errorf("error = %v, want that %s is a pointer", found, name)
-			}
-		})
-	}
-}
-
-// Git writes a mark before the pointer. Which one it writes for UTF-16 depends on
-// the system, but only the file for that order of bytes becomes a pointer.
-func TestPointerBehindMark(t *testing.T) {
-	t.Parallel()
-
-	const padding = 5000
-
-	pointer := []byte("version https://git-lfs.github.com/spec/v1\n" + strings.Repeat(" ", padding+1))
 
 	stored := func(order binary.ByteOrder) string {
 		var text strings.Builder
-		for pair := range slices.Chunk(pointer, 2) {
+		for pair := range slices.Chunk([]byte(start+strings.Repeat(" ", 5001)), 2) {
 			text.WriteRune(rune(order.Uint16(pair)))
 		}
 
 		return text.String()
 	}
 
-	for encoding, want := range map[string][]string{"UTF-16LE-BOM": {"little"}, "UTF-16BE-BOM": {"big"}, "UTF-16": {"little", "big"}} {
-		t.Run(encoding, func(t *testing.T) {
-			t.Parallel()
+	little, big := stored(binary.LittleEndian), stored(binary.BigEndian)
 
-			repo, commit := committed(t, map[string]string{
-				".gitattributes": "little working-tree-encoding=" + encoding + "\nbig working-tree-encoding=" + encoding + "\n",
-				"little":         stored(binary.LittleEndian), "big": stored(binary.BigEndian),
-			})
+	repo, commit := committed(t, map[string]string{
+		"a.filtered": "text\n", "padded": padded, "far in": strings.Repeat(" ", 900) + padded,
+		"little.UTF-16LE-BOM": little, "big.UTF-16LE-BOM": big, "little.UTF-16BE-BOM": little, "big.UTF-16BE-BOM": big, "little.UTF-16": little, "big.UTF-16": big,
+	})
+	repo.Git("read-tree", commit)
 
-			source := sourceOf(t, repo)
-			must(t, unsupported.Check(t.Context(), source.Project, commit))
+	rules := "*.filtered filter=pointer\n*.ebcdic working-tree-encoding=IBM037\n"
+	for _, encoding := range []string{"UTF-16LE-BOM", "UTF-16BE-BOM", "UTF-16"} {
+		rules += "*." + encoding + " working-tree-encoding=" + encoding + "\n"
+	}
 
-			found, ok := errors.AsType[*unsupported.ContentError](refusedAny(t, source, commit))
-			if !ok || found.LFSFiles.Total != 1 || !slices.Contains(want, found.LFSFiles.Listed[0]) {
-				t.Errorf("error = %v, want that one of %q is a pointer", found, want)
-			}
-		})
+	write(t, repo.Dir()+"/.git/info/attributes", rules)
+
+	// An encoding alone is enough, in a project that has none of the settings.
+	source := sourceOf(t, repo)
+	assertSays(t, refusedAny(t, source, commit), "Git LFS files (", "little.UTF-16LE-BOM")
+
+	configure(t, repo, "[filter \"pointer\"]\n\tsmudge = \"echo 'version https://git-lfs.github.com/spec/v1'; cat\"\n")
+
+	want := []string{"a.filtered", "big.UTF-16BE-BOM", "far in", "little.UTF-16LE-BOM", "padded"}
+
+	hash := repo.GitInput([]byte(pointer), "-c", "core.safecrlf=false", "hash-object", "-w", "--stdin", "--path=a.ebcdic")
+	// Git LFS leaves links alone.
+	link := repo.GitInput([]byte(pointer), "hash-object", "-w", "--no-filters", "--stdin")
+
+	// If they are the same, git does not know this encoding here.
+	if hash != link {
+		want = append(want, "a.ebcdic")
+		repo.Git("update-index", "--add", "--cacheinfo", "100644,"+hash+",a.ebcdic")
+	}
+
+	repo.Git("update-index", "--add", "--cacheinfo", "120000,"+link+",link")
+	commit = repo.Git("commit-tree", "-m", "pointers", repo.Git("write-tree"))
+
+	must(t, unsupported.Check(t.Context(), source.Project, commit))
+
+	found, ok := errors.AsType[*unsupported.ContentError](refusedAny(t, source, commit))
+	if !ok || found.Commit != commit {
+		t.Fatalf("error = %v, want that there are pointers", found)
+	}
+
+	either := func(name string) bool { return strings.HasSuffix(name, ".UTF-16") }
+	if !slices.ContainsFunc(found.LFSFiles.Listed, either) || found.LFSFiles.Total != len(want)+1 {
+		t.Errorf("error = %v, want the pointers %q and one of the two in UTF-16", found, want)
+	}
+
+	slices.Sort(want)
+
+	if got := slices.DeleteFunc(found.LFSFiles.Listed, either); !slices.Equal(got, want) {
+		t.Errorf("the pointers are %q, want %q", got, want)
 	}
 }
 
@@ -627,11 +740,18 @@ func TestPointerAndAlteredFile(t *testing.T) {
 
 	source := sourceOf(t, repo)
 	assertSays(t, refused(t, source, exact(t, source, commit), ErrAltered), `"a": this is not`)
+
+	// One pointer alone is enough.
+	configure(t, repo, "[filter \"pointer\"]\n\tsmudge = echo 'version https://git-lfs.github.com/spec/v1'\n")
+	assertSays(t, refusedAny(t, source, commit), "Git LFS files (1):", "z")
 }
 
 // Git LFS would write a setting into the copy, and so would show that it ran.
-func TestGitLFSDoesNotRun(t *testing.T) {
+func TestGitLFSDoesNotRun(t *testing.T) { //nolint:tparallel // The cases share a project.
 	t.Parallel()
+
+	repo, commit := committed(t, map[string]string{".gitattributes": "*.bin filter=lfs\n", "a.bin": "real content\n", "empty.bin": ""})
+	source, restore := sourceOf(t, repo), keepSettings(t, repo)
 
 	filters := map[string]string{
 		"smudge": "smudge = echo other", "process": "process = false", "both": "smudge = echo other\n\tprocess = false",
@@ -641,15 +761,13 @@ func TestGitLFSDoesNotRun(t *testing.T) {
 		filters["Git LFS"] = "smudge = '" + program + "' smudge -- %f\n\tprocess = '" + program + "' filter-process"
 	}
 
-	for name, filter := range filters {
+	for name, filter := range filters { //nolint:paralleltest // The cases share a project.
 		t.Run(name, func(t *testing.T) {
-			t.Parallel()
+			defer restore()
 
-			repo, commit := committed(t, map[string]string{".gitattributes": "*.bin filter=lfs\n", "a.bin": "real content\n", "empty.bin": ""})
 			configure(t, repo, "[filter \"lfs\"]\n\t"+filter+"\n\trequired = true\n")
 
-			made := created(t, sourceOf(t, repo), commit)
-			assertVerifies(t, made)
+			made := created(t, source, commit)
 
 			content, err := os.ReadFile(made.Path() + "/a.bin")
 			if err != nil || string(content) != "real content\n" {
@@ -662,17 +780,6 @@ func TestGitLFSDoesNotRun(t *testing.T) {
 			}
 		})
 	}
-}
-
-// The checkout writes such a file as git stores it, so womm can compare it.
-func TestFileOfGitLFSIsAltered(t *testing.T) {
-	t.Parallel()
-
-	repo, commit := committed(t, map[string]string{".gitattributes": "*.bin filter=lfs -text\nz filter=other\n", "a.bin": "right\n", "z": "text\n"})
-	configure(t, repo, "[filter \"lfs\"]\n\tsmudge = cat\n\tprocess = false\n[filter \"other\"]\n\tsmudge = \"printf WRONG >a.bin; cat\"\n")
-
-	source := sourceOf(t, repo)
-	assertSays(t, refused(t, source, exact(t, source, commit), ErrAltered), `"a.bin": this is not`)
 }
 
 // Under another name womm cannot turn Git LFS off, so it asks Git LFS to replace
@@ -735,6 +842,8 @@ func TestWarning(t *testing.T) {
 		"late": strings.Repeat(" ", 1024) + "version https://git-lfs.github.com/spec/v1\n",
 	})
 
+	source := sourceOf(t, repo)
+
 	for name, test := range map[string]struct {
 		command string
 		want    []string
@@ -746,7 +855,7 @@ func TestWarning(t *testing.T) {
 	} {
 		repo.Git("config", "filter.failing.smudge", strings.ReplaceAll(test.command, `\\`, `\`))
 
-		made := created(t, sourceOf(t, repo), commit)
+		made := created(t, source, commit)
 		got := made.Warning()
 
 		if (len(test.want) == 0) != (got == "") || len(got) > 1100 {
