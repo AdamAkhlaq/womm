@@ -19,6 +19,8 @@ import (
 	"github.com/AdamAkhlaq/womm/internal/base"
 	"github.com/AdamAkhlaq/womm/internal/cleancopy"
 	"github.com/AdamAkhlaq/womm/internal/engine"
+	"github.com/AdamAkhlaq/womm/internal/github"
+	"github.com/AdamAkhlaq/womm/internal/marking"
 	"github.com/AdamAkhlaq/womm/internal/run"
 	"github.com/AdamAkhlaq/womm/internal/snapshot"
 )
@@ -34,10 +36,15 @@ type object struct {
 	WommVersion string `json:"womm_version"`
 	Result      string `json:"result"`
 	ExitCode    int    `json:"exit_code"`
-	// Error is why the run came to no result.
+	// Error is why the run came to no result, or why the commit is not marked.
 	Error           *string `json:"error"`
 	Marked          bool    `json:"marked"`
 	NotMarkedReason *string `json:"not_marked_reason"`
+	// Status is what womm posted, if GitHub has confirmed it.
+	Status       *string `json:"status"`
+	Account      *string `json:"account"`
+	Repository   *string `json:"repository"`
+	PullRequests []int64 `json:"pull_requests"`
 	// Only has the checks that --only named, and is null for a full run.
 	Only           []string   `json:"only"`
 	RunID          *string    `json:"run_id"`
@@ -117,13 +124,17 @@ func (f *finished) object() *object {
 		made.NotMarkedReason = orNull("wip")
 	case len(f.only) > 0:
 		made.NotMarkedReason = orNull("only")
+	case f.marker != nil:
+		made.addMark(f.marker, f.code)
 	}
 
-	for _, each := range notices(f.subject, outcome) {
+	for _, each := range slices.Concat(notices(f.subject, outcome), f.marker.notices(f.subject)) {
 		if each.kind != problem {
 			made.Warnings = append(made.Warnings, each.text)
 		}
 	}
+
+	made.Warnings = append(made.Warnings, f.marker.doubts(f.subject)...)
 
 	if outcome.Record != nil {
 		made.add(outcome.Record)
@@ -139,12 +150,37 @@ func (f *finished) object() *object {
 	return made
 }
 
-// reason is why the run came to no result, if it did not. An error that came from
+func (o *object) addMark(marker *marker, code int) {
+	o.NotMarkedReason = orNull(marker.reason(code))
+
+	result := marker.result
+	if result == nil {
+		return
+	}
+
+	o.Marked, o.Account = result.Mark == marking.Marked, orNull(result.Account)
+
+	if result.Repository.ID != 0 {
+		o.Repository = new(result.Repository.String())
+	}
+
+	if o.Marked {
+		o.Status = new(string(github.StateSuccess))
+	} else if result.Mark == marking.MarkedFailed {
+		o.Status = new(string(github.StateFailure))
+	}
+}
+
+// reason is why the run came to no result or the commit has no mark, if so. An error that came from
 // the stop never hides another one.
 func (f *finished) reason() error {
 	errs := []error{f.outcome.Err}
 	if f.outcome.Record != nil {
 		errs = append(errs, problemOf(f.outcome.Record, f.subject))
+	}
+
+	if f.code == exitNotMarked {
+		errs = append(errs, f.marker.result.Err)
 	}
 
 	if f.cause == nil {
@@ -272,6 +308,8 @@ func resultName(code int) string {
 		return "failed"
 	case run.ExitUsage:
 		return "invalid"
+	case exitNotMarked:
+		return "not_marked"
 	case run.ExitInterrupted:
 		return "interrupted"
 	default:

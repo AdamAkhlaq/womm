@@ -14,6 +14,8 @@ import (
 	"github.com/AdamAkhlaq/womm/internal/engine"
 	"github.com/AdamAkhlaq/womm/internal/fingerprint"
 	"github.com/AdamAkhlaq/womm/internal/git"
+	"github.com/AdamAkhlaq/womm/internal/gittest"
+	"github.com/AdamAkhlaq/womm/internal/lock"
 	"github.com/AdamAkhlaq/womm/internal/passes"
 	"github.com/AdamAkhlaq/womm/internal/run"
 	"github.com/AdamAkhlaq/womm/internal/snapshot"
@@ -165,6 +167,50 @@ func TestConfirmPassAsksForEachCondition(t *testing.T) {
 	}
 
 	assertRefused(t, "after Release", subject.ConfirmPass(t.Context(), head), "is over", false)
+}
+
+// The run passed and has its passes each time, but another one may have run beside it.
+func TestConfirmPassLooksAtTheLockFile(t *testing.T) {
+	t.Parallel()
+
+	c := confirmed(t)
+	subject := c.choose(t)
+	c.test(t, t.Context(), subject, &run.TestOptions{}, 0)
+
+	path, away := c.lockPath(t), filepath.Join(gittest.TempDir(t), "away")
+	folder := filepath.Dir(path)
+
+	must := func(errs ...error) {
+		t.Helper()
+
+		if err := errors.Join(errs...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	confirm := func() error { return subject.ConfirmPass(t.Context(), subject.Snapshot.Commit) }
+
+	must(confirm(), os.Rename(path, away))
+
+	err := confirm()
+	assertRefused(t, "without the file", err, "womm did not mark the commit: "+path+": the lock file was removed or replaced", false)
+
+	if !errors.Is(err, lock.ErrReplaced) {
+		t.Errorf("without the file: %v", err)
+	}
+
+	other, err := lock.Acquire(path)
+	must(err)
+	assertRefused(t, "beside another run", confirm(), "removed or replaced", false)
+	must(other.Release(), os.Rename(away, path), confirm())
+
+	// A link to itself fails for every user, also for root.
+	must(os.Rename(folder, away), os.Symlink(folder, folder))
+	assertRefused(t, "without an answer", confirm(), "could not find out whether the lock file "+path+" is still in its place", false)
+	must(os.Remove(folder), os.Rename(away, folder), confirm())
+
+	// It is the last look, so nothing else is read after it.
+	must(os.Remove(path), os.RemoveAll(ask(t, subject.Storage.PassesDir)))
+	assertRefused(t, "without the passes too", confirm(), "there is no pass for it", true)
 }
 
 // The run passed each time, and only what the store has is different.

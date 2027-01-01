@@ -152,3 +152,49 @@ func TestCleanerAfterASecondCopy(t *testing.T) {
 		t.Errorf("the output is %q, %v", cleaned, err)
 	}
 }
+
+// TestCleanerKnowsEveryValue has more than one of everything, also with --keep.
+func TestCleanerKnowsEveryValue(t *testing.T) {
+	t.Parallel()
+
+	repo := gittest.New(t)
+	repo.Write(".gitignore", "*.env\n")
+	repo.Write("a/one.env", "FIRST=the-first-value\n")
+	repo.Write("b/one.env", "SECOND=the-second-value\n")
+	repo.Write("c.env", "THIRD=the-third-value\n")
+	repo.Write("womm.yml", `version: 1
+base: none
+copy: [a/one.env, b/one.env, c.env]
+env: {inherit: [PADDED]}
+checks: [{name: unit, run: 'cat a/one.env b/one.env c.env && printf "<%s>\n" "$PADDED"'}]
+`)
+	repo.Commit("womm")
+
+	subject, err := run.Choose(t.Context(), &run.Options{
+		Dir: repo.Dir(), CacheDir: gittest.TempDir(t), Version: development, Environ: append(repo.Environ(), "PADDED=  between blanks  "),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer func() { _ = subject.Release() }()
+
+	outcome := subject.Test(t.Context(), &run.TestOptions{Keep: true})
+	if outcome.ExitCode() != 0 {
+		t.Fatalf("exit code %d: %v", outcome.ExitCode(), outcome.Err)
+	}
+
+	output, err := os.ReadFile(outcome.Record.Checks[0].Log)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cleaner, unreadable, err := subject.Cleaner("")
+	if err != nil || len(unreadable) > 0 {
+		t.Fatalf("Cleaner returned %q and the error %v", unreadable, err)
+	}
+
+	if cleaned, err := cleaner.Clean(string(output)); err != nil || cleaned.String() != "FIRST=[FIRST]\nSECOND=[SECOND]\nTHIRD=[THIRD]\n<[PADDED]>\n" {
+		t.Errorf("the output is %q, %v", cleaned, err)
+	}
+}

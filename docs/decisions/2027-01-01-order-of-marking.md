@@ -6,7 +6,7 @@ These choices add to section 9 of the [build plan](../plan.md) and to the notes 
 
 ## One way to a tick
 
-**`marking.Post` is the only place that asks for a tick.** A test in `internal/github` walks through the whole repository and allows the name `Pass` in no other place, neither as a call nor in an interface. So there is one piece of code to read to know when a commit gets its tick.
+**`marking.Post` is the only place that asks for a tick.** A test in `internal/github` walks through the whole repository and allows the name `Pass` in no other place, neither as a call nor in an interface, and it names whoever calls `marking.Post`. So there is one piece of code to read to know when a commit gets its tick.
 
 **The command line only puts the result into words.** It hands over what the run came to, and gets back what became of the mark, why, and the exit code.
 
@@ -16,7 +16,7 @@ These choices add to section 9 of the [build plan](../plan.md) and to the notes 
 2. A commit that is named by SHA-256 is refused before any request, because GitHub has none.
 3. womm asks for the account of the token, then for the repository that the project names.
 4. It says which account posts to which repository. It does not wait for an answer, because nobody may be there to give one.
-5. It asks for the repository again. If the name now leads to another one, by its id, it posts nothing: what it said would not be true.
+5. It asks for the repository again. If the name now leads to another one, by its id, it posts nothing: what it said would not be true. It does not look for an older tick then either, because it does not know which of the two to ask.
 6. After exit code 0 it posts a tick, and before every try it asks the run whether its passes still count. After exit code 1 it posts a failure, and asks the run nothing.
 7. If a failure could not be posted, it looks whether the commit still has a tick, by whatever account. Such a tick contradicts this run, so the command line has to say so. A `pending` or `error` status is no tick. If womm cannot find out, it has to say that.
 
@@ -48,7 +48,7 @@ Codes 2 and 4 still never post anything.
 
 **A time that is over is not a stop.** To Go both are an ended context. womm looks at its own stop to tell the two apart. So a slow GitHub gives exit code 3 or 1 and "GitHub did not answer in time", and never 130, and a stop never reads as if GitHub could not be reached.
 
-**After a second signal womm does not wait for GitHub.** Only a confirmation that is under way is waited for, because it reads the passes, and the run gives back its lock and its passes next. None can begin later. If a request that posts may be under way, the result says that GitHub may have the status.
+**After a second signal womm does not wait for GitHub.** Only a confirmation that is under way is told to stop and waited for, because it reads the passes, and the run gives back its lock and its passes next. None can begin later. If a request that posts may be under way, the result says that GitHub may have the status.
 
 ## What the caller owes
 

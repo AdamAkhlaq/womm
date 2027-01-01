@@ -13,6 +13,8 @@ These choices add to section 9 of the [build plan](../plan.md), "Before any outp
 
 If womm has to begin again in a second clean copy, because a saved setup could not be used, what counts is what belongs to that copy. That is enough. The second attempt has a run id and logs of its own, and only its results are in the record, so no output of the first can reach a comment. The second copy also has the same path. But a `copy` file may have changed between the two, so the contents are those of the second.
 
+**One kind of value is not known:** an old value of a variable in `env.inherit_untracked`. If setup writes it into a folder that is cached, and the variable then changes or is no longer set, the saved setup is still restored, because such a value is not part of its key. A check that prints that file then prints the old value, and womm does not hide it. The same variable in `env.inherit` has no such gap, because a new value means a new setup.
+
 ## Who can get at it
 
 - **`(*Subject).Cleaner` is the only way out of the package.** It returns the cleaner, and the names of the `copy` files in which the cleaner cannot know every secret. It returns no value. Without a run whose commands could start it returns an error, so that nobody goes on with a cleaner that knows nothing.

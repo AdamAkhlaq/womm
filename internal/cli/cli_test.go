@@ -66,8 +66,6 @@ func TestUsageErrors(t *testing.T) {
 		problem string
 		help    string
 	}{
-		{"no arguments", nil, "cannot mark a commit yet", "`womm --no-mark`"},
-		{"no mark flag", []string{"--base", "main"}, "cannot mark a commit yet", "`womm --no-mark`"},
 		{"no value", []string{"--no-mark", "--base"}, "--base has no value: give the name of a branch, as in `--base main`", "`womm --help`"},
 		{"empty value", []string{"--no-mark", "--base="}, "give the name of a branch", "`womm --help`"},
 		{"flag as a value", []string{"--base", "--no-mark"}, "give the name of a branch", "`womm --help`"},
@@ -76,7 +74,6 @@ func TestUsageErrors(t *testing.T) {
 		{"flag twice", []string{"--no-mark", "--no-mark"}, "--no-mark: the flag is given twice", "`womm --help`"},
 		{"value for a flag without one", []string{"--no-mark=false"}, "--no-mark takes no value. Give it as --no-mark alone", "`womm --help`"},
 		{"keep with a value", []string{"--no-mark", "--keep=true"}, "--keep takes no value. Give it as --keep alone", "`womm --help`"},
-		{"keep alone", []string{"--keep"}, "cannot mark a commit yet", "`womm --no-mark`"},
 		{"keep twice", []string{"--no-mark", "--keep", "--keep"}, "--keep: the flag is given twice", "`womm --help`"},
 		{"json twice", []string{"--no-mark", "--json", "--json"}, "--json: the flag is given twice", "`womm --help`"},
 		{"empty value for a flag without one", []string{"--no-mark="}, "--no-mark takes no value", "`womm --help`"},
