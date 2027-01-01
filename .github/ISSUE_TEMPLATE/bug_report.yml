@@ -44,4 +44,5 @@ body:
     id: doctor
     attributes:
       label: Output of womm doctor
+      description: It can quote a wrong setting, and names paths and running programs. Take out anything secret first.
       render: shell
