@@ -285,6 +285,9 @@ func inspect(info fs.FileInfo, user int) error {
 	return nil
 }
 
+// Root is womm's folder itself, for a message.
+func (s *Storage) Root() string { return s.root }
+
 // CopyPath is where the clean copy of the working folder goes. It stays the same
 // across runs and versions of womm.
 func (s *Storage) CopyPath() (string, error) {
