@@ -42,6 +42,8 @@ var allowed = []use{
 	{"postStatus", "Client.postStatus"},
 	{"postStatus", "Client.Pass"},
 	{"postStatus", "Client.Fail"},
+	// Nothing else here may ask for a tick, because other packages could call it.
+	{"Pass", "Client.Pass"},
 
 	// Who writes to GitHub, one line for each. A new one must not send a state.
 	{"write", "type"},
@@ -72,8 +74,11 @@ var allowed = []use{
 	{"Do", "Login.Token"},
 }
 
-// callers holds every use of the name Pass outside of this package.
+// callers holds every use of the name Pass outside of this package, and of the name Post in
+// internal/marking and where that is imported.
 var callers = map[use]int{
+	{"Post", "internal/marking: Post"}:         1,
+	{"Post", "internal/cli: marker.post"}:      1,
 	{"Pass", "internal/marking: type"}:         1,
 	{"Pass", "internal/marking: posting.post"}: 1,
 }
@@ -82,7 +87,7 @@ var (
 	watched = []string{
 		"StateSuccess", "StateFailure", "StatePending", "StateError", "postStatus", "write", "try", "errFound",
 		"MethodPost", "MethodPut", "MethodPatch", "MethodDelete",
-		"Do", "RoundTrip", "Post", "PostForm",
+		"Do", "RoundTrip", "Post", "PostForm", "Pass",
 	}
 
 	// harmless is what the package uses of net/http that sends nothing.
@@ -132,7 +137,7 @@ func TestOnlyPassPostsSuccess(t *testing.T) {
 			if ours {
 				noteUses(declaration, found)
 			} else {
-				notePass(declaration, filepath.ToSlash(folder), outside)
+				notePass(file, declaration, filepath.ToSlash(folder), outside)
 			}
 		}
 
@@ -143,7 +148,7 @@ func TestOnlyPassPostsSuccess(t *testing.T) {
 	}
 
 	if !maps.Equal(outside, callers) {
-		t.Errorf("Pass is used in %v, want %v", outside, callers)
+		t.Errorf("Pass and Post are used in %v, want %v", outside, callers)
 	}
 
 	for one := range found {
@@ -220,9 +225,15 @@ func isNew(value ast.Expr) bool {
 }
 
 // notePass notes every use of the name, also in an interface or as a value, because any
-// other package could be handed a client in that way.
-func notePass(declaration ast.Decl, folder string, found map[use]int) {
+// other package could be handed a client in that way. It does the same for marking.Post.
+func notePass(file *ast.File, declaration ast.Decl, folder string, found map[use]int) {
 	noteName("Pass", declaration, folder, found)
+
+	if folder == "internal/marking" || slices.ContainsFunc(file.Imports, func(one *ast.ImportSpec) bool {
+		return one.Path.Value == `"github.com/AdamAkhlaq/womm/internal/marking"`
+	}) {
+		noteName("Post", declaration, folder, found)
+	}
 }
 
 func noteName(wanted string, declaration ast.Decl, folder string, found map[use]int) {
