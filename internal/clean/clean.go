@@ -27,7 +27,7 @@ type Private struct {
 }
 
 // ErrTooHard means that output may still hold secrets, so it must not be shown.
-var ErrTooHard = errors.New("the output cannot be searched for secrets, because it is longer than a million characters or too much of it looks like the start of one or is not shown")
+var ErrTooHard = errors.New("the output cannot be searched for secrets, because it is longer than a million characters, too much of it looks like the start of one or is not shown, or the inherited variables are too large")
 
 // longestText is how many characters are searched at most.
 const longestText = 1 << 20
@@ -52,6 +52,8 @@ type known struct {
 	// names holds the names of the secrets by their marks.
 	names   map[rune]string
 	folders []folder
+	// incomplete says that there are more secrets, which no file can be named for.
+	incomplete bool
 }
 
 type folder struct {
@@ -65,41 +67,61 @@ func (Cleaner) Format(state fmt.State, _ rune) {
 }
 
 // New returns a cleaner, and the sorted names of the copy files that are not
-// KEY=value lines. The cleaner cannot know every secret in those.
+// KEY=value lines or are too large. The cleaner cannot know every secret in those. If
+// the variables alone are too large, it refuses every output.
 func New(private Private) (cleaner *Cleaner, unreadable []string) {
-	var found secrets
+	return newCleaner(private, mostCharacters)
+}
 
-	files := slices.Sorted(maps.Keys(private.CopyFiles))
-	for _, name := range files {
-		if !found.addFile(string(private.CopyFiles[name])) {
-			unreadable = append(unreadable, name)
-		}
-	}
+func newCleaner(private Private, characters int) (cleaner *Cleaner, unreadable []string) {
+	found := secrets{names: map[string]string{}, left: characters}
 
+	// No name of a variable is returned, so these come first.
 	for name, value := range private.Variables {
 		found.add(name, value)
 	}
+
+	if found.left < 0 {
+		return &Cleaner{known: func() *known { return &known{incomplete: true} }}, slices.Sorted(maps.Keys(private.CopyFiles))
+	}
+
+	// The smallest files come first, so that a large one is not the reason why an
+	// ordinary one is not read.
+	files := slices.SortedFunc(maps.Keys(private.CopyFiles), func(a, b string) int {
+		return cmp.Or(cmp.Compare(len(private.CopyFiles[a]), len(private.CopyFiles[b])), cmp.Compare(a, b))
+	})
+	room := largestFiles
+
+	var lines []string
+
+	for _, name := range files {
+		content := private.CopyFiles[name]
+		if room -= len(content); room < 0 {
+			unreadable = append(unreadable, name)
+		} else if !found.addFile(string(content)) || found.left < 0 {
+			unreadable = append(unreadable, name)
+			lines = append(lines, name)
+		}
+	}
+
+	slices.Sort(unreadable)
+	slices.Sort(lines)
 
 	// Of two names for one value, the first in the alphabet is kept. The name of a
 	// file is kept only if there is no other.
 	found.sort()
 
-	for _, name := range unreadable {
+	for _, name := range lines {
 		found.addLines(name, string(private.CopyFiles[name]))
 	}
 
-	all := &known{secrets: found.unique(), starting: map[rune][]place{}, inside: map[rune][]place{}, names: map[rune]string{}}
+	all := &known{secrets: found.unique(), names: map[rune]string{}}
+	all.starting = index(all.secrets, func([]rune) (first, end int) { return 0, 1 })
+	all.inside = index(all.secrets, func(want []rune) (first, end int) { return 1, len(want) - enough(want) + 1 })
+
 	mark := rune(-1)
 
 	for i, secret := range all.secrets {
-		all.starting[secret.want[0]] = append(all.starting[secret.want[0]], place{i, 0})
-
-		for j, char := range secret.want[:len(secret.want)-enough(secret.want)+1] {
-			if j > 0 {
-				all.inside[char] = append(all.inside[char], place{i, j})
-			}
-		}
-
 		all.secrets[i].mark = mark
 		// A file may have any name.
 		all.names[mark] = shownName(secret.name)
@@ -114,6 +136,33 @@ func New(private Private) (cleaner *Cleaner, unreadable []string) {
 	})
 
 	return &Cleaner{known: func() *known { return all }}, unreadable
+}
+
+// index lists some places of each secret by their characters. It counts them first,
+// because lists that grow would take a multiple of the memory.
+func index(secrets []secret, part func(want []rune) (first, end int)) map[rune][]place {
+	counts := map[rune]int{}
+
+	for _, secret := range secrets {
+		first, end := part(secret.want)
+		for _, char := range secret.want[first:end] {
+			counts[char]++
+		}
+	}
+
+	places := make(map[rune][]place, len(counts))
+	for char, count := range counts {
+		places[char] = make([]place, 0, count)
+	}
+
+	for i, secret := range secrets {
+		first, end := part(secret.want)
+		for j, char := range secret.want[first:end] {
+			places[char] = append(places[char], place{int32(i), int32(first + j)}) //nolint:gosec // New limits both.
+		}
+	}
+
+	return places
 }
 
 func (k *known) addFolders(paths []string, short rune) {
@@ -156,11 +205,12 @@ func (c Cleaner) Clean(output string) (Output, error) {
 }
 
 func (c Cleaner) clean(output string, leastSteps int) (Output, error) {
-	if utf8.RuneCountInString(output) > longestText {
+	known := c.known()
+	if known.incomplete || utf8.RuneCountInString(output) > longestText {
 		return Output{}, ErrTooHard
 	}
 
-	known, all := c.known(), []rune(output)
+	all := []rune(output)
 	steps := newBudget(leastSteps, len(all))
 
 	if c.left != nil {

@@ -13,9 +13,11 @@ import (
 const (
 	// shortestSecret is in characters. Shorter values are left alone.
 	shortestSecret = 8
-	// longestUnreadable is the size in bytes up to which the lines of a file that
-	// is not KEY=value lines are looked for.
-	longestUnreadable = 1 << 20
+	// largestFiles is how many bytes of copy files are searched for values.
+	largestFiles = 1 << 20
+	// mostCharacters is how many characters all secrets may have together, in all
+	// forms. A few kilobytes can hold far more, as an address with many passwords.
+	mostCharacters = 16 << 20
 	// longestAddress is how many bytes of an address are searched for more than
 	// one end of its password.
 	longestAddress = 1000
@@ -48,12 +50,26 @@ type secret struct {
 	mark rune
 }
 
-type secrets []secret
+// secrets collects what to look for.
+type secrets struct {
+	found []secret
+	// names holds the name under which each value was added last. Most values are met
+	// several times.
+	names map[string]string
+	// left is how many more characters may be added. Below 0, values are missing.
+	left int
+}
 
 // sort makes the order independent of where a secret was found.
 func (s *secrets) sort() {
-	slices.SortFunc(*s, func(a, b secret) int {
-		return cmp.Or(cmp.Compare(a.name, b.name), slices.Compare(a.want, b.want))
+	slices.SortFunc(s.found, func(a, b secret) int {
+		order := cmp.Or(cmp.Compare(a.name, b.name), slices.Compare(a.want, b.want))
+		if order == 0 && a.encoded != b.encoded {
+			// As a part of a base64 text it hides all of that.
+			return map[bool]int{true: -1, false: 1}[a.encoded]
+		}
+
+		return order
 	})
 }
 
@@ -61,7 +77,7 @@ func (s *secrets) sort() {
 func (s *secrets) unique() []secret {
 	known := map[string]bool{}
 
-	return slices.DeleteFunc(*s, func(one secret) bool {
+	return slices.DeleteFunc(s.found, func(one secret) bool {
 		key := string(one.want)
 		repeated := known[key]
 		known[key] = true
@@ -199,10 +215,6 @@ func hashes(value string) []int {
 
 // addLines adds what looks like a value in text that is not KEY=value lines.
 func (s *secrets) addLines(name, content string) {
-	if len(content) > longestUnreadable {
-		return
-	}
-
 	for line := range strings.Lines(content) {
 		s.add(name, strings.TrimSpace(line))
 
@@ -279,6 +291,11 @@ func (s *secrets) addAssigned(name, text string) {
 func (s *secrets) addLogin(name, address string) {
 	// A password may hold an @, and so may what follows the server's name.
 	for end, char := range address {
+		// Nothing would be added any more, and there can be a million of these.
+		if s.left < 0 {
+			return
+		}
+
 		if char != '@' {
 			continue
 		}
@@ -309,22 +326,39 @@ func isSeparator(char rune) bool {
 }
 
 func (s *secrets) addText(name, value string) {
+	if len(value) < shortestSecret || s.left < 0 {
+		return
+	}
+
+	// The first name in the alphabet is kept in the end, so a later one changes nothing.
+	if known, ok := s.names[value]; ok && known <= name {
+		return
+	}
+
 	want := pattern(value)
 	if len(want) < shortestSecret || strings.TrimSpace(string(want)) == "" {
 		return
 	}
 
-	*s = append(*s, secret{name: name, want: want})
+	s.names[value] = name
+	s.append(secret{name: name, want: want})
 
 	// In base64 a value looks different in each of three places. The characters at
 	// both ends that also depend on what is next to the value are not looked for.
 	for shift := range 3 {
 		text := base64.RawStdEncoding.EncodeToString(append(make([]byte, shift), value...))
 		text = text[(shift*8+5)/6 : (shift+len(value))*8/6]
-		*s = append(*s,
-			secret{name: name, want: []rune(text), encoded: true},
-			secret{name: name, want: []rune(strings.NewReplacer("+", "-", "/", "_").Replace(text)), encoded: true})
+		s.append(secret{name: name, want: []rune(text), encoded: true})
+
+		if strings.ContainsAny(text, "+/") {
+			s.append(secret{name: name, want: []rune(strings.NewReplacer("+", "-", "/", "_").Replace(text)), encoded: true})
+		}
 	}
+}
+
+func (s *secrets) append(one secret) {
+	s.found = append(s.found, one)
+	s.left -= len(one.want)
 }
 
 // pattern returns what to look for to find a value, without the characters that
