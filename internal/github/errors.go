@@ -51,6 +51,8 @@ type APIError struct {
 	detail string
 	// again is set when another try can help.
 	again bool
+	// unsent is set when there never was a connection, so GitHub cannot have done anything.
+	unsent bool
 }
 
 func (e *APIError) Error() string {
@@ -107,7 +109,7 @@ func (e *APIError) Error() string {
 // unreachable explains an error from Go's HTTP client. It shows only the kinds that
 // cannot hold a part of the answer or the password of a proxy.
 func unreachable(err error) *APIError {
-	failure := &APIError{Reason: Unreachable, again: true, detail: "the answer could not be read"}
+	failure := &APIError{Reason: Unreachable, again: true, detail: "the answer could not be read", unsent: neverConnected(err)}
 
 	certificate, untrusted := errors.AsType[*tls.CertificateVerificationError](err)
 	network, failed := errors.AsType[*net.OpError](err)
@@ -128,6 +130,19 @@ func unreachable(err error) *APIError {
 	}
 
 	return failure
+}
+
+// neverConnected reports whether the connection to GitHub, or to the proxy on the way
+// there, was never made. It says no whenever that is not sure. For a proxy, Go also calls
+// what goes wrong after the connection "proxyconnect", and only a dial inside of it counts.
+// womm keeps no connection, so Go never sends a request again on a new one.
+func neverConnected(err error) bool {
+	failure, ok := errors.AsType[*net.OpError](err)
+	if ok && failure.Op == "proxyconnect" {
+		failure, ok = failure.Err.(*net.OpError) //nolint:errorlint // Deeper inside, it could be of something else.
+	}
+
+	return ok && failure.Op == "dial"
 }
 
 // badLocation reports whether Go could not read where GitHub sent womm on to. Go has

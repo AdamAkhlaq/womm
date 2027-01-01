@@ -20,7 +20,7 @@ type region struct {
 
 // place is a character of a secret.
 type place struct {
-	secret, want int
+	secret, want int32
 }
 
 // step is a character of a text, and the one of a secret that has to be there.
@@ -153,8 +153,8 @@ func (s *search) regionsAt(i int, first []rune, secrets []secret, places map[run
 			}
 
 			want := secrets[place.secret].want
-			if end, ok := s.match(i, want, place.want, enough(want)); ok {
-				found = append(found, region{i, end, place.secret})
+			if end, ok := s.match(i, want, int(place.want), enough(want)); ok {
+				found = append(found, region{i, end, int(place.secret)})
 			}
 		}
 	}

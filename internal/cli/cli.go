@@ -14,6 +14,7 @@ import (
 const (
 	exitOK          = 0
 	exitUsage       = 2
+	exitNotMarked   = 3
 	exitCouldNotRun = 4
 	exitInterrupted = 130
 	// exitReaderGone is what a shell reports for a program that SIGPIPE ended.
@@ -27,19 +28,21 @@ const helpText = `womm - Works On My Machine
 
 Run your checks locally. Mark the commit on GitHub only if they pass.
 
-This is an early build that cannot mark a commit yet.
+This is an early build that does not write a comment on a pull request yet.
 
 Usage:
+  womm               run the checks of the last commit, and mark it on GitHub
   womm --no-mark     run the checks of the last commit, and mark nothing
   womm --only <check>
                      run one check and what it needs, and mark nothing
   womm --wip         run the checks on your files as they are now, committed or
                      not, and mark nothing
   womm logs [name]   show the output of the last run in this folder
+  womm doctor        check what a run depends on
   womm --version     print the version
   womm --help        print this help
 
-With --no-mark, --wip or --only:
+Flags of a run:
   --base <branch>    test the commit as merged into this branch of origin
   --base none        test the commit exactly as it is
                      (--base does not go with --wip)
@@ -57,6 +60,8 @@ func Main(ctx context.Context, args []string, process *Process) int {
 		switch args[0] {
 		case "logs":
 			return logs(ctx, args[1:], process)
+		case "doctor":
+			return examine(ctx, args[1:], process)
 		default:
 			return usageError(stderr, "womm", fmt.Sprintf("unknown command %q", args[0]))
 		}
