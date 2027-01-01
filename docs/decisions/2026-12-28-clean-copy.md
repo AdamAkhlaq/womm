@@ -19,7 +19,7 @@ What is said here about git was tried with 2.38.0, 2.43.0 and 2.56.1 on Linux, u
 | The store, then the project | 4 |
 | The project, then the store | 5, which is also the most with which the store works |
 
-- **A shallow project:** its `shallow` file is copied, or `git log` in the copy would fail. Each run makes the copy again, so it follows a project that is deepened. The project's own file is only read.
+- **A shallow project:** its `shallow` file is copied, or `git log` in the copy would fail. Each run makes the copy again, so it follows a project that is deepened. What was copied [counts](2026-12-30-check-fingerprint.md#how-far-the-history-goes) for a check with `uses_git`. The project's own file is only read.
 - **The top folder:** `git rev-parse --show-toplevel` in the copy prints the same path as `Path()`, which is the one for `WOMM_ROOT`. The two agree even when the cache folder is behind a link, and a test checks that.
 
 ## The checkout

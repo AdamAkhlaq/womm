@@ -1,6 +1,6 @@
 # Setup fingerprint
 
-29 December 2026. Format version 2 was added on 30 December, before any womm stored a fingerprint.
+29 December 2026. Format version 2 was added on 30 December, before any womm stored a fingerprint, and version 3 on 1 January 2027.
 
 These choices add to section 8 of the [build plan](../plan.md). None of them changes a decision in it. They describe `internal/fingerprint`, which makes the hash by which a setup cache is found. It takes values and returns hashes, and reads nothing by itself. The fingerprint of a check is made in the same way, and has [its own note](2026-12-30-check-fingerprint.md).
 
@@ -12,11 +12,11 @@ Every doubt is settled by the first principle, never a false pass. Two setups th
 - **Each part has a hash of its own,** and the setup fingerprint is the hash of the six labels and hashes. The record of a pass can then store each part, and `womm --dry-run` can say which one changed. No value has to be stored for that.
 - **The parts** are the definition, the files, the versions, the machine type, the environment and the copied files. The label is part of the hash, so an empty list of files and an empty list of copied files have different hashes.
 
-## The format, version 2
+## The format, version 3
 
 A number is eight bytes, the highest first. A text is its length in bytes as a number, and then its bytes. A list is the number of its entries as a number, and then the entries. A yes is the number 1 and a no the number 0. Nothing else stands between fields.
 
-Everything that is hashed starts with the text `womm`, the number 2, which is the format version, and its label as a text. Then come the fields, in this order:
+Everything that is hashed starts with the text `womm`, the number 3, which is the format version, and its label as a text. Then come the fields, in this order:
 
 | What | Label | Fields |
 | --- | --- | --- |
@@ -77,6 +77,7 @@ Each of these is a mistake of the caller. No fingerprint is made, and the error 
 - **It is one number,** `formatVersion`, and part of every hash. Raising it changes every fingerprint, so no older cache or pass is used.
 - **A fingerprint does not say which version made it.** It is a hash and looks the same in every version. It need not be told apart, because fingerprints are only ever compared with new ones, and the version is in what is hashed. So one of version 1 equals none of version 2. An old setup cache is under a key that womm does not ask for any more. It is not found, and goes when newer caches of the working folder take its place. Nothing stores a fingerprint of version 1, because no womm has made a cache or a pass with it.
 - **Version 2** added the kind and the content of each file in the clean copy.
+- **Version 3** added to a check with `uses_git` [how far the history goes](2026-12-30-check-fingerprint.md#how-far-the-history-goes). A setup has the same fields as before, and another fingerprint only because of the number.
 - **Raise it** when the same input gives other bytes, or when something that did not count has to count. Also raise it when older fingerprints must not match any more for another reason, for example because passes were recorded wrongly.
 - **Tests hold the fingerprints of four fixed inputs and one key of a cache.** They fail when the bytes change, and the first says that the version has to be raised with the new values.
 
@@ -86,7 +87,7 @@ Each of these is a mistake of the caller. No fingerprint is made, and the error 
 - **The permissions of the files in the clean copy, but for the bit that lets the owner run one.** The `umask` of the user decides the rest, for example whether a group may read a file, and it need not be the same in the next run. No commit says anything about them. Their times do not count either: every checkout gives them new ones.
 - **That the disk of the clean copy has no bit for programs,** where a `copy` file is concerned. Whether one can be run is taken from the working folder. The caches lie beside the clean copies in womm's folder, so they do not move to another disk without each other.
 - **Files below `HOME`,** such as `~/.npmrc`, `~/.gitconfig` or the cache of a package manager. The commands get the real `HOME`, and womm does not know which of its files a tool reads. A setting that matters belongs in `env` or in a listed file.
-- **The commit itself.** Setup can ask git for the name of the commit, its date or its history, or for files that are not listed. If all of that counted, every commit would need its own setup and no cache would ever be used twice.
+- **The commit itself.** Setup can ask git for the name of the commit, its date or its history, or for files that are not listed. If all of that counted, every commit would need its own setup and no cache would ever be used twice. So it does not count either how much of the history a shallow clone has.
 - **Variables that womm always passes,** as the plan has it. A tool that `PATH` leads to belongs in `versions`. womm's own are among them: `WOMM_RUN_ID`, `WOMM_ROOT` and the port numbers in `WOMM_PORT_<NAME>`, of which the names do not count either. So when setup writes a port number or the run id into a folder that is cached, a later run gets the old one back. `WOMM_ROOT` is safe, because the key of the cache covers it. The user documentation should say so.
 
 ## What the caller owes
