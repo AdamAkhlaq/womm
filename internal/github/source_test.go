@@ -42,6 +42,11 @@ var allowed = []use{
 	{"postStatus", "Client.postStatus"},
 	{"postStatus", "Client.Pass"},
 	{"postStatus", "Client.Fail"},
+	// A token is for a request, and for noticing it in an answer.
+	{"Reveal", "Token.Reveal"},
+	{"Reveal", "Client.try"},
+	{"Reveal", "Client.refusal"},
+
 	// Nothing else here may ask for a tick, because other packages could call it.
 	{"Pass", "Client.Pass"},
 
@@ -74,19 +79,28 @@ var allowed = []use{
 	{"Do", "Login.Token"},
 }
 
-// callers holds every use of the name Pass outside of this package, and of the name Post in
-// internal/marking and where that is imported.
+// callers holds every use of the names Pass and Reveal outside of this package, of Comment
+// but for the setting of that name, of Post in internal/marking and where that is imported,
+// and of post in internal/marking, which takes a made-up run too.
 var callers = map[use]int{
 	{"Post", "internal/marking: Post"}:         1,
 	{"Pass", "internal/marking: type"}:         1,
 	{"Pass", "internal/marking: posting.post"}: 1,
+	{"post", "internal/marking: Post"}:         1,
+	{"post", "internal/marking: posting.post"}: 1,
+	// Its own name, and the call of the one above.
+	{"post", "internal/marking: post"}: 2,
+
+	{"Comment", "internal/marking: Comment"}:         1,
+	{"Comment", "internal/marking: type"}:            1,
+	{"Comment", "internal/marking: commenting.each"}: 1,
 }
 
 var (
 	watched = []string{
 		"StateSuccess", "StateFailure", "StatePending", "StateError", "postStatus", "write", "try", "errFound",
 		"MethodPost", "MethodPut", "MethodPatch", "MethodDelete",
-		"Do", "RoundTrip", "Post", "PostForm", "Pass",
+		"Do", "RoundTrip", "Post", "PostForm", "Pass", "Reveal",
 	}
 
 	// harmless is what the package uses of net/http that sends nothing.
@@ -146,8 +160,11 @@ func TestOnlyPassPostsSuccess(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// What is left of the setting called Comment.
+	maps.DeleteFunc(outside, func(_ use, times int) bool { return times == 0 })
+
 	if !maps.Equal(outside, callers) {
-		t.Errorf("Pass and Post are used in %v, want %v", outside, callers)
+		t.Errorf("the names of callers are used in %v, want %v", outside, callers)
 	}
 
 	for one := range found {
@@ -224,9 +241,20 @@ func isNew(value ast.Expr) bool {
 }
 
 // notePass notes every use of the name, also in an interface or as a value, because any
-// other package could be handed a client in that way. It does the same for marking.Post.
+// other package could be handed a client in that way. It does the same for the other names of
+// callers.
 func notePass(file *ast.File, declaration ast.Decl, folder string, found map[use]int) {
 	noteName("Pass", declaration, folder, found)
+	noteName("Reveal", declaration, folder, found)
+
+	// That package has the setting, and a name for it.
+	if folder != "internal/config" {
+		noteName("Comment", declaration, folder, found)
+	}
+
+	if folder == "internal/marking" {
+		noteName("post", declaration, folder, found)
+	}
 
 	if folder == "internal/marking" || slices.ContainsFunc(file.Imports, func(one *ast.ImportSpec) bool {
 		return one.Path.Value == `"github.com/AdamAkhlaq/womm/internal/marking"`
@@ -241,6 +269,13 @@ func noteName(wanted string, declaration ast.Decl, folder string, found map[use]
 	ast.Inspect(declaration, func(node ast.Node) bool {
 		if name, ok := node.(*ast.Ident); ok && name.Name == wanted {
 			found[use{wanted, where}]++
+		}
+
+		// Only a value with fields has another name after it, as the setting has.
+		if of, ok := node.(*ast.SelectorExpr); ok {
+			if inner, ok := of.X.(*ast.SelectorExpr); ok && inner.Sel.Name == "Comment" && wanted == "Comment" {
+				found[use{wanted, where}]--
+			}
 		}
 
 		return true

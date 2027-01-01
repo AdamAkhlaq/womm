@@ -185,6 +185,15 @@ func TestRows(t *testing.T) {
 	}
 }
 
+func TestMissing(t *testing.T) {
+	t.Parallel()
+
+	got := Missing(strings.Repeat("3f", 20))
+	if !strings.Contains(got, strings.Repeat("3f", 20)) || strings.Contains(got, "passed") || strings.Contains(got, "failed") {
+		t.Errorf("the comment is %q", got)
+	}
+}
+
 func TestHeadline(t *testing.T) {
 	t.Parallel()
 
