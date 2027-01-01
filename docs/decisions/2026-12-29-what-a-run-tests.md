@@ -12,6 +12,7 @@ These choices add to sections 5, 6 and 7 of the [build plan](../plan.md). None o
 - **HEAD is read once,** by `base.Resolve`, or by `take` itself when the [working files](2026-12-30-wip-runs.md) are asked for. Everything after it uses the commit in the decision, so a checkout during the run changes nothing.
 - **`womm.yml` comes from the snapshot's commit.** For a merge result that is the merged file, which can differ from the one at HEAD. The message says which of the two it was. A file above 1 MiB is refused before it is read. The limit of `config.Parse`, 256 KiB, holds below that.
 - **The check for submodules and Git LFS files** looks in womm's own storage, because the project does not have a merge commit, and the base can bring either.
+- **The GitHub repository comes last, and only for a run that is to mark its commit** (`Options.Marks`). Added on 1 January 2027. womm finds its name without the network, before anything runs: a setting that is missing now would still be missing after ten minutes of checks. `--wip`, `--no-mark` and `--only` post nothing, so they need no repository on GitHub and nobody asks for one.
 - **A `Subject` holds no result.** Nothing in it can be taken for a pass.
 
 ## Exit codes
@@ -24,6 +25,7 @@ These choices add to sections 5, 6 and 7 of the [build plan](../plan.md). None o
 | `run.ConfigError`: the snapshot has no `womm.yml`, or one that is not a regular file, is too large or has problems | 2 |
 | `base.NameError`, `base.FileError`, `base.RecordError`, `base.ErrNoBase`, `snapshot.ErrNotBranchName` | 2 |
 | `snapshot.ErrNoSuchBranch`, `snapshot.ErrBranchNotCommit` | 2 |
+| `github.RepositoryError`, only with `Options.Marks` | 2 |
 | Everything else, such as `lock.HeldError`, `snapshot.ErrConflict`, `snapshot.ErrNoSharedHistory`, `snapshot.ErrNoBase`, `unsupported.ContentError` and any error that is not known here | 4 |
 
 - **`ErrNoSuchBranch` and `ErrBranchNotCommit` are bad usage,** because `origin` answered and the base that was named is not there or leads to no commit. The way out is to name another one. `snapshot.ErrNoBase` is not, because the name may well be right and only the network is gone.
