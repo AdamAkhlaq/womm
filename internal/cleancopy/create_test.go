@@ -57,11 +57,20 @@ func sourceWith(t *testing.T, repo *gittest.Repo, cacheDir string, environ []str
 	return &Source{Git: found, Project: project, Storage: place, Store: store}
 }
 
+// snapshots holds the answers of Exact, by commit. They are the same in every
+// project that has the commit, and starting git is slow on some systems.
+var snapshots sync.Map
+
 func exact(t *testing.T, source *Source, commit string) snapshot.Snapshot {
 	t.Helper()
 
+	if known, ok := snapshots.Load(commit); ok {
+		return known.(snapshot.Snapshot) //nolint:forcetypeassert,errcheck // Nothing else is in there.
+	}
+
 	taken, err := source.Store.Exact(t.Context(), commit)
 	must(t, err)
+	snapshots.Store(commit, taken)
 
 	return taken
 }
@@ -223,7 +232,11 @@ func TestPathIsWhatGitReports(t *testing.T) {
 	linked := filepath.Join(t.TempDir(), "cache")
 	must(t, os.Symlink(cache, linked))
 
+	// The copy must not get this setting, by which git would name the project.
+	repo.Git("config", "core.worktree", repo.Dir())
+
 	made := created(t, sourceIn(t, repo, linked), plain.commit)
+	assertHolds(t, made.Path(), ".git", "a", "link", "run.sh", "src")
 
 	below, err := filepath.Rel(cache, made.Path())
 	must(t, err)
@@ -325,34 +338,6 @@ func TestCreateLeavesNothingOpen(t *testing.T) { //nolint:paralleltest // Other 
 	if after := openFiles(t); after != before {
 		t.Errorf("%d files are open after a second copy, and %d were before", after, before)
 	}
-}
-
-func TestCreateReplacesLeftover(t *testing.T) {
-	t.Parallel()
-
-	repo := sample(t)
-	source := sourceOf(t, repo)
-
-	write(t, filepath.Join(created(t, source, plain.commit).Path(), "left behind"), "")
-
-	made := created(t, source, repo.Git("rev-parse", "HEAD~1"))
-	assertHolds(t, made.Path(), ".git", "a")
-	must(t, made.Remove(t.Context()))
-	assertNothingLeft(t, source)
-}
-
-func TestCreateNeedsFullHash(t *testing.T) {
-	t.Parallel()
-
-	repo := sample(t)
-	source := sourceOf(t, repo)
-	made := created(t, source, plain.commit)
-
-	gittest.AssertUnchanged(t, made.Path(), func() {
-		if _, err := Create(t.Context(), source, snapshot.Snapshot{}); !errors.Is(err, snapshot.ErrNotFullHash) {
-			t.Errorf("error = %v, want ErrNotFullHash", err)
-		}
-	})
 }
 
 // A merge result or work in progress exists only in the store.
@@ -515,6 +500,8 @@ func hostile(t *testing.T, repo *gittest.Repo, marker string) {
 		{"init.defaultRefFormat", "reftable"},
 		{"core.fsmonitor", "true"},
 		{"maintenance.auto", "true"},
+		// Git reads more words for on than one, and the links have to be there.
+		{"core.symlinks", "yes"},
 	} {
 		repo.Git("config", "--global", setting[0], setting[1])
 	}
@@ -584,10 +571,14 @@ func TestNoHookFromSettingsRuns(t *testing.T) {
 }
 
 // Git itself reports success for some of these when `git checkout` is used.
-func TestObjectLostAfterSnapshot(t *testing.T) {
+func TestObjectLostAfterSnapshot(t *testing.T) { //nolint:tparallel // The cases share a project.
 	t.Parallel()
 
-	for name, test := range map[string]struct {
+	repo := sample(t)
+	source := sourceOf(t, repo)
+	taken := exact(t, source, plain.commit)
+
+	for name, test := range map[string]struct { //nolint:paralleltest // The cases share a project.
 		object  string
 		emptied bool
 		want    error
@@ -600,16 +591,8 @@ func TestObjectLostAfterSnapshot(t *testing.T) {
 		"empty file":   {"HEAD:src/deep/b", true, ErrCheckout},
 	} {
 		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-
-			repo := sample(t)
-			source := sourceOf(t, repo)
-			head := plain.commit
-
-			taken := exact(t, source, head)
-			hash := repo.Git("rev-parse", test.object)
-			object := filepath.Join(repo.Dir(), ".git", "objects", hash[:2], hash[2:])
-			must(t, os.Remove(object))
+			object := objectFile(repo, test.object)
+			defer setAside(t, object)()
 
 			if test.emptied {
 				write(t, object, "")
@@ -617,26 +600,6 @@ func TestObjectLostAfterSnapshot(t *testing.T) {
 
 			_ = refused(t, source, taken, test.want)
 		})
-	}
-}
-
-func TestRequiredFilterThatFails(t *testing.T) {
-	t.Parallel()
-
-	repo := sample(t)
-	repo.Write(".gitattributes", "a filter=broken\n")
-	head := repo.Commit("filter")
-
-	repo.Git("config", "--global", "filter.broken.smudge", "echo the reason >&2; exit 1")
-	repo.Git("config", "--global", "filter.broken.required", "true")
-
-	source := sourceOf(t, repo)
-
-	err := refused(t, source, exact(t, source, head), ErrCheckout)
-	assertSays(t, err, "the reason")
-
-	if _, ok := errors.AsType[*git.CommandError](err); !ok {
-		t.Errorf("error = %v, want git's own error in it", err)
 	}
 }
 
@@ -660,10 +623,27 @@ func TestFilterGetsNoToken(t *testing.T) {
 // Git reports success for all of these. The filter belongs to the last file, so
 // the others are written by then. TestLookAtGitFolder and TestConfirmFiles have
 // more cases, without git.
-func TestCheckoutThatIsNotLikeTheCommit(t *testing.T) {
+func TestCheckoutThatIsNotLikeTheCommit(t *testing.T) { //nolint:tparallel // The cases share a project.
 	t.Parallel()
 
-	for name, test := range map[string]struct {
+	repo := filtered.copied(t, func(repo *gittest.Repo) string {
+		filled(t, repo)
+
+		for i := range 12 {
+			repo.Write(fmt.Sprintf("%02d", i), "text\n")
+		}
+
+		repo.Write(".gitattributes", "z filter=changing\n")
+		repo.Write("z", "last\n")
+
+		return repo.Commit("filter")
+	})
+	source := sourceOf(t, repo)
+	tested := exact(t, source, filtered.commit)
+	object, kept := objectFile(repo, "HEAD:a"), filepath.Join(gittest.TempDir(t), "kept")
+	must(t, os.Link(object, kept))
+
+	for name, test := range map[string]struct { //nolint:paralleltest // The cases share a project.
 		filter string
 		want   error
 		names  string
@@ -677,36 +657,28 @@ func TestCheckoutThatIsNotLikeTheCommit(t *testing.T) {
 		"pipe for a file":        {`ln -f "$PIPE" .git/objects/info/alternates`, ErrAltered, `".git/objects/info/alternates"`},
 		"logs lead outside":      {`rm -rf .git/logs; ln -s "$OUTSIDE" .git/logs`, ErrAltered, `".git/logs"`},
 		"object lost since then": {`rm a "$OBJECT"`, snapshot.ErrIncompleteCommit, "object"},
+		"other files change":     {"echo onf >a; echo longer >>src/deep/b; rm link; ln -s src/other link", ErrAltered, `"a", "link", "src/deep/b": this is not`},
+		"many files change":      {"for i in ??; do echo x >$i; done", ErrAltered, `"09", and 2 more: this is not`},
+		"extra paths": {
+			`echo x >extra; mkdir -p src/deep/empty/folder; ln -s a src/extra; ln "$PIPE" src/.gitattributes; ln a src/second; for i in 1 2 3 4 5 6; do mkdir x$i; done`, ErrAltered,
+			`"extra", "src/.gitattributes", "src/deep/empty", "src/extra", "src/second", "x1", "x2", "x3", "x4", "x5", and 1 more, which the commit does not have`,
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-
-			repo := filtered.copied(t, func(repo *gittest.Repo) string {
-				filled(t, repo)
-				repo.Write(".gitattributes", "z filter=changing\n")
-				repo.Write("z", "last\n")
-
-				return repo.Commit("filter")
-			})
-
 			outside := gittest.TempDir(t)
 			write(t, filepath.Join(outside, "deep", "b"), "two\n")
 
 			fifo := filepath.Join(t.TempDir(), "pipe")
 			opened := pipe(t, fifo)
 
-			filter := strings.NewReplacer("$OUTSIDE", outside, "$PIPE", fifo).Replace(test.filter)
-			if strings.Contains(filter, "$OBJECT") {
-				hash := repo.Git("rev-parse", "HEAD:a")
-				filter = strings.ReplaceAll(filter, "$OBJECT", filepath.Join(repo.Dir(), ".git", "objects", hash[:2], hash[2:]))
-			}
-
+			filter := strings.NewReplacer("$OUTSIDE", outside, "$PIPE", fifo, "$OBJECT", object).Replace(test.filter)
 			repo.Git("config", "--global", "filter.changing.smudge", "{ "+filter+"; } >&2; cat")
 
-			source := sourceOf(t, repo)
+			// The last case removes this.
+			defer func() { must(t, os.RemoveAll(object), os.Link(kept, object)) }()
 
 			gittest.AssertUnchanged(t, outside, func() {
-				assertSays(t, refused(t, source, exact(t, source, filtered.commit), test.want), test.names)
+				assertSays(t, refused(t, source, tested, test.want), test.names)
 			})
 
 			if opened.Load() {
@@ -1000,6 +972,7 @@ func TestIndexCannotBeCompared(t *testing.T) {
 	}
 }
 
+// A copy that is there already stays if the snapshot is wrong, and else makes room.
 func TestSnapshotThatDisagrees(t *testing.T) {
 	t.Parallel()
 
@@ -1018,33 +991,18 @@ func TestSnapshotThatDisagrees(t *testing.T) {
 				t.Errorf("Create(%v) = %v, %v, want no copy and ErrSnapshot", wrong, got, err)
 			}
 		}
+
+		if _, err := Create(t.Context(), source, snapshot.Snapshot{}); !errors.Is(err, snapshot.ErrNotFullHash) {
+			t.Errorf("error = %v, want ErrNotFullHash", err)
+		}
 	})
-}
 
-// Git then writes a file in place of each link, in the project too.
-func TestDeveloperTurnedLinksOff(t *testing.T) {
-	t.Parallel()
+	write(t, filepath.Join(made.Path(), "left behind"), "")
 
-	repo := sample(t)
-	repo.Git("config", "--global", "core.symlinks", "false")
-
-	made := created(t, sourceOf(t, repo), plain.commit)
-
-	info, err := os.Lstat(filepath.Join(made.Path(), "link"))
-	must(t, err)
-
-	if !info.Mode().IsRegular() {
-		t.Errorf("the link is %v, so this test proves nothing", info.Mode())
-	}
-}
-
-// Git reads more words for on than one.
-func TestDeveloperTurnedLinksOn(t *testing.T) {
-	t.Parallel()
-
-	repo := sample(t)
-	repo.Git("config", "--global", "core.symlinks", "yes")
-	_ = created(t, sourceOf(t, repo), plain.commit)
+	made = created(t, source, repo.Git("rev-parse", "HEAD~1"))
+	assertHolds(t, made.Path(), ".git", "a")
+	must(t, made.Remove(t.Context()))
+	assertNothingLeft(t, source)
 }
 
 // The setting says that modes do not count, but git writes them all the same.
@@ -1238,11 +1196,18 @@ func TestUnfinishedCopyThatCannotBeRemoved(t *testing.T) {
 	must(t, err)
 
 	copies := filepath.Dir(path)
-	repo.Git("config", "--global", "filter.broken.smudge", fmt.Sprintf("mv '%s' '%[1]s.moved' && ln -s nowhere '%[1]s'; exit 1", copies))
+	repo.Git("config", "--global", "filter.broken.smudge", fmt.Sprintf("mv '%s' '%[1]s.moved' && ln -s nowhere '%[1]s'; echo the reason >&2; exit 1", copies))
 	repo.Git("config", "--global", "filter.broken.required", "true")
 
-	if _, err := Create(t.Context(), source, exact(t, source, head)); !errors.Is(err, ErrCheckout) || !errors.Is(err, ErrLinkedFolder) {
+	_, err = Create(t.Context(), source, exact(t, source, head))
+	if !errors.Is(err, ErrCheckout) || !errors.Is(err, ErrLinkedFolder) {
 		t.Errorf("error = %v, want both ErrCheckout and ErrLinkedFolder", err)
+	}
+
+	assertSays(t, err, "the reason")
+
+	if _, ok := errors.AsType[*git.CommandError](err); !ok {
+		t.Errorf("error = %v, want git's own error in it", err)
 	}
 }
 

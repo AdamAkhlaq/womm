@@ -85,8 +85,8 @@ The engine:
 
 Marking a commit:
 
-- **It calls `Find` again for each pass that the run reused,** with the time of that moment. Without a record there is no tick.
-- **A check that this run itself ran** can lack a pass, because the same check has begun or failed elsewhere since. Whether the run may still mark on its own result is for the pull request that marks. By the plan's words it reads the passes that it relies on, and a result of its own is not one of them.
+- **It calls `Find` again for the pass of every blocking check,** with the time of that moment, whether the run reused the pass or saved it. Without a record there is no tick. The note on [marking a commit](2026-12-31-marking-a-commit.md) settles that.
+- **A check that this run itself ran** can lack a pass, because the same check has begun or failed elsewhere since. The run then does not mark on its own result.
 
 `womm clean` and the removal of old passes:
 

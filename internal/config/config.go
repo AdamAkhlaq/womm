@@ -90,6 +90,16 @@ type Check struct {
 	UsesGit bool
 }
 
+// MaxAgeOf returns the age from which a pass of the check is not reused any more. It is
+// zero when none ever is.
+func (c *Config) MaxAgeOf(check *Check) time.Duration {
+	if check.MaxAge != nil {
+		return *check.MaxAge
+	}
+
+	return c.MaxAge
+}
+
 // LongestMaxAge returns the longest max_age that stands anywhere in the config. No pass that
 // is as old as that is reused.
 func (c *Config) LongestMaxAge() time.Duration {

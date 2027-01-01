@@ -872,3 +872,10 @@ func TestSlowToken(t *testing.T) {
 		}
 	}
 }
+
+// roundTrip takes the place of a transport.
+type roundTrip func(request *http.Request) (*http.Response, error)
+
+func (r roundTrip) RoundTrip(request *http.Request) (*http.Response, error) {
+	return r(request)
+}
