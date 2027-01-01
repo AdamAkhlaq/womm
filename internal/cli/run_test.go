@@ -652,7 +652,7 @@ func TestReportEnd(t *testing.T) {
 	} {
 		var out strings.Builder
 
-		reportEnd(&out, tt.err, tt.cause)
+		reportEnd(&out, tt.err, tt.cause, false)
 
 		if out.String() != tt.want {
 			t.Errorf("%v and %v: %q, want %q", tt.err, tt.cause, out.String(), tt.want)

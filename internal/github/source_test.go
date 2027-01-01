@@ -42,6 +42,8 @@ var allowed = []use{
 	{"postStatus", "Client.postStatus"},
 	{"postStatus", "Client.Pass"},
 	{"postStatus", "Client.Fail"},
+	// Nothing else here may ask for a tick, because other packages could call it.
+	{"Pass", "Client.Pass"},
 
 	// Who writes to GitHub, one line for each. A new one must not send a state.
 	{"write", "type"},
@@ -65,6 +67,7 @@ var allowed = []use{
 	{"http.Client", "NewClient"},
 	{"http.Transport", "NewClient"},
 	{"net.OpError", "unreachable"},
+	{"net.OpError", "neverConnected"},
 	{"tls.CertificateVerificationError", "unreachable"},
 	{"Do", "Client.try"},
 	// These two are of a sync.Once.
@@ -72,8 +75,11 @@ var allowed = []use{
 	{"Do", "Login.Token"},
 }
 
-// callers holds every use of the name Pass outside of this package.
+// callers holds every use of the name Pass outside of this package, and of the name Post in
+// internal/marking and where that is imported.
 var callers = map[use]int{
+	{"Post", "internal/marking: Post"}:         1,
+	{"Post", "internal/cli: marker.post"}:      1,
 	{"Pass", "internal/marking: type"}:         1,
 	{"Pass", "internal/marking: posting.post"}: 1,
 }
@@ -82,7 +88,7 @@ var (
 	watched = []string{
 		"StateSuccess", "StateFailure", "StatePending", "StateError", "postStatus", "write", "try", "errFound",
 		"MethodPost", "MethodPut", "MethodPatch", "MethodDelete",
-		"Do", "RoundTrip", "Post", "PostForm",
+		"Do", "RoundTrip", "Post", "PostForm", "Pass",
 	}
 
 	// harmless is what the package uses of net/http that sends nothing.
@@ -132,7 +138,7 @@ func TestOnlyPassPostsSuccess(t *testing.T) {
 			if ours {
 				noteUses(declaration, found)
 			} else {
-				notePass(declaration, filepath.ToSlash(folder), outside)
+				notePass(file, declaration, filepath.ToSlash(folder), outside)
 			}
 		}
 
@@ -143,7 +149,7 @@ func TestOnlyPassPostsSuccess(t *testing.T) {
 	}
 
 	if !maps.Equal(outside, callers) {
-		t.Errorf("Pass is used in %v, want %v", outside, callers)
+		t.Errorf("Pass and Post are used in %v, want %v", outside, callers)
 	}
 
 	for one := range found {
@@ -220,17 +226,71 @@ func isNew(value ast.Expr) bool {
 }
 
 // notePass notes every use of the name, also in an interface or as a value, because any
-// other package could be handed a client in that way.
-func notePass(declaration ast.Decl, folder string, found map[use]int) {
+// other package could be handed a client in that way. It does the same for marking.Post.
+func notePass(file *ast.File, declaration ast.Decl, folder string, found map[use]int) {
+	noteName("Pass", declaration, folder, found)
+
+	if folder == "internal/marking" || slices.ContainsFunc(file.Imports, func(one *ast.ImportSpec) bool {
+		return one.Path.Value == `"github.com/AdamAkhlaq/womm/internal/marking"`
+	}) {
+		noteName("Post", declaration, folder, found)
+	}
+}
+
+func noteName(wanted string, declaration ast.Decl, folder string, found map[use]int) {
 	where := folder + ": " + place(declaration)
 
 	ast.Inspect(declaration, func(node ast.Node) bool {
-		if name, ok := node.(*ast.Ident); ok && name.Name == "Pass" {
-			found[use{"Pass", where}]++
+		if name, ok := node.(*ast.Ident); ok && name.Name == wanted {
+			found[use{wanted, where}]++
 		}
 
 		return true
 	})
+}
+
+// Only a client can reach GitHub. In the tests of other packages one function makes it, with
+// a made-up token and the address of a stand-in. A womm that a test starts has both from
+// gittest.Environ, unless the test gives it others.
+func TestWhoMakesAClient(t *testing.T) {
+	t.Parallel()
+
+	root := filepath.Join("..", "..")
+	found := map[use]int{}
+
+	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		switch {
+		case err != nil:
+			return err
+		case entry.IsDir() && path != root && strings.HasPrefix(entry.Name(), "."):
+			return filepath.SkipDir
+		case entry.IsDir() || !strings.HasSuffix(path, ".go"):
+			return nil
+		}
+
+		folder, err := filepath.Rel(root, filepath.Dir(path))
+		if err != nil || filepath.ToSlash(folder) == "internal/github" {
+			return err
+		}
+
+		file, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+		if err != nil {
+			return err
+		}
+
+		for _, declaration := range file.Decls {
+			noteName("NewClient", declaration, filepath.ToSlash(folder), found)
+		}
+
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if want := map[use]int{{"NewClient", "internal/cli: newMarker"}: 1, {"NewClient", "internal/marking: standIn"}: 1}; !maps.Equal(found, want) {
+		t.Errorf("NewClient is used in %v, want %v", found, want)
+	}
 }
 
 // place returns the function that a declaration is, or its kind.
