@@ -92,6 +92,9 @@ const folderOnly = "/."
 
 const anID = `/(?P<id>([a-z0-9]+-)*[a-z2-7]{16})`
 
+// folderName matches an id after a slash.
+var folderName = at(anID)
+
 // between matches the folders that only hold places.
 var between = regexp.MustCompile(`^(copies|locks|runs|tmp|` + version + `(/(folders|projects)(` + anID + `)?)?)$`)
 
@@ -100,7 +103,7 @@ var between = regexp.MustCompile(`^(copies|locks|runs|tmp|` + version + `(/(fold
 var places = []place{
 	{at(`copies` + anID), Folder, CleanCopy},
 	{at(`(locks|runs)` + anID), Folder, Bookkeeping},
-	{at(`tmp` + anID + `\..+`), Folder, Unfinished},
+	{at(`tmp` + anID + `\.\d+`), Folder, Unfinished},
 	{at(`ports`), Shared, Bookkeeping},
 	{at(version + `/folders` + anID + `/setup`), Folder, SetupCaches},
 	{at(version + `/folders` + anID + `/logs`), Folder, Logs},
@@ -140,32 +143,16 @@ func list(ctx context.Context, cacheDir string, reached func(path string)) (*Lis
 
 	l := &lister{listing: &Listing{Root: path}, seen: map[syscall.Stat_t]bool{}, reached: reached}
 
-	info, err := os.Lstat(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return l.listing, nil
-	}
-
-	if err != nil {
-		return nil, cannotList(path, err)
-	}
-
-	err = inspectAt(path, info, os.Geteuid())
+	folder, info, err := openPrivate(path, reached)
 	if err != nil {
 		return nil, err
 	}
 
-	reached("")
-
-	folder, err := os.OpenRoot(path + folderOnly)
-	if err != nil {
-		return nil, cannotList(path, err)
+	if folder == nil {
+		return l.listing, nil
 	}
 
 	defer func() { _ = folder.Close() }()
-
-	if err = confirm(folder, info); err != nil {
-		return nil, cannotList(path, err)
-	}
 
 	l.top = system(info)
 	l.count(info, nil)
@@ -180,6 +167,39 @@ func list(ctx context.Context, cacheDir string, reached func(path string)) (*Lis
 	})
 
 	return l.listing, nil
+}
+
+// openPrivate opens womm's folder if it is one that womm may use. Without any there is no
+// error and nothing else.
+func openPrivate(path string, reached func(path string)) (*os.Root, fs.FileInfo, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil, nil
+	}
+
+	if err != nil {
+		return nil, nil, cannotList(path, err)
+	}
+
+	err = inspectAt(path, info, os.Geteuid())
+	if err != nil {
+		return nil, nil, err
+	}
+
+	reached("")
+
+	folder, err := os.OpenRoot(path + folderOnly)
+	if err != nil {
+		return nil, nil, cannotList(path, err)
+	}
+
+	if err = confirm(folder, info); err != nil {
+		_ = folder.Close()
+
+		return nil, nil, cannotList(path, err)
+	}
+
+	return folder, info, nil
 }
 
 type lister struct {

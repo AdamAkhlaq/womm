@@ -15,7 +15,7 @@ The second part removes what belongs to a working folder, and brings the command
 | A working folder | Clean copy | `copies/<folder id>` |
 | | Setup caches | `v1/folders/<folder id>/setup` |
 | | Logs | `v1/folders/<folder id>/logs` |
-| | Unfinished | `tmp/<folder id>.*` |
+| | Unfinished | `tmp/<folder id>.<digits>` |
 | | Bookkeeping | `locks/<folder id>`, `runs/<folder id>` |
 | A project | Snapshots | `v1/projects/<project id>/git` |
 | | Results | `passes`, `last-seen` and `last-seen-files` beside it |

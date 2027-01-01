@@ -37,6 +37,7 @@ func TestListNames(t *testing.T) {
 		"tmp/" + folder + ".123":                       {Folder, folder, Unfinished},
 		"tmp/" + folder + "x1":                         {Shared, "", Unknown},
 		"tmp/" + folder + ".":                          {Shared, "", Unknown},
+		"tmp/" + folder + ".txt":                       {Shared, "", Unknown},
 		"tmp/stray":                                    {Shared, "", Unknown},
 		"v1/projects/" + project + "/git.new-123":      {Project, project, Unfinished},
 		"v1/projects/" + project + "/gitxnew-1":        {Project, project, Unknown},
