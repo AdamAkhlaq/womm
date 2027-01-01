@@ -79,8 +79,9 @@ func (c *Client) Comment(ctx context.Context, repository KnownRepository, number
 	return fmt.Errorf("%s: %w", problem, err)
 }
 
-// errDeleted leaves nothing open: what womm wrote into the comment before is gone with it.
-var errDeleted = errors.New("the earlier comment of womm was deleted meanwhile, and no time was left to add another. Run womm again")
+// errNoLongerFound names what a 404 can mean, because GitHub does not say which it is. It
+// leaves nothing open: if womm wrote into the comment before, that is gone with it.
+var errNoLongerFound = errors.New("GitHub does not find the earlier comment of womm any more, and no time was left to look for another. Run womm again: if the comment was deleted, that adds a new one. If this comes back, check that the pull request is still there, and that the token may write to the pull requests of this repository")
 
 func (c *Client) comment(ctx context.Context, repository KnownRepository, number, own int64, body string) error {
 	found, err := c.findComment(ctx, repository, number, own, 0, c.now().Add(retryLimit))
@@ -99,7 +100,7 @@ func (c *Client) comment(ctx context.Context, repository KnownRepository, number
 			return err
 		}
 
-		// It was deleted meanwhile, and the list can still have it for a while, before
+		// Most likely it was deleted meanwhile, and the list can still have it for a while, before
 		// another one of womm.
 		gone = found.ID
 
@@ -107,8 +108,8 @@ func (c *Client) comment(ctx context.Context, repository KnownRepository, number
 
 		// Once the end is over, womm sends nothing, or the end broke the search off. Neither
 		// says anything about GitHub.
-		if failure, ok := errors.AsType[*APIError](err); ok && failure.Status == 0 && !c.now().Before(end) {
-			return errDeleted
+		if failure, ok := errors.AsType[*APIError](err); ok && failure.Status == 0 && ctx.Err() == nil && !c.now().Before(end) {
+			return errNoLongerFound
 		}
 
 		if err != nil {

@@ -17,6 +17,7 @@ import (
 	"github.com/AdamAkhlaq/womm/internal/cleancopy"
 	"github.com/AdamAkhlaq/womm/internal/config"
 	"github.com/AdamAkhlaq/womm/internal/git"
+	"github.com/AdamAkhlaq/womm/internal/github"
 	"github.com/AdamAkhlaq/womm/internal/storage"
 )
 
@@ -56,6 +57,9 @@ type Options struct {
 	Version string
 	// StopNow stops git at once when it is closed, as for a run. Nil means never.
 	StopNow <-chan struct{}
+
+	// limit takes the place of onlineLimit in a test.
+	limit func(ctx context.Context) (context.Context, context.CancelFunc)
 }
 
 // examination keeps what each step finds out for those that follow.
@@ -69,12 +73,19 @@ type examination struct {
 	config  *config.Config
 	// exact is set once it is known that a run tests the commit and no merge result.
 	exact bool
+
+	// repository is as the project names it, and known as GitHub does.
+	repository github.Repository
+	known      github.KnownRepository
+	login      *github.Login
+	client     *github.Client
+	account    string
 }
 
 type step struct {
 	name string
-	// needs is the step without which this one cannot look, if any.
-	needs string
+	// needs has the steps without which this one cannot look.
+	needs []string
 	// look returns what is fine, or a *noteError, a *problemError or another error, which
 	// means that it could not look.
 	look func(ctx context.Context) (string, error)
@@ -92,8 +103,8 @@ type noteError struct{ text string }
 func (e *noteError) Error() string { return e.text }
 
 // Look tells what it finds, one thing after the other. It changes nothing in the project
-// and uses no network. It can make folders and a lock file in womm's own storage, as every
-// command does.
+// and posts nothing: it asks GitHub about the account and the repository, and nobody else.
+// It can make folders and a lock file in womm's own storage, as every command does.
 //
 // It returns an error only if it was stopped.
 func Look(ctx context.Context, options *Options, tell func(Finding)) error {
@@ -102,25 +113,46 @@ func Look(ctx context.Context, options *Options, tell func(Finding)) error {
 	// Why something cannot be used, for the steps that need it.
 	because := map[string]string{}
 
-	for _, step := range []step{
-		{"git", "", e.findGit},
-		{"project", "git", e.findProject},
-		{"storage", "project", e.openStorage},
-		{"leftovers", "storage", e.lookForLeftovers},
-		{"commit", "project", e.readHead},
-		{"womm.yml", "commit", e.readConfig},
-		{"base", "womm.yml", e.findBase},
-		{"files", "commit", e.lookAtFiles},
-		{"repository", "womm.yml", e.findRepository},
-	} {
-		if cause, found := because[step.needs]; found {
+	err := take(ctx, ctx, because, tell, []step{
+		{"git", nil, e.findGit},
+		{"project", []string{"git"}, e.findProject},
+		{"storage", []string{"project"}, e.openStorage},
+		{"leftovers", []string{"storage"}, e.lookForLeftovers},
+		{"commit", []string{"project"}, e.readHead},
+		{"womm.yml", []string{"commit"}, e.readConfig},
+		{"base", []string{"womm.yml"}, e.findBase},
+		{"files", []string{"commit"}, e.lookAtFiles},
+		{"repository", []string{"womm.yml"}, e.findRepository},
+	})
+	if err != nil {
+		return err
+	}
+
+	online, cancel := options.limitOnline(ctx)
+	defer cancel()
+
+	return take(ctx, online, because, tell, []step{
+		{"login", nil, e.findLogin},
+		{"account", []string{"login"}, e.findAccount},
+		{"on GitHub", []string{"repository", "account"}, e.askForRepository},
+		{"permission", []string{"on GitHub"}, e.judgePermission},
+	})
+}
+
+// take goes through the steps. They end with limited, but only the end of ctx means that
+// womm was told to stop.
+func take(ctx, limited context.Context, because map[string]string, tell func(Finding), steps []step) error {
+	for _, step := range steps {
+		at := slices.IndexFunc(step.needs, func(need string) bool { return because[need] != "" })
+		if at >= 0 {
+			cause := because[step.needs[at]]
 			because[step.name] = cause
 			tell(Finding{Skipped, step.name, "not checked: see " + cause + " above"})
 
 			continue
 		}
 
-		text, err := step.look(ctx)
+		text, err := step.look(limited)
 		if stopped := stopped(ctx, err); stopped != nil {
 			return stopped
 		}
@@ -152,7 +184,8 @@ func judge(name, text string, err error) Finding {
 	return Finding{Fine, name, text}
 }
 
-// stopped returns why womm was told to stop, or nil if it was not.
+// stopped returns why womm was told to stop, or nil if it was not. The error can be about
+// something else, such as that the time for GitHub was over a moment before.
 func stopped(ctx context.Context, err error) error {
 	cause := context.Cause(ctx)
 

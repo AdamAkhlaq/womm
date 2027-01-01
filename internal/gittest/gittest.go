@@ -51,8 +51,10 @@ func (r *Repo) Environ() []string {
 // home folder with its configuration. Commits get a fixed identity and date, so
 // their hashes are the same everywhere.
 //
-// A womm with this environment has a made-up token, so it starts no gh, and an address
-// where nothing answers for GitHub. A release refuses that address.
+// A womm with this environment has a made-up token, so it starts no gh, and no address
+// for GitHub that it can read, so it stops before it asks anything. A test that needs
+// more appends WOMM_TEST_API_URL with the address of its stand-in. If it also empties
+// WOMM_GITHUB_TOKEN, it needs a PATH that has no gh but a stand-in.
 func Environ(tb testing.TB) []string {
 	tb.Helper()
 
@@ -93,7 +95,7 @@ func Environ(tb testing.TB) []string {
 		"WOMM_GITHUB_TOKEN=made-up-token",
 		"GH_TOKEN=",
 		"GITHUB_TOKEN=",
-		"WOMM_TEST_API_URL=http://127.0.0.1:1",
+		"WOMM_TEST_API_URL=no stand-in for GitHub",
 	)
 
 	// Without spare room, two callers that append to it cannot share memory.

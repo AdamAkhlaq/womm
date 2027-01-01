@@ -1,8 +1,8 @@
 # What .github/workflows/ci.yml has to hold. The tests in this folder compare the two, so
 # that no check is weakened without a reviewer seeing it. Whoever changes a job there, such
 # as the grouping of the test steps, makes the same change here. Left out is what may
-# change alone: names, time limits, versions of actions and new jobs. The reasons are in
-# docs/decisions/2026-12-24-merge-gate.md and 2026-12-30-womm-on-itself.md.
+# change alone: names of jobs and steps, time limits, versions of actions and new jobs. The
+# reasons are in docs/decisions/2026-12-24-merge-gate.md and 2026-12-30-womm-on-itself.md.
 on:
   pull_request:
     types: [opened, synchronize, reopened, edited]
@@ -64,7 +64,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-26.04, macos-26-intel]
+        include:
+          - name: ubuntu-26.04
+            os: ubuntu-26.04
+            part: all
+          - name: macos-26-intel, packages alone
+            os: macos-26-intel
+            part: alone
+          - name: macos-26-intel, every other package
+            os: macos-26-intel
+            part: others
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout
@@ -74,16 +83,17 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go build ./...
-      - run: go test -race -shuffle=on -timeout 7m ./internal/setupcache
-      - if: ${{ !cancelled() }}
+      - if: ${{ matrix.part != 'others' }}
+        run: go test -race -shuffle=on -timeout 7m ./internal/setupcache
+      - if: ${{ !cancelled() && matrix.part != 'alone' }}
         run: |
           set -euo pipefail
           all=$(go list ./...)
           others=$(grep -vxE 'github.com/AdamAkhlaq/womm/internal/(setupcache|snapshot|cleancopy)' <<< "$all" || true)
           go test -race -shuffle=on -timeout 7m ${others:?no package is left to test}
-      - if: ${{ !cancelled() }}
+      - if: ${{ !cancelled() && matrix.part != 'others' }}
         run: go test -race -shuffle=on -timeout 7m ./internal/cleancopy
-      - if: ${{ !cancelled() }}
+      - if: ${{ !cancelled() && matrix.part != 'others' }}
         run: go test -race -shuffle=on -timeout 7m ./internal/snapshot
 
   self:

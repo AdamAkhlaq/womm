@@ -101,6 +101,10 @@ var callers = map[use]int{
 	{"Comment", "internal/marking: type"}:            1,
 	{"Comment", "internal/marking: commenting.each"}: 1,
 
+	{"Comment", "internal/cli: marker.comment"}: 1,
+	// It is for what takes the token out of a text.
+	{"Reveal", "internal/cli: marker.prepare"}: 1,
+
 	{"wait", "internal/marking: Comment"}:            1,
 	{"wait", "internal/marking: commenting.wait"}:    1,
 	{"comment", "internal/marking: commenting.wait"}: 1,
@@ -338,7 +342,12 @@ func TestWhoMakesAClient(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if want := map[use]int{{"NewClient", "internal/cli: newMarker"}: 1, {"NewClient", "internal/marking: standIn"}: 1}; !maps.Equal(found, want) {
+	want := map[use]int{
+		{"NewClient", "internal/cli: newMarker"}:                  1,
+		{"NewClient", "internal/doctor: examination.findAccount"}: 1,
+		{"NewClient", "internal/marking: standIn"}:                1,
+	}
+	if !maps.Equal(found, want) {
 		t.Errorf("NewClient is used in %v, want %v", found, want)
 	}
 }

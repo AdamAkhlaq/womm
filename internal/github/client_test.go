@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/AdamAkhlaq/womm/internal/githubtest"
+	"github.com/AdamAkhlaq/womm/internal/gittest"
 )
 
 const (
@@ -528,7 +529,7 @@ func TestStopped(t *testing.T) {
 
 		client, fake := testClient(t, server.Address)
 		_, err := client.Account(ctx)
-		if !errors.Is(err, cause) || len(fake.waits) != 0 {
+		if !errors.Is(err, cause) || !strings.Contains(err.Error(), "womm was stopped while it asked GitHub") || len(fake.waits) != 0 {
 			t.Errorf("%v after waiting %v", err, fake.waits)
 		}
 
@@ -630,6 +631,18 @@ func TestOverride(t *testing.T) {
 		transport, _ := client.http.Transport.(*http.Transport)
 		if hasProxy := transport.Proxy != nil; hasProxy != (test.value == "") {
 			t.Errorf("%q: a proxy is looked for: %t", test.value, hasProxy)
+		}
+	}
+}
+
+// A test that forgets its stand-in ends at once, and does not wait for an answer.
+func TestNoClientWithoutAStandIn(t *testing.T) {
+	t.Parallel()
+
+	for _, version := range []string{development, "v1.2.3"} {
+		_, err := NewClient(NewLogin(nil), gittest.Environ(t), version)
+		if _, ok := errors.AsType[*OverrideError](err); !ok || !strings.Contains(err.Error(), "WOMM_TEST_API_URL") {
+			t.Errorf("%s: %v, want a refusal", version, err)
 		}
 	}
 }

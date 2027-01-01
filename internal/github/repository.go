@@ -82,6 +82,10 @@ func fromSetting(source Source, value string) (Repository, error) {
 		advice = fmt.Sprintf("%q", repository)
 	}
 
+	if source == FromConfig {
+		advice += ", and commit it"
+	}
+
 	return Repository{}, &RepositoryError{source, fmt.Sprintf("%s is not the owner and name of a GitHub repository: %s. Set it to %s", source, config.ShowAddress(value), advice)}
 }
 
@@ -129,7 +133,7 @@ func fromOrigin(ctx context.Context, project *git.Repository) (Repository, error
 }
 
 func refuseOrigin(format string, args ...any) error {
-	return &RepositoryError{FromOrigin, fmt.Sprintf(format, args...) + `. Set "repo" in womm.yml or ` + repositoryVariable + ` to the owner and name of the GitHub repository, such as "octo/app"`}
+	return &RepositoryError{FromOrigin, fmt.Sprintf(format, args...) + `. Set "repo" in womm.yml to the owner and name of the GitHub repository, such as "octo/app", and commit it, or set ` + repositoryVariable + ` to them`}
 }
 
 func split(source Source, repository string) Repository {
