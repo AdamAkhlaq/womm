@@ -58,7 +58,7 @@ func setupOf(t *testing.T, input *SetupInput) Setup {
 	return setup
 }
 
-// These values are those of formatVersion 2. If this test fails, the same input has
+// These values are those of formatVersion 3. If this test fails, the same input has
 // other bytes than before, and passes and setup caches are found by fingerprint. So
 // raise formatVersion together with these values, and never change them alone.
 func TestGoldenValues(t *testing.T) {
@@ -78,10 +78,10 @@ func TestGoldenValues(t *testing.T) {
 		input *SetupInput
 		want  string
 	}{
-		"smallest":       {smallest(), "553581a31e6875967c0195b0cfeb7625082e294b5de53c7dab4ed2a67a35c939"},
-		"example":        {example(), "1203183c211144527ff40d30df3a4ebb0dd21ae70363ad90e71e422391c78d92"},
-		"SHA-256 object": {long, "f54df5c97828c39ca7a86644c001d92cddc8e18d67d36a2e1e986f1003c0f9d8"},
-		"long and empty": {edges, "944f30e5628746506ccfa445fd4704f737f65b0f3701ee70a990ce84410249e8"},
+		"smallest":       {smallest(), "7ed83db7770f5f1f3710b85c94d1c5c4c8e1bf2b580722eef4afdbc50e45a892"},
+		"example":        {example(), "901d3a06fadcde1f4034004d0e50f5ad3c0e1fdd89966e60476b02d0a0848452"},
+		"SHA-256 object": {long, "8eada3d1c9b7e98afa83e563980b4ac58c1f5f6aec8c68567a08a50b20ea2d8e"},
+		"long and empty": {edges, "ba6aa01049bfc313299a97d815c7310fe9ce8536691eef22405d043cdeaaf845"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -209,7 +209,7 @@ func leaves(kind reflect.Type, path string) []string {
 		kind = kind.Elem()
 	}
 
-	whole := []reflect.Type{reflect.TypeFor[Value](), reflect.TypeFor[Content](), reflect.TypeFor[Fingerprint](), reflect.TypeFor[CheckSetup]()}
+	whole := []reflect.Type{reflect.TypeFor[Value](), reflect.TypeFor[Content](), reflect.TypeFor[Fingerprint](), reflect.TypeFor[CheckSetup](), reflect.TypeFor[History]()}
 	if kind.Kind() != reflect.Struct || slices.Contains(whole, kind) {
 		return []string{path}
 	}
@@ -361,7 +361,7 @@ func TestCacheKey(t *testing.T) {
 	}
 
 	// It changes with formatVersion, as those of TestGoldenValues do.
-	if got, _ := one.CacheKey("/copies/a"); got != "91c2d37e079325e628c53115d04f46864e54cafb9755364ce8fc086446d5226f" {
+	if got, _ := one.CacheKey("/copies/a"); got != "9fe7486b158759fc9768f1bc39f35fae06d1715078e75f677089f77fcba1c4b6" {
 		t.Errorf("got %s", got)
 	}
 }

@@ -235,6 +235,9 @@ func (s *Source) fill(ctx context.Context, commit string, entries []git.TreeEntr
 		return s.explain(ctx, commit, confirmErr)
 	}
 
+	// The copy's own file, and not the project's, which may be another one by now.
+	folder.shallow, folder.isShallow = before.files[shallowFile]
+
 	given, err := attributesOf(ctx, repository, entries)
 	if err != nil {
 		return s.explain(ctx, commit, err)
@@ -331,7 +334,7 @@ func (s *Source) initialise(ctx context.Context, commit string, repository *git.
 		return err
 	}
 
-	return writeNew(top.OpenFile, ".git/shallow", shallow)
+	return writeNew(top.OpenFile, shallowFile, shallow)
 }
 
 // alternatesLine writes an absolute path as git reads it from an alternates
@@ -345,11 +348,14 @@ func alternatesLine(path string) string {
 	return path + "\n"
 }
 
+// shallowFile is missing in the copy of a project that is not a shallow clone.
+const shallowFile = ".git/shallow"
+
 // ownFiles are in the copy before the checkout, or must not be there after it. A
 // filter that changed one could turn off a check below, or send what the next git
 // command writes to another place. Git reads config.worktree as soon as a command
 // such as `git sparse-checkout` turns it on.
-var ownFiles = []string{".git/HEAD", ".git/config", ".git/config.worktree", ".git/commondir", ".git/shallow", ".git/info/attributes", ".git/objects/info/alternates"}
+var ownFiles = []string{".git/HEAD", ".git/config", ".git/config.worktree", ".git/commondir", shallowFile, ".git/info/attributes", ".git/objects/info/alternates"}
 
 // observation is what womm knows of the copy before the checkout runs the
 // developer's filters.

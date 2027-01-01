@@ -12,6 +12,7 @@ import (
 	"github.com/AdamAkhlaq/womm/internal/cleancopy"
 	"github.com/AdamAkhlaq/womm/internal/copyfiles"
 	"github.com/AdamAkhlaq/womm/internal/engine"
+	"github.com/AdamAkhlaq/womm/internal/fingerprint"
 	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/passes"
 	"github.com/AdamAkhlaq/womm/internal/ports"
@@ -206,6 +207,8 @@ type prepared struct {
 	folder *cleancopy.Copy
 	// written is that of folder.
 	written func(path string) (kind, hash string, known bool)
+	// history is how much of it git shows in folder.
+	history fingerprint.History
 	copied  []copiedFile
 	secrets secretFiles
 }
@@ -222,7 +225,10 @@ func (s *Subject) prepare(ctx context.Context, outcome *Outcome) (*prepared, err
 
 	outcome.warnOfPrinted(folder.Warning())
 
-	made := &prepared{folder: folder, written: folder.Written}
+	made := &prepared{folder: folder, written: folder.Written, history: fingerprint.WholeHistory()}
+	if shallow, found := folder.Shallow(); found {
+		made.history = fingerprint.ShallowHistory(shallow)
+	}
 
 	files, err := copyfiles.Copy(ctx, s.Project, s.Config.Copy, folder.Path())
 	if err != nil {
