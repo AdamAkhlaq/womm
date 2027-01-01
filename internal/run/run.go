@@ -77,6 +77,8 @@ type Subject struct {
 	caching *caching
 	// passes is nil until Test needs it.
 	passes *passes.Store
+	// outcome is that of the last call of Test, or nil if there was none or it panicked.
+	outcome *Outcome
 	// entries are the files of the snapshot, once somebody has asked for them.
 	entries  []git.TreeEntry
 	lock     *lock.Lock

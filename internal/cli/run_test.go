@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,11 +10,13 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/AdamAkhlaq/womm/internal/base"
@@ -1020,4 +1023,246 @@ func TestWithoutPass(t *testing.T) {
 			t.Errorf("%+v, want nothing", found)
 		}
 	}
+}
+
+// table is only in the results. How a mark looks depends on the environment.
+const table = " unit   0s"
+
+// waitingProcess is a womm whose end of the signals the test sees and can hold up.
+func (p *project) waitingProcess(end func()) *Process {
+	p.repo.Write("womm.yml", "version: 1\nbase: main\nchecks: [{name: unit, run: 'true'}]\n")
+	p.repo.Commit("checks")
+
+	process := p.process(p.repo.Dir())
+	process.Stops = func(ctx context.Context) (context.Context, <-chan struct{}, func()) { return ctx, nil, end }
+
+	return process
+}
+
+// heldContext calls hold when womm asks it while it removes old passes, which is the last
+// thing that a run does before it gives up the lock.
+type heldContext struct {
+	context.Context //nolint:containedctx // It stands in for the context of the signals.
+
+	hold func()
+}
+
+func (c *heldContext) Err() error {
+	if bytes.Contains(debug.Stack(), []byte(").RemoveExpired(")) {
+		c.hold()
+	}
+
+	return c.Context.Err()
+}
+
+// The results are there while the lock is still held, and are one piece.
+func TestResultsComeBeforeTheEnd(t *testing.T) {
+	t.Parallel()
+
+	p := newProject(t)
+	printed, held := make(chan struct{}), false
+	process := p.waitingProcess(func() {})
+	process.Stops = func(ctx context.Context) (context.Context, <-chan struct{}, func()) {
+		return &heldContext{ctx, func() {
+			held = true
+
+			select {
+			case <-printed:
+			case <-time.After(time.Minute):
+				t.Error("no results are printed before womm gives up the lock")
+			}
+
+			if _, err := p.lock(t); err == nil {
+				t.Error("the lock is free")
+			}
+		}}, nil, func() {}
+	}
+	process.Stdout = callingWriter(func(text string) {
+		if strings.Contains(durations.ReplaceAllString(text, "0s"), table) {
+			if !strings.HasPrefix(text, "\n") || !strings.HasSuffix(text, "\n\n") {
+				t.Errorf("the results come in pieces, of which one is %q", text)
+			}
+
+			close(printed)
+		}
+	})
+
+	if code := Main(t.Context(), []string{"--no-mark"}, process); code != exitOK {
+		t.Errorf("exit code %d", code)
+	}
+
+	if !held {
+		t.Error("womm did not ask the context before it gave up the lock")
+	}
+}
+
+// If nobody takes the results, womm still gives up the lock and hears no signal any more.
+func TestResultsHoldNothingUp(t *testing.T) {
+	t.Parallel()
+
+	p := newProject(t)
+	ended, seen := make(chan struct{}), false
+	process := p.waitingProcess(func() {
+		held, err := p.lock(t)
+		if err != nil {
+			t.Errorf("the lock is not free: %v", err)
+		} else if err := held.Release(); err != nil {
+			t.Error(err)
+		}
+
+		close(ended)
+	})
+	process.Stdout = callingWriter(func(text string) {
+		if strings.Contains(durations.ReplaceAllString(text, "0s"), table) {
+			seen = true
+
+			select {
+			case <-ended:
+			case <-time.After(time.Minute):
+				t.Error("womm waits for whoever takes the results")
+			}
+		}
+	})
+
+	if code := Main(t.Context(), []string{"--no-mark"}, process); code != exitOK {
+		t.Errorf("exit code %d", code)
+	}
+
+	if !seen {
+		t.Error("womm printed no results")
+	}
+}
+
+// Whoever stops a run reads that womm is stopping before the results.
+func TestStoppingIsSaidBeforeTheResults(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		ctx, stop := context.WithCancel(t.Context())
+		stop()
+
+		var printed bytes.Buffer
+
+		said := make(chan struct{})
+		summary := &summary{out: &output{to: &printed}}
+
+		go summary.results(ctx, &run.Outcome{Record: &engine.Record{}}, said)
+		synctest.Wait()
+
+		if printed.Len() > 0 {
+			t.Errorf("womm printed %q before it said that it is stopping", &printed)
+		}
+
+		close(said)
+		synctest.Wait()
+
+		if printed.Len() == 0 {
+			t.Error("womm printed no results")
+		}
+	})
+}
+
+// The same in a whole run.
+func TestStoppingIsSaidBeforeTheResultsOfARun(t *testing.T) {
+	t.Parallel()
+
+	p := newProject(t)
+	ctx, stop := context.WithCancelCause(t.Context())
+	ended := make(chan struct{})
+	process := p.waitingProcess(nil)
+	process.Stops = func(context.Context) (context.Context, <-chan struct{}, func()) {
+		return ctx, nil, func() {
+			// This only gives results that do not wait the time to come too early.
+			p.repo.Git("status")
+			close(ended)
+		}
+	}
+
+	var (
+		mutex sync.Mutex
+		said  []string
+	)
+
+	say := func(what string) {
+		mutex.Lock()
+		defer mutex.Unlock()
+
+		said = append(said, what)
+	}
+
+	process.Stdout = callingWriter(func(text string) {
+		switch {
+		case strings.HasPrefix(text, "  unit started"):
+			stop(errors.New("test signal"))
+		case strings.HasPrefix(text, "\n  "):
+			say("results")
+		}
+	})
+	process.Stderr = callingWriter(func(text string) {
+		if strings.HasPrefix(text, "womm: stopping: ") {
+			<-ended
+			say("stopping")
+		}
+	})
+
+	if code := Main(t.Context(), []string{"--no-mark"}, process); code != exitInterrupted {
+		t.Errorf("exit code %d", code)
+	}
+
+	if got := strings.Join(said, ", "); got != "stopping, results" {
+		t.Errorf("womm printed %s", got)
+	}
+}
+
+// The results are known while no other run can begin.
+func TestTestedIsCalledUnderTheLock(t *testing.T) {
+	t.Parallel()
+
+	p := newProject(t)
+	p.repo.Write("womm.yml", "version: 1\nbase: none\nchecks: [{name: unit, run: 'true'}]\n")
+	p.repo.Commit("checks")
+
+	subject, err := run.Choose(t.Context(), &run.Options{Dir: p.repo.Dir(), Environ: p.repo.Environ(), CacheDir: p.cache})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	calls := 0
+
+	test(t.Context(), subject, &run.TestOptions{}, func(outcome *run.Outcome) {
+		calls++
+
+		if outcome.ExitCode() != exitOK {
+			t.Errorf("the outcome is %+v", outcome)
+		}
+
+		if _, err := p.lock(t); err == nil {
+			t.Error("the lock is free")
+		}
+	})
+
+	if calls != 1 {
+		t.Errorf("tested was called %d times", calls)
+	}
+}
+
+// lock takes the lock of the project.
+func (p *project) lock(t *testing.T) (*lock.Lock, error) {
+	t.Helper()
+
+	place, err := storage.Open(p.cache, &git.Repository{Root: p.repo.Dir(), CommonDir: filepath.Join(p.repo.Dir(), ".git")})
+	if err != nil {
+		t.Error(err)
+
+		return nil, err
+	}
+
+	path, err := place.LockPath()
+	if err != nil {
+		t.Error(err)
+
+		return nil, err
+	}
+
+	return lock.Acquire(path)
 }
