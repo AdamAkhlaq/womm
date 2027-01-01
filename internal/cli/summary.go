@@ -152,7 +152,7 @@ func (s *summary) verdict(record *engine.Record, code int) {
 			s.print("%s\n", each)
 		}
 
-		s.print("This build does not write a comment on the pull request yet\n")
+		s.print("%s", s.marker.commented(s.subject))
 
 		return
 	}

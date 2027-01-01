@@ -101,6 +101,10 @@ var callers = map[use]int{
 	{"Comment", "internal/marking: type"}:            1,
 	{"Comment", "internal/marking: commenting.each"}: 1,
 
+	{"Comment", "internal/cli: marker.comment"}: 1,
+	// It is for what takes the token out of a text.
+	{"Reveal", "internal/cli: marker.prepare"}: 1,
+
 	{"wait", "internal/marking: Comment"}:            1,
 	{"wait", "internal/marking: commenting.wait"}:    1,
 	{"comment", "internal/marking: commenting.wait"}: 1,
