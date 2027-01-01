@@ -2,7 +2,7 @@
 
 29 December 2026. Format version 2 was added on 30 December, before any womm stored a fingerprint.
 
-These choices add to section 8 of the [build plan](../plan.md). None of them changes a decision in it. They describe `internal/fingerprint`, which makes the hash by which a setup cache will be found. It takes values and returns hashes, and reads nothing by itself. The fingerprint of a check is made in the same way, and has [its own note](2026-12-30-check-fingerprint.md).
+These choices add to section 8 of the [build plan](../plan.md). None of them changes a decision in it. They describe `internal/fingerprint`, which makes the hash by which a setup cache is found. It takes values and returns hashes, and reads nothing by itself. The fingerprint of a check is made in the same way, and has [its own note](2026-12-30-check-fingerprint.md).
 
 Every doubt is settled by the first principle, never a false pass. Two setups that could leave different files must not share a fingerprint, because the second would get the dependencies of the first. A fingerprint that changes too often only costs one more setup.
 

@@ -2,7 +2,7 @@
 
 31 December 2026
 
-These choices add to section 9 of the [build plan](../plan.md), "Login and repository". None of them changes a decision in it. They describe `internal/github`, which finds the repository that a run belongs to and the token to post to it with. It makes no request to GitHub. Nothing calls it yet.
+These choices add to section 9 of the [build plan](../plan.md), "Login and repository". None of them changes a decision in it. They describe `internal/github`, which finds the repository that a run belongs to and the token to post to it with. Neither search makes a request to GitHub. Since 1 January 2027 `internal/run` and `womm doctor` find the repository in this way, and the [client](2026-12-31-github-client.md) its token.
 
 ## The repository
 

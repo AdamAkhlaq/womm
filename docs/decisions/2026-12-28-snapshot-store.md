@@ -2,7 +2,7 @@
 
 28 December 2026
 
-These choices add to section 7 of the [build plan](../plan.md). None of them changes a decision in it, and one is an exception to principle 3, which the maintainer has made: see "Writing can renew times in the project". They describe `internal/snapshot`, which keeps what a run tests as a commit in womm's own git storage. So far it holds the store and the snapshot of an exact commit. The merge result and work in progress follow.
+These choices add to section 7 of the [build plan](../plan.md). None of them changes a decision in it, and one is an exception to principle 3, which the maintainer has made: see "Writing can renew times in the project". They describe `internal/snapshot`, which keeps what a run tests as a commit in womm's own git storage. At first it held the store and the snapshot of an exact commit. The [merge result](2026-12-28-merge-result.md) and [work in progress](2026-12-29-wip-snapshot.md) followed and have notes of their own.
 
 ## The store
 
@@ -55,7 +55,7 @@ These settings go on every command in the store, with `-c`. The store's own conf
 - **What git prints is shown, not judged.** When an object is not there, the error says so and adds whatever git printed while it looked, which may be the reason, such as alternates that it does not follow, or an unrelated warning. Only an object that is there but cannot be read gives an error of its own.
 - **A partial clone** passes if it happens to hold every file of the commit, as it does for the commit that is checked out. Otherwise womm stops and suggests `git fetch --refetch --no-filter origin`, which was tested. A history with holes in it is not looked for.
 - **A shallow clone** is fine.
-- **What can mark a commit:** a snapshot whose `Kind` is `Exact`, and then only the commit in its `Commit`. Later kinds are new values of `Kind`, and none of them can mark anything. When a branch already contains its base, the merge result is the branch's own files, so the snapshot to take is the exact one. The zero value of `Kind` is no kind, so an empty `Snapshot` never passes for an exact one. The fields are exported for now. The milestone that marks commits will hide them, or accept only a value that `Exact` has just returned.
+- **What can mark a commit:** a snapshot whose `Kind` is `Exact`, and then only the commit in its `Commit`. Later kinds are new values of `Kind`, and none of them can mark anything. When a branch already contains its base, the merge result is the branch's own files, so the snapshot to take is the exact one. The zero value of `Kind` is no kind, so an empty `Snapshot` never passes for an exact one. The fields are exported, so whatever marks a commit must not rely on a value that it was given. `ConfirmPass` calls `Exact` again and [compares the trees](2026-12-31-marking-a-commit.md#the-conditions).
 
 ## Writing can renew times in the project
 
@@ -68,7 +68,7 @@ When git is asked to write an object that already exists in a repository it borr
 | `fetch` of a tip that brings back old content | The pack |
 | `add -A` and `write-tree` with a new, empty index | Every file and folder of the commit |
 
-Nothing in womm does such a write yet. The pull requests that follow will, and two things make it rare:
+When this was written, nothing in womm did such a write. The merge result and work in progress do now, and two things make it rare:
 
 - **Merging:** when the branch already contains its base, take the exact snapshot and do not merge.
 - **Work in progress:** start from a copy of the project's index, so that files which have not changed are not hashed again.
@@ -82,7 +82,7 @@ Nothing in womm does such a write yet. The pull requests that follow will, and t
 ## Refs, growth and pruning
 
 - **No refs:** nothing prunes the store, since womm runs no collection there, so a snapshot's commit needs no ref to survive.
-- **Growth:** an exact snapshot adds nothing. A merge result will add a commit and the folders and files that the merge changed, and a fetch the new objects of the base. Nothing limits this yet. `womm clean` owes the removal of the whole store when no run in any worktree of the project is using it, and of `git.new-` folders. The next run makes the store again.
+- **Growth:** an exact snapshot adds nothing. A merge result adds a commit and the folders and files that the merge changed, and a fetch the new objects of the base. Nothing limits this yet. `womm clean` owes the removal of the whole store when no run in any worktree of the project is using it, and of `git.new-` folders. The next run makes the store again.
 - **The project's own `git gc`** packs objects and does not disturb the store. By default it keeps what the reflog names, and unreachable objects for two weeks.
 - **Rewriting history and pruning at once during a run,** with `git reflog expire --expire=now` and `git gc --prune=now`, can remove the commit that is being tested. git names an object by its content, so an object can go missing but cannot turn into another. Files that are already in the clean copy stay as they are, and a git command that needs a missing object fails. womm must treat every such failure as a failed run. One case is out of its hands: a check that reads history and ignores git's own failure could pass when it should not. Taking the exact snapshot again before marking finds a commit that was pruned.
 

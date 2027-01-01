@@ -2,7 +2,7 @@
 
 31 December 2026
 
-These choices add to section 9 of the [build plan](../plan.md), "Login and repository", and follow the notes on [the repository and the token](2026-12-31-github-repository-and-token.md) and [the client](2026-12-31-github-client.md). None of them changes a decision in the plan. `Client.Repository` asks GitHub which repository a name stands for. Nothing calls it yet.
+These choices add to section 9 of the [build plan](../plan.md), "Login and repository", and follow the notes on [the repository and the token](2026-12-31-github-repository-and-token.md) and [the client](2026-12-31-github-client.md). None of them changes a decision in the plan. `Client.Repository` asks GitHub which repository a name stands for. Since 1 January 2027 `internal/marking` and `womm doctor` call it.
 
 ## Why womm asks
 
@@ -41,4 +41,4 @@ If someone makes a new repository under the old name, GitHub no longer redirects
 
 ## The stand-in
 
-`githubtest.Server.AddRepository` adds a repository with an id, a name and its old names. It answers a `GET` for the name in any letter case, and sends one for an old name on with 301 to `/repositories/{id}`, unless another repository has that name by now. That address is an assumption, taken from the examples in GitHub's page on pagination, and womm does not depend on its form. Answers that a test sets with `Handle` come first. Requests that write are not answered from this yet: what GitHub does with an old name there is not in the description.
+`githubtest.Server.AddRepository` adds a repository with an id, a name and its old names. It answers a `GET` for the name in any letter case, and sends one for an old name on with 301 to `/repositories/{id}`, unless another repository has that name by now. That address is an assumption, taken from the examples in GitHub's page on pagination, and womm does not depend on its form. Answers that a test sets with `Handle` come first. Requests that write were not answered from this at first. Now the stand-in takes [statuses](2026-12-31-posting-a-status.md) and [comments](2026-12-31-posting-the-comment.md) under the present name, and answers 404 for an old one. That is a guess, because what GitHub does with an old name there is not in the description.
