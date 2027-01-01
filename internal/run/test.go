@@ -179,6 +179,9 @@ func (s *Subject) runIn(ctx context.Context, options *TestOptions, outcome *Outc
 	}
 
 	s.hidden = s.hide(cache.made, input.Env)
+	s.output = s.keepOutputs(ctx, input.Logs)
+	// Nothing is saved after this, and a cleaner can be large.
+	defer func() { s.output = nil }()
 
 	maker := &fingerprinter{subject: s, made: cache.made, env: input.Env}
 	kept := s.newNotes()

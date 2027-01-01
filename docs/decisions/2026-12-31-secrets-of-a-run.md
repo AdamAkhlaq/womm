@@ -17,7 +17,7 @@ If womm has to begin again in a second clean copy, because a saved setup could n
 
 ## Who can get at it
 
-- **`(*Subject).Cleaner` is the only way out of the package.** It returns the cleaner, and the names of the `copy` files in which the cleaner cannot know every secret. It returns no value. Without a run whose commands could start it returns an error, so that nobody goes on with a cleaner that knows nothing.
+- **`(*Subject).Cleaner` is the only way out of the package,** but for the [output of advisory checks](2027-01-01-output-of-advisory-checks.md), which is cleaned before it is saved. It returns the cleaner, and the names of the `copy` files in which the cleaner cannot know every secret. It returns no value. Without a run whose commands could start it returns an error, so that nobody goes on with a cleaner that knows nothing.
 - **What is kept is behind a function,** as in the cleaner itself. Go prints a function as an address, with every verb, and refuses to turn one into JSON. So nothing that prints or encodes a struct with the secrets in it shows them, and nor does an error made from such a text. A type with its own `String` or `Format` would not be enough, because Go does not call those for a field that is not exported.
 - **The list of the shell's variables is as it was.** A `Subject` has always held it, because the commands need it, and to print a whole `Subject` with `%v` would show that list. Nothing does.
 

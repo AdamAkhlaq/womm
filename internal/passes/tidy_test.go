@@ -82,7 +82,7 @@ func TestRemoveExpired(t *testing.T) {
 		"empty":                  {change: overwrite(func([]byte) []byte { return nil }), folder: day, limit: day},
 		"too large":              {change: overwrite(func(text []byte) []byte { return append(text, make([]byte, maxRecord)...) }), folder: day, limit: day},
 		"another version": {change: overwrite(func(text []byte) []byte {
-			return seal([]byte(strings.Replace(string(text[65:]), `"Version":1`, `"Version":2`, 1)))
+			return seal([]byte(strings.Replace(string(text[65:]), `"Version":2`, `"Version":1`, 1)))
 		}), folder: day, limit: day},
 		// Another womm may use it.
 		"young of another version": {change: overwrite(func([]byte) []byte { return []byte("another") }), folder: day - 1, limit: day, stays: true},
