@@ -50,6 +50,9 @@ func (r *Repo) Environ() []string {
 // what git does: git's own variables, the ways to ask for a password, and the
 // home folder with its configuration. Commits get a fixed identity and date, so
 // their hashes are the same everywhere.
+//
+// A womm with this environment has a made-up token, so it starts no gh, and an address
+// where nothing answers for GitHub. A release refuses that address.
 func Environ(tb testing.TB) []string {
 	tb.Helper()
 
@@ -87,6 +90,10 @@ func Environ(tb testing.TB) []string {
 		"GIT_COMMITTER_NAME="+identityName,
 		"GIT_COMMITTER_EMAIL="+identityEmail,
 		"GIT_COMMITTER_DATE="+fixedDate,
+		"WOMM_GITHUB_TOKEN=made-up-token",
+		"GH_TOKEN=",
+		"GITHUB_TOKEN=",
+		"WOMM_TEST_API_URL=http://127.0.0.1:1",
 	)
 
 	// Without spare room, two callers that append to it cannot share memory.

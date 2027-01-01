@@ -39,38 +39,65 @@ func (s *summary) print(format string, args ...any) {
 	_, _ = io.WriteString(s.out, visible(fmt.Sprintf(format, args...)))
 }
 
-// verdict prints the last lines, which say what the exit code says.
-func (s *summary) verdict(record *engine.Record, code int) {
-	took := duration(record.Duration)
-	total, missing, advisory := 0, names{}, names{}
-	// The verdict counts blocking checks only, and so does the first of these.
-	reused, reusedAdvisory := 0, 0
-	selected, partial := record.Selected(), len(record.Only) > 0
+// counted is what a verdict is made of. The names are those that did not pass.
+type counted struct {
+	// These are about blocking checks only.
+	total, reused int
+	missing       names
+
+	reusedAdvisory int
+	advisory       names
+	// stopper is why no check was started, or nil.
+	stopper *engine.Result
+}
+
+func countResults(record *engine.Record) *counted {
+	found := &counted{}
+	selected := record.Selected()
 
 	for i := range selected {
 		result := &selected[i]
 		if !result.Advisory {
-			total++
+			found.total++
 		}
 
 		switch {
 		case result.State == engine.Passed:
 		case result.State == engine.Reused && result.Advisory:
-			reusedAdvisory++
+			found.reusedAdvisory++
 		case result.State == engine.Reused:
-			reused++
+			found.reused++
 		case result.Advisory:
-			advisory = append(advisory, label(result.Command))
+			found.advisory = append(found.advisory, label(result.Command))
 		default:
-			missing = append(missing, label(result.Command))
+			found.missing = append(found.missing, label(result.Command))
 		}
 	}
+
+	// These run in order, so the first that did not pass is why the rest did not run.
+	first := slices.Concat(record.Versions, record.Setup, record.Before)
+	for i := range first {
+		if first[i].State != engine.Passed && first[i].State != engine.SetupRestored {
+			found.stopper = &first[i]
+
+			break
+		}
+	}
+
+	return found
+}
+
+// verdict prints the last lines, which say what the exit code says.
+func (s *summary) verdict(record *engine.Record, code int) {
+	took := duration(record.Duration)
+	counted := countResults(record)
+	total, reused, partial := counted.total, counted.reused, len(record.Only) > 0
 
 	checks, left, praise := count(total, "check"), "", "LGTM  "
 	if partial {
 		// Nobody may take this for a pass of the project.
 		checks, praise = count(total, "selected check"), ""
-		left = fmt.Sprintf(", %d not selected", len(record.Checks)-len(selected))
+		left = fmt.Sprintf(", %d not selected", len(record.Checks)-len(record.Selected()))
 	}
 
 	passed := checks + " passed"
@@ -78,17 +105,11 @@ func (s *summary) verdict(record *engine.Record, code int) {
 		passed += fmt.Sprintf(" (%d reused)", reused)
 	}
 
-	// These run in order, so the first that did not pass is why the rest did not run.
-	first := slices.Concat(record.Versions, record.Setup, record.Before)
-	stopper := slices.IndexFunc(first, func(result engine.Result) bool {
-		return result.State != engine.Passed && result.State != engine.SetupRestored
-	})
-
 	switch {
 	case code == exitInterrupted:
 		s.print("Stopped after %s, so no result counts\n", took)
-	case code == run.ExitPassed && total == 0 && reusedAdvisory > 0:
-		s.print("Only advisory checks were selected (%d reused), in %s%s\n", reusedAdvisory, took, left)
+	case code == run.ExitPassed && total == 0 && counted.reusedAdvisory > 0:
+		s.print("Only advisory checks were selected (%d reused), in %s%s\n", counted.reusedAdvisory, took, left)
 	case code == run.ExitPassed && total == 0:
 		s.print("Only advisory checks ran, in %s%s\n", took, left)
 	case code == run.ExitPassed && isWIP(s.subject):
@@ -101,18 +122,18 @@ func (s *summary) verdict(record *engine.Record, code int) {
 		s.print("Nothing ran after the `versions` commands, because files changed or could not be compared\n")
 	case errors.Is(record.Err, engine.ErrNotBegun):
 		s.print("No check was started, because womm could not make sure that no old result is left\n")
-	case stopper >= 0:
-		s.print("%s did not pass, so no check was started, after %s\n", label(first[stopper].Command), took)
+	case counted.stopper != nil:
+		s.print("%s did not pass, so no check was started, after %s\n", label(counted.stopper.Command), took)
 	case code != run.ExitFailed:
 		s.print("womm could not find out whether the checks pass\n")
 	case total == 0:
 		s.print("Files changed in the clean copy, so the selected checks do not count, after %s%s\n", took, left)
 	default:
-		s.print("%d of %s did not pass, after %s: %s%s\n", len(missing), checks, took, missing, left)
+		s.print("%d of %s did not pass, after %s: %s%s\n", len(counted.missing), checks, took, counted.missing, left)
 	}
 
-	if len(advisory) > 0 && code != exitInterrupted {
-		s.print("Advisory only: %s did not pass\n", advisory)
+	if len(counted.advisory) > 0 && code != exitInterrupted {
+		s.print("Advisory only: %s did not pass\n", counted.advisory)
 	}
 
 	reason := "--no-mark"
