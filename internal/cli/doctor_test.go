@@ -20,6 +20,10 @@ func TestDoctorUsage(t *testing.T) {
 		t.Errorf("--help gives %+v", got)
 	}
 
+	if got := execute(t, p.process(p.repo.Dir()), "--help"); !strings.Contains(got.stdout, "\n  womm doctor ") {
+		t.Errorf("womm --help does not name womm doctor: %q", got.stdout)
+	}
+
 	execute(t, p.process(p.repo.Dir()), "doctor", "unit").assertCode(t, exitUsage, `unexpected argument "unit"`, "`womm doctor --help`")
 	execute(t, p.process(p.repo.Dir()), "doctor", "--json").assertCode(t, exitUsage, `there is no flag "--json"`)
 
@@ -40,9 +44,15 @@ func TestDoctorUsage(t *testing.T) {
 	process.Stops = func(ctx context.Context) (context.Context, <-chan struct{}, func()) { return ctx, stopNow, func() {} }
 	execute(t, process, "doctor").assertCode(t, exitInterrupted)
 
-	process.Stops = stops(true, false, false)
+	process.Stdout, process.Stops = nil, stops(true, false, false)
 	if got := execute(t, process, "doctor"); got != (result{code: exitInterrupted}) {
 		t.Errorf("after an interruption womm doctor gives %+v", got)
+	}
+
+	// The stop comes when all has been found, and still no verdict counts.
+	process.Stdout, process.Stops = nil, stops(false, true, false)
+	if got := execute(t, process, "doctor"); got.code != exitInterrupted || !strings.Contains(got.stdout, "  ok   base ") || strings.Contains(got.stdout, "problem") {
+		t.Errorf("after an interruption at the end womm doctor gives %+v", got)
 	}
 }
 

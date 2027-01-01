@@ -33,8 +33,11 @@ It exits with 0 if it finds no problem, and with 1 if there is one or if it
 could not look at something.
 
 It changes nothing in the project. Like every command it can make folders and a
-lock file in womm's own folder. The output names paths, branches and the
-repository, so look at it before you share it.
+lock file in womm's own folder.
+
+The output names paths, branches, the repository and programs that are still
+running. It can also quote a setting that is wrong, from womm.yml, WOMM_REPO or
+git's configuration. So look for anything secret before you share it.
 `
 )
 
