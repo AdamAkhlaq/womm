@@ -83,9 +83,12 @@ git can report success while a filter failed that is not required, and then a fi
 
 | Field | What it holds |
 |---|---|
-| `result` | `passed` (0), `failed` (1), `invalid` (2), `could_not_run` (4) or `interrupted` (130) |
-| `error` | Why the run came to no result. `null` if the commands say it, as when one of `versions` failed |
-| `marked`, `not_marked_reason` | `false` for now, and `no_mark`, `wip` or `only`. With several flags it is `wip` before `only`, and `only` before `no_mark` |
+| `result` | `passed` (0), `failed` (1), `invalid` (2), `not_marked` (3: the checks passed and the commit could not be marked), `could_not_run` (4) or `interrupted` (130) |
+| `error` | Why the run came to no result, or with `not_marked` why there is no mark. `null` if the commands say it, as when one of `versions` failed |
+| `marked`, `not_marked_reason` | `marked` is `true` only if GitHub has confirmed the tick, also if womm was stopped afterwards, and the reason is then `null`. Otherwise the reason is one of the words [below](#when-there-is-no-mark) |
+| `status` | `success` or `failure` if womm has posted that and GitHub has confirmed it, and otherwise `null` |
+| `account`, `repository` | Who posted or was to post, and where, as GitHub names them. `null` if womm did not come to ask, or got no answer |
+| `pull_requests` | `null` for now. It is for the numbers of those with a comment of this run |
 | `only` | The names that `--only` was given, each once. `null` for a full run. If it is not `null`, `result` and `exit_code` are about the selected checks alone and not about the project, also if every check was named |
 | `run_id`, `started`, `duration_ms` | `null` if no command was reached. Times are in UTC, and durations in whole milliseconds |
 | `womm_version` | What `womm --version` prints after the name |
@@ -130,7 +133,23 @@ An example, with line breaks added:
 
 **`kept_copy` says what was there when the commands had ended.** It is no promise for a moment later: something that a command left running can still move the folder. That the folder holds what the checks left there is not checked either.
 
+### When there is no mark
+
+`not_marked_reason` is one of these. Of several, the first in this list counts.
+
+| Word | Why |
+|---|---|
+| `wip`, `only`, `no_mark` | The flag was given |
+| `no_result` | Exit code 2 or 4 |
+| `behind_base` | The merge result was tested, and not the commit's own files |
+| `stopped` | womm was told to stop before it posted anything |
+| `failed` | A check did not pass. `status` says whether GitHub shows that |
+| `pass_gone` | A pass did not count any more when womm read it again |
+| `refused` | womm or GitHub does not mark this commit, or not with this token. A missing login is here too |
+| `unreachable` | GitHub did not answer, or takes no requests for now |
+| `unknown` | The answer was lost, so only GitHub knows |
+
 What comes later adds and renames nothing:
 
 - **Saved passes** add the state `reused` for a check, apart from `restored` for setup, and a field of the command for when it passed.
-- **Marking** makes `marked` true and `not_marked_reason` `null`, or adds reasons, such as that the files tested are not the commit's own. Exit code 3 keeps `result` as `passed`, since the checks did pass.
+- **Marking** came on 1 January 2027, with the fields and words above. This note had said that exit code 3 would keep `result` as `passed`. It is `not_marked` instead, so that a script which looks at `result` alone does not take a commit without a tick for done.

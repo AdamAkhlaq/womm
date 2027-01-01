@@ -29,7 +29,7 @@ func TestObject(t *testing.T) {
 	t.Parallel()
 
 	const (
-		noError  = `"error":null,"marked":false,"not_marked_reason":"no_mark","only":null,`
+		noError  = `"error":null,"marked":false,"not_marked_reason":"no_mark","status":null,"account":null,"repository":null,"pull_requests":null,"only":null,`
 		times    = `"started":"1970-01-01T00:00:01.500Z","duration_ms":61500,`
 		noRecord = `"run_id":null,"started":null,"duration_ms":null,"tested":null,"commands":[],"changes":[],"changes_omitted":0,"setup_cache":{"restored":null,"not_restored_reason":null,"saved":null,"not_saved_reason":null},`
 		nothing  = `"changes":[],"changes_omitted":0,"setup_cache":{"restored":null,"not_restored_reason":null,"saved":null,"not_saved_reason":null},"warnings":[],"kept_copy":null}`
@@ -140,14 +140,14 @@ func TestObject(t *testing.T) {
 			finished{subject: onBase, code: 4, outcome: &run.Outcome{RunID: "r1", Record: &engine.Record{
 				Checks: []engine.Result{{Command: runlog.Check("unit"), State: engine.NotStarted}}, Err: errors.New("disk full"), Started: at, Duration: 61500 * time.Millisecond,
 			}}},
-			`{"version":1,"womm_version":"` + currentVersion() + `","result":"could_not_run","exit_code":4,"error":"disk full.","marked":false,"not_marked_reason":"no_mark","only":null,"run_id":"r1",` + times + exact +
+			`{"version":1,"womm_version":"` + currentVersion() + `","result":"could_not_run","exit_code":4,"error":"disk full.","marked":false,"not_marked_reason":"no_mark","status":null,"account":null,"repository":null,"pull_requests":null,"only":null,"run_id":"r1",` + times + exact +
 				`"commands":[{"name":"unit","kind":"check","advisory":false,"state":"not_started","exit_code":null,"signal":null,"signal_name":null,"blocked_by":null,"error":null,"started":null,"duration_ms":null,"has_log":false,"reused":null}],` + nothing,
 		},
 		"partial": {
 			finished{subject: onBase, only: []string{"unit"}, outcome: &run.Outcome{RunID: "r1", Record: &engine.Record{
 				Only: []string{"unit"}, Checks: []engine.Result{result(runlog.Check("unit"), engine.Passed, 0), {Command: runlog.Check("e2e"), State: engine.NotSelected}}, Started: at, Duration: 61500 * time.Millisecond,
 			}}},
-			`{"version":1,"womm_version":"` + currentVersion() + `","result":"passed","exit_code":0,"error":null,"marked":false,"not_marked_reason":"only","only":["unit"],"run_id":"r1",` + times + exact +
+			`{"version":1,"womm_version":"` + currentVersion() + `","result":"passed","exit_code":0,"error":null,"marked":false,"not_marked_reason":"only","status":null,"account":null,"repository":null,"pull_requests":null,"only":["unit"],"run_id":"r1",` + times + exact +
 				`"commands":[{"name":"unit","kind":"check","advisory":false,"state":"passed","exit_code":0,"signal":null,"signal_name":null,"blocked_by":null,"error":null,` + ran + `,` +
 				`{"name":"e2e","kind":"check","advisory":false,"state":"not_selected","exit_code":null,"signal":null,"signal_name":null,"blocked_by":null,"error":null,"started":null,"duration_ms":null,"has_log":false,"reused":null}],` + nothing,
 		},
@@ -160,16 +160,16 @@ func TestObject(t *testing.T) {
 		},
 		"working files": {
 			finished{subject: inProgress, wip: true, outcome: &run.Outcome{}},
-			`"marked":false,"not_marked_reason":"wip","only":null,"run_id":null,"started":null,"duration_ms":null,"tested":{"commit":"` + headHash +
+			`"marked":false,"not_marked_reason":"wip","status":null,"account":null,"repository":null,"pull_requests":null,"only":null,"run_id":null,"started":null,"duration_ms":null,"tested":{"commit":"` + headHash +
 				`","branch":"main","tree":"t","own_files":false,"base":null,"base_commit":null,"base_stale":false,"base_unused_reason":"wip"},`,
 		},
 		"some checks of the working files": {
 			finished{subject: inProgress, wip: true, only: []string{"unit"}, outcome: &run.Outcome{}},
-			`"not_marked_reason":"wip","only":["unit"],`,
+			`"not_marked_reason":"wip","status":null,"account":null,"repository":null,"pull_requests":null,"only":["unit"],`,
 		},
 		"working files not taken in": {
 			finished{code: 4, wip: true, outcome: &run.Outcome{Err: snapshot.ErrFilesChanged}},
-			`"not_marked_reason":"wip","only":null,` + noRecord,
+			`"not_marked_reason":"wip","status":null,"account":null,"repository":null,"pull_requests":null,"only":null,` + noRecord,
 		},
 		"invalid working files": {
 			finished{code: 2, wip: true, outcome: &run.Outcome{Err: &run.ConfigError{Head: headHash, Snapshot: inProgress.Snapshot, Err: errors.New("odd")}}},
@@ -177,19 +177,19 @@ func TestObject(t *testing.T) {
 		},
 		"unknown check": {
 			finished{code: 2, only: []string{"a", "b"}, outcome: &run.Outcome{Err: errors.New("no a")}},
-			`{"version":1,"womm_version":"` + currentVersion() + `","result":"invalid","exit_code":2,"error":"no a.","marked":false,"not_marked_reason":"only","only":["a","b"],` + noRecord + `"warnings":[],"kept_copy":null}`,
+			`{"version":1,"womm_version":"` + currentVersion() + `","result":"invalid","exit_code":2,"error":"no a.","marked":false,"not_marked_reason":"only","status":null,"account":null,"repository":null,"pull_requests":null,"only":["a","b"],` + noRecord + `"warnings":[],"kept_copy":null}`,
 		},
 		"stopped at the end": {
 			finished{code: 130, cause: errors.New("test signal"), outcome: &run.Outcome{}},
-			`{"version":1,"womm_version":"` + currentVersion() + `","result":"interrupted","exit_code":130,"error":"womm was stopped (test signal).","marked":false,"not_marked_reason":"no_mark","only":null,` + noRecord + `"warnings":[],"kept_copy":null}`,
+			`{"version":1,"womm_version":"` + currentVersion() + `","result":"interrupted","exit_code":130,"error":"womm was stopped (test signal).","marked":false,"not_marked_reason":"no_mark","status":null,"account":null,"repository":null,"pull_requests":null,"only":null,` + noRecord + `"warnings":[],"kept_copy":null}`,
 		},
 		"stopped after an error": {
 			finished{code: 130, cause: errors.New("test signal"), outcome: &run.Outcome{Err: errors.New("disk full")}},
-			`{"version":1,"womm_version":"` + currentVersion() + `","result":"interrupted","exit_code":130,"error":"disk full.","marked":false,"not_marked_reason":"no_mark","only":null,` + noRecord + `"warnings":[],"kept_copy":null}`,
+			`{"version":1,"womm_version":"` + currentVersion() + `","result":"interrupted","exit_code":130,"error":"disk full.","marked":false,"not_marked_reason":"no_mark","status":null,"account":null,"repository":null,"pull_requests":null,"only":null,` + noRecord + `"warnings":[],"kept_copy":null}`,
 		},
 		"stopped while git ran": {
 			finished{code: 130, cause: errors.New("test signal"), outcome: &run.Outcome{Err: git.ErrStopped}},
-			`{"version":1,"womm_version":"` + currentVersion() + `","result":"interrupted","exit_code":130,"error":"womm was stopped (test signal).","marked":false,"not_marked_reason":"no_mark","only":null,` + noRecord + `"warnings":[],"kept_copy":null}`,
+			`{"version":1,"womm_version":"` + currentVersion() + `","result":"interrupted","exit_code":130,"error":"womm was stopped (test signal).","marked":false,"not_marked_reason":"no_mark","status":null,"account":null,"repository":null,"pull_requests":null,"only":null,` + noRecord + `"warnings":[],"kept_copy":null}`,
 		},
 		"stopped after an error of the record": {
 			finished{code: 130, cause: errors.New("test signal"), outcome: &run.Outcome{Err: git.ErrStopped, Record: &engine.Record{Err: errors.New("no files left")}}},
@@ -241,7 +241,7 @@ func TestObject(t *testing.T) {
 		},
 		"invalid": {
 			finished{code: 2, outcome: &run.Outcome{Err: errors.New("no womm.yml"), Warnings: []error{errors.New("odd \x1b\u009b\u202e\U000e0001<é\xff")}}},
-			`{"version":1,"womm_version":"` + currentVersion() + `","result":"invalid","exit_code":2,"error":"no womm.yml.","marked":false,"not_marked_reason":"no_mark","only":null,` + noRecord + `"warnings":["odd \u001b\u009b\u202e\udb40\udc01<é�."],"kept_copy":null}`,
+			`{"version":1,"womm_version":"` + currentVersion() + `","result":"invalid","exit_code":2,"error":"no womm.yml.","marked":false,"not_marked_reason":"no_mark","status":null,"account":null,"repository":null,"pull_requests":null,"only":null,` + noRecord + `"warnings":["odd \u001b\u009b\u202e\udb40\udc01<é�."],"kept_copy":null}`,
 		},
 	} {
 		if tt.finished.left == nil {

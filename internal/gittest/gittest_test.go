@@ -151,3 +151,24 @@ func TestChangesShowsWhatDiffers(t *testing.T) {
 		})
 	}
 }
+
+// A test that forgets to say who stands in for GitHub must not reach the real one.
+func TestEnvironLeadsToNoGitHub(t *testing.T) {
+	t.Parallel()
+
+	last := map[string]string{}
+
+	for _, variable := range Environ(t) {
+		name, value, _ := strings.Cut(variable, "=")
+		last[name] = value
+	}
+
+	for name, want := range map[string]string{
+		"WOMM_GITHUB_TOKEN": "made-up-token", "GH_TOKEN": "", "GITHUB_TOKEN": "", "WOMM_TEST_API_URL": "http://127.0.0.1:1",
+	} {
+		// The value itself could be a real token.
+		if last[name] != want {
+			t.Errorf("%s is not %q", name, want)
+		}
+	}
+}

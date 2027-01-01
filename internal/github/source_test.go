@@ -222,15 +222,63 @@ func isNew(value ast.Expr) bool {
 // notePass notes every use of the name, also in an interface or as a value, because any
 // other package could be handed a client in that way.
 func notePass(declaration ast.Decl, folder string, found map[use]int) {
+	noteName("Pass", declaration, folder, found)
+}
+
+func noteName(wanted string, declaration ast.Decl, folder string, found map[use]int) {
 	where := folder + ": " + place(declaration)
 
 	ast.Inspect(declaration, func(node ast.Node) bool {
-		if name, ok := node.(*ast.Ident); ok && name.Name == "Pass" {
-			found[use{"Pass", where}]++
+		if name, ok := node.(*ast.Ident); ok && name.Name == wanted {
+			found[use{wanted, where}]++
 		}
 
 		return true
 	})
+}
+
+// Only a client can reach GitHub. In the tests of other packages one function makes it, with
+// a made-up token and the address of a stand-in. A womm that a test starts has both from
+// gittest.Environ, unless the test gives it others.
+func TestWhoMakesAClient(t *testing.T) {
+	t.Parallel()
+
+	root := filepath.Join("..", "..")
+	found := map[use]int{}
+
+	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		switch {
+		case err != nil:
+			return err
+		case entry.IsDir() && path != root && strings.HasPrefix(entry.Name(), "."):
+			return filepath.SkipDir
+		case entry.IsDir() || !strings.HasSuffix(path, ".go"):
+			return nil
+		}
+
+		folder, err := filepath.Rel(root, filepath.Dir(path))
+		if err != nil || filepath.ToSlash(folder) == "internal/github" {
+			return err
+		}
+
+		file, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+		if err != nil {
+			return err
+		}
+
+		for _, declaration := range file.Decls {
+			noteName("NewClient", declaration, filepath.ToSlash(folder), found)
+		}
+
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if want := map[use]int{{"NewClient", "internal/cli: newMarker"}: 1, {"NewClient", "internal/marking: standIn"}: 1}; !maps.Equal(found, want) {
+		t.Errorf("NewClient is used in %v, want %v", found, want)
+	}
 }
 
 // place returns the function that a declaration is, or its kind.
