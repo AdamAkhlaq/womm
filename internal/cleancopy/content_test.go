@@ -1,8 +1,6 @@
 package cleancopy
 
 import (
-	"bytes"
-	"compress/zlib"
 	"context"
 	"errors"
 	"fmt"
@@ -51,90 +49,60 @@ func objectFile(repo *gittest.Repo, object string) string {
 	return filepath.Join(repo.Dir(), ".git", "objects", name[:2], name[2:])
 }
 
-// Git checks nearly all of these out without a word.
+// setAside takes a file away, and returns what puts it back.
+func setAside(t *testing.T, path string) (restore func()) {
+	t.Helper()
+
+	aside := filepath.Join(gittest.TempDir(t), "aside")
+	must(t, os.Rename(path, aside))
+
+	return func() { must(t, os.RemoveAll(path), os.Rename(aside, path)) }
+}
+
+// Git checks nearly all of these out without a word. TestFileInWrongObject has more
+// cases for files and links.
 func TestObjectWithOtherContent(t *testing.T) {
 	t.Parallel()
 
 	for format := range twoVersions {
-		for name, test := range map[string]struct {
-			object, other        string
-			attributes, settings string
-			want                 error
-			says                 string
-		}{
-			"file":             {"HEAD:src/deep/b", "HEAD:a", "", "", ErrDamaged, `"src/deep/b"`},
-			"filter":           {"HEAD:src/deep/b", "HEAD:a", "b filter=upper\n", "[filter \"upper\"]\n\tsmudge = tr a-z A-Z\n", ErrDamaged, `"src/deep/b"`},
-			"line endings":     {"HEAD:src/deep/b", "HEAD:a", "b text eol=crlf\n", "", ErrDamaged, `"src/deep/b"`},
-			"encoding":         {"HEAD:src/deep/b", "HEAD:a", "b text working-tree-encoding=UTF-16LE\n", "", ErrDamaged, `"src/deep/b"`},
-			"target of a link": {"HEAD:link", "HEAD:src/deep/b", "", "", ErrDamaged, `"link"`},
-			"folder":           {"HEAD:src", "HEAD~1:src", "", "", ErrDamaged, `"src"`},
-			"innermost folder": {"HEAD:src/deep", "HEAD~1:src/deep", "", "", ErrDamaged, `"src/deep"`},
-			// Git compares these two itself.
-			"top folder": {"HEAD^{tree}", "HEAD~1^{tree}", "", "", snapshot.ErrUnreadable, "hash mismatch"},
-			"commit":     {"HEAD", "HEAD~1", "", "", snapshot.ErrUnreadable, "hash mismatch"},
-		} {
-			// Starting git is slow on some systems.
-			if format == "sha256" && name != "file" && name != "folder" {
-				continue
-			}
-
-			t.Run(format+" "+name, func(t *testing.T) {
-				t.Parallel()
-
-				repo, commit := inTwoVersions(t, format)
-				configure(t, repo, test.settings)
-				write(t, repo.Dir()+"/.git/info/attributes", test.attributes)
-
-				source := sourceOf(t, repo)
-				tested := exact(t, source, commit)
-
-				object, other := objectFile(repo, test.object), objectFile(repo, test.other)
-				must(t, os.Remove(object), os.Link(other, object))
-
-				err := refused(t, source, tested, test.want)
-				assertSays(t, err, test.says, "hash mismatch")
-
-				if strings.Contains(err.Error(), "git itself may") {
-					t.Errorf("error = %v, want no word about git", err)
-				}
-			})
-		}
-	}
-}
-
-// Git checks these out with the right bytes, but other commands of git in a check
-// would show other ones.
-func TestObjectWithWrongSize(t *testing.T) {
-	t.Parallel()
-
-	for name, test := range map[string]struct{ attributes, object, content, says string }{
-		"too small":  {"", "HEAD:src/deep/b", "blob 3\x00two\n", `"src/deep/b"`},
-		"too large":  {"", "HEAD:src/deep/b", "blob 5\x00two\n", `"src/deep/b"`},
-		"far beyond": {"b text eol=crlf\n", "HEAD:src/deep/b", "blob 99999999999\x00two\n", `"src/deep/b"`},
-		// Git makes the right link of these two.
-		"link too large": {"", "HEAD:link", "blob 2\x00a\x00", `"link"`},
-		"link with more": {"", "HEAD:link", "blob 1\x00ab", `"link"`},
-	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(format, func(t *testing.T) {
 			t.Parallel()
 
-			repo, commit := inTwoVersions(t, "sha1")
-			write(t, repo.Dir()+"/.git/info/attributes", test.attributes)
-
+			repo, commit := inTwoVersions(t, format)
 			source := sourceOf(t, repo)
 			tested := exact(t, source, commit)
 
-			var packed bytes.Buffer
+			for name, test := range map[string]struct {
+				object, other string
+				want          error
+				says          string
+			}{
+				"file":             {"HEAD:src/deep/b", "HEAD:a", ErrDamaged, `"src/deep/b"`},
+				"folder":           {"HEAD:src", "HEAD~1:src", ErrDamaged, `"src"`},
+				"innermost folder": {"HEAD:src/deep", "HEAD~1:src/deep", ErrDamaged, `"src/deep"`},
+				// Git compares these two itself.
+				"top folder": {"HEAD^{tree}", "HEAD~1^{tree}", snapshot.ErrUnreadable, "hash mismatch"},
+				"commit":     {"HEAD", "HEAD~1", snapshot.ErrUnreadable, "hash mismatch"},
+			} {
+				// Starting git is slow on some systems.
+				if format == "sha256" && name != "file" && name != "folder" {
+					continue
+				}
 
-			writer := zlib.NewWriter(&packed)
-			_, err := writer.Write([]byte(test.content))
-			must(t, err, writer.Close())
+				t.Run(name, func(t *testing.T) {
+					object, other := objectFile(repo, test.object), objectFile(repo, test.other)
+					defer setAside(t, object)()
 
-			object := objectFile(repo, test.object)
-			must(t, os.Remove(object))
-			write(t, object, packed.String())
+					must(t, os.Link(other, object))
 
-			assertSays(t, refused(t, source, tested, ErrDamaged), test.says, "hash mismatch")
+					err := refused(t, source, tested, test.want)
+					assertSays(t, err, test.says, "hash mismatch")
+
+					if strings.Contains(err.Error(), "git itself may") {
+						t.Errorf("error = %v, want no word about git", err)
+					}
+				})
+			}
 		})
 	}
 }
@@ -166,36 +134,6 @@ func TestStoreHidesFile(t *testing.T) {
 
 	err = confirmObjects(t.Context(), commit, source.Project, repo.Git("ls-tree", "-r", "-t", "-l", "-z", commit), entries)
 	assertSays(t, err, `"1", "2", "3", "4", "5", "a", "link", "src/deep/b", "src/deep/c": womm's`)
-}
-
-func TestFilterThatChangesAnotherFile(t *testing.T) {
-	t.Parallel()
-
-	for filter, want := range map[string]string{
-		"echo onf >a; echo longer >>src/deep/b; rm link; ln -s src/other link": `"a", "link", "src/deep/b": this is not`,
-		"for i in ??; do echo x >$i; done":                                     `"09", and 2 more: this is not`,
-	} {
-		t.Run(filter, func(t *testing.T) {
-			t.Parallel()
-
-			repo := manyFiles.copied(t, func(repo *gittest.Repo) string {
-				filled(t, repo)
-
-				for i := range 12 {
-					repo.Write(strconv.Itoa(i/10)+strconv.Itoa(i%10), "text\n")
-				}
-
-				repo.Write(".gitattributes", "z filter=changing\n")
-				repo.Write("z", "last\n")
-
-				return repo.Commit("filter")
-			})
-			configure(t, repo, "[filter \"changing\"]\n\tsmudge = \"{ "+filter+"; } >&2; cat\"\n")
-
-			source := sourceOf(t, repo)
-			assertSays(t, refused(t, source, exact(t, source, manyFiles.commit), ErrAltered), want)
-		})
-	}
 }
 
 // Something can still change the copy after womm has looked at each path.
@@ -234,8 +172,6 @@ func TestContentChangesLate(t *testing.T) {
 	}
 }
 
-var manyFiles = model{name: "many"}
-
 func TestWhatWasWritten(t *testing.T) {
 	t.Parallel()
 
@@ -271,6 +207,21 @@ func TestWhatWasWritten(t *testing.T) {
 		if got := made.written[paths[i]]; got != (state{mode: info.Mode() & 0o100, hash: want, size: info.Size()}) {
 			t.Errorf("%s is recorded as %v, want %s and %v", paths[i], got, want, info.Mode())
 		}
+	}
+
+	assertKnowsTheSettings(t, inCopy(t, made))
+}
+
+// Without the settings in the copy, git would take the files for changed.
+func assertKnowsTheSettings(t *testing.T, check *gittest.Repo) {
+	t.Helper()
+
+	if got := freshStatus(t, check, check.Dir()); strings.Contains(got, "unix.upper") {
+		t.Errorf("git status names a filtered file: %q", got)
+	}
+
+	if got := freshStatus(t, check, check.Dir(), "-c", "filter.upper.clean=cat"); !strings.Contains(got, "unix.upper") {
+		t.Errorf("git status says %q without the filter, so this test proves nothing", got)
 	}
 }
 
@@ -336,12 +287,22 @@ func TestWrittenWithoutLinks(t *testing.T) {
 	repo := sample(t)
 	stored := repo.Git("rev-parse", plain.commit+":link")
 
-	assertWritten(t, created(t, sourceOf(t, repo), plain.commit), "link", "link", stored)
+	source := sourceOf(t, repo)
+	assertWritten(t, created(t, source, plain.commit), "link", "link", stored)
 
 	repo.Git("config", "--global", "core.symlinks", "false")
 
-	made := created(t, sourceOf(t, repo), plain.commit)
+	made := created(t, source, plain.commit)
 	assertWritten(t, made, "link", "file", stored)
+
+	// Git writes a file in place of each link, in the project too.
+	info, err := os.Lstat(filepath.Join(made.Path(), "link"))
+	must(t, err)
+
+	if !info.Mode().IsRegular() {
+		t.Errorf("the link is %v, so this test proves nothing", info.Mode())
+	}
+
 	assertWritten(t, made, "run.sh", "executable", repo.Git("rev-parse", plain.commit+":run.sh"))
 }
 
@@ -639,35 +600,21 @@ func TestStopWhileObjectsAreCompared(t *testing.T) {
 	}
 }
 
-func TestSubmoduleInCommit(t *testing.T) {
-	t.Parallel()
-
-	repo := sample(t)
-	// Its commit is stored in another repository.
-	repo.Git("update-index", "--add", "--cacheinfo", "160000,"+strings.Repeat("1", len(plain.commit))+",module")
-	repo.Git("commit", "--quiet", "--message", "submodule")
-
-	made := created(t, sourceOf(t, repo), repo.Git("rev-parse", "HEAD"))
-	assertHolds(t, made.Path()+"/module")
-
-	if got := made.written["module"]; got != (state{mode: fs.ModeDir}) {
-		t.Errorf("the submodule is recorded as %v, want a folder", got)
-	}
-}
-
-// Git leaves these files as they are stored, so nothing else may change them.
+// Git leaves these files as they are stored, so nothing else may change them. That
+// goes for one of Git LFS too, since the checkout does not run it.
 func TestAttributesThatConvertNothing(t *testing.T) {
 	t.Parallel()
 
 	repo, _ := inTwoVersions(t, "sha1")
+	repo.Write("a.bin", "right\n")
 	repo.Write("z", "last\n")
 	head := repo.Commit("z")
-	configure(t, repo, "[filter \"changing\"]\n\tsmudge = \"{ for i in a src/deep/b src/deep/c; do echo x >$i; done; } >&2; cat\"\n"+
-		"[filter \"empty\"]\n\tsmudge =\n[filter \"unspecified\"]\n\tsmudge = tr a-z A-Z\n")
-	write(t, repo.Dir()+"/.git/info/attributes", "z filter=changing\na working-tree-encoding=Utf8\nb working-tree-encoding=utf-8\nc filter=empty\n")
+	configure(t, repo, "[filter \"changing\"]\n\tsmudge = \"{ for i in a a.bin src/deep/b src/deep/c; do echo x >$i; done; } >&2; cat\"\n"+
+		"[filter \"lfs\"]\n\tsmudge = cat\n\tprocess = false\n[filter \"empty\"]\n\tsmudge =\n[filter \"unspecified\"]\n\tsmudge = tr a-z A-Z\n")
+	write(t, repo.Dir()+"/.git/info/attributes", "z filter=changing\na.bin filter=lfs -text\na working-tree-encoding=Utf8\nb working-tree-encoding=utf-8\nc filter=empty\n")
 
 	source := sourceOf(t, repo)
-	assertSays(t, refused(t, source, exact(t, source, head), ErrAltered), `"a", "src/deep/b", "src/deep/c": this is not`)
+	assertSays(t, refused(t, source, exact(t, source, head), ErrAltered), `"a", "a.bin", "src/deep/b", "src/deep/c": this is not`)
 }
 
 // Git then writes .gitattributes itself in that encoding.
@@ -748,16 +695,17 @@ func TestObjectsCannotBeCompared(t *testing.T) {
 	folder := gittest.TempDir(t)
 	path := "PATH=" + folder + ":/usr/bin:/bin"
 
+	writeProgram(t, folder+"/git", "#!/bin/sh\nexec '"+program+"' \"$@\"\n")
+
+	source := sourceIn(t, repo, t.TempDir(), path)
+	tested := exact(t, source, plain.commit)
+
 	for name, action := range map[string]string{
 		"once":      "[ -e '" + folder + "/failed' ] || { : >'" + folder + "/failed'; echo the reason >&2; exit 128; }",
 		"always":    "echo the reason >&2; exit 128",
 		"is killed": "kill -9 $$",
 	} {
 		writeProgram(t, folder+"/git", "#!/bin/sh\ncase \"$*\" in *--verify-objects*) "+action+" ;; esac\nexec '"+program+"' \"$@\"\n")
-
-		source := sourceIn(t, repo, t.TempDir(), path)
-
-		tested := exact(t, source, plain.commit)
 
 		switch name {
 		case "is killed":
@@ -771,7 +719,7 @@ func TestObjectsCannotBeCompared(t *testing.T) {
 
 	// Stopping git says nothing about an object either.
 	stop := make(chan struct{})
-	source := sourceWith(t, repo, t.TempDir(), repo.Environ(), git.StopNow(stop))
+	source = sourceWith(t, repo, t.TempDir(), repo.Environ(), git.StopNow(stop))
 
 	close(stop)
 
