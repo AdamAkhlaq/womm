@@ -9,7 +9,7 @@ These choices add to sections 5 and 9 of the [build plan](../plan.md) and to the
 - **With `--wip`, `--only` or `--no-mark` nothing has changed.** womm makes no client for GitHub, asks for no login, and a project without a repository on GitHub runs as before.
 - **Without them the repository has to be known before anything runs.** If neither `womm.yml` nor `WOMM_REPO` nor `origin` names one, womm ends with exit code 2.
 - **The login is asked for only after the checks,** as the plan says, and only if there is something to post. A missing one therefore shows at the end, with exit code 3 and the way to log in. The passes of the run are saved by then.
-- **Behind its base** womm marks nothing, and the summary says why, also after a failure. It asks GitHub only for the sake of the comment. Without a login that is a warning, and not exit code 3, because the run owes no mark.
+- **Behind its base** womm marks nothing, and the summary says why, also after a failure. It asks GitHub only for the sake of the comment. Without a login that is a warning, and not exit code 3, because the run owes no mark. In `--json`, `account` and `repository` are then those of the comment, also if there is no pull request.
 - **With `comment.enabled: false`** womm never looks for a pull request.
 
 ## The end of a run

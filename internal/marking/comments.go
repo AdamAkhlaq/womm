@@ -71,6 +71,11 @@ type Comments struct {
 	TextErr error
 	// Stopped is why womm was told to stop, or nil.
 	Stopped error
+
+	// These are as in Result, which does not have them for a commit that is behind its base.
+	Account    string
+	Repository github.KnownRepository
+	Renamed    bool
 }
 
 // These are beside the reason why there is no mark.
@@ -168,7 +173,7 @@ func (c *commenting) wait(ctx context.Context, stopNow <-chan struct{}) *Comment
 	cancel()
 
 	result := c.found
-	result.Err = err
+	result.Err, result.Renamed = err, renamed(c.found.Repository, c.job)
 	result.PullRequests = slices.Clone(result.PullRequests)
 
 	return &result
@@ -189,6 +194,14 @@ func (c *commenting) inTurn(ctx context.Context, do func()) bool {
 	return true
 }
 
+// note changes what womm has found out. Once Comment has returned, nobody reads that any more.
+func (c *commenting) note(do func()) {
+	c.turn <- struct{}{}
+	defer func() { <-c.turn }()
+
+	do()
+}
+
 // comment returns why womm did not come to try all pull requests.
 func (c *commenting) comment(ctx context.Context) error {
 	account, err := c.hub.Account(ctx)
@@ -196,12 +209,16 @@ func (c *commenting) comment(ctx context.Context) error {
 		return late(ctx, err)
 	}
 
+	c.note(func() { c.found.Account = account })
+
 	repository := c.marked.Repository
 	if repository.ID == 0 {
 		if repository, err = c.hub.Repository(ctx, c.job.Repository); err != nil {
 			return late(ctx, err)
 		}
 	}
+
+	c.note(func() { c.found.Repository = repository })
 
 	if err = c.look(ctx, repository); err != nil || len(c.found.PullRequests) == 0 {
 		return err
@@ -223,8 +240,12 @@ func (c *commenting) comment(ctx context.Context) error {
 	}
 
 	if again.ID != repository.ID {
+		c.note(func() { c.found.Repository = github.KnownRepository{} })
+
 		return fmt.Errorf("the name %q led to two repositories on GitHub within a moment, so womm wrote no comment. Check the name and run womm again", c.job.Repository)
 	}
+
+	c.note(func() { c.found.Repository = again })
 
 	return c.each(ctx, again, text)
 }
@@ -329,13 +350,11 @@ func (c *commenting) each(ctx context.Context, repository github.KnownRepository
 			}
 		}
 
-		c.turn <- struct{}{}
-
-		if one.State = state; state != NotTried {
-			one.Err = err
-		}
-
-		<-c.turn
+		c.note(func() {
+			if one.State = state; state != NotTried {
+				one.Err = err
+			}
+		})
 
 		if state == NotTried {
 			return errLate

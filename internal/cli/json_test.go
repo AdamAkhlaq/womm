@@ -20,6 +20,7 @@ import (
 	"github.com/AdamAkhlaq/womm/internal/config"
 	"github.com/AdamAkhlaq/womm/internal/engine"
 	"github.com/AdamAkhlaq/womm/internal/git"
+	"github.com/AdamAkhlaq/womm/internal/github"
 	"github.com/AdamAkhlaq/womm/internal/marking"
 	"github.com/AdamAkhlaq/womm/internal/run"
 	"github.com/AdamAkhlaq/womm/internal/runlog"
@@ -160,8 +161,10 @@ func TestObject(t *testing.T) {
 				`"reused":{"started":"1970-01-01T00:00:01.500Z","duration_ms":7000,"commit":"` + baseHash + `"}}],`,
 		},
 		"more pull requests than womm looks through": {
-			finished{subject: onBase, outcome: &run.Outcome{}, marker: &marker{result: &marking.Result{Mark: marking.Behind}, comments: &marking.Comments{PullRequests: []marking.PullRequest{}, Incomplete: true}}},
-			`"not_marked_reason":"behind_base","status":null,"account":null,"repository":null,"pull_requests":null,`,
+			finished{subject: onBase, outcome: &run.Outcome{}, marker: &marker{result: &marking.Result{Mark: marking.Behind}, comments: &marking.Comments{
+				PullRequests: []marking.PullRequest{}, Incomplete: true, Account: "octo-cat", Repository: github.KnownRepository{Owner: "octo", Name: "app", ID: 7},
+			}}},
+			`"not_marked_reason":"behind_base","status":null,"account":"octo-cat","repository":"octo/app","pull_requests":null,`,
 		},
 		"working files": {
 			finished{subject: inProgress, wip: true, outcome: &run.Outcome{}},

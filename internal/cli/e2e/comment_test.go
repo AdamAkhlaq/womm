@@ -91,7 +91,7 @@ func TestCommented(t *testing.T) {
 	first := m.comment(t, 42, "**womm: 1 of 2 checks failed in ")
 	m.comment(t, 57, "**womm: 1 of 2 checks failed in ")
 
-	for _, want := range []string{"PASSWORD=[PASSWORD]\n[OTHER]\n[", "Marked `" + m.commit[:7] + "` as failed.", "octo-cat"} {
+	for _, want := range []string{"PASSWORD=[PASSWORD]\n[OTHER]\n[", "Marked `" + m.commit[:7] + "` as failed.", "`, by `octo-cat`\n"} {
 		if !strings.Contains(first.Body, want) {
 			t.Errorf("the comment is %q, want %q in it", first.Body, want)
 		}
@@ -115,6 +115,25 @@ func TestCommented(t *testing.T) {
 				t.Errorf("%s %s has %q: %s", request.Method, request.Path, private, request.Body)
 			}
 		}
+	}
+}
+
+// What womm cannot read line by line can be a secret, and then no output is posted at all.
+func TestCommentWithoutOutput(t *testing.T) {
+	t.Parallel()
+
+	m := newMarked(t)
+	m.repo.Write(".gitignore", "key.pem\n")
+	m.repo.Write("key.pem", "a made-up key\nof two lines\n")
+	m.repo.Write("womm.yml", "version: 1\nbase: none\ncopy: [key.pem]\nchecks: [{name: unit, run: 'cat key.pem; echo ordinary output; exit 3'}]\n")
+	m.commit = m.repo.Commit("prints a key")
+	m.server.AddCommit(7, m.commit)
+	m.pulls(42)
+	finish(t, m.womm(t)).assertLines(t, 1, "Updated the comment on pull request 42\n", "")
+
+	body := m.comment(t, 42, "**womm: 1 of 1 check failed in ").Body
+	if !strings.Contains(body, "Output is left out, because womm cannot read these files") || !strings.Contains(body, "`key.pem`") || strings.Contains(body, "of two lines") || strings.Contains(body, "ordinary output") {
+		t.Errorf("the comment is %q", body)
 	}
 }
 
@@ -149,6 +168,40 @@ func TestCommentBehindItsBase(t *testing.T) {
 
 	if status := m.statusPath(); slices.ContainsFunc(m.server.Requests(), func(one githubtest.Request) bool { return one.Path == status }) {
 		t.Error("womm posted a status")
+	}
+
+	object := finish(t, m.womm(t, "--json"))
+	mark := markOf(t, object)
+	mark.assert(t, "passed", false, "behind_base", "null", "octo-cat", "octo/app")
+
+	if got := object.pullRequests(t); got != "[42]" {
+		t.Errorf("the object has the pull requests %s", got)
+	}
+
+	t.Log("the repository has another name by now")
+	m.server.AddRepository(8, "octo/new", "octo/old")
+	m.server.AddPullRequests(8, githubtest.PullRequest{Number: 42, Commit: m.commit, Fork: 8})
+
+	old := func(args ...string) result {
+		cmd := m.womm(t, args...)
+		cmd.Env = append(cmd.Env, "WOMM_REPO=octo/old")
+
+		return finish(t, cmd)
+	}
+
+	const renamed = "GitHub calls this repository octo/new, and WOMM_REPO says octo/old. Correct it there."
+
+	if got = old(); strings.Count(got.stderr, renamed) != 1 {
+		t.Errorf("standard error is %q, want once %q", got.stderr, renamed)
+	}
+
+	object = old("--json")
+
+	mark = markOf(t, object)
+	mark.assert(t, "passed", false, "behind_base", "null", "octo-cat", "octo/new")
+
+	if object.pullRequests(t) != "[42]" || strings.Count(strings.Join(mark.Warnings, "\n"), renamed) != 1 {
+		t.Errorf("%+v", object)
 	}
 
 	m.server.Handle(http.MethodGet, "/user", githubtest.Answer(http.StatusUnauthorized, "{}"))
@@ -226,6 +279,21 @@ func TestStoppedWhileCommenting(t *testing.T) {
 	h.signal(t, syscall.SIGINT)
 
 	if got = h.finish(t); got.code != 130 || got.pullRequests(t) != "[]" || !strings.Contains(got.stderr, "womm: warning: GitHub may have the comment on pull request 57: womm did not wait for the answer.\n"+untried+stays) {
+		t.Errorf("%+v", got)
+	}
+
+	t.Log("a stop after a status that was refused")
+
+	m = newMarked(t)
+	m.pulls(57)
+	m.server.Handle(http.MethodPost, m.statusPath(), githubtest.Answer(http.StatusForbidden, "{}"))
+	h = holdRequest(t, m, http.MethodPost, comments, "--json")
+	h.signal(t, syscall.SIGINT)
+	h.awaitStopping(t)
+	close(h.answer)
+
+	got = h.finish(t)
+	if warnings := strings.Join(markOf(t, got).Warnings, "\n"); got.code != 130 || got.pullRequests(t) != "[57]" || strings.Count(warnings, "could not post the status of the commit") != 1 {
 		t.Errorf("%+v", got)
 	}
 

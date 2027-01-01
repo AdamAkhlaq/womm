@@ -2,7 +2,7 @@
 
 31 December 2026
 
-These choices add to section 9 of the [build plan](../plan.md), "The pull request comment". None of them changes a decision in the plan. They describe `internal/comment`, which takes values and returns text: it reads nothing and calls nobody, and nothing calls it yet. `internal/github` finds the comment and writes its first line, the hidden marker.
+These choices add to section 9 of the [build plan](../plan.md), "The pull request comment". None of them changes a decision in the plan. They describe `internal/comment`, which takes values and returns text: it reads nothing and calls nobody. `internal/report` [calls it](2027-01-01-filling-in-the-comment.md). `internal/github` finds the comment and writes its first line, the hidden marker.
 
 ## Text from outside
 

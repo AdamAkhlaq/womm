@@ -160,8 +160,12 @@ func TestMarkInWords(t *testing.T) {
 			lines := append([]string{m.fate(subject, code)}, m.doubts(subject)...)
 
 			var messages []string
-			for _, each := range m.notices(subject) {
+			for _, each := range m.notices(subject, code) {
 				messages = append(messages, each.text)
+
+				if why := m.result.Err; (each.kind == problem) != (code == exitNotMarked && why != nil && each.text == sentence(why)) {
+					t.Errorf("exit code %d with %q as %v", code, each.text, each.kind)
+				}
 			}
 
 			if got := strings.Join(lines, "\n"); code != test.code || got != test.want || strings.Join(messages, "\n") != test.notices || m.reason(code) != test.reason {
@@ -215,7 +219,7 @@ func TestMarkWithoutAResult(t *testing.T) {
 		4:   {"Not marked: the run came to no result", "no_result"},
 		130: {"Not marked: womm was stopped", "stopped"},
 	} {
-		if got := [2]string{m.fate(subject, code), m.reason(code)}; got != want || m.reached() || m.doubts(subject) != nil || m.notices(subject) != nil {
+		if got := [2]string{m.fate(subject, code), m.reason(code)}; got != want || m.reached() || m.doubts(subject) != nil || m.notices(subject, code) != nil {
 			t.Errorf("exit code %d gives %q, want %q", code, got, want)
 		}
 	}

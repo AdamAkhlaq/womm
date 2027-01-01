@@ -130,7 +130,7 @@ func (f *finished) object() *object {
 		made.addMark(f.marker, f.code)
 	}
 
-	for _, each := range slices.Concat(notices(f.subject, outcome), f.marker.notices(f.subject)) {
+	for _, each := range slices.Concat(notices(f.subject, outcome), f.marker.notices(f.subject, f.code)) {
 		if each.kind != problem {
 			made.Warnings = append(made.Warnings, each.text)
 		}
@@ -160,10 +160,11 @@ func (o *object) addMark(marker *marker, code int) {
 		return
 	}
 
-	o.Marked, o.Account = result.Mark == marking.Marked, orNull(result.Account)
+	account, repository, _ := marker.where()
+	o.Marked, o.Account = result.Mark == marking.Marked, orNull(account)
 
-	if result.Repository.ID != 0 {
-		o.Repository = new(result.Repository.String())
+	if repository.ID != 0 {
+		o.Repository = new(repository.String())
 	}
 
 	if o.Marked {

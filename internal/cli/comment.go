@@ -160,7 +160,7 @@ func (m *marker) missing() []notice {
 	add := func(format string, args ...any) { all = append(all, notice{warning, fmt.Sprintf(format, args...)}) }
 
 	if found.TextErr != nil {
-		add("womm could not write the text of its comment, which therefore says only that the result is missing: %s", sentence(found.TextErr))
+		add("womm could not write the text for its comment, so any comment of this run says only that the result is missing: %s", sentence(found.TextErr))
 	}
 
 	// From here on an older comment can be left.

@@ -2,7 +2,7 @@
 
 1 January 2027
 
-These choices add to section 9 of the [build plan](../plan.md), "The pull request comment", and follow the notes on [the text of the comment](2026-12-31-comment-text.md), [the secrets of a run](2026-12-31-secrets-of-a-run.md) and [the order of marking](2027-01-01-order-of-marking.md). None of them changes a decision in the plan. They describe `internal/report`, which takes a run, what became of its mark, its logs and its cleaner, and returns the text. It asks nobody and posts nothing, and nothing calls it yet.
+These choices add to section 9 of the [build plan](../plan.md), "The pull request comment", and follow the notes on [the text of the comment](2026-12-31-comment-text.md), [the secrets of a run](2026-12-31-secrets-of-a-run.md) and [the order of marking](2027-01-01-order-of-marking.md). None of them changes a decision in the plan. They describe `internal/report`, which takes a run, what became of its mark, its logs and its cleaner, and returns the text. It asks nobody and posts nothing. The [command line](2027-01-01-marking-from-the-command-line.md) calls it.
 
 ## Which runs have a comment
 

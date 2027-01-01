@@ -176,7 +176,7 @@ func conduct(ctx context.Context, flags *runFlags, process *Process, text io.Wri
 
 	code := marker.code(ctx, outcome)
 
-	for _, each := range slices.Concat(notices(subject, outcome), marker.notices(subject)) {
+	for _, each := range slices.Concat(notices(subject, outcome), marker.notices(subject, code)) {
 		each.report(process.Stderr)
 	}
 

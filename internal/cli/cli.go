@@ -29,7 +29,8 @@ const helpText = `womm - Works On My Machine
 Run your checks locally. Mark the commit on GitHub only if they pass.
 
 Usage:
-  womm               run the checks of the last commit, and mark it on GitHub
+  womm               run the checks of the last commit, mark it on GitHub, and
+                     update the pull request comment
   womm --no-mark     run the checks of the last commit, and mark nothing
   womm --only <check>
                      run one check and what it needs, and mark nothing

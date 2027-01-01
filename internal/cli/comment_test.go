@@ -74,7 +74,7 @@ func TestCommentInWords(t *testing.T) {
 		},
 		"no text": {
 			comments: &marking.Comments{PullRequests: []marking.PullRequest{pull(42, marking.Commented, nil)}, TextErr: failure},
-			numbers:  "[42] false", reached: true, want: "Updated the comment on pull request 42\n", warnings: "womm could not write the text of its comment, which therefore says only that the result is missing: test failure.",
+			numbers:  "[42] false", reached: true, want: "Updated the comment on pull request 42\n", warnings: "womm could not write the text for its comment, so any comment of this run says only that the result is missing: test failure.",
 		},
 		"stopped early": {
 			comments: &marking.Comments{Stopped: failure}, numbers: "[] true",
@@ -90,7 +90,7 @@ func TestCommentInWords(t *testing.T) {
 
 		var warnings []string
 
-		for _, each := range m.notices(subject) {
+		for _, each := range m.notices(subject, run.ExitPassed) {
 			if each.kind != warning {
 				t.Errorf("%s: %q is no warning", name, each.text)
 			}
@@ -240,7 +240,7 @@ func TestReleaseWhileTheCommentIsWritten(t *testing.T) {
 
 	<-ended
 
-	if outcome.ExitCode() != run.ExitFailed || !strings.Contains(written, "1 of 1 check failed") || !strings.Contains(written, "[") || strings.Contains(written, "made-up-token") {
+	if outcome.ExitCode() != run.ExitFailed || !strings.Contains(written, ", with womm `"+currentVersion()+"`, by `octo-cat`") || !strings.Contains(written, "[") || strings.Contains(written, "made-up-token") {
 		t.Errorf("exit code %d and %q", outcome.ExitCode(), written)
 	}
 }

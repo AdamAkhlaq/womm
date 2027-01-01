@@ -280,7 +280,7 @@ func TestBehindItsBaseIsNotMarked(t *testing.T) {
 	}
 
 	object := markOf(t, finish(t, m.womm(t, "--json")))
-	object.assert(t, "passed", false, "behind_base", "null", "null", "null")
+	object.assert(t, "passed", false, "behind_base", "null", "octo-cat", "octo/app")
 
 	m.repo.Write("behind", "")
 	m.commit = m.repo.Commit("has what main has")[:7]
@@ -298,7 +298,7 @@ func TestBehindItsBaseIsNotMarked(t *testing.T) {
 	}
 
 	object = markOf(t, finish(t, m.womm(t, "--json")))
-	object.assert(t, "failed", false, "behind_base", "null", "null", "null")
+	object.assert(t, "failed", false, "behind_base", "null", "octo-cat", "octo/app")
 
 	m.assertPosted(t)
 }

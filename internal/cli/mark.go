@@ -205,21 +205,31 @@ func (m *marker) doubts(subject *run.Subject) []string {
 	return found
 }
 
-// notices is why there is no mark or comment, and what to correct.
-func (m *marker) notices(subject *run.Subject) []notice {
+// where says who posted or was to post and where, and whether GitHub has another name for it.
+// Behind its base womm finds that out only for the comments.
+func (m *marker) where() (account string, repository github.KnownRepository, renamed bool) {
+	if m.is(marking.Behind) && m.comments != nil {
+		return m.comments.Account, m.comments.Repository, m.comments.Renamed
+	}
+
+	return m.result.Account, m.result.Repository, m.result.Renamed
+}
+
+// notices is why there is no mark or comment, and what to correct. The code is that of womm.
+func (m *marker) notices(subject *run.Subject, code int) []notice {
 	if m == nil || m.result == nil {
 		return nil
 	}
 
 	var found []notice
 
-	if m.result.Renamed {
-		found = append(found, notice{warning, fmt.Sprintf("GitHub calls this repository %s, and %s says %s. Correct it there.", brief(m.result.Repository.String()), subject.Repository.Source, subject.Repository)})
+	if _, repository, renamed := m.where(); renamed {
+		found = append(found, notice{warning, fmt.Sprintf("GitHub calls this repository %s, and %s says %s. Correct it there.", brief(repository.String()), subject.Repository.Source, subject.Repository)})
 	}
 
 	if m.result.Err != nil {
 		kind := warning
-		if m.result.Code() == exitNotMarked {
+		if code == exitNotMarked {
 			kind = problem
 		}
 
