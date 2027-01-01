@@ -57,6 +57,7 @@ func someFingerprinter(t *testing.T) *fingerprinter {
 	return &fingerprinter{env: env, subject: &Subject{Config: settings, Decision: &base.Decision{}, entries: entries}, made: &prepared{
 		folder:  folder,
 		written: func(string) (string, string, bool) { return "file", strings.Repeat("1", 40), true },
+		history: fingerprint.WholeHistory(),
 	}}
 }
 
@@ -77,9 +78,10 @@ func TestDefinitionOfACheck(t *testing.T) {
 	f := someFingerprinter(t)
 	f.subject.Config.Before, f.subject.Config.After, f.subject.Config.Ports = []string{"before"}, []string{"after"}, []string{"web"}
 	f.subject.Snapshot.Commit = "commit"
+	f.made.history = fingerprint.ShallowHistory([]byte("end\n"))
 
 	check := &config.Check{Name: "a", Run: "run", Dir: "dir", Timeout: 3, UsesGit: true, Needs: []string{"b"}, Advisory: true}
-	want := fingerprint.CheckDefinition{Run: "run", Dir: "dir", Timeout: 3, UsesGit: true, Commit: "commit", Before: []string{"before"}, After: []string{"after"}, Ports: []string{"web"}}
+	want := fingerprint.CheckDefinition{Run: "run", Dir: "dir", Timeout: 3, UsesGit: true, Commit: "commit", History: f.made.history, Before: []string{"before"}, After: []string{"after"}, Ports: []string{"web"}}
 
 	if got := f.definition(check); !reflect.DeepEqual(got, want) {
 		t.Errorf("definition = %+v, want %+v", got, want)
@@ -149,6 +151,11 @@ func TestFingerprinter(t *testing.T) {
 		"a commit of the same kind": {versions: passed, change: func(f *fingerprinter) {
 			f.subject.Config.Checks[1].UsesGit = true
 			f.subject.Snapshot.Commit = strings.Repeat("1", 40)
+		}},
+		"a history of which nothing is known": {versions: passed, none: "a b", want: "nobody said how much of the history", change: func(f *fingerprinter) {
+			f.subject.Config.Checks[1].UsesGit = true
+			f.subject.Snapshot.Commit = strings.Repeat("1", 40)
+			f.made.history = fingerprint.History{}
 		}},
 		"a stop":         {change: func(*fingerprinter) {}, versions: passed, stopped: true, none: "a b c", want: "womm was stopped"},
 		"no list of git": {change: func(f *fingerprinter) { f.subject.entries, f.subject.Store = nil, &snapshot.Store{} }, versions: passed, none: "a b c", want: snapshot.ErrNotFullHash.Error()},

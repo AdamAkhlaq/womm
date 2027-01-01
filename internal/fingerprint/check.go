@@ -35,6 +35,8 @@ type CheckDefinition struct {
 	// Commit is the full hash of the one that the clean copy is at. It is for a check
 	// that uses git, and refused for any other.
 	Commit string
+	// History is for the same checks as Commit.
+	History History
 
 	// Needs has every check that this one needs, in any order.
 	Needs []Need
@@ -43,6 +45,26 @@ type CheckDefinition struct {
 	After  []string
 	// Ports has the names of the ports, in any order.
 	Ports []string
+}
+
+// History says how much of the history of its commit a repository shows. The zero value
+// says nothing, so that one that was forgotten does not count as the whole.
+type History struct {
+	known, shallow bool
+	// ends has the lines of the shallow file in the order of their bytes.
+	ends []string
+}
+
+// WholeHistory is for a repository without a shallow file.
+func WholeHistory() History { return History{known: true} }
+
+// ShallowHistory takes the shallow file, which names the commits where the history ends.
+// The order of its lines has no meaning to git. With an empty one all of the history is
+// there, and git calls the repository shallow all the same.
+func ShallowHistory(file []byte) History {
+	lines := strings.SplitSeq(strings.TrimSuffix(string(file), "\n"), "\n")
+
+	return History{known: true, shallow: true, ends: slices.Sorted(lines)}
 }
 
 // Need is a check that another one needs. Its fingerprint is that of Check, and not
@@ -121,6 +143,10 @@ func (d *CheckDefinition) encode() (encoding, error) {
 		return nil, refuse("the check does not use git, but there is a commit for it")
 	case d.UsesGit && (format == "" || strings.Trim(d.Commit, "0") == ""):
 		return nil, refuse("the check uses git, and %q is not the full hash of a commit", d.Commit)
+	case !d.UsesGit && d.History.known:
+		return nil, refuse("the check does not use git, but something is said about the history for it")
+	case d.UsesGit && !d.History.known:
+		return nil, refuse("the check uses git, and nobody said how much of the history there is")
 	case slices.Contains(d.Before, "") || slices.Contains(d.After, ""):
 		return nil, refuse("a before or after command has no text")
 	}
@@ -144,6 +170,8 @@ func (d *CheckDefinition) encode() (encoding, error) {
 	if d.UsesGit {
 		e.text(format)
 		e.text(d.Commit)
+		e.flag(d.History.shallow)
+		e.texts(d.History.ends)
 	}
 
 	e.count(len(needs))

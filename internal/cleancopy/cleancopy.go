@@ -37,8 +37,11 @@ type Copy struct {
 	made    fs.FileInfo
 	written map[string]state
 	// ownGit holds what is in .git, as GitChanges needs it.
-	ownGit     map[string]state
-	commit     string
+	ownGit map[string]state
+	commit string
+	// shallow is the content of .git/shallow, if isShallow says that there is one.
+	shallow    []byte
+	isShallow  bool
 	entries    []git.TreeEntry
 	repository *git.Repository
 	// top is that folder too. It stays open until Remove succeeds, so that the disk
@@ -115,6 +118,13 @@ func (c *Copy) Written(path string) (kind, hash string, known bool) {
 	}
 
 	return found.kind(), found.hash, true
+}
+
+// Shallow returns the list of commits at which git in the copy ends the history, as the
+// file .git/shallow had it after the checkout. It is not that of the project, which may
+// have been deepened since. Without such a file git shows the whole history.
+func (c *Copy) Shallow() (file []byte, found bool) {
+	return c.shallow, c.isShallow
 }
 
 // Warning is the end of what git and the developer's filters printed as errors

@@ -201,9 +201,9 @@ func (f *fingerprinter) definition(check *config.Check) fingerprint.CheckDefinit
 		Before: settings.Before, After: settings.After, Ports: settings.Ports,
 	}
 
-	// It is what the commands get as WOMM_COMMIT.
+	// The commit is what the commands get as WOMM_COMMIT, and its history what they see.
 	if check.UsesGit {
-		definition.Commit = f.subject.Snapshot.Commit
+		definition.Commit, definition.History = f.subject.Snapshot.Commit, f.made.history
 	}
 
 	return definition

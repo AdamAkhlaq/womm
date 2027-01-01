@@ -396,11 +396,58 @@ func TestCreateFromShallowClone(t *testing.T) {
 	head := repo.Git("rev-parse", "HEAD")
 
 	gittest.AssertUnchanged(t, repo.Dir(), func() {
-		assertGit(t, inCopy(t, created(t, source, head)), "1", "rev-list", "--count", "HEAD")
+		made := created(t, source, head)
+		assertGit(t, inCopy(t, made), "1", "rev-list", "--count", "HEAD")
+		assertShallow(t, made, head+"\n", true)
 	})
 
 	repo.Git("fetch", "--quiet", "--unshallow")
-	assertGit(t, inCopy(t, created(t, source, head)), "2", "rev-list", "--count", "HEAD")
+
+	made := created(t, source, head)
+	assertGit(t, inCopy(t, made), "2", "rev-list", "--count", "HEAD")
+	assertShallow(t, made, "", false)
+}
+
+func assertShallow(t *testing.T, made *Copy, want string, there bool) {
+	t.Helper()
+
+	if got, found := made.Shallow(); string(got) != want || found != there {
+		t.Errorf("Shallow = %q, %t, want %q, %t", got, found, want, there)
+	}
+}
+
+// Shallow tells what git in the copy goes by, wherever the project has got to since.
+func TestProjectIsDeepenedDuringCreate(t *testing.T) {
+	t.Parallel()
+
+	repo := sample(t).Clone("--depth=1")
+	source := sourceOf(t, repo)
+	head := repo.Git("rev-parse", "HEAD")
+	shallow := filepath.Join(repo.Dir(), ".git", "shallow")
+
+	// This is what is left of it once all of the history is there.
+	repo.Write(".git/info/attributes", "a filter=deepen\n")
+	repo.Git("config", "filter.deepen.smudge", "rm -f '"+shallow+"' && cat")
+
+	made := created(t, source, head)
+	if _, err := os.Lstat(shallow); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the project is still shallow, so this test proves nothing: %v", err)
+	}
+
+	assertGit(t, inCopy(t, made), "1", "rev-list", "--count", "HEAD")
+	assertShallow(t, made, head+"\n", true)
+}
+
+// Git calls a repository shallow also if the list is empty.
+func TestCreateWithAnEmptyShallowFile(t *testing.T) {
+	t.Parallel()
+
+	repo := sample(t)
+	repo.Write(".git/shallow", "")
+
+	made := created(t, sourceOf(t, repo), repo.Git("rev-parse", "HEAD"))
+	assertGit(t, inCopy(t, made), "true", "rev-parse", "--is-shallow-repository")
+	assertShallow(t, made, "", true)
 }
 
 var fileTime = regexp.MustCompile(`^(-\S+) \d+`)

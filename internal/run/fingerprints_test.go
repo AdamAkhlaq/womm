@@ -364,6 +364,61 @@ func TestFingerprintsOfEachSnapshot(t *testing.T) {
 	}
 }
 
+// The commit is the same each time, and only tip can look at its history.
+func TestFingerprintsInAShallowClone(t *testing.T) {
+	t.Parallel()
+
+	origin := printedProject.copy(t)
+	origin.Write("womm.yml", strings.Replace(printedConfig, `tip, run: "true"`, `tip, run: 'git rev-list --count HEAD > "$SEEN/count"'`, 1))
+	origin.Commit("second")
+	origin.Git("commit", "--quiet", "--allow-empty", "--message=third")
+
+	p := newPrinted(t, origin.Clone("--depth=1"))
+	seen := map[string]map[string]fingerprint.Check{}
+
+	for _, step := range []struct {
+		fetch []string
+		// commits is how many tip sees.
+		commits string
+	}{
+		{commits: "1"},
+		{[]string{"--deepen=1"}, "2"},
+		{[]string{"--unshallow"}, "3"},
+		{[]string{"--depth=1"}, "1"},
+	} {
+		if step.fetch != nil {
+			p.repo.Git(append([]string{"fetch", "--quiet"}, step.fetch...)...)
+		}
+
+		now := p.mustPrint(t)
+
+		count, err := os.ReadFile(filepath.Join(p.seen, "count"))
+		if err != nil || strings.TrimSpace(string(count)) != step.commits {
+			t.Fatalf("after fetch %q tip sees %q commits, want %s: %v", step.fetch, count, step.commits, err)
+		}
+
+		for commits, before := range seen {
+			want := "tip"
+			if commits == step.commits {
+				want = ""
+			}
+
+			if got := changed(before, now); got != want {
+				t.Errorf("with %s commits and not %s %q have other fingerprints, want %q", step.commits, commits, got, want)
+			}
+		}
+
+		seen[step.commits] = now
+	}
+
+	// An empty list hides nothing, and git still says that the clone is shallow.
+	p.repo.Write(".git/shallow", "")
+
+	if got := changed(seen["3"], p.mustPrint(t)); got != "tip" {
+		t.Errorf("with an empty list %q have other fingerprints, want tip", got)
+	}
+}
+
 // Without setup.files, setup counts as if it read every file.
 func TestFingerprintsWithoutSetupFiles(t *testing.T) {
 	t.Parallel()

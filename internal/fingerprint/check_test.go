@@ -26,7 +26,7 @@ func exampleCheck(t *testing.T) *CheckInput {
 
 	return &CheckInput{
 		Definition: CheckDefinition{
-			Run: "npm test", Dir: "web", Timeout: 30 * time.Minute, UsesGit: true, Commit: id1,
+			Run: "npm test", Dir: "web", Timeout: 30 * time.Minute, UsesGit: true, Commit: id1, History: ShallowHistory([]byte(id2 + "\n" + id1 + "\n")),
 			Needs:  []Need{{"types", madeBy("types")}, {"build", madeBy("build")}},
 			Before: []string{"make up", "make wait"}, After: []string{"make down", "make clean"}, Ports: []string{"web", "db"},
 		},
@@ -68,16 +68,16 @@ func TestGoldenChecks(t *testing.T) {
 
 	long := exampleCheck(t)
 	long.Definition.Run = manyBytes("x")
-	long.Definition.Commit = long1
+	long.Definition.Commit, long.Definition.History = long1, WholeHistory()
 	long.Files = Files{{"yarn.lock", "120000", long1, "link", long3}, {"lib", "160000", long2, "", ""}}
 
 	for name, test := range map[string]struct {
 		input *CheckInput
 		want  string
 	}{
-		"smallest":       {smallestCheck(), "f5805cbc605718ffe002beef3858f20d7a47ec94f45a442e35a74c406dbe5b69"},
-		"example":        {exampleCheck(t), "a1d9036770c7844a99c0b946974dfbeaff939024e69d5fd24cac77683f4b4a08"},
-		"SHA-256 object": {long, "e1dae3fe926f29688c52ac497c0f75996b87c4ee864c2854054299192be858be"},
+		"smallest":       {smallestCheck(), "883efcd8cabcc9a85ba18c51db65528a2ebe3e08c877601b048b48e530a61600"},
+		"example":        {exampleCheck(t), "ee1f237a124fdbfd3f335c92eb8f0c6d33ab0ebed5367670a7431de2c92c6a57"},
+		"SHA-256 object": {long, "f58aa7b68c5c178991280d591dd5b124306b57354ae8f51e066190253c62ee9a"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -103,9 +103,15 @@ func checkChanges() []checkChange {
 		{"no folder", "Definition.Dir", "Definition", func(i *CheckInput) { i.Definition.Dir = "" }},
 		{"timeout", "Definition.Timeout", "Definition", func(i *CheckInput) { i.Definition.Timeout++ }},
 		{"shorter timeout", "Definition.Timeout", "Definition", func(i *CheckInput) { i.Definition.Timeout = time.Minute }},
-		{"no git", "Definition.UsesGit", "Definition", func(i *CheckInput) { i.Definition.UsesGit, i.Definition.Commit = false, "" }},
+		{"no git", "Definition.UsesGit", "Definition", func(i *CheckInput) {
+			i.Definition.UsesGit, i.Definition.Commit, i.Definition.History = false, "", History{}
+		}},
 		{"commit", "Definition.Commit", "Definition", func(i *CheckInput) { i.Definition.Commit = id2 }},
 		{"longer commit", "Definition.Commit", "Definition", func(i *CheckInput) { i.Definition.Commit = long1 }},
+		{"whole history", "Definition.History", "Definition", func(i *CheckInput) { i.Definition.History = WholeHistory() }},
+		{"history that ends nowhere", "Definition.History", "Definition", func(i *CheckInput) { i.Definition.History = ShallowHistory(nil) }},
+		{"history that ends elsewhere", "Definition.History", "Definition", func(i *CheckInput) { i.Definition.History = ShallowHistory([]byte(id2 + "\n" + id2 + "\n")) }},
+		{"history with one end less", "Definition.History", "Definition", func(i *CheckInput) { i.Definition.History = ShallowHistory([]byte(id1 + "\n")) }},
 		{"need renamed", "Definition.Needs.Name", "Definition", func(i *CheckInput) { i.Definition.Needs[0].Name = "Types" }},
 		{"need changed", "Definition.Needs.Fingerprint", "Definition", func(i *CheckInput) { i.Definition.Needs[0].Fingerprint = madeBy("other") }},
 		{"needs swapped", "Definition.Needs.Fingerprint", "Definition", func(i *CheckInput) {
@@ -176,7 +182,7 @@ func TestWhatACheckCovers(t *testing.T) {
 	t.Parallel()
 
 	want := []string{
-		"Definition.Run", "Definition.Dir", "Definition.Timeout", "Definition.UsesGit", "Definition.Commit",
+		"Definition.Run", "Definition.Dir", "Definition.Timeout", "Definition.UsesGit", "Definition.Commit", "Definition.History",
 		"Definition.Needs.Name", "Definition.Needs.Fingerprint", "Definition.Before", "Definition.After", "Definition.Ports",
 		"Files.Path", "Files.Mode", "Files.Hash", "Files.Kind", "Files.Written", "Setup",
 		"Versions.Command", "Versions.Output", "Machine.OS", "Machine.Arch",
@@ -232,6 +238,8 @@ func TestOrderOfTheCallerDoesNotCountForACheck(t *testing.T) {
 	input := exampleCheck(t)
 	slices.Reverse(input.Definition.Needs)
 	slices.Reverse(input.Definition.Ports)
+	input.Definition.History = ShallowHistory([]byte(id1 + "\n" + id2 + "\n"))
+
 	slices.Reverse(input.Files)
 	slices.Reverse(input.Environment.Set)
 	slices.Reverse(input.Environment.Inherited)
@@ -330,11 +338,12 @@ func TestRandomCheckDefinitions(t *testing.T) {
 		}
 		if random.IntN(2) == 0 {
 			made.UsesGit, made.Commit = true, pick(random, id1, id2, long1)
+			made.History = pick(random, WholeHistory(), ShallowHistory(nil), ShallowHistory([]byte(id1)))
 		}
 
 		// Most of the time only two lists are left, so that equal ones come up.
 		if random.IntN(4) > 0 {
-			made.Run, made.Dir, made.Timeout, made.UsesGit, made.Commit = "a", "", 1, false, ""
+			made.Run, made.Dir, made.Timeout, made.UsesGit, made.Commit, made.History = "a", "", 1, false, "", History{}
 			if random.IntN(2) == 0 {
 				made.Needs, made.Ports = []Need{}, []string{}
 			} else {
@@ -378,6 +387,8 @@ func TestRefusedChecks(t *testing.T) {
 		"no timeout":             {func(i *CheckInput) { i.Definition.Timeout = 0 }, "the timeout 0s, which is not above zero"},
 		"timeout below zero":     {func(i *CheckInput) { i.Definition.Timeout = -1 }, "is not above zero"},
 		"commit without git":     {func(i *CheckInput) { i.Definition.UsesGit = false }, "does not use git, but there is a commit"},
+		"history without git":    {func(i *CheckInput) { i.Definition.UsesGit, i.Definition.Commit = false, "" }, "does not use git, but something is said about the history"},
+		"history forgotten":      {func(i *CheckInput) { i.Definition.History = History{} }, "nobody said how much of the history there is"},
 		"git without a commit":   {func(i *CheckInput) { i.Definition.Commit = "" }, `"" is not the full hash of a commit`},
 		"short commit":           {func(i *CheckInput) { i.Definition.Commit = id1[:39] }, "is not the full hash of a commit"},
 		"name of a branch":       {func(i *CheckInput) { i.Definition.Commit = "HEAD" }, `"HEAD" is not the full hash of a commit`},
