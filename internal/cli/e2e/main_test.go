@@ -51,14 +51,33 @@ func buildAndRun(m *testing.M) int {
 
 	program = filepath.Join(folder, "womm")
 
-	build := exec.CommandContext(context.Background(), "go", "build", "-o", program, "github.com/AdamAkhlaq/womm/cmd/womm") //nolint:gosec // The arguments are fixed.
-	if output, err := build.CombinedOutput(); err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "womm could not be built: %v\n%s", err, output)
+	// Without the version of the commit it is never a release, which would refuse a stand-in
+	// for GitHub.
+	build := exec.CommandContext(context.Background(), "go", "build", "-buildvcs=false", "-o", program, "github.com/AdamAkhlaq/womm/cmd/womm") //nolint:gosec // The arguments are fixed.
+	if output, buildErr := build.CombinedOutput(); buildErr != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "womm could not be built: %v\n%s", buildErr, output)
+
+		return 1
+	}
+
+	// A test that forgets womm below hands on its own environment. So this one starts no gh
+	// and leads to an address where nobody listens.
+	if err = errors.Join(os.Setenv("WOMM_GITHUB_TOKEN", "made-up-token"), os.Setenv("WOMM_TEST_API_URL", "http://127.0.0.1:1")); err != nil {
+		_, _ = fmt.Fprintln(os.Stderr, err)
 
 		return 1
 	}
 
 	return m.Run()
+}
+
+func TestTheEnvironmentLeadsNowhere(t *testing.T) {
+	t.Parallel()
+
+	// The value itself could be a real token.
+	if os.Getenv("WOMM_GITHUB_TOKEN") != "made-up-token" || os.Getenv("WOMM_TEST_API_URL") != "http://127.0.0.1:1" {
+		t.Error("a womm with the environment of the tests could reach GitHub")
+	}
 }
 
 // womm returns womm ready to start in a repository's folder, with an environment

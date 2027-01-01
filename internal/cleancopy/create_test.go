@@ -315,7 +315,7 @@ func TestOwnFilesComeBeforeGit(t *testing.T) {
 	before := &observation{files: map[string][]byte{".git/config": []byte("content")}}
 
 	// This has no git to run.
-	err := before.confirm(t.Context(), plain.commit, &git.Repository{Root: top}, topOf(t, top), nil)
+	err := before.confirm(t.Context(), strings.Repeat("1", 40), &git.Repository{Root: top}, topOf(t, top), nil)
 	if !errors.Is(err, ErrAltered) {
 		t.Errorf("error = %v, want %v", err, ErrAltered)
 	}

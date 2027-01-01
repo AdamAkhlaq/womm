@@ -16,7 +16,23 @@ type KnownRepository struct {
 
 	// ID stays the same when a repository gets another name or owner.
 	ID int64
+
+	// Push is whether the account may push, and so post a status. It says nothing about
+	// what the token may do, so nothing that posts may go by it.
+	Push Push
+	// Archived is set for a repository that nobody can change.
+	Archived bool
 }
+
+// Push is what GitHub says about the permission to push to a repository.
+type Push int
+
+// GitHub need not say it.
+const (
+	PushNotSaid Push = iota
+	PushAllowed
+	PushDenied
+)
 
 // Repository asks GitHub which repository a name stands for. The name in the answer is
 // the one to print and to use in every later request, because a request that writes
@@ -30,6 +46,11 @@ func (c *Client) Repository(ctx context.Context, named Repository) (KnownReposit
 	var answer struct {
 		ID       int64  `json:"id"`
 		FullName string `json:"full_name"`
+		Archived bool   `json:"archived"`
+
+		Permissions struct {
+			Push *bool `json:"push"`
+		} `json:"permissions"`
 	}
 
 	problem := fmt.Sprintf("could not look up the repository %s, named by %s, on GitHub", named, named.Source)
@@ -51,5 +72,15 @@ func (c *Client) Repository(ctx context.Context, named Repository) (KnownReposit
 		return KnownRepository{}, fmt.Errorf("%s: %w", problem, &APIError{Reason: BadAnswer, Status: http.StatusOK, detail: "the answer has no id and name of a repository"})
 	}
 
-	return KnownRepository{split(named.Source, answer.FullName), answer.ID}, nil
+	push := PushNotSaid
+
+	switch said := answer.Permissions.Push; {
+	case said == nil:
+	case *said:
+		push = PushAllowed
+	default:
+		push = PushDenied
+	}
+
+	return KnownRepository{split(named.Source, answer.FullName), answer.ID, push, answer.Archived}, nil
 }

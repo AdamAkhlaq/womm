@@ -72,12 +72,24 @@ jobs:
         with:
           version-file: .golangci-lint-version
 
+  # macOS is slow, so two jobs share its tests. The tests in internal/tools/cigate check
+  # that the jobs of each system together test every package once.
+  # See docs/decisions/2026-12-29-test-steps.md.
   test:
-    name: test (${{ matrix.os }})
+    name: test (${{ matrix.name }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-26.04, macos-26-intel]
+        include:
+          - name: ubuntu-26.04
+            os: ubuntu-26.04
+            part: all
+          - name: macos-26-intel, packages alone
+            os: macos-26-intel
+            part: alone
+          - name: macos-26-intel, every other package
+            os: macos-26-intel
+            part: others
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -95,14 +107,15 @@ jobs:
       # well below timeout-minutes. See docs/decisions/2026-12-29-test-time-limit.md.
       #
       # There are four steps because the state of each step is all that is left of
-      # a job that stalls. Together they test every package once, which the tests in
-      # internal/tools/cigate check. The slowest package comes last, and the limit is
-      # normally reached before the job's own: the last step has to begin within
-      # about 12.5 minutes. See docs/decisions/2026-12-29-test-steps.md.
+      # a job that stalls. The slowest package comes last, and the limit is normally
+      # reached before the job's own: the last step has to begin within about 12.5
+      # minutes. A step names the part it is not in, so a part that no step knows
+      # tests everything and not nothing.
       - name: Test setupcache
+        if: ${{ matrix.part != 'others' }}
         run: go test -race -shuffle=on -timeout 7m ./internal/setupcache
       - name: Test every other package
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part != 'alone' }}
         # Without a package, go test would test only the current folder. So the last
         # line fails when none is left. grep fails then too, but says nothing.
         run: |
@@ -111,10 +124,10 @@ jobs:
           others=$(grep -vxE 'github.com/AdamAkhlaq/womm/internal/(setupcache|snapshot|cleancopy)' <<< "$all" || true)
           go test -race -shuffle=on -timeout 7m ${others:?no package is left to test}
       - name: Test cleancopy
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part != 'others' }}
         run: go test -race -shuffle=on -timeout 7m ./internal/cleancopy
       - name: Test snapshot
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part != 'others' }}
         run: go test -race -shuffle=on -timeout 7m ./internal/snapshot
 
   # womm runs the checks of womm.yml in a clean copy of this commit. The tests in

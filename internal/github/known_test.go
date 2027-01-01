@@ -30,7 +30,7 @@ func TestRepository(t *testing.T) {
 			client, _ := testClient(t, server.Address)
 
 			known, err := client.Repository(t.Context(), Repository{Owner: test.owner, Name: test.repository, Source: FromOrigin})
-			if want := (KnownRepository{Repository{"octo", "app", FromOrigin}, 1296269}); err != nil || known != want {
+			if want := (KnownRepository{Repository{"octo", "app", FromOrigin}, 1296269, PushNotSaid, false}); err != nil || known != want {
 				t.Errorf("%+v, %v, want %+v", known, err, want)
 			}
 
@@ -109,5 +109,25 @@ func TestRepositoryIsNoName(t *testing.T) {
 
 	if requests := server.Requests(); len(requests) != 0 {
 		t.Errorf("%d requests for what is no name", len(requests))
+	}
+}
+
+func TestPush(t *testing.T) {
+	t.Parallel()
+
+	for more, want := range map[string]KnownRepository{
+		`"permissions": {"push": true}`:                    {Push: PushAllowed},
+		`"permissions": {"push": false}, "archived": true`: {Push: PushDenied, Archived: true},
+		`"permissions": {"admin": true}`:                   {},
+		`"permissions": null, "archived": false`:           {},
+	} {
+		server := githubtest.New(t)
+		server.Handle(http.MethodGet, "/repos/octo/app", githubtest.Answer(http.StatusOK, `{"id": 7, "full_name": "octo/app", `+more+`}`))
+		client, _ := testClient(t, server.Address)
+
+		got, err := client.Repository(t.Context(), testRepository.Repository)
+		if want.ID, want.Repository = 7, testRepository.Repository; err != nil || got != want {
+			t.Errorf("%s: %+v, %v, want %+v", more, got, err, want)
+		}
 	}
 }
