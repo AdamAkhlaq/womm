@@ -1,96 +1,21 @@
+# An experiment, not to be merged: where the time of the slowest packages goes on macOS.
 name: CI
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, edited]
-  push:
-    branches: [main]
+    types: [opened]
 
 permissions:
   contents: read
-
-concurrency:
-  group: ci-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
   run:
     shell: bash
 
 jobs:
-  title:
-    name: pull request title
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-26.04
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      pull-requests: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-          # The jobs share one cache key, and this one would save an almost empty cache first.
-          cache: false
-      # The event holds the title as it was when the run was first started, so a
-      # re-run would check an old title. The API gives the title as it is now.
-      # prtitle prints it, because the runner would obey a command in a raw title.
-      - name: Check the title
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          if ! title=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .title); then
-            echo "::error::The title of pull request $PR_NUMBER could not be read from the GitHub API, so it was not checked. The reason is in the log above. Re-run this job, and check githubstatus.com if it fails again."
-            exit 1
-          fi
-          PR_TITLE=$title go run ./internal/tools/prtitle
-
-  lint:
-    name: format and lint
-    runs-on: ubuntu-26.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-      - name: Check that go.mod and go.sum are tidy
-        run: go mod tidy -diff
-      # The test job runs these tests too, but an edit that weakens its steps could
-      # keep them from saying so there. A setting for go in an env, which they refuse,
-      # could turn them off here as well, so the step takes none.
-      - name: Check the workflows
-        run: GOENV=off GOFLAGS= GOROOT= go test -count=1 ./internal/tools/cigate
-      - name: Check formatting and lint
-        uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
-        with:
-          version-file: .golangci-lint-version
-
-  # macOS is slow, so two jobs share its tests. The tests in internal/tools/cigate check
-  # that the jobs of each system together test every package once.
-  # See docs/decisions/2026-12-29-test-steps.md.
-  test:
-    name: test (${{ matrix.name }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: ubuntu-26.04
-            os: ubuntu-26.04
-            part: all
-          - name: macos-26-intel, packages alone
-            os: macos-26-intel
-            part: alone
-          - name: macos-26-intel, every other package
-            os: macos-26-intel
-            part: others
-    runs-on: ${{ matrix.os }}
+  measure:
+    name: measure the tests of internal/run
+    runs-on: macos-26-intel
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -99,87 +24,35 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      - name: Build
-        run: go build ./...
-      # The limit is for each package. A test that hangs is then named in the log
-      # before the job's own limit ends the job, which names nothing. It must stay
-      # well above the slowest package on macOS (internal/snapshot, up to 374 s) and
-      # well below timeout-minutes. See docs/decisions/2026-12-29-test-time-limit.md.
-      #
-      # There are four steps because the state of each step is all that is left of
-      # a job that stalls. The slowest package comes last, and the limit is normally
-      # reached before the job's own: the last step has to begin within about 12.5
-      # minutes. A step names the part it is not in, so a part that no step knows
-      # tests everything and not nothing.
-      - name: Test setupcache
-        if: ${{ matrix.part != 'others' }}
-        run: go test -race -shuffle=on -timeout 7m ./internal/setupcache
-      - name: Test every other package
-        if: ${{ !cancelled() && matrix.part != 'alone' }}
-        # Without a package, go test would test only the current folder. So the last
-        # line fails when none is left. grep fails then too, but says nothing.
+      - name: Measure
         run: |
-          set -euo pipefail
-          all=$(go list ./...)
-          others=$(grep -vxE 'github.com/AdamAkhlaq/womm/internal/(setupcache|snapshot|cleancopy)' <<< "$all" || true)
-          go test -race -shuffle=on -timeout 7m ${others:?no package is left to test}
-      - name: Test cleancopy
-        if: ${{ !cancelled() && matrix.part != 'others' }}
-        run: go test -race -shuffle=on -timeout 7m ./internal/cleancopy
-      - name: Test snapshot
-        if: ${{ !cancelled() && matrix.part != 'others' }}
-        run: go test -race -shuffle=on -timeout 7m ./internal/snapshot
+          set -uo pipefail
+          out=$(mktemp -d)
+          sysctl hw.ncpu hw.physicalcpu hw.memsize
+          mkdir "$out/cpu"
+          printf 'package main\nimport ("fmt"; "runtime")\nfunc main() { fmt.Println("NumCPU", runtime.NumCPU(), "GOMAXPROCS", runtime.GOMAXPROCS(0)) }\n' > "$out/cpu/main.go"
+          go run "$out/cpu/main.go"
+          echo "== 200 times git version, one after the other, then four at a time"
+          time (for _ in {1..200}; do git version; done > "$out/none")
+          time (seq 200 | xargs -P 4 -I{} git version > "$out/none")
+          echo "== build"
+          time (go test -race -c -o "$out/race" ./internal/run && go test -c -o "$out/plain" ./internal/run && go test -race -c -o "$out/e2e" ./internal/cli/e2e && go build ./cmd/womm)
 
-  # womm runs the checks of womm.yml in a clean copy of this commit. The tests in
-  # internal/tools/cigate hold those checks and every job here, so a change to
-  # either is a change in testdata there too. See docs/decisions/2026-12-30-womm-on-itself.md.
-  self:
-    name: run womm on itself
-    runs-on: ubuntu-26.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-      - name: Install golangci-lint
-        uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
-        with:
-          version-file: .golangci-lint-version
-          install-only: true
-      - name: Build womm
-        run: go build -o "$RUNNER_TEMP/womm" ./cmd/womm
-      # With exec, the signal that GitHub sends at a cancel reaches womm and not bash.
-      - name: Run womm
-        run: exec "$RUNNER_TEMP/womm" --no-mark --base none
-      # The run shows only the end of what a failed command printed. Without a womm
-      # there was no run, and the step that failed says why.
-      - name: Show the whole logs
-        if: ${{ failure() || cancelled() }}
-        run: if [ -e "$RUNNER_TEMP/womm" ]; then "$RUNNER_TEMP/womm" logs; fi
+          # measure <name> <binary> <package> <parallel>
+          measure() {
+            if (( SECONDS > 960 )); then echo "== $1: no time left"; return; fi
+            echo "== $1, begun after $SECONDS s"
+            time (cd "internal/$3" && go tool test2json -t "$out/$2" -test.v=test2json -test.timeout=6m -test.parallel="$4" > "$out/$1.json")
+            jq -r 'select(.Test == null and (.Action == "pass" or .Action == "fail")) | "RESULT \(.Action) \(.Elapsed)"' "$out/$1.json"
+            jq -r 'select(.Action == "fail" and .Test != null) | "FAILED \(.Test)"' "$out/$1.json"
+            jq -rs 'map(select(.Test != null and (.Action == "pass" or .Action == "fail") and .Elapsed >= 2)) | sort_by(-.Elapsed) | .[:40][] | "TEST \(.Elapsed) \(.Test)"' "$out/$1.json"
+          }
 
-  # The ruleset on main requires this job by name. Every other job must be in
-  # its needs list, or that job's failure would not block a merge. The tests in
-  # internal/tools/cigate check this and run the script below.
-  required:
-    name: required
-    if: always()
-    needs: [title, lint, test, self]
-    runs-on: ubuntu-26.04
-    timeout-minutes: 5
-    permissions: {}
-    steps:
-      - name: Check that every job succeeded
-        env:
-          EVENT: ${{ github.event_name }}
-          NEEDS: ${{ toJSON(needs) }}
-        run: |
-          jq --exit-status --arg event "$EVENT" '
-            map_values(.result)
-            | ., (length > 0 and (to_entries | all(
-                .value == "success"
-                or (.key == "title" and .value == "skipped" and $event == "push")
-              )))
-          ' <<< "$NEEDS"
+          measure race-4 race run 4
+          measure race-16 race run 16
+          measure race-8 race run 8
+          measure plain-4 plain run 4
+          measure e2e-4 e2e cli/e2e 4
+          measure e2e-16 e2e cli/e2e 16
+          measure race-4-again race run 4
+          echo "== over after $SECONDS s"
