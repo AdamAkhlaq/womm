@@ -88,7 +88,7 @@ git can report success while a filter failed that is not required, and then a fi
 | `marked`, `not_marked_reason` | `marked` is `true` only if GitHub has confirmed the tick, also if womm was stopped afterwards, and the reason is then `null`. Otherwise the reason is one of the words [below](#when-there-is-no-mark) |
 | `status` | `success` or `failure` if womm has posted that and GitHub has confirmed it, and otherwise `null` |
 | `account`, `repository` | Who posted or was to post, and where, as GitHub names them. `null` if womm did not come to ask, or got no answer |
-| `pull_requests` | `null` for now. It is for the numbers of those with a comment of this run |
+| `pull_requests` | The numbers of those whose comment of this run GitHub has confirmed. If there are none, it is an empty list, or `null` if womm did not look through all open pull requests |
 | `only` | The names that `--only` was given, each once. `null` for a full run. If it is not `null`, `result` and `exit_code` are about the selected checks alone and not about the project, also if every check was named |
 | `run_id`, `started`, `duration_ms` | `null` if no command was reached. Times are in UTC, and durations in whole milliseconds |
 | `womm_version` | What `womm --version` prints after the name |

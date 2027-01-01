@@ -28,8 +28,6 @@ const helpText = `womm - Works On My Machine
 
 Run your checks locally. Mark the commit on GitHub only if they pass.
 
-This is an early build that does not write a comment on a pull request yet.
-
 Usage:
   womm               run the checks of the last commit, and mark it on GitHub
   womm --no-mark     run the checks of the last commit, and mark nothing

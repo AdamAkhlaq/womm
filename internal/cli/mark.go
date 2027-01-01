@@ -22,9 +22,16 @@ type marker struct {
 	// hub is for this run alone. Once marking.Post ran out of time it must not be used
 	// again, because it keeps the first error about the account.
 	hub *github.Client
+	// login is that of the client, which has asked it before anybody else does.
+	login *github.Login
 	// result is nil until womm has posted or tried to.
 	result *marking.Result
+	// comments is nil for a run without a result, and if the project wants none.
+	comments *marking.Comments
 }
+
+// sayer is told who posts to which repository before anything is posted there.
+type sayer = func(account string, repository github.KnownRepository)
 
 // marks reports whether the run is to mark its commit.
 func (f *runFlags) marks() bool { return !f.noMark && !f.wip && len(f.only) == 0 }
@@ -34,16 +41,19 @@ func newMarker(flags *runFlags, environ []string) (*marker, error) {
 		return nil, nil //nolint:nilnil // That is what a run without a mark has.
 	}
 
-	hub, err := github.NewClient(github.NewLogin(environ), environ, currentVersion())
+	login := github.NewLogin(environ)
+
+	hub, err := github.NewClient(login, environ, currentVersion())
 	if err != nil {
 		return nil, err
 	}
 
-	return &marker{hub: hub}, nil
+	return &marker{hub: hub, login: login}, nil
 }
 
-// post posts the result if there is one, and then writes down how the run ended. It hands
-// over the line that says where it posts, and waits for nobody to print it.
+// post posts the result and the comment if there is a result, and then writes down how the run
+// ended. It hands over the line that says where it posts, and waits for nobody to print it.
+// There is at most one, so lines needs room for that.
 func (m *marker) post(ctx context.Context, stopNow <-chan struct{}, subject *run.Subject, outcome *run.Outcome, lines chan<- string) {
 	defer close(lines)
 
@@ -52,17 +62,24 @@ func (m *marker) post(ctx context.Context, stopNow <-chan struct{}, subject *run
 	}
 
 	if code := outcome.ExitCode(); ctx.Err() == nil && (code == run.ExitPassed || code == run.ExitFailed) {
-		m.result = marking.Post(ctx, stopNow, m.hub, subject, &marking.Job{
+		job := &marking.Job{
 			Repository: subject.Repository, Commit: subject.Decision.Head.Commit, Exact: subject.Snapshot.Kind == snapshot.Exact,
 			Passed: code == run.ExitPassed, Description: describeRun(outcome.Record, code == run.ExitPassed),
-		}, func(account string, repository github.KnownRepository) {
+		}
+		say := func(account string, repository github.KnownRepository) {
 			line := fmt.Sprintf("Posting to %s as %s", brief(repository.String()), brief(account))
 			if address := m.hub.Override(); address != "" {
 				line += ", at the stand-in " + address
 			}
 
 			lines <- line
-		})
+		}
+
+		m.result = marking.Post(ctx, stopNow, m.hub, subject, job, say)
+
+		if subject.Config.Comment.Enabled {
+			m.comment(ctx, stopNow, subject, outcome, job, say)
+		}
 	}
 
 	// Without any command there is an error already, as in run.Choose.
@@ -74,7 +91,7 @@ func (m *marker) post(ctx context.Context, stopNow <-chan struct{}, subject *run
 // code returns the exit code of womm.
 func (m *marker) code(ctx context.Context, outcome *run.Outcome) int {
 	switch {
-	case ctx.Err() != nil:
+	case ctx.Err() != nil, m != nil && m.comments != nil && m.comments.Stopped != nil:
 		return exitInterrupted
 	case m != nil && m.result != nil:
 		return m.result.Code()
@@ -83,9 +100,10 @@ func (m *marker) code(ctx context.Context, outcome *run.Outcome) int {
 	}
 }
 
-// reached reports whether GitHub has the result, or may have it.
+// reached reports whether GitHub has the result, or may have it, as a mark or in a comment.
 func (m *marker) reached() bool {
-	return m != nil && m.result != nil && (m.is(marking.Marked) || m.is(marking.MarkedFailed) || m.result.MaybeDone)
+	return m != nil && m.result != nil && (m.is(marking.Marked) || m.is(marking.MarkedFailed) || m.result.MaybeDone ||
+		len(m.numbers(marking.Commented))+len(m.numbers(marking.CommentUnknown)) > 0)
 }
 
 func (m *marker) is(mark marking.Mark) bool { return m.result.Mark == mark }
@@ -131,7 +149,7 @@ func (m *marker) fate(subject *run.Subject, code int) string {
 	commit, base := short(subject.Decision.Head.Commit), subject.Decision.Base
 
 	switch {
-	case m.result == nil && code == exitInterrupted, m.result != nil && m.is(marking.Behind) && code == exitInterrupted:
+	case m.result == nil && code == exitInterrupted, m.result != nil && m.is(marking.Behind) && code == exitInterrupted && !m.reached():
 		return "Not marked: womm was stopped"
 	case m.result == nil:
 		return "Not marked: the run came to no result"
@@ -187,7 +205,7 @@ func (m *marker) doubts(subject *run.Subject) []string {
 	return found
 }
 
-// notices is why there is no mark, and what to correct.
+// notices is why there is no mark or comment, and what to correct.
 func (m *marker) notices(subject *run.Subject) []notice {
 	if m == nil || m.result == nil {
 		return nil
@@ -208,7 +226,7 @@ func (m *marker) notices(subject *run.Subject) []notice {
 		found = append(found, notice{kind, sentence(m.result.Err)})
 	}
 
-	return found
+	return append(found, m.missing()...)
 }
 
 // reason is the word for a script, or nothing for a commit that is marked.

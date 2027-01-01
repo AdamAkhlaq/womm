@@ -308,11 +308,19 @@ func TestCommentWithoutAText(t *testing.T) {
 	for name, h := range map[string]*talk{
 		"prepare": {prepare: func() error { return errTest }},
 		"write":   {write: func() (string, error) { return "half of it", errTest }},
+		// Without these, Go would end womm with an exit code of its own.
+		"prepare panics": {prepare: func() error { panic(errTest) }},
+		"write panics":   {write: func() (string, error) { panic(errTest) }},
 	} {
-		result := commented(t.Context(), nil, h, marked())
+		before := marked()
+		result := commented(t.Context(), nil, h, before)
 		assertComments(t, result, "60 commented, 57 commented, 42 commented", "")
 
-		if !errors.Is(result.TextErr, errTest) || h.texts[42] != comment.Missing(testCommit) {
+		if *before != *marked() {
+			t.Errorf("%s: the mark is now %+v", name, before)
+		}
+
+		if result.TextErr == nil || !strings.Contains(result.TextErr.Error(), errTest.Error()) || h.texts[42] != comment.Missing(testCommit) {
 			t.Errorf("%s: %v, and womm wrote %q", name, result.TextErr, h.texts[42])
 		}
 	}

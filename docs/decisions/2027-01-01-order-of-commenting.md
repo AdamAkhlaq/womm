@@ -2,7 +2,7 @@
 
 1 January 2027
 
-These choices add to section 9 of the [build plan](../plan.md), "The pull request comment", and follow the notes on [the order of marking](2027-01-01-order-of-marking.md), [posting the comment](2026-12-31-posting-the-comment.md) and [the pull requests of a commit](2026-12-31-pull-requests-of-a-commit.md). One of them extends an [exception to two sentences of the plan](#stopped-and-time-over), and one adds [a text that the plan does not have](#if-there-is-no-text). They describe `marking.Comment`, which the command line calls after `marking.Post`. Nothing calls it yet, so womm still writes no comment.
+These choices add to section 9 of the [build plan](../plan.md), "The pull request comment", and follow the notes on [the order of marking](2027-01-01-order-of-marking.md), [posting the comment](2026-12-31-posting-the-comment.md) and [the pull requests of a commit](2026-12-31-pull-requests-of-a-commit.md). One of them extends an [exception to two sentences of the plan](#stopped-and-time-over), and one adds [a text that the plan does not have](#if-there-is-no-text). They describe `marking.Comment`, which the [command line](2027-01-01-marking-from-the-command-line.md) calls after `marking.Post`.
 
 ## The order
 
@@ -39,7 +39,7 @@ Not being allowed to mark is none of these. A token can be allowed to write a co
 
 ## If there is no text
 
-If the text cannot be written, which is always a fault in womm, an older comment could go on saying "passed" about the same commit. So womm puts this in its place, or adds it if there is no comment:
+If the text cannot be written, which is always a fault in womm and can be a panic, an older comment could go on saying "passed" about the same commit. So womm puts this in its place, or adds it if there is no comment:
 
 > **womm: the result could not be written here**
 >

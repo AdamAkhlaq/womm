@@ -52,8 +52,9 @@ func (t Token) Source() TokenSource {
 	return t.source
 }
 
-// Reveal returns the token itself, for the header of a request to the GitHub API
-// and for nothing else. It is empty for a Token that did not come from a Login.
+// Reveal returns the token itself, for the header of a request to the GitHub API, for
+// what takes it out of the output that womm posts, and for nothing else. It is empty
+// for a Token that did not come from a Login.
 func (t Token) Reveal() string {
 	if t.reveal == nil {
 		return ""
