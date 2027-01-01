@@ -1,6 +1,7 @@
-// Package marking posts what a run came to as the womm status of its commit. It is the only
-// part of womm that asks for a tick, and holds the order in which that happens.
-// See docs/decisions/2027-01-01-order-of-marking.md.
+// Package marking posts what a run came to, as the womm status of its commit and as womm's
+// comment on the pull requests. It is the only part of womm that asks for either, and holds
+// the order in which that happens. See docs/decisions/2027-01-01-order-of-marking.md and
+// docs/decisions/2027-01-01-order-of-commenting.md.
 package marking
 
 import (
@@ -19,6 +20,9 @@ const (
 	limit = 3 * time.Minute
 
 	exitNotMarked = 3
+
+	// sha1Length is how long the longest name of a commit is that GitHub has.
+	sha1Length = 40
 )
 
 // GitHub is what Post needs of a github.Client. Whoever calls Post makes one for the run.
@@ -155,8 +159,7 @@ func post(ctx context.Context, stopNow <-chan struct{}, p *posting) *Result {
 		return &Result{Mark: Behind}
 	}
 
-	// GitHub has no commits with longer names.
-	if sha1Length := 40; len(p.job.Commit) > sha1Length {
+	if len(p.job.Commit) > sha1Length {
 		return &Result{Mark: Refused, Err: fmt.Errorf("womm cannot mark commit %s, because this repository names its commits by SHA-256, and GitHub knows only names by SHA-1. Run womm with --no-mark", p.job.Commit)}
 	}
 
@@ -347,10 +350,7 @@ func (p *posting) explain(ctx context.Context, err error) *Result {
 
 	switch {
 	case ctx.Err() != nil && (no == nil || run.ExitCode(no) == run.ExitInterrupted):
-		why := errLate
-		if answered {
-			why = fmt.Errorf("%w. The last answer was: %w", errLate, failure)
-		}
+		why := late(ctx, err)
 
 		if maybeDone {
 			return p.result(Unknown, why, true)

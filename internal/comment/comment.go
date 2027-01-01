@@ -198,6 +198,16 @@ func text(report *Report, cleaner *clean.Cleaner, steps int) (string, error) {
 	return whole, nil
 }
 
+// Missing returns what stands in the place of a comment that could not be written. It says
+// nothing about the result, and only the full name of the commit comes from outside.
+func Missing(commit string) string {
+	return join([]string{
+		"**womm: the result could not be written here**",
+		"womm tested " + span(commit, longestName) + " or its merge with the base branch, and could not write its comment about that. This is a fault in womm and says nothing about the result. Whoever ran womm can see the result in the terminal.",
+		"If this comment showed a result before, that result is out of date.",
+	})
+}
+
 func join(paragraphs ...[]string) string {
 	return strings.Join(slices.Concat(paragraphs...), "\n\n") + "\n"
 }
