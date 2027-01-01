@@ -20,6 +20,32 @@ import (
 // nowhere is a place where nobody listens.
 const nowhere = "127.0.0.1:1"
 
+// noSocks returns the address of a proxy that answers the greeting of SOCKS, which has
+// three bytes, with something else.
+func noSocks(t *testing.T) string {
+	t.Helper()
+
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = listener.Close() })
+
+	go func() {
+		connection, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer connection.Close() //nolint:errcheck // nothing more goes through it
+
+		_, _ = io.ReadFull(connection, make([]byte, 3))
+		_, _ = io.WriteString(connection, "no")
+	}()
+
+	return listener.Addr().String()
+}
+
 func TestNeverConnected(t *testing.T) {
 	t.Parallel()
 
@@ -63,7 +89,7 @@ func TestNeverConnected(t *testing.T) {
 		"proxy with SOCKS refused":      {through("socks5", nowhere), "https://api.example", tryLimit, true},
 		"proxy does not go on":          {through("http", place), "https://api.example", tryLimit, false},
 		"proxy speaks no TLS":           {through("https", place), "https://api.example", tryLimit, false},
-		"proxy speaks no SOCKS":         {through("socks5", place), "https://api.example", tryLimit, false},
+		"proxy speaks no SOCKS":         {through("socks5", noSocks(t)), "https://api.example", tryLimit, false},
 		"no TLS":                        {&http.Transport{}, "https://" + place, tryLimit, false},
 		"certificate that is not known": {&http.Transport{}, secure.URL, tryLimit, false},
 		"gone":                          {&http.Transport{}, server.Address + "/gone", tryLimit, false},

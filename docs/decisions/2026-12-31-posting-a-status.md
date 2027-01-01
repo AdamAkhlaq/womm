@@ -34,7 +34,7 @@ A read can be repeated at will. For a request that writes:
 
 ## Without a connection
 
-If the connection was never made, GitHub cannot have done anything. That holds for a status and for a comment: womm tries for the whole minute, and the error is no `ErrMaybeDone` unless an answer was lost in another try. For `Pass` and `Fail` only that mark changes. They look and ask `confirm` before every other try as before, and return no error only after a proven 201.
+If the connection was never made, GitHub cannot have done anything. That holds for a status and for a comment: womm tries again within the minute, and the error is no `ErrMaybeDone` unless an answer was lost in another try. For `Pass` and `Fail` only that mark changes. They look and ask `confirm` before every other try as before, and return no error only after a proven 201.
 
 - **It counts only when Go says that a dial failed:** a `*net.OpError` with the operation `dial`, as when nobody listens or the name is not known. If a proxy is on the way, that error stands directly inside one with the operation `proxyconnect`.
 - **Whatever comes after the dial counts as lost, as before:** a connection that broke, a failure of TLS, and a proxy that does not go on, although Go calls some of these `proxyconnect` too.
