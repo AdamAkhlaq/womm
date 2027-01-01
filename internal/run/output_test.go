@@ -1,11 +1,13 @@
 package run
 
 import (
+	"context"
 	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 
 	"github.com/AdamAkhlaq/womm/internal/clean"
 	"github.com/AdamAkhlaq/womm/internal/gittest"
@@ -135,6 +137,43 @@ func TestOneCleanerForAllChecks(t *testing.T) {
 	}
 }
 
+// Once womm is told to stop, in either way, a check waits for no cleaning. That ends later,
+// and nobody waits for its result then. Whatever waits for ever here is a deadlock at once.
+func TestStopLeavesTheCleaningBehind(t *testing.T) {
+	t.Parallel()
+
+	for _, byChannel := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			stopNow, over := make(chan struct{}), make(chan struct{})
+			ctx, cancel := context.WithCancel(t.Context())
+
+			defer cancel()
+
+			subject := &Subject{hidden: func() clean.Private { return clean.Private{} }, stopNow: stopNow, newCleaner: func(private clean.Private) (*clean.Cleaner, []string) {
+				<-over
+
+				return clean.New(private)
+			}}
+
+			go func() {
+				synctest.Wait()
+
+				if byChannel {
+					close(stopNow)
+				} else {
+					cancel()
+				}
+			}()
+
+			if output, err := subject.keepOutputs(ctx, runlog.Run{})(runlog.Check("review")); output != nil || err != nil {
+				t.Errorf("the output is %v, %v, want nothing", output, err)
+			}
+
+			close(over)
+		})
+	}
+}
+
 // A panic beside the run would end womm, and leave the clean copy.
 func TestCleaningThatPanics(t *testing.T) {
 	t.Parallel()
@@ -142,7 +181,7 @@ func TestCleaningThatPanics(t *testing.T) {
 	keep := (&Subject{hidden: func() clean.Private { panic("a fault") }, newCleaner: clean.New}).keepOutputs(t.Context(), runlog.Run{})
 
 	output, err := keep(runlog.Check("review"))
-	if output != nil || err == nil || !strings.Contains(err.Error(), "a fault") || !strings.Contains(err.Error(), "the cleaning of an output") {
+	if output != nil || err == nil || !strings.Contains(err.Error(), "a fault") || !strings.Contains(err.Error(), runlog.Check("review").String()) {
 		t.Errorf("the output is %v, %v, want an error", output, err)
 	}
 }

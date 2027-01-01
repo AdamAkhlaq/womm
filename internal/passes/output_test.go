@@ -45,6 +45,10 @@ func (o *Output) assert(t *testing.T, name, text string, cut bool, leftOut Reaso
 	if got.String() != text || (err != nil) != (leftOut != "") || o.Cut() != cut || o.LeftOut() != leftOut {
 		t.Errorf("%s: the output is %.100q (%v), cut: %t, left out: %q, want %.100q, %t and %q", name, got, err, o.Cut(), o.LeftOut(), text, cut, leftOut)
 	}
+
+	if err != nil && !strings.Contains(err.Error(), string(leftOut)) {
+		t.Errorf("%s: the message does not give the reason: %v", name, err)
+	}
 }
 
 // keep saves an output and finds it again, as another womm would.

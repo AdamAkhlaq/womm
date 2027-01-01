@@ -3,6 +3,7 @@ package run
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"path/filepath"
 	"runtime/debug"
@@ -93,7 +94,7 @@ func (s *Subject) keepOutputs(ctx context.Context, logs runlog.Run) outputs {
 		go func() {
 			defer func() {
 				if value := recover(); value != nil {
-					ready <- &schedule.PanicError{Task: "the cleaning of an output", Value: value, Stack: debug.Stack()}
+					ready <- fmt.Errorf("%s: %w", check, &schedule.PanicError{Task: "the cleaning of an output", Value: value, Stack: debug.Stack()})
 				}
 			}()
 
