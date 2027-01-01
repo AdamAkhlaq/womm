@@ -69,4 +69,4 @@ A check that makes commits needs a name and an address for git from the develope
 
 ## What only macOS shows
 
-Names that differ only in capitals or accents really clash only in the `test (macos-26-intel)` job. On Linux a hard link stands in for a clash. The test asks the disk which of the two it does, and fails on macOS if the disk keeps every pair apart, so a green job there means that a real clash was refused.
+Names that differ only in capitals or accents really clash only in the macOS jobs of CI. On Linux a hard link stands in for a clash. The test asks the disk which of the two it does, and fails on macOS if the disk keeps every pair apart, so a pass there means that a real clash was refused.
