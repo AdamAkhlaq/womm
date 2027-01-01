@@ -2,7 +2,7 @@
 
 31 December 2026
 
-These choices add to section 8 of the [build plan](../plan.md) and follow the note on the [pass store](2026-12-30-pass-store.md). None of them changes a decision in the plan. They describe when a run deletes and saves the passes of its checks. Nothing looks for a pass yet, so every check still runs.
+These choices add to section 8 of the [build plan](../plan.md) and follow the note on the [pass store](2026-12-30-pass-store.md). None of them changes a decision in the plan. They describe when a run deletes and saves the passes of its checks. A run looks for passes only [before it marks a commit](2026-12-31-marking-a-commit.md) and not before its checks, so every check still runs.
 
 ## When the old pass goes
 
@@ -38,7 +38,7 @@ The comparison at the end of the run would be the other choice. It is not made a
 
 At its end a run removes the passes of the project that are [too old](2026-12-30-pass-expiry.md#expired-passes) for every check. `Subject.RemoveExpired` does it, and `internal/cli` calls it.
 
-- **When:** after the result is known and before `Subject.Release`, so while the run still holds its own passes and the lock on the folder. Only then is anything printed, since a reader that takes nothing would otherwise keep the lock from the next run. Marking a commit will come before it.
+- **When:** after the result is known and before `Subject.Release`, so while the run still holds its own passes and the lock on the folder. Only then is anything printed, since a reader that takes nothing would otherwise keep the lock from the next run. Since 1 January 2027 a run that marks its commit does so before this.
 - **The limit is the longest `max_age` that stands anywhere in `womm.yml`,** at the top or at a check, also at one that `--only` left out. So a run with `--only` takes no pass away that the next whole run could use. A value at the top counts even if every check has its own.
 - **With `max_age: 0` everywhere,** the passes of this run stay until the next one, because this run is using them.
 - **Every run does it that came to its checks,** whatever became of them. After a stop it does nothing, and a stop in the middle ends it. The exit code is then 130, as for any stop before womm has let go of the folder.

@@ -47,4 +47,4 @@ These choices add to sections 5 and 9 of the [build plan](../plan.md) and to the
 
 ## Tests stay away from GitHub
 
-`gittest.Environ` gives every womm that a test starts a made-up token and an address where nothing answers. A test in `internal/github` allows `NewClient` in two places of womm, the marker and `womm doctor`, which only reads, and in one helper of the tests, which uses the stand-in.
+`gittest.Environ` gives every womm that a test starts a made-up token and, in place of an address, a text that womm cannot read as one. So it makes no client and asks nobody. At first it was an address where nothing answers, and womm tried that again for about half a minute. A test in `internal/github` allows `NewClient` in two places of womm, the marker and `womm doctor`, which only reads, and in one helper of the tests, which uses the stand-in.

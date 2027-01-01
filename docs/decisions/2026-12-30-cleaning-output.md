@@ -4,7 +4,7 @@
 
 These choices add to section 9 of the [build plan](../plan.md), "Before any output is posted". None of them changes a decision in the plan. They describe `internal/clean`, which makes output fit for a pull request comment. It takes values and returns values: it reads no file and knows nothing of GitHub's API.
 
-It came in four pull requests. With the fourth it is complete, and nothing calls it yet.
+It came in four pull requests, and nothing called it at first. Now `internal/run` [makes the cleaner](2026-12-31-secrets-of-a-run.md) of a run. `internal/comment` uses it for [what a comment shows](2026-12-31-comment-text.md), and `internal/run` for the [output of advisory checks](2027-01-01-output-of-advisory-checks.md) that it saves.
 
 What leaves this package can be read by anybody if the repository is public. So every doubt is settled towards hiding too much, except where this note says otherwise.
 

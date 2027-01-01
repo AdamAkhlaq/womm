@@ -22,19 +22,19 @@ No result is reused yet, and nothing reads the output yet. It is saved now becau
 ## How it is cleaned
 
 - **Once when it is saved,** with the secrets of the run that the check was in, and **once more when it is shown,** with those of the run that shows it. The first keeps them from the disk. The second finds what only the later run knows, such as the GitHub token, which womm asks for after the checks, or a variable in `env.inherit_untracked` that is new or has a new value.
-- **The whole path of the home folder is in the file.** A secret can have that path in it, such as `/home/al/keys/private`. If it were already `~/keys/private`, a later run that learns of this secret would not find it. The second cleaning shortens the path after its search for secrets. So the user's name can be in this file, which only that user can read. It is in a comment only in the rare case below.
+- **The whole path of the home folder is in the file.** A secret can have that path in it, such as `/home/al/keys/private`. If it were already `~/keys/private`, a later run that learns of this secret would not find it. The second cleaning shortens the path after its search for secrets. So the user's name can be in this file, which only that user can read. A comment has it only where the cleaning misses it: after a control character, as below, and in the [forms of a path that stay](2026-12-30-cleaning-output.md#paths), such as `/home//al`.
 - **The path of the clean copy is shortened when it is saved.** Another worktree can reuse the result, and its clean copy has another path.
 - **The cleaner is made when the first advisory check of a run is saved,** because that can take a second and 230 MB. All checks of the run share it, and it goes when the commands are over. A run without an advisory check makes none. If womm begins again in a second clean copy, that one has a cleaner of its own, with the `copy` files as they were then.
 
 **What can stay readable:** the second cleaning sees only what the first one left, and misses some things that a single cleaning with all secrets would find. Nothing that the first run knew is among them.
 
-- **A secret in a secret.** If a secret that only the later run knows has one in it that the first run knew, the first has been replaced by its name, and the rest of the longer one is not found. Of `very-long-start-of-it-hunter2hunter2`, the text has `very-long-start-of-it-[PASS]`. The secret that was known then is gone in any case.
+- **A secret in a secret.** If a secret that only the later run knows has one in it that the first run knew, the first has been replaced by its name, and the rest of the longer one is not found. Of `very-long-start-of-it-hunter2hunter2`, the text has `very-long-start-of-it-[PASS]`. The secret that was known then is gone in any case. The same can happen to a GitHub token with another secret in it.
 - **What a control character showed.** The first cleaning takes out colours, NUL characters and backspaces, and the second would need them. Three things are known:
   - Of the output of `env -0`, one cleaning makes `HOME=~PATH=/bin`. Two make `HOME=/home/aliciaPATH=/bin`, because nothing separates the home folder from the next variable any more.
   - After a colour that begins right behind the home folder, the text has `/home/aliciafoo`. So the user's name can come into a comment, when a check prints it like that.
   - A secret that only the later run knows, printed with every character struck over, stays as doubled letters, such as `hhuunntteerr22`.
 
-A secret that only the later run knows needs a variable in `env.inherit_untracked` that has a new value or was not listed there before, or a GitHub token with another secret in it. A new value in a `copy` file or in a variable of `env.inherit` is another fingerprint, so the old result is not found. A test shows that on real runs.
+A secret that only the later run knows needs a variable in `env.inherit_untracked` that has a new value or was not listed there before, or a GitHub token. A new value in a `copy` file or in a variable of `env.inherit` is another fingerprint, so the old result is not found. A test shows that on real runs.
 
 **What the cleaning does not find** in a log, it does not find here. The list is in the note on [cleaning output](2026-12-30-cleaning-output.md#what-is-not-found).
 

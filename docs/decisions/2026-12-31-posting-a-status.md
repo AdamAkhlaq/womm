@@ -2,7 +2,7 @@
 
 31 December 2026
 
-These choices add to section 9 of the [build plan](../plan.md), "The tick", and follow the notes on [the client](2026-12-31-github-client.md), [the repository](2026-12-31-repository-on-github.md) and [the womm status of a commit](2026-12-31-womm-status-of-a-commit.md). None of them changes a decision in the plan. `Client.Pass` and `Client.Fail` post a `womm` status on a commit. Nothing calls them yet.
+These choices add to section 9 of the [build plan](../plan.md), "The tick", and follow the notes on [the client](2026-12-31-github-client.md), [the repository](2026-12-31-repository-on-github.md) and [the womm status of a commit](2026-12-31-womm-status-of-a-commit.md). None of them changes a decision in the plan. `Client.Pass` and `Client.Fail` post a `womm` status on a commit. Since 1 January 2027 `internal/marking` [calls them](2027-01-01-order-of-marking.md).
 
 ## One place for a success
 
@@ -10,7 +10,7 @@ These choices add to section 9 of the [build plan](../plan.md), "The tick", and 
 - **`TestOnlyPassPostsSuccess` reads the source of womm and holds that.** No package but `internal/github` may import `net`, one below it that makes connections, or `crypto/tls`. None may import `log/syslog`, or a library from outside that is not on a short list, which today has only the one for YAML. In there, a table names each function that may write to GitHub, send any request, or name a state. What is not in it fails the test, and so does a line that nothing uses any more. A constant or a variable of the table may stand in one declaration only, so `var other = errFound` fails too.
 - **What the test cannot hold:** a program that womm starts and that posts something, such as `gh`, a connection made by hand through `syscall`, and a text that was put together on purpose so that it is not seen. It also does not notice that `createComment` hands `errFound` on to a variable of the package. All of these have to be written on purpose. The other half is the review of every pull request that adds a line to the table. A new function that writes must not send a state.
 - **`Pass` takes a function `confirm`** and asks it before every try, the first one included. Another run can delete a pass while womm waits to try again. An error from it ends the matter without a status. Without the function, `Pass` refuses.
-- **What `confirm` looks at is not decided here.** Section 9 lists what a success requires. Which passes have to exist, and how old they may be, waits for the maintainer and belongs to the pull request that calls `Pass`.
+- **What `confirm` looks at is not decided here.** Section 9 lists what a success requires. Which passes have to exist, and how old they may be, is in the note on [marking a commit](2026-12-31-marking-a-commit.md).
 
 ## When a status counts as posted
 

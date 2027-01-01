@@ -15,7 +15,7 @@ These choices add to section 7 of the [build plan](../plan.md). None of them cha
 - **No merge commit where git would make none.** The plan calls the merge result a merge commit. Where one side contains the other there is nothing to merge, a check with `uses_git` is better served by the history that is really there, and nothing is written.
 - **A branch with nothing of its own** gives the base commit, but never as `Exact`: only the commit at HEAD may be marked, and that is not what was tested.
 - **`Base`** is the base that was given. `Exact` leaves it empty.
-- **`OwnFiles`** says whether the files are those of the commit that was given. It can be true for a `Merged` snapshot, when the base already has the same changes. Section 4 of the plan says that a branch behind its base is not marked, and this does not change that. The milestone that marks commits must compare the trees itself and not trust the flag.
+- **`OwnFiles`** says whether the files are those of the commit that was given. It can be true for a `Merged` snapshot, when the base already has the same changes. Section 4 of the plan says that a branch behind its base is not marked, and this does not change that. Whatever marks a commit must compare the trees itself and not trust the flag. [`ConfirmPass`](2026-12-31-marking-a-commit.md) does that.
 
 ## Conflicts
 

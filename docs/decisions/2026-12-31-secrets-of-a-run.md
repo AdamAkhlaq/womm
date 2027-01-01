@@ -2,7 +2,7 @@
 
 31 December 2026
 
-These choices add to section 9 of the [build plan](../plan.md), "Before any output is posted", and follow the note on [cleaning output](2026-12-30-cleaning-output.md). None of them changes a decision in the plan. They describe what `internal/run` keeps so that the output of a run can be cleaned before it is posted. Nothing posts output yet, and nothing calls this yet.
+These choices add to section 9 of the [build plan](../plan.md), "Before any output is posted", and follow the note on [cleaning output](2026-12-30-cleaning-output.md). None of them changes a decision in the plan. They describe what `internal/run` keeps so that the output of a run can be cleaned before it is posted. Since 1 January 2027 `internal/cli` calls `Subject.Cleaner` for the pull request comment.
 
 ## What is kept
 
