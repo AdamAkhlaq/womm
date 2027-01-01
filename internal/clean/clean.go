@@ -27,7 +27,7 @@ type Private struct {
 }
 
 // ErrTooHard means that output may still hold secrets, so it must not be shown.
-var ErrTooHard = errors.New("the output cannot be searched for secrets, because it is longer than a million characters, too much of it looks like the start of one or is not shown, or the inherited variables are too large")
+var ErrTooHard = errors.New("the output cannot be searched for secrets, because it is longer than a million characters, too much of it looks like the start of one or is not shown, or the inherited variables are too large. The log on this machine still has it, and `womm logs` shows it. If this happens again, unset the largest of these variables, or take large files out of `copy` in womm.yml")
 
 // longestText is how many characters are searched at most.
 const longestText = 1 << 20
@@ -74,11 +74,12 @@ func New(private Private) (cleaner *Cleaner, unreadable []string) {
 }
 
 func newCleaner(private Private, characters int) (cleaner *Cleaner, unreadable []string) {
-	found := secrets{names: map[string]string{}, left: characters}
+	found := newSecrets(characters)
 
-	// No name of a variable is returned, so these come first.
-	for name, value := range private.Variables {
-		found.add(name, value)
+	// No name of a variable is returned, so these come first. In another order, a value
+	// with two names would count twice.
+	for _, name := range slices.Sorted(maps.Keys(private.Variables)) {
+		found.add(name, private.Variables[name])
 	}
 
 	if found.left < 0 {

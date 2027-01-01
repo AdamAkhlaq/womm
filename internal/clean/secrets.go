@@ -18,6 +18,9 @@ const (
 	// mostCharacters is how many characters all secrets may have together, in all
 	// forms. A few kilobytes can hold far more, as an address with many passwords.
 	mostCharacters = 16 << 20
+	// readsByCharacter is how many characters may be read for each of these. Values
+	// that are met again are not kept, but to read them takes time too.
+	readsByCharacter = 4
 	// longestAddress is how many bytes of an address are searched for more than
 	// one end of its password.
 	longestAddress = 1000
@@ -58,6 +61,12 @@ type secrets struct {
 	names map[string]string
 	// left is how many more characters may be added. Below 0, values are missing.
 	left int
+	// unread is how many more characters of values may be read, also of known ones.
+	unread int
+}
+
+func newSecrets(characters int) *secrets {
+	return &secrets{names: map[string]string{}, left: characters, unread: readsByCharacter * characters}
 }
 
 // sort makes the order independent of where a secret was found.
@@ -326,6 +335,10 @@ func isSeparator(char rune) bool {
 }
 
 func (s *secrets) addText(name, value string) {
+	if s.unread -= len(value); s.unread < 0 {
+		s.left = -1
+	}
+
 	if len(value) < shortestSecret || s.left < 0 {
 		return
 	}

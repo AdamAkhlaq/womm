@@ -121,11 +121,78 @@ func TestSmallFileWithVeryMuchInIt(t *testing.T) {
 	}
 }
 
+// Values that are met again are not kept, but to read them took 17 seconds for 1 MiB.
+func TestReadingIsLimited(t *testing.T) {
+	t.Parallel()
+
+	// Each of the 490 @ can end the password, and each of the 10 # the value.
+	line := "# A=x://u:" + strings.Repeat("a@", 490) + strings.Repeat("#b", 10) + "\n"
+
+	_, unreadable := New(Private{CopyFiles: map[string][]byte{"a": []byte(strings.Repeat(line, 10)), "b": []byte(line)}})
+	if !slices.Equal(unreadable, []string{"a"}) {
+		t.Errorf("unreadable are %q, want only the file with many such lines", unreadable)
+	}
+
+	for name, test := range map[string]struct {
+		content    string
+		characters int
+		read       int
+	}{
+		"a value":              {"KEY=" + value, mostCharacters, 72},
+		"met again":            {strings.Repeat("KEY="+value+"\n", 3), mostCharacters, 216},
+		"an address":           {"KEY=x://user:" + value + "@host", mostCharacters, 220},
+		"many passwords":       {line, mostCharacters, 11_620_092},
+		"far into the address": {"KEY=x://u:" + strings.Repeat("a@", 3000), mostCharacters, 1_034_036},
+		"stopped early":        {line, 1000, 71_772},
+	} {
+		found := newSecrets(test.characters)
+		found.addFile(test.content)
+
+		if read := readsByCharacter*test.characters - found.unread; read != test.read {
+			t.Errorf("%s: %d characters were read, want %d", name, read, test.read)
+		}
+	}
+}
+
+// This value takes the most room in base64, and is far longer than any real one.
+func TestLongestValueFits(t *testing.T) {
+	t.Parallel()
+
+	found := newSecrets(mostCharacters)
+	if !found.addFile("KEY="+strings.Repeat("~", 600_000)) || found.left < 0 || found.unread < 0 {
+		t.Errorf("there is room for %d characters, and %d may still be read", found.left, found.unread)
+	}
+}
+
+// In another order, a value with two names would count twice.
+func TestOrderOfVariablesDoesNotMatter(t *testing.T) {
+	t.Parallel()
+
+	one, _ := New(Private{Variables: map[string]string{"A": value}})
+	most := characters(one)
+
+	for range 50 {
+		cleaner, _ := newCleaner(Private{Variables: map[string]string{"B": value, "A": value, "C": value}}, most)
+		if _, err := cleaner.Clean("text"); err != nil {
+			t.Fatalf("with room for the value once, the error is %v", err)
+		}
+	}
+}
+
+func TestErrorSaysWhatToDo(t *testing.T) {
+	t.Parallel()
+
+	const advice = "`womm logs` shows it. If this happens again, unset the largest of these variables, or take large files out of `copy` in womm.yml"
+	if !strings.HasSuffix(ErrTooHard.Error(), advice) {
+		t.Errorf("the error is %q, want %q at its end", ErrTooHard, advice)
+	}
+}
+
 // Most of the memory once went to values that were met again, and to lists that grew.
 func TestNothingIsKeptTwice(t *testing.T) {
 	t.Parallel()
 
-	found := secrets{names: map[string]string{}, left: mostCharacters}
+	found := newSecrets(mostCharacters)
 
 	for i := range 10 {
 		found.addFile(fmt.Sprintf("KEY_%d=%s-%d\nAGAIN=%s-%d\n", i, value, i, value, i))
