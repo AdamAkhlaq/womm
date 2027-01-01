@@ -232,6 +232,127 @@ func TestFileIsACopy(t *testing.T) {
 	}
 }
 
+func TestInPlace(t *testing.T) {
+	t.Parallel()
+
+	// Each gets the path of a held lock, whose folder has nothing else in it.
+	for name, test := range map[string]struct {
+		change  func(path string) error
+		inPlace bool
+	}{
+		"nothing":            {func(string) error { return nil }, true},
+		"written to":         {func(path string) error { return os.WriteFile(path, []byte("x"), 0o600) }, true},
+		"no longer readable": {func(path string) error { return os.Chmod(path, 0) }, true},
+		"a second name":      {func(path string) error { return os.Link(path, path+"-too") }, true},
+		"there and back": {func(path string) error {
+			return errors.Join(os.Rename(path, path+"-away"), os.Rename(path+"-away", path))
+		}, true},
+		"removed":    {os.Remove, false},
+		"moved away": {func(path string) error { return os.Rename(path, path+"-away") }, false},
+		"made anew":  {func(path string) error { return errors.Join(os.Remove(path), os.WriteFile(path, nil, 0o600)) }, false},
+		"another in its place": {func(path string) error {
+			return errors.Join(os.WriteFile(path+"-new", nil, 0o600), os.Rename(path+"-new", path))
+		}, false},
+		"a link to it": {func(path string) error {
+			return errors.Join(os.Rename(path, path+"-away"), os.Symlink(path+"-away", path))
+		}, false},
+		"no folder": {func(path string) error { return os.RemoveAll(filepath.Dir(path)) }, false},
+		"a file in place of the folder": {func(path string) error {
+			return errors.Join(os.RemoveAll(filepath.Dir(path)), os.WriteFile(filepath.Dir(path), nil, 0o600))
+		}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			path := filepath.Join(t.TempDir(), "locks", "folder.lock")
+			if err := os.Mkdir(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+
+			held, err := Acquire(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer release(t, held)
+
+			if err = test.change(path); err != nil {
+				t.Fatal(err)
+			}
+
+			err = held.InPlace()
+			if test.inPlace && err != nil {
+				t.Errorf("InPlace = %v, want that it is", err)
+			}
+
+			if !test.inPlace && (!errors.Is(err, ErrReplaced) || !strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), "run it again")) {
+				t.Errorf("InPlace = %v, want ErrReplaced with the path and advice", err)
+			}
+		})
+	}
+}
+
+// This is what the question is for: both locks are held, and only one of them counts.
+func TestInPlaceTellsTwoHoldersApart(t *testing.T) {
+	t.Parallel()
+
+	path := lockPath(t)
+
+	first, err := Acquire(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release(t, first)
+
+	if err = os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+
+	second, err := Acquire(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release(t, second)
+
+	if err := first.InPlace(); !errors.Is(err, ErrReplaced) {
+		t.Errorf("for the first: %v", err)
+	}
+
+	if err := second.InPlace(); err != nil {
+		t.Errorf("for the second: %v", err)
+	}
+}
+
+func TestInPlaceNeedsAnAnswer(t *testing.T) {
+	t.Parallel()
+
+	folder := filepath.Join(t.TempDir(), "locks")
+	if err := os.Mkdir(folder, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	held, err := Acquire(filepath.Join(folder, "folder.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A link to itself fails for every user, also for root.
+	if err := errors.Join(os.Rename(folder, folder+"-away"), os.Symlink(folder, folder)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := held.InPlace(); err == nil || errors.Is(err, ErrReplaced) || !strings.Contains(err.Error(), "could not find out") {
+		t.Errorf("InPlace = %v, want that womm could not find out", err)
+	}
+
+	release(t, held)
+
+	for name, lock := range map[string]*Lock{"a released lock": held, "the zero value": {}} {
+		if err := lock.InPlace(); err == nil || errors.Is(err, ErrReplaced) || !strings.Contains(err.Error(), "Call Acquire first") {
+			t.Errorf("for %s InPlace = %v", name, err)
+		}
+	}
+}
+
 func TestLockOutlivesTheLastReferenceToIt(t *testing.T) {
 	t.Parallel()
 

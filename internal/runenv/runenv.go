@@ -163,6 +163,21 @@ func (e *Environment) Counted() (set, inherited []Variable) {
 	return counted(slices.Collect(maps.Keys(e.set))), counted(tracked)
 }
 
+// Inherited returns every variable of env.inherit and env.inherit_untracked that the shell
+// has. A value can be a secret, so this is only for taking the values out of what womm
+// shows to others.
+func (e *Environment) Inherited() []Variable {
+	var variables []Variable
+
+	for _, variable := range slices.Concat(e.tracked, e.untracked) {
+		if variable.isSet {
+			variables = append(variables, Variable{Name: variable.name, Value: variable.value, IsSet: true})
+		}
+	}
+
+	return variables
+}
+
 func (e *Environment) merged() map[string]string {
 	variables := maps.Clone(e.always)
 	maps.Copy(variables, e.set)

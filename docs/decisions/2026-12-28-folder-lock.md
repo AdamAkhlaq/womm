@@ -47,4 +47,16 @@ The promise is for a local disk. On a network file system the outcome depends on
 - **Exit codes:** the engine maps `HeldError` to 4, and every other error from `Acquire` to 4 as well, since womm could not run.
 - **After a hard kill the lock is free, but commands of the dead run may still be running.** Each command has a process group of its own, so it survives womm. Removing the leftover copy is not enough: the new copy is made at the same path, and an old command that uses absolute paths can go on writing into it. Verifying the tracked files would not show a change to an untracked or ignored one, such as a build output, so a check could pass on files that the old command wrote. Before it uses the new copy, the engine must make sure that none is left, as the note on [commands of a killed run](2026-12-31-commands-of-a-killed-run.md) says.
 - **An end-to-end test that kills womm** and then expects the lock to be free must first wait for the commands that womm was starting. Each may briefly hold a copy of the descriptor, and the test would otherwise fail now and then.
-- **A user who empties the cache directory by hand during a run** also deletes its lock file, and a second run can then start. womm cannot prevent this, but the holder can detect it: `Fstat` on its descriptor then reports no links, and the path leads to another file or to none. This package does not check. The engine should consider doing so before it marks a commit, which would need a method on `Lock`.
+- **Before womm marks a commit** it asks `InPlace`, as the next section says. `ConfirmPass` in `internal/run` does that.
+
+## Whether the lock file is still in its place
+
+*Added on 31 December 2026.*
+
+A lock is on a file and not on its path. If the file is taken away during a run, the next run makes a new one, locks that and starts, although the first goes on. Both then use the same clean copy, so neither can say what it tested. womm cannot prevent this, but the holder can find it out: `InPlace` compares the locked file with what its path leads to.
+
+- **What could take the file away during a run:** a user who empties the cache folder by hand, a tool that cleans caches or old files, a restored backup or a synchronised folder that puts another file there, or a whole cache folder that is moved. **womm itself never does,** and `womm clean` must not either, as said above.
+- **Only the same file counts.** Another one at the path, a link to the locked file, a folder and nothing at all are `ErrReplaced`. What the file holds, its mode and further names of it do not matter.
+- **If womm cannot look, that is an error of its own** and never "in place". Whoever marks a commit refuses for either.
+- **It says how things are now.** If the file was away and is back, which only a move can do, womm does not see that another run could have started in between. It is also only as good as the moment it is asked, so ask right before the commit is marked.
+- **`Acquire` does not ask it.** A file that is taken away between opening and locking it gives a lock that excludes nobody. `InPlace` then says so when it is asked.

@@ -9,6 +9,7 @@ import (
 	"github.com/AdamAkhlaq/womm/internal/base"
 	"github.com/AdamAkhlaq/womm/internal/config"
 	"github.com/AdamAkhlaq/womm/internal/git"
+	"github.com/AdamAkhlaq/womm/internal/github"
 	"github.com/AdamAkhlaq/womm/internal/snapshot"
 )
 
@@ -128,8 +129,9 @@ func ExitCode(err error) int {
 	_, badRecord := errors.AsType[*base.RecordError](err)
 
 	_, badCheck := errors.AsType[*UnknownCheckError](err)
+	_, badRepository := errors.AsType[*github.RepositoryError](err)
 
-	if badConfig || badFile || badName || badRecord || badCheck {
+	if badConfig || badFile || badName || badRecord || badCheck || badRepository {
 		return ExitUsage
 	}
 

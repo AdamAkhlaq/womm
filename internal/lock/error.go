@@ -22,6 +22,17 @@ func (e *HeldError) Error() string {
 	return fmt.Sprintf("the lock file %s is in use, most likely by another womm run. Wait for that run to finish, or stop it, and try again. To see which process has the file open, run: lsof %s", e.Path, quoted)
 }
 
+// ErrReplaced means that the path of a held lock no longer leads to the locked file.
+var ErrReplaced = errors.New("the lock file was removed or replaced while womm held the lock")
+
+func replaced(path string) error {
+	return fmt.Errorf("%s: %w, so another womm run could have used the same folder at the same time. Do not empty womm's folder while it runs. When no womm is running, run it again", path, ErrReplaced)
+}
+
+func cannotLookFor(path string, err error) error {
+	return fmt.Errorf("womm could not find out whether the lock file %s is still in its place: %w. Check that you may read its folder and that the disk is working, then try again", path, err)
+}
+
 // lockError turns the outcome of the attempt to lock into what Acquire returns.
 // Only success counts as acquired, and only the one refusal as held.
 func lockError(path string, err error) error {
