@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -349,6 +350,32 @@ func runForScript(ctx context.Context, flags *runFlags, process *Process) int {
 	return ended.code
 }
 
+// asOne returns the two streams so that what is written to one of them in one piece stays in
+// one piece if both lead to the same place. The system promises that only for short texts:
+// while one waits for room in a full pipe, it lets the other write in the middle.
+func asOne(stdout, stderr io.Writer) (out, err io.Writer) {
+	type file interface{ Stat() (os.FileInfo, error) }
+
+	first, isFile := stdout.(file)
+	second, too := stderr.(file)
+
+	if !isFile || !too {
+		return stdout, stderr
+	}
+
+	one, firstErr := first.Stat()
+	other, secondErr := second.Stat()
+
+	if firstErr != nil || secondErr != nil || !os.SameFile(one, other) {
+		return stdout, stderr
+	}
+
+	shared := &sharedWriter{to: stdout}
+
+	return shared, shared
+}
+
+// sharedWriter is for several goroutines.
 type sharedWriter struct {
 	mutex sync.Mutex
 	to    io.Writer

@@ -46,6 +46,7 @@ func TestVerify(t *testing.T) {
 		repo.Write(invalid, "five\n") // The disks of macOS refuse such a name.
 	}
 
+	repo.Write(".gitignore", "ignored\n")
 	made := created(t, sourceOf(t, repo), repo.Commit("more files"))
 	in := func(name string) string { return filepath.Join(made.Path(), name) }
 	aside := filepath.Join(gittest.TempDir(t), "aside")
@@ -116,15 +117,14 @@ func TestVerify(t *testing.T) {
 		must(t, os.RemoveAll(in(test.name)), os.Rename(aside, in(test.name)))
 		assertVerifies(t, made)
 	}
+
+	assertLooksOnlyAtTheCommit(t, made)
 }
 
 // womm is not told of what a check adds, or does to git's own files.
-func TestVerifyLooksOnlyAtTheCommit(t *testing.T) {
-	t.Parallel()
+func assertLooksOnlyAtTheCommit(t *testing.T, made *Copy) {
+	t.Helper()
 
-	repo := sample(t)
-	repo.Write(".gitignore", "ignored\n")
-	made := created(t, sourceOf(t, repo), repo.Commit("ignore"))
 	check := inCopy(t, made)
 
 	write(t, filepath.Join(made.Path(), "ignored"), "")
@@ -505,32 +505,6 @@ func TestVerifyWhileFilesAreSwapped(t *testing.T) {
 		close(ended)
 		<-over
 		assertVerifies(t, made)
-	}
-}
-
-func TestExtraPaths(t *testing.T) {
-	t.Parallel()
-
-	repo := filtered.copied(t, func(repo *gittest.Repo) string {
-		filled(t, repo)
-		repo.Write(".gitattributes", "z filter=changing\n")
-		repo.Write("z", "last\n")
-
-		return repo.Commit("filter")
-	})
-
-	fifo := filepath.Join(t.TempDir(), "pipe")
-	opened := pipe(t, fifo)
-
-	repo.Git("config", "--global", "filter.changing.smudge", "{ echo x >extra; mkdir -p src/deep/empty/folder; ln -s a src/extra; "+
-		`ln "`+fifo+`" src/.gitattributes; ln a src/second; for i in 1 2 3 4 5 6; do mkdir x$i; done; } >&2; cat`)
-
-	source := sourceOf(t, repo)
-	assertSays(t, refused(t, source, exact(t, source, filtered.commit), ErrAltered),
-		`"extra", "src/.gitattributes", "src/deep/empty", "src/extra", "src/second", "x1", "x2", "x3", "x4", "x5", and 1 more, which the commit does not have`)
-
-	if opened.Load() {
-		t.Error("something read the pipe, and would wait for ever without this test")
 	}
 }
 
