@@ -79,6 +79,9 @@ func (c *Client) Comment(ctx context.Context, repository KnownRepository, number
 	return fmt.Errorf("%s: %w", problem, err)
 }
 
+// errDeleted leaves nothing open: what womm wrote into the comment before is gone with it.
+var errDeleted = errors.New("the earlier comment of womm was deleted meanwhile, and no time was left to add another. Run womm again")
+
 func (c *Client) comment(ctx context.Context, repository KnownRepository, number, own int64, body string) error {
 	found, err := c.findComment(ctx, repository, number, own, 0, c.now().Add(retryLimit))
 	if err != nil {
@@ -101,6 +104,13 @@ func (c *Client) comment(ctx context.Context, repository KnownRepository, number
 		gone = found.ID
 
 		found, err = c.findComment(ctx, repository, number, own, gone, end)
+
+		// Once the end is over, womm sends nothing, or the end broke the search off. Neither
+		// says anything about GitHub.
+		if failure, ok := errors.AsType[*APIError](err); ok && failure.Status == 0 && !c.now().Before(end) {
+			return errDeleted
+		}
+
 		if err != nil {
 			return err
 		}
