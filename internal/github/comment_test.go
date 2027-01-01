@@ -232,6 +232,11 @@ func TestCommentAgain(t *testing.T) {
 		}, asked: []string{"find", "update 1", "find", "create"}, left: 1},
 		{name: "deleted meanwhile, with 410", before: own, update: always(answer(410, "")), asked: []string{"find", "update 1", "find", "create"}, left: 1},
 		{name: "deleted, and another one is there", before: two, update: always(answer(404, "")), asked: []string{"find", "update 1", "find", "update 2"}, left: 1},
+		{name: "deleted, and the second one gone too", before: two, update: func(s *githubtest.Server) []http.HandlerFunc {
+			s.Handle(http.MethodPatch, oneCommentPath+"2", answer(404, ""))
+
+			return []http.HandlerFunc{answer(404, "")}
+		}, asked: []string{"find", "update 1", "find", "update 2"}, reason: NotFound, says: "Check that the pull request is still there"},
 		{name: "deleted, and cannot look again", before: own, update: always(answer(404, "")), finds: func(s *githubtest.Server) []http.HandlerFunc {
 			return []http.HandlerFunc{s.Known, answer(403, "")}
 		}, asked: []string{"find", "update 1", "find"}, reason: NotAllowed, says: "could not look for an earlier comment"},
@@ -250,7 +255,20 @@ func TestCommentAgain(t *testing.T) {
 			name: "one minute for both", before: own, update: then(answer(429, "", "Retry-After", "50"), answer(404, "")), creates: always(answer(429, "", "Retry-After", "10")),
 			asked: []string{"find", "update 1", "update 1", "find", "create"}, waits: seconds(50), reason: RateLimited, says: "GitHub takes no more requests",
 		},
+		{
+			name: "the whole minute for both", before: own, update: then(answer(429, "", "Retry-After", "50"), answer(404, "")), creates: then(answer(429, "", "Retry-After", "9")),
+			asked: []string{"find", "update 1", "update 1", "find", "create", "find", "create"}, waits: seconds(50, 9), left: 1,
+		},
+		{name: "one minute for both updates", before: two, update: func(s *githubtest.Server) []http.HandlerFunc {
+			s.Handle(http.MethodPatch, oneCommentPath+"2", answer(429, "", "Retry-After", "10"))
 
+			return []http.HandlerFunc{answer(429, "", "Retry-After", "50"), answer(404, "")}
+		}, asked: []string{"find", "update 1", "update 1", "find", "update 2"}, waits: seconds(50), reason: RateLimited, says: "GitHub takes no more requests"},
+
+		{
+			name: "the whole minute for a search", finds: then(answer(429, "", "Retry-After", "50"), answer(200, "[]", "Link", `<a>; rel="next"`), answer(429, "", "Retry-After", "9")),
+			asked: []string{"find", "find", "find", "find", "create"}, waits: seconds(50, 9), left: 1,
+		},
 		{
 			name: "one minute for the pages of a search", finds: always(answer(429, "", "Retry-After", "50"), answer(200, "[]", "Link", `<a>; rel="next"`), answer(429, "", "Retry-After", "10")),
 			asked: []string{"find", "find", "find"}, waits: seconds(50), reason: RateLimited, says: "could not look for an earlier comment",
@@ -305,6 +323,7 @@ func TestCommentAgain(t *testing.T) {
 		{name: "added without a text", creates: always(answer(201, `{"id": 5, "user": {"id": 1}}`)), asked: []string{"find", "create"}, reason: BadAnswer, says: "does not say", maybe: true},
 		{name: "added in capitals", creates: always(answer(201, written(5, 1, strings.ToUpper(newText)))), asked: []string{"find", "create"}, reason: BadAnswer, says: "does not say", maybe: true},
 		{name: "added with more after it", creates: always(answer(201, written(5, 1, newText+"\nmore"))), asked: []string{"find", "create"}, reason: BadAnswer, says: "does not say", maybe: true},
+		{name: "added without its last character", creates: always(answer(201, written(5, 1, newText[:len(newText)-1]))), asked: []string{"find", "create"}, reason: BadAnswer, says: "does not say", maybe: true},
 		{name: "added with fewer blanks inside", creates: always(answer(201, written(5, 1, strings.ReplaceAll(newText, "- a", "-a")))), asked: []string{"find", "create"}, reason: BadAnswer, says: "does not say", maybe: true},
 		{name: "added with a blank line before it", creates: always(answer(201, written(5, 1, "\n"+newText))), asked: []string{"find", "create"}, reason: BadAnswer, says: "does not say", maybe: true},
 		{name: "added with a negative id", creates: always(answer(201, written(-5, 1, newText))), asked: []string{"find", "create"}, reason: BadAnswer, says: "does not say", maybe: true},
@@ -490,5 +509,102 @@ func TestCommentFourTimes(t *testing.T) {
 
 	if got := server.Comments(7, 12); len(got) != 2 || got[1].Body != "<!-- womm -->\nnew" {
 		t.Errorf("GitHub has %+v, want the deleted one and one more", got)
+	}
+}
+
+// Without time for another search, womm must not say that GitHub cannot be reached.
+func TestCommentDeletedTooLate(t *testing.T) {
+	t.Parallel()
+
+	for name, test := range map[string]struct {
+		updates []http.HandlerFunc
+		// passed is how long the last update and the second search take.
+		passed []time.Duration
+		find   http.HandlerFunc
+		asked  []string
+		stop   bool
+	}{
+		"before the search":   {[]http.HandlerFunc{githubtest.Answer(429, "", "Retry-After", "59"), githubtest.Answer(404, "")}, seconds(1, 0), githubtest.Answer(200, "[]"), []string{"find", "update 1", "update 1"}, false},
+		"after a lost answer": {[]http.HandlerFunc{githubtest.Gone, githubtest.Answer(404, "")}, seconds(59, 0), githubtest.Answer(200, "[]"), []string{"find", "update 1", "update 1"}, false},
+		"during the search":   {[]http.HandlerFunc{githubtest.Answer(429, "", "Retry-After", "58"), githubtest.Answer(404, "")}, seconds(1, 1), githubtest.Gone, []string{"find", "update 1", "update 1", "find"}, false},
+		"stopped":             {[]http.HandlerFunc{githubtest.Answer(429, "", "Retry-After", "59"), githubtest.Answer(404, "")}, seconds(1, 0), githubtest.Answer(200, "[]"), []string{"find", "update 1", "update 1"}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			server, client, fake := commenting(t, githubtest.Comment{Body: oldText, User: octo})
+			server.Handle(http.MethodPatch, oneCommentPath+"1", test.updates...)
+			server.Handle(http.MethodGet, commentsPath, server.Known, test.find)
+
+			updates := 0
+			next := client.http.Transport
+			client.http.Transport = roundTrip(func(request *http.Request) (*http.Response, error) {
+				response, err := next.RoundTrip(request)
+
+				switch {
+				case request.Method == http.MethodPatch:
+					updates++
+					if updates == 2 {
+						fake.time = fake.time.Add(test.passed[0])
+
+						if test.stop {
+							cancel()
+						}
+					}
+				case updates == 2:
+					fake.time = fake.time.Add(test.passed[1])
+				}
+
+				return response, err
+			})
+
+			err := client.Comment(ctx, testRepository, 12, "new")
+			if test.stop {
+				if !errors.Is(err, context.Canceled) {
+					t.Errorf("%v, want that womm was stopped", err)
+				}
+			} else if want := commentProblem + "the earlier comment of womm was deleted meanwhile, and no time was left to add another. Run womm again"; err == nil || err.Error() != want || errors.Is(err, ErrMaybeDone) {
+				t.Errorf("%v, want %s", err, want)
+			}
+
+			if got := askedAbout(t, server); !slices.Equal(got, test.asked) {
+				t.Errorf("asked %q, want %q", got, test.asked)
+			}
+		})
+	}
+}
+
+// What GitHub itself reports is worth more, and so is any reason before the end.
+func TestCommentDeletedAndNoSearch(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		find   http.HandlerFunc
+		passed time.Duration
+		says   string
+	}{
+		{githubtest.Answer(500, ""), time.Minute, "GitHub has a fault"},
+		{githubtest.Gone, 59*time.Second + 500*time.Millisecond, "GitHub could not be reached"},
+	} {
+		server, client, fake := commenting(t, githubtest.Comment{Body: oldText, User: octo})
+		server.Handle(http.MethodPatch, oneCommentPath+"1", githubtest.Answer(404, ""))
+		server.Handle(http.MethodGet, commentsPath, server.Known, test.find)
+
+		next, looks := client.http.Transport, 0
+		client.http.Transport = roundTrip(func(request *http.Request) (*http.Response, error) {
+			if request.Method == http.MethodGet && strings.HasPrefix(request.URL.Path, commentsPath) {
+				looks++
+				if looks == 2 {
+					fake.time = fake.time.Add(test.passed)
+				}
+			}
+
+			return next.RoundTrip(request)
+		})
+
+		assertFailure(t, client.Comment(t.Context(), testRepository, 12, "new"), Unreachable, test.says)
 	}
 }

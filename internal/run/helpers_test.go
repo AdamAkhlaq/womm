@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -197,6 +198,35 @@ func copyAt(t *testing.T, head string) *project {
 	}}
 }
 
+// template is a repository with one commit. It is made once, and every test gets a copy,
+// which starts no git.
+type template struct {
+	name  string
+	files map[string]string
+	once  sync.Once
+}
+
+func (m *template) copy(t *testing.T) *gittest.Repo {
+	t.Helper()
+
+	from := filepath.Join(made.dir, m.name)
+	m.once.Do(func() {
+		repo := gittest.NewIn(t, from)
+		for path, content := range m.files {
+			repo.Write(path, content)
+		}
+
+		repo.Commit("first")
+	})
+
+	dir := filepath.Join(gittest.TempDir(t), "project")
+	if err := os.CopyFS(dir, os.DirFS(from)); err != nil {
+		t.Fatal(err)
+	}
+
+	return gittest.Open(t, dir)
+}
+
 func onBranch(name string) string {
 	return "ref: refs/heads/" + name
 }
@@ -255,7 +285,9 @@ func (p *project) withoutOrigin(t *testing.T) {
 	p.repo.Write(".git/config", changed)
 }
 
-func (p *project) lockPath(t *testing.T) string {
+// storage is where womm keeps what belongs to the project. A test that only wants to look
+// there needs no Choose, which starts git many times.
+func (p *project) storage(t *testing.T) *storage.Storage {
 	t.Helper()
 
 	place, err := storage.Open(p.options.CacheDir, &git.Repository{Root: p.repo.Dir(), CommonDir: filepath.Join(p.repo.Dir(), ".git")})
@@ -263,12 +295,13 @@ func (p *project) lockPath(t *testing.T) string {
 		t.Fatal(err)
 	}
 
-	path, err := place.LockPath()
-	if err != nil {
-		t.Fatal(err)
-	}
+	return place
+}
 
-	return path
+func (p *project) lockPath(t *testing.T) string {
+	t.Helper()
+
+	return ask(t, p.storage(t).LockPath)
 }
 
 func (p *project) assertLockFree(t *testing.T) {
