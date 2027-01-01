@@ -174,7 +174,11 @@ func assertRefused(t *testing.T, name string, err error, source Source, says str
 		t.Errorf("%s: %s\nwant %q in it, advice, and nothing hidden", name, text, says)
 	}
 
-	if source == FromOrigin && !strings.Contains(text, `Set "repo" in womm.yml or WOMM_REPO`) {
+	if source == FromEnvironment && strings.Contains(text, "commit") {
+		t.Errorf("%s: %s\nwant no word of a commit for a variable", name, text)
+	}
+
+	if source == FromOrigin && !strings.Contains(text, `Set "repo" in womm.yml to the owner and name of the GitHub repository, such as "octo/app", and commit it, or set WOMM_REPO to them`) {
 		t.Errorf("%s: %s\nwant it to ask for repo", name, text)
 	}
 }
@@ -286,7 +290,7 @@ func TestBadSetting(t *testing.T) {
 	}
 
 	_, err := FindRepository(t.Context(), "app", nil, nil)
-	assertRefused(t, "config", err, FromConfig, `"repo" in womm.yml is not the owner and name`)
+	assertRefused(t, "config", err, FromConfig, `"repo" in womm.yml is not the owner and name of a GitHub repository: "app". Set it to the owner and name, such as "octo/app", and commit it`)
 }
 
 func TestGitFails(t *testing.T) {

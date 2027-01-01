@@ -25,7 +25,8 @@ const (
 	// longestToken is far above any token of GitHub's.
 	longestToken = 4096
 
-	loginAdvice = `Run "gh auth login" or set ` + tokenVariable
+	loginAdvice   = `Run "gh auth login" or set ` + tokenVariable
+	waitingAdvice = "See whether it waits for an answer from you, such as in a window of the system's password store, or set " + tokenVariable
 )
 
 var errTooLong = errors.New("the GitHub CLI took too long")
@@ -155,6 +156,10 @@ func askGh(ctx context.Context, environ []string, limit time.Duration) (Token, e
 
 	err := cmd.Run()
 
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return Token{}, fmt.Errorf(`"gh auth token" gave no answer in the time that womm had for it: %w. %s`, context.Cause(ctx), waitingAdvice)
+	}
+
 	if ctx.Err() != nil {
 		return Token{}, fmt.Errorf("womm was stopped while it asked the GitHub CLI for a token: %w", context.Cause(ctx))
 	}
@@ -168,7 +173,7 @@ func askGh(ctx context.Context, environ []string, limit time.Duration) (Token, e
 
 	switch {
 	case err != nil && limited.Err() != nil:
-		return Token{}, fmt.Errorf(`%w: "gh auth token" gave no answer within %s. See whether it waits for an answer from you, such as in a window of the system's password store, or set %s`, errTooLong, limit, tokenVariable)
+		return Token{}, fmt.Errorf(`%w: "gh auth token" gave no answer within %s. %s`, errTooLong, limit, waitingAdvice)
 	case exited:
 		return Token{}, fmt.Errorf(`the GitHub CLI gave no token for %s (%w), so it is probably not logged in. %s. If "gh auth status" says that you are logged in, gh is too old to give its token: update it`, host, exit, loginAdvice)
 	case err != nil:

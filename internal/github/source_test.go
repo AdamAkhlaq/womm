@@ -342,7 +342,12 @@ func TestWhoMakesAClient(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if want := map[use]int{{"NewClient", "internal/cli: newMarker"}: 1, {"NewClient", "internal/marking: standIn"}: 1}; !maps.Equal(found, want) {
+	want := map[use]int{
+		{"NewClient", "internal/cli: newMarker"}:                  1,
+		{"NewClient", "internal/doctor: examination.findAccount"}: 1,
+		{"NewClient", "internal/marking: standIn"}:                1,
+	}
+	if !maps.Equal(found, want) {
 		t.Errorf("NewClient is used in %v, want %v", found, want)
 	}
 }

@@ -291,6 +291,10 @@ func (c *Client) getPage(ctx context.Context, path string, end time.Time, answer
 }
 
 func stopped(ctx context.Context) error {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("womm had no more time to ask GitHub: %w", context.Cause(ctx))
+	}
+
 	return fmt.Errorf("womm was stopped while it asked GitHub: %w", context.Cause(ctx))
 }
 
