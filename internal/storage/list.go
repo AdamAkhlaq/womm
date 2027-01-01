@@ -86,6 +86,10 @@ type Item struct {
 	Err error
 }
 
+// folderOnly goes after the name of a folder to open. If a named pipe has the name by then,
+// opening fails, and does not wait for somebody to write to it.
+const folderOnly = "/."
+
 const anID = `/(?P<id>([a-z0-9]+-)*[a-z2-7]{16})`
 
 // between matches the folders that only hold places.
@@ -121,8 +125,8 @@ func at(path string) *regexp.Regexp { return regexp.MustCompile(`(?s)^` + path +
 // what it removes may or may not be counted.
 //
 // What cannot be looked at is an Err in the Listing. List itself returns an error, and no
-// Listing, when Open would refuse the folder, when the folder cannot be read, and when ctx
-// ends.
+// Listing, when cacheDir is not absolute, when womm's folder cannot be opened or is one that
+// Open refuses for what it is, and when ctx ends while there is more to look at.
 func List(ctx context.Context, cacheDir string) (*Listing, error) {
 	return list(ctx, cacheDir, func(string) {})
 }
@@ -152,7 +156,7 @@ func list(ctx context.Context, cacheDir string, reached func(path string)) (*Lis
 
 	reached("")
 
-	folder, err := os.OpenRoot(path)
+	folder, err := os.OpenRoot(path + folderOnly)
 	if err != nil {
 		return nil, cannotList(path, err)
 	}
@@ -325,7 +329,7 @@ func (l *lister) place(path string) (*Owner, Kind) {
 // enter opens a folder that was looked at. The error is fs.ErrNotExist if it has gone, also
 // when something else has its name now, such as a link to another folder.
 func enter(parent *os.Root, name string, seen fs.FileInfo) (*os.Root, error) {
-	folder, err := parent.OpenRoot(name)
+	folder, err := parent.OpenRoot(name + folderOnly)
 	if err != nil {
 		if now, lookErr := parent.Lstat(name); lookErr == nil && !os.SameFile(now, seen) {
 			return nil, fs.ErrNotExist

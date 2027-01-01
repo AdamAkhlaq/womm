@@ -22,7 +22,7 @@ The second part removes what belongs to a working folder, and brings the command
 | | Unfinished | `git.new-*` beside it |
 | Shared | Bookkeeping | `ports` |
 
-- **One table in the code says this,** `places` in `internal/storage/list.go`. A test calls every method of `Storage` that returns a place, and another lists what a whole run left. Both fail if something has no row there.
+- **One table in the code says this,** `places` in `internal/storage/list.go`. A test calls every method of `Storage` that returns a place, and fails for any other method that it does not know. Another lists what a whole run left. Both fail if something has no row there.
 - **Bookkeeping** is in the list so that the sum is right. It must never be removed: see the note on [the folder lock](2026-12-28-folder-lock.md).
 - **What womm does not know** is counted as unknown, with its path, and must never be removed either. It can be from a newer womm, or from a person or a program. Only the names down to those in the table are judged. Whatever is inside one of them belongs to it, such as the leftovers of a killed save in a setup cache.
 - **A folder above those in the table that cannot be opened** is unknown too, because nothing says what is in it.
@@ -38,11 +38,11 @@ The second part removes what belongs to a working folder, and brings the command
 ## When something goes wrong
 
 - **What cannot be looked at does not hide the rest.** Its item has the first error, and so has the whole list. The size of that item and the sum are then too low, and have to be shown as "at least".
-- **What has gone in the meantime is left out** without an error, because a run can go on while womm looks. The same holds for a folder that has become something else, such as a link.
+- **What has gone in the meantime is left out** without an error, because a run can go on while womm looks. The same holds for a folder that has become something else, such as a link or a named pipe. Opening a named pipe would wait until somebody writes to it, so womm opens every folder as `name/.`, which fails for anything but a folder. If womm's own folder is replaced in that moment, `List` returns an error.
 - **`List` takes no lock,** and does not say what is in use. That would be out of date at once. Whoever removes something finds it out under the lock.
 - **Links are never followed.** A link counts as a link, also in the place of `setup` or `logs`. What it leads to is not in the sizes.
 - **Another disk that is mounted in womm's folder** is not entered, and is an error of its item. A folder of the same file system that is mounted a second time is not noticed, and is counted like any other. For a size this does no harm. Removing looks for mounts itself.
-- **womm's folder is refused** for the same reasons as when a run opens it: a link, another owner, or open to others. If it is not there, the list is empty, and womm does not make it.
+- **womm's folder is refused** for the same reasons as when a run opens it: a link, another owner, or open to others. If it is not there, the list is empty, and womm does not make it. A run also refuses a folder that is inside its own project. `List` knows of no project, so it does not.
 
 ## What it costs
 

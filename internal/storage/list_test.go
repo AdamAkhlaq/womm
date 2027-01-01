@@ -13,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/AdamAkhlaq/womm/internal/gittest"
 )
@@ -34,9 +35,11 @@ func TestListNames(t *testing.T) {
 
 	want := map[string]what{
 		"tmp/" + folder + ".123":                       {Folder, folder, Unfinished},
+		"tmp/" + folder + "x1":                         {Shared, "", Unknown},
 		"tmp/" + folder + ".":                          {Shared, "", Unknown},
 		"tmp/stray":                                    {Shared, "", Unknown},
 		"v1/projects/" + project + "/git.new-123":      {Project, project, Unfinished},
+		"v1/projects/" + project + "/gitxnew-1":        {Project, project, Unknown},
 		"v1/projects/" + project + "/last-seen-files":  {Project, project, Results},
 		"v1/projects/" + project + "/last-seen-others": {Project, project, Unknown},
 		"v1/projects/" + project + "/two\nlines":       {Project, project, Unknown},
@@ -88,7 +91,7 @@ func TestListNames(t *testing.T) {
 	}
 }
 
-// Every method of Storage that returns a place is called, so that a new one is not forgotten.
+// Every exported method of Storage must be known here, so that a new place is not forgotten.
 func TestListKnowsEveryPlace(t *testing.T) {
 	t.Parallel()
 
@@ -109,6 +112,9 @@ func TestListKnowsEveryPlace(t *testing.T) {
 		"PortsDir":       {Shared, "", Bookkeeping},
 	}
 
+	// These return no place of their own.
+	others := []string{"Root", "WriteFile"}
+
 	paths := map[string]string{}
 
 	for method, value := range reflect.ValueOf(storage).Methods() {
@@ -116,6 +122,8 @@ func TestListKnowsEveryPlace(t *testing.T) {
 			paths[method.Name] = must(t)(place())
 			mkdir(t, paths[method.Name])
 			fill(t, filepath.Join(paths[method.Name], "file"))
+		} else if !slices.Contains(others, method.Name) {
+			t.Errorf("this test does not know Storage.%s. If it gives a place, let it return a string and an error like the others, and add it to want here. If not, add it to others", method.Name)
 		}
 	}
 
@@ -232,6 +240,7 @@ func TestListWhileARunGoesOn(t *testing.T) {
 			t.Helper()
 			symlink(t, t.TempDir(), path)
 		},
+		"a named pipe": func(t *testing.T, path, _ string) { t.Helper(); pipeToAvoid(t, path) },
 		"another folder": func(t *testing.T, path, _ string) {
 			t.Helper()
 			mkdir(t, path)
@@ -449,21 +458,104 @@ func TestListRefuses(t *testing.T) {
 	_, err := List(t.Context(), "relative")
 	assertRefusal(t, err, ErrNoCacheDir, "Set HOME")
 
-	// It is replaced after womm looked at it.
-	storage := opened(t)
 	elsewhere := t.TempDir()
 	write(t, filepath.Join(elsewhere, "file"), "")
 
-	_, err = list(t.Context(), filepath.Dir(storage.root), func(path string) {
-		if path == "" {
-			if moveErr := os.Rename(storage.root, storage.root+".moved"); moveErr != nil {
-				t.Error(moveErr)
+	// It is replaced after womm looked at it.
+	for _, test := range []struct {
+		replace func(path string)
+		want    error
+	}{
+		{func(path string) { symlink(t, elsewhere, path) }, fs.ErrNotExist},
+		{func(path string) { pipeToAvoid(t, path) }, syscall.ENOTDIR},
+	} {
+		storage := opened(t)
+
+		listing, err := list(t.Context(), filepath.Dir(storage.root), func(path string) {
+			if path == "" {
+				if moveErr := os.Rename(storage.root, storage.root+".moved"); moveErr != nil {
+					t.Error(moveErr)
+				}
+
+				test.replace(storage.root)
+			}
+		})
+		if listing != nil {
+			t.Errorf("got %+v", listing)
+		}
+
+		assertRefusal(t, err, test.want, "try again")
+	}
+}
+
+// A folder that is closed stands for a disk that fails.
+func TestListKeepsErrors(t *testing.T) {
+	t.Parallel()
+
+	folder, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := folder.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, look := range map[string]func(l *lister, path string) error{
+		"what a folder holds":  func(l *lister, path string) error { return l.walk(t.Context(), folder, path, nil) },
+		"what has a name here": func(l *lister, path string) error { return l.look(t.Context(), folder, "logs", path, nil) },
+	} {
+		l := &lister{listing: &Listing{Root: "/cache/womm"}}
+		if err := look(l, "v1/folders/"+aHash+"/logs"); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+
+		assertRefusal(t, l.listing.Err, fs.ErrClosed, "/cache/womm/v1/folders/"+aHash+"/logs")
+		assertRefusal(t, itemOf(t, l.listing, Folder, aHash, Logs).Err, fs.ErrClosed, "try again")
+	}
+}
+
+// pipeToAvoid makes a named pipe, and the test fails if anyone waits for somebody to write
+// to it. Such a wait is ended, so that the test cannot hang.
+func pipeToAvoid(t *testing.T, path string) {
+	t.Helper()
+
+	if err := syscall.Mkfifo(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	finished, met := make(chan struct{}), make(chan bool, 1)
+
+	go func() {
+		again := time.NewTicker(50 * time.Millisecond)
+		defer again.Stop()
+
+		found := false
+
+		for {
+			select {
+			case <-finished:
+				met <- found
+
+				return
+			case <-again.C:
 			}
 
-			symlink(t, elsewhere, storage.root)
+			// This fails while nobody waits.
+			if pipe, err := os.OpenFile(path, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil { //nolint:gosec // The path is in the test's own folder.
+				found = true
+				_ = pipe.Close()
+			}
+		}
+	}()
+
+	t.Cleanup(func() {
+		close(finished)
+
+		if <-met {
+			t.Errorf("womm waited for the named pipe %s", path)
 		}
 	})
-	assertRefusal(t, err, fs.ErrNotExist, "try again")
 }
 
 func listed(t *testing.T, storage *Storage) *Listing {
