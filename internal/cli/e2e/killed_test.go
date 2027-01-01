@@ -166,6 +166,9 @@ func TestGitOfAKilledRun(t *testing.T) {
 
 // A womm that a check starts was really started by that run, but what it starts itself
 // belongs to its own run only.
+//
+// A check has none of the variables with which gittest.Environ keeps womm away from GitHub, so
+// for the inner one only --no-mark does.
 func TestKilledRunInsideAnother(t *testing.T) {
 	t.Parallel()
 

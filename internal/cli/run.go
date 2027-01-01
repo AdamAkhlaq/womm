@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"slices"
 	"strings"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/AdamAkhlaq/womm/internal/engine"
 	"github.com/AdamAkhlaq/womm/internal/git"
+	"github.com/AdamAkhlaq/womm/internal/github"
 	"github.com/AdamAkhlaq/womm/internal/run"
 )
 
@@ -87,17 +89,12 @@ type finished struct {
 	// are set for the object alone.
 	only []string
 	wip  bool
+	// marker is nil for a run that is not to mark its commit.
+	marker *marker
 }
 
 // runChecks tests the last commit, or the working files, and returns the exit code of the run.
 func runChecks(ctx context.Context, flags *runFlags, process *Process) int {
-	// A run with --wip or --only never marks, whatever else is given.
-	if !flags.noMark && !flags.wip && len(flags.only) == 0 {
-		report(process.Stderr, "this build cannot mark a commit yet, so nothing was run. Use `womm --no-mark` to run the checks without marking.\n")
-
-		return exitUsage
-	}
-
 	if flags.json {
 		return runForScript(ctx, flags, process)
 	}
@@ -107,11 +104,14 @@ func runChecks(ctx context.Context, flags *runFlags, process *Process) int {
 
 // conduct does a run, and tells the user about it as it goes on and at its end.
 func conduct(ctx context.Context, flags *runFlags, process *Process, text io.Writer) finished {
+	marker, err := newMarker(flags, process.Environ)
+	if err != nil {
+		return notBegun(process, err, exitUsage)
+	}
+
 	cacheDir, err := process.CacheDir()
 	if err != nil {
-		report(process.Stderr, "%s\n", sentence(err))
-
-		return finished{outcome: &run.Outcome{Err: err}, code: exitCouldNotRun, left: &left{}}
+		return notBegun(process, err, exitCouldNotRun)
 	}
 
 	ctx, stopNow, end := process.Stops(ctx)
@@ -131,12 +131,15 @@ func conduct(ctx context.Context, flags *runFlags, process *Process, text io.Wri
 
 	printing.Go(func() { sayStopping(ctx, stopNow, ended, said, stderr) })
 
-	summary := &summary{out: &output{to: stdout}, screen: screen, inWords: needsWords(process.Environ), now: time.Now()}
+	summary := &summary{out: &output{to: stdout}, screen: screen, inWords: needsWords(process.Environ), now: time.Now(), marker: marker}
 
 	subject, err := run.Choose(ctx, &run.Options{
 		Dir: process.Dir, Environ: process.Environ, CacheDir: cacheDir, Base: flags.base, WorkInProgress: flags.wip, Only: flags.only,
-		Version: currentVersion(), StopNow: stopNow,
+		Marks: marker != nil, Version: currentVersion(), StopNow: stopNow,
 	})
+	if _, ok := errors.AsType[*github.RepositoryError](err); ok {
+		err = fmt.Errorf("%w. `womm --no-mark` runs the checks without one", err)
+	}
 
 	outcome := &run.Outcome{Err: err}
 	if err == nil {
@@ -145,17 +148,24 @@ func conduct(ctx context.Context, flags *runFlags, process *Process, text io.Wri
 		// have to run once more after a restore.
 		progress := make(chan engine.Result, 2*(2*countCommands(subject.Config)+2))
 		tested := make(chan *run.Outcome, 1)
+		posting := make(chan string, 1)
 
 		printing.Go(func() {
 			summary.header()
 			summary.watch(progress)
 
 			summary.results(ctx, <-tested, said)
+
+			for line := range posting {
+				summary.print("%s\n", line)
+			}
 		})
 
 		outcome = test(ctx, subject, &run.TestOptions{Keep: flags.keep, Progress: progress}, func(outcome *run.Outcome) {
 			close(progress)
 			tested <- outcome
+
+			marker.post(ctx, stopNow, subject, outcome, posting)
 		})
 	}
 
@@ -164,16 +174,13 @@ func conduct(ctx context.Context, flags *runFlags, process *Process, text io.Wri
 	end()
 	printing.Wait()
 
-	code := outcome.ExitCode()
-	if ctx.Err() != nil {
-		code = exitInterrupted
-	}
+	code := marker.code(ctx, outcome)
 
-	for _, each := range notices(subject, outcome) {
+	for _, each := range slices.Concat(notices(subject, outcome), marker.notices(subject)) {
 		each.report(process.Stderr)
 	}
 
-	reportEnd(process.Stderr, outcome.Err, context.Cause(ctx))
+	reportEnd(process.Stderr, outcome.Err, context.Cause(ctx), marker.reached())
 
 	if outcome.Record != nil {
 		summary.verdict(outcome.Record, code)
@@ -187,7 +194,14 @@ func conduct(ctx context.Context, flags *runFlags, process *Process, text io.Wri
 		report(process.Stderr, "could not write all of the summary: %v. Check where the output is being sent. The exit code still says how the run ended.\n", summary.out.err)
 	}
 
-	return finished{subject: subject, outcome: outcome, cause: context.Cause(ctx), code: code, left: left}
+	return finished{subject: subject, outcome: outcome, cause: context.Cause(ctx), code: code, left: left, marker: marker}
+}
+
+// notBegun is for a run that cannot even look at the project.
+func notBegun(process *Process, err error, code int) finished {
+	report(process.Stderr, "%s\n", sentence(err))
+
+	return finished{outcome: &run.Outcome{Err: err}, code: code, left: &left{}}
 }
 
 // test tests the subject and gives up its lock, also after a panic. It calls tested while the
@@ -215,13 +229,17 @@ func release(lock interface{ Release() error }, outcome *run.Outcome) {
 }
 
 // reportEnd says why a run came to no result, if it did not. The cause is why womm
-// was told to stop, or nil. An error that says no more than that is not shown.
-func reportEnd(stderr io.Writer, err, cause error) {
+// was told to stop, or nil. An error that says no more than that is not shown. Posted is set
+// if GitHub has the result or may have it.
+func reportEnd(stderr io.Writer, err, cause error, posted bool) {
 	if err != nil && !cameFromStop(err) {
 		report(stderr, "%s\n", sentence(err))
 	}
 
-	if cause != nil {
+	switch {
+	case cause != nil && posted:
+		report(stderr, "stopped (%v) when the checks were over and the result was on its way to GitHub. The summary says what became of it.\n", cause)
+	case cause != nil:
 		report(stderr, "stopped (%v), so no result counts. Run womm again to start over.\n", cause)
 	}
 }
