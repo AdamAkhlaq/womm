@@ -63,7 +63,7 @@ const (
 	NotOnGitHub  MarkState = "not on GitHub"
 	Refused      MarkState = "refused"
 	Unreachable  MarkState = "unreachable"
-	// PassGone means that a pass was not there any more when it was read again.
+	// PassGone means that a pass did not count any more when it was read again.
 	PassGone MarkState = "pass gone"
 	// Unknown means that GitHub's answer was lost.
 	Unknown MarkState = "unknown"
@@ -123,10 +123,12 @@ type State string
 
 // Only Passed and NotNeeded let a run pass.
 const (
-	Passed     State = "passed"
-	NotNeeded  State = "not needed"
-	Failed     State = "failed"
-	TimedOut   State = "timed out"
+	Passed    State = "passed"
+	NotNeeded State = "not needed"
+	Failed    State = "failed"
+	TimedOut  State = "timed out"
+	// NoStart is a check that failed because it could not be started.
+	NoStart    State = "failed, because it could not be started"
 	Blocked    State = "blocked"
 	NotStarted State = "not started"
 	// Unverified means that files changed, or could not be compared.
@@ -279,7 +281,7 @@ func (r *Row) check() error {
 		if r.ExitCode != 0 || r.Signal != 0 {
 			return fmt.Errorf("a command is given as %s, but it ended with exit code %d or signal %d", r.State, r.ExitCode, r.Signal)
 		}
-	case Failed, TimedOut, Blocked, NotStarted, Unverified:
+	case Failed, TimedOut, NoStart, Blocked, NotStarted, Unverified:
 	default:
 		return fmt.Errorf("the state %q of a command is not known", r.State)
 	}
@@ -324,7 +326,7 @@ func (r *Row) good() bool {
 // started reports whether it ran, now or when a reused result did.
 func (r *Row) started() bool {
 	switch r.State {
-	case NotNeeded, Blocked, NotStarted:
+	case NotNeeded, NoStart, Blocked, NotStarted:
 		return false
 	case Unverified:
 		return r.Took > 0
@@ -343,7 +345,7 @@ func (r *Report) headline() string {
 		switch {
 		case !row.counts():
 			continue
-		case row.State == Failed, row.State == TimedOut:
+		case row.State == Failed, row.State == TimedOut, row.State == NoStart:
 			failed++
 		case !row.started():
 			waiting++
@@ -401,11 +403,11 @@ func (r *Report) mark(cleaner *clean.Cleaner) string {
 	case NotOnGitHub:
 		line = "Not marked: GitHub did not know " + commit + " yet. Push it and run womm again."
 	case Refused:
-		line = "Not marked: GitHub refused the mark for " + commit + "." + earlier
+		line = "Not marked: " + commit + " could not be marked." + earlier
 	case Unreachable:
 		line = "Not marked: GitHub could not be reached to mark " + commit + "." + earlier
 	case PassGone:
-		line = "Not marked: a saved pass for " + commit + " was not there any more." + earlier
+		line = "Not marked: a saved pass for " + commit + " does not count any more." + earlier
 	case Unknown:
 		line = "It is not known whether " + commit + " was marked, because GitHub's answer was lost." + earlier
 	}
@@ -474,7 +476,7 @@ func (r *Row) result() string {
 		what = "not started, because " + span(r.BlockedBy, longestName) + " did not pass"
 	case Unverified:
 		what = "does not count, because files changed or could not be compared"
-	case Passed, Failed, TimedOut, NotStarted:
+	case Passed, Failed, TimedOut, NoStart, NotStarted:
 	}
 
 	advisory := r.Kind == Check && r.Advisory

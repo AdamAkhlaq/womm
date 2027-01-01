@@ -13,6 +13,7 @@ These choices add to section 9 of the [build plan](../plan.md), "The pull reques
 ## The mark
 
 - **"Marked" stands only for a mark that GitHub has confirmed.** All else has the reason from `internal/marking`, cleaned and cut like any text from outside.
+- **If a commit could not be marked, the comment blames nobody.** womm itself can be the one that refuses, without having asked GitHub. The reason after it says who and why. For the same reason it says that a pass "does not count any more", and not that it is gone: it can be too old, or `max_age` can be 0.
 - **If GitHub may have the mark although womm gave up,** the comment says that it is not known, whatever the reason was not to try again. "Not marked" could be wrong then.
 - **An older tick that contradicts the run** is a warning in the comment, with the account that posted it. Both can be seen on GitHub anyway. Whoever reads only the tick would take the commit for passed.
 - **The reason for a missing mark can name a path.** The home folder and the clean copy are shortened in it. If womm's cache folder is outside the home folder, its path is shown in full. By the plan that is no secret, and the output of a check can name any path too.
@@ -22,6 +23,7 @@ These choices add to section 9 of the [build plan](../plan.md), "The pull reques
 
 - **Every command goes to `internal/comment`,** which leaves out `versions`, `before` and `after` commands that passed. So it can compare all of them with what the run came to, and refuses a comment that contradicts itself.
 - **A setup that was restored** is shown as passed and reused, with `-` for its time. womm does not know how long the saved one took, or when it ran. The time that it took to restore it would read as if it were that.
+- **A check that could not be started,** because the project has no such folder as its `dir`, has failed and says so. It has `-` for its time and no output. The first line and the status count it as failed, because it is why the run failed.
 - **The reason why a command went wrong beyond its exit code** and the warnings of the run stay in the terminal. They are about the developer's machine.
 
 - **The first line fits the description of the status.** It counts the blocking checks that ran and failed, and not those that did not start. If none failed and files changed, it says that, because no check is to blame. If setup or a `before` command failed, it says how many checks did not start, and the row of that command says why.
@@ -29,7 +31,7 @@ These choices add to section 9 of the [build plan](../plan.md), "The pull reques
 ## The output
 
 - **Only the logs of which something is shown are read,** and none if all output is left out. So with `comment.excerpts: never`, and with `auto` and a file that cannot be cleaned, no output is in memory.
-- **Of each log the end is read,** at most 1,048,576 characters and whole lines only, so a line with a secret is never cut in the middle. All together may have 64 MiB, and the last one that is read may go over that. The output of blocking checks and of other commands that failed comes first, then that of advisory checks. What is beyond that is left out, and the comment says so.
+- **Of each log the end is read,** at most 1,048,576 characters and whole lines only, so a line with a secret is never cut in the middle. All together may have 64 MiB, and the last one that is read may go over that. Only logs of rows that the comment shows are read. The output of blocking checks that failed comes first, then that of other commands that failed, and then that of advisory checks, of which those that failed come first. What is beyond that is left out, and the comment says so.
 - **A log that is not there any more** is given as "womm did not keep it". **One that cannot be read** costs only its own output: the comment says that womm could not read it, and the terminal says why. The error itself is not posted, because it is about the developer's disk.
 
 ## For the pull request that posts it

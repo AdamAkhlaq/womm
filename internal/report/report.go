@@ -4,7 +4,6 @@
 package report
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"slices"
@@ -162,6 +161,11 @@ func newRow(result *engine.Result) (comment.Row, error) {
 		row.State = comment.Passed
 	case engine.Failed:
 		row.State = comment.Failed
+
+		// As with a dir that the project does not have.
+		if result.Started.IsZero() {
+			row.State = comment.NoStart
+		}
 	case engine.TimedOut:
 		row.State = comment.TimedOut
 	case engine.NotStarted:
@@ -209,41 +213,35 @@ func kindOf(command runlog.Command) comment.Kind {
 	return comment.Kind(kind)
 }
 
-// addOutput reads the logs that the comment shows something of, and those that a run failed
-// for first. It returns why any could not be read.
+// addOutput reads the logs that the comment shows something of, the most important ones first.
+// It returns why any could not be read.
 func addOutput(filled *comment.Report, commands []runlog.Command, logs Logs, most int) []error {
 	var warnings []error
 
-	for _, advisory := range []bool{false, true} {
-		for i := range filled.Rows {
-			row := &filled.Rows[i]
-			if row.Advisory != advisory || row.NoOutput || !filled.Shows(row) {
-				continue
-			}
+	for _, i := range filled.Needed() {
+		row := &filled.Rows[i]
 
-			if most <= 0 {
-				row.Gap = comment.TooMuch
+		if most <= 0 {
+			row.Gap = comment.TooMuch
 
-				continue
-			}
+			continue
+		}
 
-			output, earlier, err := logs.RawEnd(commands[i])
+		output, earlier, err := logs.RawEnd(commands[i])
 
-			_, noLog := errors.AsType[*runlog.NoLogError](err)
-			_, removed := errors.AsType[*runlog.RemovedError](err)
+		_, noLog := errors.AsType[*runlog.NoLogError](err)
+		_, removed := errors.AsType[*runlog.RemovedError](err)
 
-			switch {
-			case noLog || removed:
-				row.NoOutput = true
-			case err != nil:
-				row.Gap = comment.Unreadable
+		switch {
+		case noLog || removed:
+			row.NoOutput = true
+		case err != nil:
+			row.Gap = comment.Unreadable
 
-				warnings = append(warnings, fmt.Errorf("the output of %s is missing in the comment: %w", row.Name, err))
-			default:
-				// RawEnd returns the end of a much larger piece of memory.
-				row.Output, row.Earlier = bytes.Clone(output), earlier
-				most -= len(output)
-			}
+			warnings = append(warnings, fmt.Errorf("the output of %s is missing in the comment: %w", row.Name, err))
+		default:
+			row.Output, row.Earlier = output, earlier
+			most -= len(output)
 		}
 	}
 

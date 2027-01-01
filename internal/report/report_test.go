@@ -1,10 +1,12 @@
 package report
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -173,16 +175,16 @@ func TestMarks(t *testing.T) {
 	}{
 		"marked":             {marking.Result{Mark: marking.Marked}, "Marked `3f9c2ab` as passed.\n", ""},
 		"marked as failed":   {marking.Result{Mark: marking.MarkedFailed}, "", "Marked `3f9c2ab` as failed.\n"},
-		"pass gone":          {marking.Result{Mark: marking.PassGone, Err: errTest}, "Not marked: a saved pass for `3f9c2ab` was not there any more. GitHub may still show an earlier result. Reason: `test failure`\n", ""},
+		"pass gone":          {marking.Result{Mark: marking.PassGone, Err: errTest}, "Not marked: a saved pass for `3f9c2ab` does not count any more. GitHub may still show an earlier result. Reason: `test failure`\n", ""},
 		"pass gone, maybe":   {marking.Result{Mark: marking.PassGone, Err: errTest, MaybeDone: true}, "It is not known whether `3f9c2ab` was marked, ", "It is not known whether "},
-		"refused":            {marking.Result{Mark: marking.Refused, Err: errTest}, "Not marked: GitHub refused ", "Not marked: GitHub refused "},
+		"refused":            {marking.Result{Mark: marking.Refused, Err: errTest}, "Not marked: `3f9c2ab` could not be marked. ", "Not marked: `3f9c2ab` could not be marked. "},
 		"refused, maybe":     {marking.Result{Mark: marking.Refused, Err: errTest, MaybeDone: true}, "It is not known whether ", "It is not known whether "},
 		"unreachable":        {marking.Result{Mark: marking.Unreachable, Err: errTest}, "Not marked: GitHub could not be reached ", "Not marked: GitHub could not be reached "},
 		"unreachable, maybe": {marking.Result{Mark: marking.Unreachable, Err: errTest, MaybeDone: true}, "It is not known whether ", "It is not known whether "},
 		"unknown":            {marking.Result{Mark: marking.Unknown, MaybeDone: true}, "It is not known whether ", "It is not known whether "},
 		"renamed":            {marking.Result{Mark: marking.Marked, Renamed: true}, "Marked `3f9c2ab` as passed.\n", ""},
-		"an older tick":      {marking.Result{Mark: marking.Refused, Err: errTest, Older: older}, "Not marked: GitHub refused ", "Not marked: GitHub refused "},
-		"no older tick":      {marking.Result{Mark: marking.Refused, Err: errTest, OlderErr: errTest}, "Not marked: GitHub refused ", "Not marked: GitHub refused the mark for `3f9c2ab`. GitHub may still show an earlier result. Reason: `test failure`\n\n| Check "},
+		"an older tick":      {marking.Result{Mark: marking.Refused, Err: errTest, Older: older}, "Not marked: `3f9c2ab` could not be marked. ", "Not marked: `3f9c2ab` could not be marked. "},
+		"no older tick":      {marking.Result{Mark: marking.Refused, Err: errTest, OlderErr: errTest}, "Not marked: `3f9c2ab` could not be marked. ", "Not marked: `3f9c2ab` could not be marked. GitHub may still show an earlier result. Reason: `test failure`\n\n| Check "},
 		// Neither these nor anything else of a run that was stopped is posted.
 		"behind, own files": {marking.Result{Mark: marking.Behind}, "", ""},
 		"not posted":        {marking.Result{Mark: marking.NotPosted, Stopped: errTest}, "", ""},
@@ -532,20 +534,21 @@ func TestMadeUpRuns(t *testing.T) {
 	}
 }
 
-// The same with a real run, its own cleaner and its own logs.
-func TestWithARealRun(t *testing.T) {
-	t.Parallel()
+// ran is a real run, its own cleaner and its own logs.
+type ran struct {
+	*Run
+	logs       runlog.Run
+	cleaner    *clean.Cleaner
+	unreadable []string
+}
+
+func realRun(t *testing.T, settings string, code int) *ran {
+	t.Helper()
 
 	repo := gittest.New(t)
 	repo.Write(".gitignore", ".env\n")
 	repo.Write(".env", "PASSWORD="+secret+"\n")
-	repo.Write("womm.yml", `version: 1
-base: none
-copy: [.env]
-checks:
-  - name: unit
-    run: cat .env && pwd && exit 3
-`)
+	repo.Write("womm.yml", "version: 1\nbase: none\ncopy: [.env]\n"+settings)
 	repo.Commit("checks")
 
 	subject, err := run.Choose(t.Context(), &run.Options{Dir: repo.Dir(), CacheDir: gittest.TempDir(t), Version: "(devel)", Environ: repo.Environ()})
@@ -553,10 +556,10 @@ checks:
 		t.Fatal(err)
 	}
 
-	defer func() { _ = subject.Release() }()
+	t.Cleanup(func() { _ = subject.Release() })
 
 	outcome := subject.Test(t.Context(), &run.TestOptions{})
-	if outcome.ExitCode() != run.ExitFailed {
+	if outcome.ExitCode() != code {
 		t.Fatalf("exit code %d: %v", outcome.ExitCode(), outcome.Err)
 	}
 
@@ -575,8 +578,162 @@ checks:
 		t.Fatal(err)
 	}
 
-	text, warnings, err := Text(&Run{Subject: subject, Outcome: outcome, Mark: &marking.Result{Mark: marking.MarkedFailed}, Account: "octo-cat", Version: "(devel)"}, runs[0], hides, unreadable)
-	if want := "```text\nPASSWORD=[PASSWORD]\n.\n```\n"; err != nil || len(warnings) > 0 || !strings.Contains(text, want) || !strings.Contains(text, "| `unit` | failed, exit 3 |") || strings.Contains(text, secret) {
-		t.Errorf("the error %v, the warnings %v and\n%s", err, warnings, text)
+	return &ran{&Run{Subject: subject, Outcome: outcome, Account: "octo-cat", Version: "(devel)"}, runs[0], hides, unreadable}
+}
+
+// hub is a GitHub that takes every mark, and gives the repository these ids in turn.
+type hub struct{ ids []int64 }
+
+func (h *hub) Account(context.Context) (string, error) { return "octo-cat", nil }
+
+func (h *hub) Repository(context.Context, github.Repository) (github.KnownRepository, error) {
+	id := h.ids[0]
+	h.ids = h.ids[1:]
+
+	return github.KnownRepository{Owner: "octo", Name: "app", ID: id}, nil
+}
+
+func (h *hub) Status(context.Context, github.KnownRepository, string) (*github.Status, error) {
+	return nil, nil //nolint:nilnil // As GitHub for a commit without one.
+}
+
+func (h *hub) Pass(ctx context.Context, _ github.KnownRepository, _, _ string, confirm func(context.Context) error) error {
+	return confirm(ctx)
+}
+
+func (h *hub) Fail(context.Context, github.KnownRepository, string, string) error { return nil }
+
+// text marks the commit as womm does, and returns the comment.
+func (r *ran) text(t *testing.T, ids ...int64) string {
+	t.Helper()
+
+	r.Mark = marking.Post(t.Context(), nil, &hub{ids}, r.Subject, &marking.Job{
+		Repository: github.Repository{Owner: "octo", Name: "app"}, Commit: r.Subject.Decision.Head.Commit, Exact: true, Passed: r.Outcome.ExitCode() == run.ExitPassed,
+	}, func(string, github.KnownRepository) {})
+
+	text, warnings, err := Text(r.Run, r.logs, r.cleaner, r.unreadable)
+	if err != nil || len(warnings) > 0 {
+		t.Fatalf("the error %v and the warnings %v", err, warnings)
+	}
+
+	return text
+}
+
+func TestWithARealRun(t *testing.T) {
+	t.Parallel()
+
+	text := realRun(t, "checks: [{name: unit, run: cat .env && pwd && exit 3}]\n", run.ExitFailed).text(t, 7, 7)
+	for _, want := range []string{" as failed.\n", "```text\nPASSWORD=[PASSWORD]\n.\n```\n", "| `unit` | failed, exit 3 |"} {
+		if !strings.Contains(text, want) || strings.Contains(text, secret) {
+			t.Errorf("%q is missing, or the secret is not, in\n%s", want, text)
+		}
+	}
+}
+
+// What the comment says about why there is no mark has to be true, whoever said no.
+func TestReasonIsTrue(t *testing.T) {
+	t.Parallel()
+
+	const unit = "checks: [{name: unit, run: 'true'}]\n"
+
+	for name, test := range map[string]struct {
+		config       string
+		ids          []int64
+		damaged      bool
+		want, reason string
+	}{
+		"two repositories": {unit, []int64{7, 8}, false, "could not be marked.", "led to two repositories on GitHub"},
+		"git cannot read":  {unit, []int64{7, 7}, true, "could not be marked.", "womm could not make sure that it tested the files"},
+		"no pass counts":   {"max_age: 0\n" + unit, []int64{7, 7}, false, "does not count any more.", "does not count now"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			made := realRun(t, test.config, run.ExitPassed)
+			if test.damaged {
+				objects := filepath.Join(made.Subject.Project.CommonDir, "objects")
+				if err := os.Rename(objects, objects+"-gone"); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			line := strings.Split(made.text(t, test.ids...), "\n")[2]
+			if !strings.HasPrefix(line, "Not marked: ") || !strings.Contains(line, "` "+test.want+" GitHub may still") || !strings.Contains(line, test.reason) || strings.Contains(line, "refused") {
+				t.Errorf("the comment says %q, want %q and %q", line, test.want, test.reason)
+			}
+		})
+	}
+}
+
+// A check whose dir is not there has failed, and never ran.
+func TestCheckThatCouldNotBeStarted(t *testing.T) {
+	t.Parallel()
+
+	const row = "failed, because it could not be started | - | - |\n"
+
+	text := realRun(t, "checks: [{name: unit, run: 'true', dir: nowhere}, {name: lint, run: 'true'}]\n", run.ExitFailed).text(t, 7, 7)
+	if !strings.HasPrefix(text, "**womm: 1 of 2 checks failed in ") || !strings.Contains(text, "| `unit` | "+row) || strings.Contains(text, "Output") {
+		t.Errorf("the comment is\n%s", text)
+	}
+
+	text = realRun(t, "checks: [{name: unit, run: 'true'}, {name: review, run: 'true', dir: nowhere, advisory: true}]\n", run.ExitPassed).text(t, 7, 7)
+	if !strings.HasPrefix(text, "**womm: 1 check passed in ") || !strings.Contains(text, "| `review` | advisory, "+row) || strings.Contains(text, "Output") {
+		t.Errorf("the comment is\n%s", text)
+	}
+}
+
+// reading notes whose logs are read, and gives each so much output.
+type reading struct {
+	output []byte
+	read   []string
+}
+
+func (c *reading) RawEnd(command runlog.Command) (output []byte, earlier bool, err error) {
+	c.read = append(c.read, command.String())
+
+	return c.output, false, nil
+}
+
+// Only the logs of shown rows are read, and those of failures first.
+func TestLogsInTheOrderOfNeed(t *testing.T) {
+	t.Parallel()
+
+	record := &engine.Record{After: []engine.Result{ended(runlog.After(1), engine.Failed)}}
+
+	for i := range 150 {
+		one := check(fmt.Sprintf("review-%d", i), engine.Passed)
+		one.Advisory = true
+		record.Checks = append(record.Checks, one)
+	}
+
+	bad := check("bad-review", engine.Failed)
+	bad.Advisory = true
+	record.Checks = append(record.Checks, bad)
+
+	for i := range 50 {
+		record.Checks = append(record.Checks, check(fmt.Sprintf("unit-%d", i), engine.Failed))
+	}
+
+	from := &reading{output: []byte("x\n")}
+	written(t, of(record), from)
+
+	if len(from.read) != 100 || from.read[0] != `check "unit-0"` || from.read[49] != `check "unit-49"` || from.read[50] != "after command 1" || from.read[51] != `check "bad-review"` || from.read[52] != `check "review-0"` {
+		t.Errorf("womm read %d logs: %q", len(from.read), from.read)
+	}
+}
+
+// The bound is 64 MiB, and the log that reaches it is still read.
+func TestMostOutput(t *testing.T) {
+	t.Parallel()
+
+	all := make([]byte, 64<<20)
+
+	for length, want := range map[int]int{len(all): 1, len(all) - 1: 2} {
+		from := &reading{output: all[:length]}
+		text := written(t, of(&engine.Record{Checks: []engine.Result{check("a", engine.Failed), check("b", engine.Failed), check("c", engine.Failed)}}), from)
+
+		if len(from.read) != want || strings.Count(text, "more output than womm reads") != 3-want {
+			t.Errorf("after %d bytes womm read %q and wrote\n%.2000s", length, from.read, text)
+		}
 	}
 }

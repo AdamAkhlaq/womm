@@ -53,10 +53,30 @@ func (r *Row) group() int {
 	}
 }
 
-// Shows reports whether the comment shows the output of a row, if there is any. So the log of
-// another one need not be read.
-func (r *Report) Shows(row *Row) bool {
-	return r.withheld() == "" && row.lines() > 0
+// Needed returns which rows need their output, the most important ones first. They are places
+// in Rows. The comment shows no output of any other, so nobody need read its log.
+func (r *Report) Needed() []int {
+	if r.withheld() != "" {
+		return nil
+	}
+
+	rows, _ := r.shown()
+
+	var needed []int
+
+	for i := range r.Rows {
+		if row := &r.Rows[i]; row.lines() > 0 && !row.NoOutput && slices.Contains(rows, row) {
+			needed = append(needed, i)
+		}
+	}
+
+	slices.SortStableFunc(needed, func(a, b int) int {
+		one, other := &r.Rows[a], &r.Rows[b]
+
+		return cmp.Or(cmp.Compare(one.group(), other.group()), cmp.Compare(one.rank(), other.rank()))
+	})
+
+	return needed
 }
 
 // needsCleaner reports whether the report has anything that may hold secrets.
