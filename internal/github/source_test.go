@@ -79,6 +79,7 @@ var allowed = []use{
 // internal/marking and where that is imported.
 var callers = map[use]int{
 	{"Post", "internal/marking: Post"}:         1,
+	{"Post", "internal/cli: marker.post"}:      1,
 	{"Pass", "internal/marking: type"}:         1,
 	{"Pass", "internal/marking: posting.post"}: 1,
 }
@@ -246,6 +247,50 @@ func noteName(wanted string, declaration ast.Decl, folder string, found map[use]
 
 		return true
 	})
+}
+
+// Only a client can reach GitHub. In the tests of other packages one function makes it, with
+// a made-up token and the address of a stand-in. A womm that a test starts has both from
+// gittest.Environ, unless the test gives it others.
+func TestWhoMakesAClient(t *testing.T) {
+	t.Parallel()
+
+	root := filepath.Join("..", "..")
+	found := map[use]int{}
+
+	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		switch {
+		case err != nil:
+			return err
+		case entry.IsDir() && path != root && strings.HasPrefix(entry.Name(), "."):
+			return filepath.SkipDir
+		case entry.IsDir() || !strings.HasSuffix(path, ".go"):
+			return nil
+		}
+
+		folder, err := filepath.Rel(root, filepath.Dir(path))
+		if err != nil || filepath.ToSlash(folder) == "internal/github" {
+			return err
+		}
+
+		file, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+		if err != nil {
+			return err
+		}
+
+		for _, declaration := range file.Decls {
+			noteName("NewClient", declaration, filepath.ToSlash(folder), found)
+		}
+
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if want := map[use]int{{"NewClient", "internal/cli: newMarker"}: 1, {"NewClient", "internal/marking: standIn"}: 1}; !maps.Equal(found, want) {
+		t.Errorf("NewClient is used in %v, want %v", found, want)
+	}
 }
 
 // place returns the function that a declaration is, or its kind.
