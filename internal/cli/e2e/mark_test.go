@@ -16,7 +16,6 @@ import (
 )
 
 const (
-	noComment = "This build does not write a comment on the pull request yet\n"
 	twoChecks = "version: 1\nbase: none\nchecks: [{name: lint, run: 'true'}, {name: unit, run: test ! -e broken}]\n"
 	bothRan   = "  lint started\n  lint ended: 0s\n  unit started\n  unit ended: 0s\n\n  ok   lint   0s\n  ok   unit   0s\n\n"
 )
@@ -62,6 +61,11 @@ func (m *marked) womm(t *testing.T, args ...string) *exec.Cmd {
 func (m *marked) statusPath() string { return "/repos/octo/app/statuses/" + m.commit }
 
 func (m *marked) header() string { return "womm  main @ " + m.commit[:7] + "  (the base is none)\n\n" }
+
+// noPull is the line for a commit that no open pull request has.
+func (m *marked) noPull() string {
+	return "No open pull request has " + m.commit[:7] + " as its last commit, so there is no comment\n"
+}
 
 func (m *marked) posting() string {
 	return "Posting to octo/app as octo-cat, at the stand-in " + m.server.Address + "\n"
@@ -133,8 +137,8 @@ func text(value *string) string {
 func (m *mark) assert(t *testing.T, result string, isMarked bool, reason, status, account, repository string) {
 	t.Helper()
 
-	if m.Result != result || m.Marked != isMarked || text(m.NotMarkedReason) != reason || text(m.Status) != status || text(m.Account) != account || text(m.Repository) != repository || m.PullRequests != nil {
-		t.Errorf("the object has result %s, marked %t, reason %s, status %s, account %s, repository %s and pull requests %v", m.Result, m.Marked, text(m.NotMarkedReason), text(m.Status), text(m.Account), text(m.Repository), m.PullRequests)
+	if m.Result != result || m.Marked != isMarked || text(m.NotMarkedReason) != reason || text(m.Status) != status || text(m.Account) != account || text(m.Repository) != repository {
+		t.Errorf("the object has result %s, marked %t, reason %s, status %s, account %s and repository %s", m.Result, m.Marked, text(m.NotMarkedReason), text(m.Status), text(m.Account), text(m.Repository))
 	}
 }
 
@@ -143,7 +147,7 @@ func TestMarked(t *testing.T) {
 
 	m := newMarked(t)
 	finish(t, m.womm(t)).assert(t, 0, m.header()+bothRan+m.posting()+"LGTM  2 checks passed in 0s\n"+
-		"Marked "+m.commit[:7]+" on octo/app as octo-cat\n"+noComment, "")
+		"Marked "+m.commit[:7]+" on octo/app as octo-cat\n"+m.noPull(), "")
 	m.assertPosted(t, "success: 2 checks passed")
 	finish(t, womm(t, m.repo, "logs")).assertText(t, "ended with exit code 0")
 
@@ -156,7 +160,7 @@ func TestMarked(t *testing.T) {
 	m = newMarked(t)
 	m.breaks(t)
 
-	want := m.posting() + "1 of 2 checks did not pass, after 0s: unit\nNot marked: " + m.commit[:7] + " now shows as failed on octo/app, posted as octo-cat\n" + noComment
+	want := m.posting() + "1 of 2 checks did not pass, after 0s: unit\nNot marked: " + m.commit[:7] + " now shows as failed on octo/app, posted as octo-cat\n" + m.noPull()
 	if got := finish(t, m.womm(t)); got.code != 1 || !strings.HasSuffix(durations.ReplaceAllString(got.stdout, "0s"), want) {
 		t.Errorf("exit code %d and %q, want 1 and %q at the end", got.code, got.stdout, want)
 	}
@@ -208,7 +212,7 @@ func TestNotMarked(t *testing.T) {
 			got := finish(t, m.womm(t))
 			got.assertText(t, test.err)
 
-			if got.code != 3 || strings.Contains(got.stdout, "LGTM") || strings.Contains(got.stdout, "\nMarked") || !strings.Contains(got.stdout, "\n2 checks passed in ") || !strings.HasSuffix(got.stdout, "Not marked: "+test.last+"\n"+noComment) {
+			if got.code != 3 || strings.Contains(got.stdout, "LGTM") || strings.Contains(got.stdout, "\nMarked") || !strings.Contains(got.stdout, "\n2 checks passed in ") || !strings.HasSuffix(got.stdout, "Not marked: "+test.last+"\n"+map[bool]string{true: m.noPull()}[test.account != "null"]) {
 				t.Errorf("exit code %d and %q", got.code, got.stdout)
 			}
 
@@ -242,7 +246,7 @@ func TestOlderTickStands(t *testing.T) {
 	m.server.Handle(http.MethodPost, m.statusPath(), githubtest.Answer(http.StatusForbidden, "{}"))
 
 	want := "GitHub STILL SHOWS " + m.commit[:7] + " AS PASSED, posted by other, and this run contradicts that"
-	if got := finish(t, m.womm(t)); got.code != 1 || !strings.HasSuffix(got.stdout, "\n"+want+"\n"+noComment) {
+	if got := finish(t, m.womm(t)); got.code != 1 || !strings.HasSuffix(got.stdout, "\n"+want+"\n"+m.noPull()) {
 		t.Errorf("exit code %d and %q", got.code, got.stdout)
 	}
 
@@ -252,8 +256,8 @@ func TestOlderTickStands(t *testing.T) {
 	}
 }
 
-// The merge result is not the commit's own, so nobody asks GitHub for anything. That is so even
-// if its files are the same.
+// The merge result is not the commit's own, so womm posts no status. That is so even if its
+// files are the same.
 func TestBehindItsBaseIsNotMarked(t *testing.T) {
 	t.Parallel()
 
@@ -271,12 +275,12 @@ func TestBehindItsBaseIsNotMarked(t *testing.T) {
 	origin.Commit("behind")
 
 	got := finish(t, m.womm(t))
-	if want := "for the merge result\nNot marked: " + m.commit + " is behind main, so its own files are not what was tested\nMerge it and run womm on main, or update the branch and run womm again\n" + noComment; got.code != 0 || !strings.HasSuffix(got.stdout, want) {
+	if want := "for the merge result\nNot marked: " + m.commit + " is behind main, so its own files are not what was tested\nMerge it and run womm on main, or update the branch and run womm again\n" + m.noPull(); got.code != 0 || !strings.HasSuffix(got.stdout, want) {
 		t.Errorf("exit code %d and %q, want 0 and %q at the end", got.code, got.stdout, want)
 	}
 
 	object := markOf(t, finish(t, m.womm(t, "--json")))
-	object.assert(t, "passed", false, "behind_base", "null", "null", "null")
+	object.assert(t, "passed", false, "behind_base", "null", "octo-cat", "octo/app")
 
 	m.repo.Write("behind", "")
 	m.commit = m.repo.Commit("has what main has")[:7]
@@ -289,16 +293,14 @@ func TestBehindItsBaseIsNotMarked(t *testing.T) {
 	m.repo.Write("broken", "")
 	m.commit = m.repo.Commit("breaks unit")[:7]
 
-	if got = finish(t, m.womm(t)); got.code != 1 || !strings.HasSuffix(got.stdout, "Not marked: "+m.commit+" is behind main, so its own files are not what was tested\n"+noComment) {
+	if got = finish(t, m.womm(t)); got.code != 1 || !strings.HasSuffix(got.stdout, "Not marked: "+m.commit+" is behind main, so its own files are not what was tested\n"+m.noPull()) {
 		t.Errorf("exit code %d and %q", got.code, got.stdout)
 	}
 
 	object = markOf(t, finish(t, m.womm(t, "--json")))
-	object.assert(t, "failed", false, "behind_base", "null", "null", "null")
+	object.assert(t, "failed", false, "behind_base", "null", "octo-cat", "octo/app")
 
-	if asked := m.server.Requests(); len(asked) != 0 {
-		t.Errorf("womm asked GitHub %v", asked)
-	}
+	m.assertPosted(t)
 }
 
 // Only a run that is to mark its commit needs a repository on GitHub, and it says so before
@@ -350,7 +352,7 @@ func TestNoResultIsNotPosted(t *testing.T) {
 	m.commit = m.repo.Commit("versions fail")
 	m.server.AddCommit(7, m.commit)
 
-	if got := finish(t, m.womm(t)); got.code != 4 || !strings.HasSuffix(got.stdout, "\nNot marked: the run came to no result\n"+noComment) {
+	if got := finish(t, m.womm(t)); got.code != 4 || !strings.HasSuffix(got.stdout, "\nNot marked: the run came to no result\n") {
 		t.Errorf("exit code %d and %q", got.code, got.stdout)
 	}
 
@@ -364,7 +366,7 @@ func TestNoResultIsNotPosted(t *testing.T) {
 	cmd.Dir, cmd.Env = m.repo.Dir(), m.womm(t).Env
 	cmd.Env = append(cmd.Env, "PID="+filepath.Join(folder, "pid"))
 
-	if got := finish(t, cmd); got.code != 130 || !strings.HasSuffix(got.stdout, "so no result counts\nNot marked: womm was stopped\n"+noComment) {
+	if got := finish(t, cmd); got.code != 130 || !strings.HasSuffix(got.stdout, "so no result counts\nNot marked: womm was stopped\n") {
 		t.Errorf("exit code %d, %q and %q", got.code, got.stdout, got.stderr)
 	}
 
@@ -508,9 +510,11 @@ func (h *heldPost) finish(t *testing.T) result {
 	return result{exitCode(t, h.cmd.Wait()), h.stdout.String(), h.read.String()}
 }
 
-// awaitText reads lines of standard error until one has the text.
-func (h *heldPost) awaitText(t *testing.T, want string) {
+// awaitStopping reads lines of standard error until womm says that it heard a signal.
+func (h *heldPost) awaitStopping(t *testing.T) {
 	t.Helper()
+
+	const want = "stopping: waiting"
 
 	for line := range h.lines {
 		h.read.WriteString(line)
@@ -531,11 +535,11 @@ func TestStoppedWhilePosting(t *testing.T) {
 
 	h := holdPost(t)
 	h.signal(t, syscall.SIGINT)
-	h.awaitText(t, "stopping: waiting")
+	h.awaitStopping(t)
 	close(h.answer)
 
 	got := h.finish(t)
-	if want := "\nStopped after the checks, which took 0s\nMarked " + h.commit[:7] + " on octo/app as octo-cat\n" + noComment; got.code != 130 || !strings.HasSuffix(durations.ReplaceAllString(got.stdout, "0s"), want) || !strings.HasSuffix(got.stderr, stopped) {
+	if want := "\nStopped after the checks, which took 0s\nMarked " + h.commit[:7] + " on octo/app as octo-cat\n"; got.code != 130 || !strings.HasSuffix(durations.ReplaceAllString(got.stdout, "0s"), want) || !strings.HasSuffix(got.stderr, stopped) {
 		t.Errorf("exit code %d, %q and %q", got.code, got.stdout, got.stderr)
 	}
 
@@ -546,11 +550,11 @@ func TestStoppedWhilePosting(t *testing.T) {
 
 	h = holdPost(t, "--json")
 	h.signal(t, syscall.SIGINT)
-	h.awaitText(t, "stopping: waiting")
+	h.awaitStopping(t)
 	h.signal(t, syscall.SIGINT)
 
 	got = h.finish(t)
-	if want := "Only GitHub knows whether it has the result for " + h.commit[:7] + ". Look at the commit on octo/app\n" + noComment; got.code != 130 || !strings.Contains(got.stderr, want) || !strings.Contains(got.stderr, stopped) {
+	if want := "Only GitHub knows whether it has the result for " + h.commit[:7] + ". Look at the commit on octo/app\n"; got.code != 130 || !strings.Contains(got.stderr, want) || !strings.Contains(got.stderr, stopped) {
 		t.Errorf("exit code %d and %q, want 130 and %q", got.code, got.stderr, want)
 	}
 
@@ -565,7 +569,7 @@ func TestStoppedBeforePosting(t *testing.T) {
 	h := holdRequest(t, newMarked(t), http.MethodGet, "/user")
 	h.signal(t, syscall.SIGINT)
 
-	if got := h.finish(t); got.code != 130 || !strings.HasSuffix(got.stdout, "\nNot marked: womm was stopped before it posted anything\n"+noComment) {
+	if got := h.finish(t); got.code != 130 || !strings.HasSuffix(got.stdout, "\nNot marked: womm was stopped before it posted anything\n") {
 		t.Errorf("exit code %d, %q and %q", got.code, got.stdout, got.stderr)
 	}
 

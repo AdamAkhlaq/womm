@@ -4,16 +4,17 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/AdamAkhlaq/womm/internal/base"
 	"github.com/AdamAkhlaq/womm/internal/cleancopy"
+	"github.com/AdamAkhlaq/womm/internal/config"
 	"github.com/AdamAkhlaq/womm/internal/engine"
 	"github.com/AdamAkhlaq/womm/internal/git"
 	"github.com/AdamAkhlaq/womm/internal/github"
-	"github.com/AdamAkhlaq/womm/internal/githubtest"
 	"github.com/AdamAkhlaq/womm/internal/marking"
 	"github.com/AdamAkhlaq/womm/internal/run"
 	"github.com/AdamAkhlaq/womm/internal/runlog"
@@ -159,8 +160,12 @@ func TestMarkInWords(t *testing.T) {
 			lines := append([]string{m.fate(subject, code)}, m.doubts(subject)...)
 
 			var messages []string
-			for _, each := range m.notices(subject) {
+			for _, each := range m.notices(subject, code) {
 				messages = append(messages, each.text)
+
+				if why := m.result.Err; (each.kind == problem) != (code == exitNotMarked && why != nil && each.text == sentence(why)) {
+					t.Errorf("exit code %d with %q as %v", code, each.text, each.kind)
+				}
 			}
 
 			if got := strings.Join(lines, "\n"); code != test.code || got != test.want || strings.Join(messages, "\n") != test.notices || m.reason(code) != test.reason {
@@ -174,33 +179,34 @@ func TestMarkInWords(t *testing.T) {
 func TestPostEndsAtOnce(t *testing.T) {
 	t.Parallel()
 
-	server := githubtest.New(t)
-	server.SetAccount(githubtest.User{Login: "octo-cat", ID: 1})
-	server.AddRepository(7, "octo/app")
-	server.AddCommit(7, headHash)
+	for path, want := range map[string]struct {
+		mark     marking.Mark
+		comments []marking.PullRequest
+	}{
+		"/repos/octo/app/statuses/" + headHash: {marking.Unknown, nil},
+		"/repos/octo/app/issues/42/comments":   {marking.MarkedFailed, []marking.PullRequest{{Number: 42, State: marking.CommentUnknown}}},
+	} {
+		m, server := hubOf(t)
+		stopNow, over := make(chan struct{}), make(chan struct{})
 
-	stopNow := make(chan struct{})
+		// womm leaves the request behind, and the stand-in waits for its handler before it closes.
+		t.Cleanup(func() { close(over) })
+		server.Handle(http.MethodPost, path, func(http.ResponseWriter, *http.Request) {
+			close(stopNow)
+			<-over
+		}, server.Known)
 
-	server.Handle(http.MethodPost, "/repos/octo/app/statuses/"+headHash, func(_ http.ResponseWriter, request *http.Request) {
-		close(stopNow)
-		<-request.Context().Done()
-	}, server.Known)
+		subject := &run.Subject{
+			Decision: &base.Decision{Head: git.Head{Commit: headHash}}, Snapshot: snapshot.Snapshot{Kind: snapshot.Exact},
+			Repository: github.Repository{Owner: "octo", Name: "app", Source: github.FromOrigin}, Config: &config.Config{Comment: config.Comment{Enabled: true}},
+		}
+		outcome := &run.Outcome{Record: &engine.Record{Checks: []engine.Result{ended(runlog.Check("unit"), engine.Failed)}}}
 
-	m, err := newMarker(&runFlags{}, []string{"WOMM_GITHUB_TOKEN=made-up-token", "WOMM_TEST_API_URL=" + server.Address})
-	if err != nil {
-		t.Fatal(err)
-	}
+		m.post(t.Context(), stopNow, subject, outcome, make(chan string, 1))
 
-	subject := &run.Subject{
-		Decision: &base.Decision{Head: git.Head{Commit: headHash}}, Snapshot: snapshot.Snapshot{Kind: snapshot.Exact},
-		Repository: github.Repository{Owner: "octo", Name: "app", Source: github.FromOrigin},
-	}
-	outcome := &run.Outcome{Record: &engine.Record{Checks: []engine.Result{ended(runlog.Check("unit"), engine.Failed)}}}
-
-	m.post(t.Context(), stopNow, subject, outcome, make(chan string, 1))
-
-	if code := m.code(t.Context(), outcome); code != exitInterrupted || !m.is(marking.Unknown) {
-		t.Errorf("exit code %d, and the mark is %s", code, m.result.Mark)
+		if code := m.code(t.Context(), outcome); code != exitInterrupted || !m.is(want.mark) || !slices.Equal(m.comments.PullRequests, want.comments) {
+			t.Errorf("%s: exit code %d, the mark is %s and the comments are %+v", path, code, m.result.Mark, m.comments)
+		}
 	}
 }
 
@@ -213,7 +219,7 @@ func TestMarkWithoutAResult(t *testing.T) {
 		4:   {"Not marked: the run came to no result", "no_result"},
 		130: {"Not marked: womm was stopped", "stopped"},
 	} {
-		if got := [2]string{m.fate(subject, code), m.reason(code)}; got != want || m.reached() || m.doubts(subject) != nil || m.notices(subject) != nil {
+		if got := [2]string{m.fate(subject, code), m.reason(code)}; got != want || m.reached() || m.doubts(subject) != nil || m.notices(subject, code) != nil {
 			t.Errorf("exit code %d gives %q, want %q", code, got, want)
 		}
 	}

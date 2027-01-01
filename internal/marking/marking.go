@@ -228,8 +228,12 @@ func (p *posting) leave() *Result {
 func (p *posting) result(mark Mark, err error, maybeDone bool) *Result {
 	return &Result{
 		Mark: mark, Err: err, MaybeDone: maybeDone, Account: p.account, Repository: p.repository,
-		Renamed: p.repository.ID != 0 && !strings.EqualFold(p.repository.String(), p.job.Repository.String()),
+		Renamed: renamed(p.repository, p.job),
 	}
+}
+
+func renamed(repository github.KnownRepository, job *Job) bool {
+	return repository.ID != 0 && !strings.EqualFold(repository.String(), job.Repository.String())
 }
 
 func (p *posting) post(ctx context.Context) *Result {

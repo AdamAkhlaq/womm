@@ -2,7 +2,7 @@
 
 1 January 2027
 
-These choices add to section 9 of the [build plan](../plan.md), "The pull request comment", and follow the notes on [the text of the comment](2026-12-31-comment-text.md), [the secrets of a run](2026-12-31-secrets-of-a-run.md) and [the order of marking](2027-01-01-order-of-marking.md). None of them changes a decision in the plan. They describe `internal/report`, which takes a run, what became of its mark, its logs and its cleaner, and returns the text. It asks nobody and posts nothing, and nothing calls it yet.
+These choices add to section 9 of the [build plan](../plan.md), "The pull request comment", and follow the notes on [the text of the comment](2026-12-31-comment-text.md), [the secrets of a run](2026-12-31-secrets-of-a-run.md) and [the order of marking](2027-01-01-order-of-marking.md). None of them changes a decision in the plan. They describe `internal/report`, which takes a run, what became of its mark, its logs and its cleaner, and returns the text. It asks nobody and posts nothing. The [command line](2027-01-01-marking-from-the-command-line.md) calls it.
 
 ## Which runs have a comment
 
@@ -26,7 +26,7 @@ These choices add to section 9 of the [build plan](../plan.md), "The pull reques
 - **A check that could not be started,** because the project has no such folder as its `dir`, has failed and says so. It has `-` for its time and no output. The first line and the status count it as failed, because it is why the run failed.
 - **The reason why a command went wrong beyond its exit code** and the warnings of the run stay in the terminal. They are about the developer's machine.
 
-- **The first line fits the description of the status.** It counts the blocking checks that ran and failed, and not those that did not start. If none failed and files changed, it says that, because no check is to blame. If setup or a `before` command failed, it says how many checks did not start, and the row of that command says why.
+- **The first line fits the description of the status.** It counts the blocking checks that ran and failed and those that could not be started, and not those that womm did not come to start. If none failed and files changed, it says that, because no check is to blame. If setup or a `before` command failed, it says how many checks did not start, and the row of that command says why.
 
 ## The output
 

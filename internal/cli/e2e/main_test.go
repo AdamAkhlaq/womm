@@ -51,7 +51,9 @@ func buildAndRun(m *testing.M) int {
 
 	program = filepath.Join(folder, "womm")
 
-	build := exec.CommandContext(context.Background(), "go", "build", "-o", program, "github.com/AdamAkhlaq/womm/cmd/womm") //nolint:gosec // The arguments are fixed.
+	// Without the version of the commit it is never a release, which would refuse a stand-in
+	// for GitHub.
+	build := exec.CommandContext(context.Background(), "go", "build", "-buildvcs=false", "-o", program, "github.com/AdamAkhlaq/womm/cmd/womm") //nolint:gosec // The arguments are fixed.
 	if output, buildErr := build.CombinedOutput(); buildErr != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "womm could not be built: %v\n%s", buildErr, output)
 
