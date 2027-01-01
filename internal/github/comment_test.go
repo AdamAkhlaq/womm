@@ -566,7 +566,7 @@ func TestCommentDeletedTooLate(t *testing.T) {
 				if !errors.Is(err, context.Canceled) {
 					t.Errorf("%v, want that womm was stopped", err)
 				}
-			} else if want := commentProblem + "the earlier comment of womm was deleted meanwhile, and no time was left to add another. Run womm again"; err == nil || err.Error() != want || errors.Is(err, ErrMaybeDone) {
+			} else if want := commentProblem + "GitHub does not find the earlier comment of womm any more, and no time was left to look for another. Run womm again: if the comment was deleted, that adds a new one. If this comes back, check that the pull request is still there, and that the token may write to the pull requests of this repository"; err == nil || err.Error() != want || errors.Is(err, ErrMaybeDone) {
 				t.Errorf("%v, want %s", err, want)
 			}
 
@@ -606,5 +606,36 @@ func TestCommentDeletedAndNoSearch(t *testing.T) {
 		})
 
 		assertFailure(t, client.Comment(t.Context(), testRepository, 12, "new"), Unreachable, test.says)
+	}
+}
+
+// If the time of the caller is over as well, the error says that too.
+func TestCommentDeletedAtTheDeadline(t *testing.T) {
+	t.Parallel()
+
+	server, client, fake := commenting(t, githubtest.Comment{Body: oldText, User: octo})
+	ctx := within(t, fake, time.Hour)
+
+	server.Handle(http.MethodPatch, oneCommentPath+"1", githubtest.Answer(404, ""))
+	server.Handle(http.MethodGet, commentsPath, server.Known, githubtest.Hang)
+
+	next, looks := client.http.Transport, 0
+	client.http.Transport = roundTrip(func(request *http.Request) (*http.Response, error) {
+		if request.Method == http.MethodGet && strings.HasPrefix(request.URL.Path, commentsPath) {
+			looks++
+			if looks == 2 {
+				fake.time = fake.time.Add(time.Minute)
+				close(ctx.over)
+			}
+		}
+
+		return next.RoundTrip(request)
+	})
+
+	err := client.Comment(ctx, testRepository, 12, "new")
+	assertFailure(t, err, Unreachable, "womm had no more time to ask GitHub")
+
+	if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrMaybeDone) {
+		t.Errorf("%v, want that the time is over, and that nothing is open", err)
 	}
 }

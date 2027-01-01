@@ -529,7 +529,7 @@ func TestStopped(t *testing.T) {
 
 		client, fake := testClient(t, server.Address)
 		_, err := client.Account(ctx)
-		if !errors.Is(err, cause) || len(fake.waits) != 0 {
+		if !errors.Is(err, cause) || !strings.Contains(err.Error(), "womm was stopped while it asked GitHub") || len(fake.waits) != 0 {
 			t.Errorf("%v after waiting %v", err, fake.waits)
 		}
 
